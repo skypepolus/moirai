@@ -48,9 +48,11 @@ class GatewayTests(unittest.TestCase):
         if binary:
             return self.start_binary(binary)
         cmd = lambda role: [sys.executable, FAKE, role]
-        models = {"fake": {r: cmd(r) for r in ("session_create", "backend", "shutdown")}}
-        models["fake"]["input_frontend"] = cmd("input")
-        models["fake"]["output_frontend"] = cmd("output")
+        models = {}
+        for model in ("fake", "fake2"):
+            models[model] = {r: cmd(r) for r in ("session_create", "backend", "shutdown")}
+            models[model]["input_frontend"] = cmd("input")
+            models[model]["output_frontend"] = cmd("output")
         self.coordinator = Coordinator(models, self.tmp.name, ready_timeout=20, reply_timeout=20)
         Handler.coordinator, Handler.default_model = self.coordinator, "fake"
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -59,11 +61,14 @@ class GatewayTests(unittest.TestCase):
 
     def start_binary(self, binary):
         cmd = lambda role: [sys.executable, FAKE, role]
-        fake = {r: cmd(r) for r in ("session_create", "backend", "shutdown")}
-        fake["input_frontend"], fake["output_frontend"] = cmd("input"), cmd("output")
+        fake = {}
+        for model in ("fake", "fake2"):
+            fake[model] = {r: cmd(r) for r in ("session_create", "backend", "shutdown")}
+            fake[model]["input_frontend"] = cmd("input")
+            fake[model]["output_frontend"] = cmd("output")
         cfg = os.path.join(self.tmp.name + ".json")
         with open(cfg, "w") as f:
-            json.dump({"models": {"fake": fake}, "session_root": self.tmp.name,
+            json.dump({"models": fake, "session_root": self.tmp.name,
                        "ready_timeout": 20, "reply_timeout": 20}, f)
         self.cfg = cfg
         with socket.socket() as s:
@@ -92,8 +97,11 @@ class GatewayTests(unittest.TestCase):
         self.coordinator.close()
         self.tmp.cleanup()
 
-    def post(self, messages, **extra):
-        body = json.dumps(dict(model="fake", messages=messages, **extra)).encode()
+    def post(self, messages, model="fake", **extra):
+        body_data = dict(messages=messages, **extra)
+        if model is not None:
+            body_data["model"] = model
+        body = json.dumps(body_data).encode()
         req = urllib.request.Request(self.url + "/v1/chat/completions", body,
                                      {"Content-Type": "application/json"})
         return urllib.request.urlopen(req, timeout=30).read().decode()
@@ -104,6 +112,46 @@ class GatewayTests(unittest.TestCase):
         reply = json.loads(self.post([{"role": "user", "content": "hello"}]))
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+
+    def test_omitted_model_uses_default(self):
+        reply = json.loads(self.post([{"role": "user", "content": "hello"}], model=None))
+        self.assertEqual(reply["model"], "fake")
+        self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
+
+    def test_unknown_model_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post([{"role": "user", "content": "hello"}], model="not-configured")
+        self.assertEqual(ctx.exception.code, 404)
+        error = json.loads(ctx.exception.read())
+        self.assertEqual(error["error"]["message"], "unknown model: not-configured")
+        self.assertEqual(self.active(), [])
+
+    def test_non_string_model_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post([{"role": "user", "content": "hello"}], model=123)
+        self.assertEqual(ctx.exception.code, 400)
+        error = json.loads(ctx.exception.read())
+        self.assertEqual(error["error"]["message"], "model must be a string")
+        self.assertEqual(self.active(), [])
+
+    def test_model_switch_replaces_session(self):
+        first = json.loads(self.post([{"role": "user", "content": "hello"}]))
+        self.assertEqual(first["model"], "fake")
+        first_session = self.active()
+        self.assertEqual(len(first_session), 1)
+
+        second = json.loads(self.post([{"role": "user", "content": "hello"}], model="fake2"))
+        self.assertEqual(second["model"], "fake2")
+        second_session = self.active()
+        self.assertEqual(len(second_session), 1)
+        self.assertNotEqual(second_session, first_session)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp.name, first_session[0], "stop")))
+
+        third = json.loads(self.post([{"role": "user", "content": "again"}], model="fake"))
+        self.assertEqual(third["model"], "fake")
+        third_session = self.active()
+        self.assertEqual(len(third_session), 1)
+        self.assertNotEqual(third_session, second_session)
 
     def test_streaming_and_session_reuse(self):
         raw = self.post([{"role": "user", "content": "one"}], stream=True)

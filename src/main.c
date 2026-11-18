@@ -242,9 +242,35 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             users[nusers++] = message_text(json_get(messages->items[i], "content"));
     }
     const Model* model = default_model;
-    const char* want = json_str(json_get(req, "model"));
-    for (size_t i = 0; want && i < coord.nmodels; i++)
-        if (strcmp(coord.models[i].name, want) == 0) model = &coord.models[i];
+    const JVal* requested_model = json_get(req, "model");
+    if (requested_model) {
+        const char* want = json_str(requested_model);
+        if (!want) {
+            respond_error(c, 400, "Bad Request", "model must be a string");
+            for (size_t i = 0; i < nusers; i++) free(users[i]);
+            free(users);
+            json_free(req);
+            return;
+        }
+        model = NULL;
+        for (size_t i = 0; i < coord.nmodels; i++) {
+            if (strcmp(coord.models[i].name, want) == 0) {
+                model = &coord.models[i];
+                break;
+            }
+        }
+        if (!model) {
+            Buf message = {0};
+            buf_puts(&message, "unknown model: ");
+            buf_puts(&message, want);
+            respond_error(c, 404, "Not Found", message.p);
+            buf_free(&message);
+            for (size_t i = 0; i < nusers; i++) free(users[i]);
+            free(users);
+            json_free(req);
+            return;
+        }
+    }
     const JVal* stream = json_get(req, "stream");
 
     Reply r = {c, stream && stream->type == J_BOOL && stream->boolean, model->name, {0}, {0}};

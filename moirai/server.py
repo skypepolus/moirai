@@ -107,9 +107,14 @@ class Handler(BaseHTTPRequestHandler):
             messages = chat_messages(body.get("messages"))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._error(400, "bad request: %s" % exc)
-        model = body.get("model") or self.default_model
-        if model not in self.coordinator.models:
+        if "model" not in body:
             model = self.default_model
+        else:
+            model = body["model"]
+            if not isinstance(model, str):
+                return self._error(400, "model must be a string")
+            if model not in self.coordinator.models:
+                return self._error(404, "unknown model: " + model)
         events = visible(self.coordinator.generate(model, messages))
         if body.get("stream"):
             self._stream(model, events)
