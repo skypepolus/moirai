@@ -18,13 +18,32 @@ def message_text(content):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(p.get("text", "") for p in content
-                       if isinstance(p, dict) and p.get("type") == "text")
-    return ""
+        parts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text":
+                raise ValueError("only text message content is supported")
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ValueError("text content parts must contain a string")
+            parts.append(text)
+        return "".join(parts)
+    raise ValueError("message content must be a string or an array of text parts")
 
 
-def user_turns(messages):
-    return [message_text(m.get("content")) for m in messages if m.get("role") == "user"]
+def chat_messages(messages):
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty array")
+    result = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("each message must be an object")
+        role = message.get("role")
+        if role not in ("system", "developer", "user", "assistant"):
+            raise ValueError("unsupported message role: %s" % role)
+        result.append((role, message_text(message.get("content"))))
+    if result[-1][0] != "user":
+        raise ValueError("the last message must come from the user")
+    return result
 
 
 def visible(events):
@@ -85,15 +104,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "not found")
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            users = user_turns(body["messages"])
-            if not body["messages"] or body["messages"][-1].get("role") != "user":
-                raise ValueError("the last message must come from the user")
+            messages = chat_messages(body.get("messages"))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._error(400, "bad request: %s" % exc)
         model = body.get("model") or self.default_model
         if model not in self.coordinator.models:
             model = self.default_model
-        events = visible(self.coordinator.generate(model, users))
+        events = visible(self.coordinator.generate(model, messages))
         if body.get("stream"):
             self._stream(model, events)
         else:

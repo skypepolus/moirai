@@ -1,0 +1,261 @@
+# Moirai roadmap
+
+This roadmap builds from the current local OpenAI-compatible gateway toward
+coding-assistant use and moirai-owned MCP orchestration. The architecture
+boundary is deliberate: Moirai stays a text-generation engine; moirai owns
+conversation adaptation, process/resource supervision, and tool policy and
+execution.
+
+## 0. Local chat gateway — complete
+
+- Python and C99 OpenAI-compatible gateway implementations.
+- `/v1/models`, `/health`, and streaming/non-streaming
+  `/v1/chat/completions`.
+- Moirae session startup, wire framing, reply parsing, session reuse, and
+  shutdown.
+- Fake-session tests for both gateway implementations.
+- Chatbox smoke test with a real Qwen2.5-32B Q4_K_M model.
+
+## 1. Coding-assistant chat compatibility — in progress
+
+**Goal:** make the existing text-completion path useful in an editor before
+adding autonomous actions.
+
+- Use Continue Chat mode as the first coding-assistant compatibility target.
+- Exercise model listing, completion, SSE streaming, pasted/attached code
+  context, and larger editor-generated prompts.
+- Inspect real client request shapes. Preserve relevant system, developer,
+  user, and assistant context in a moirai-side adapter rather than silently
+  discarding it.
+- The Python gateway now accepts text-only system, developer, user, and
+  assistant messages. On a new or rebuilt session it serializes the supplied
+  transcript with role labels; on an exact transcript extension it reuses the
+  live session and sends only the new user turn.
+- The adapter is not native role-aware prompting, and the C99 gateway has not
+  been updated. Verify the actual Continue Chat request shape and behavior
+  before considering this milestone complete.
+- Keep the Moirae-facing transport text-only: adapt the conversation in
+  moirai and define how the active session is matched to the client-visible
+  transcript.
+- Document unsupported behaviors and configure the client to avoid
+  autocomplete or agent features that require APIs moirai does not yet
+  implement.
+
+**Exit condition:** Continue Chat mode can use moirai for code questions with
+repeatable context and streaming behavior; existing Chatbox requests still
+work.
+
+## 2. Explicit model selection and switching
+
+**Goal:** make model selection predictable for clients and users.
+
+- Keep `/v1/models` as the source of configured model IDs and verify model
+  selection using those exact IDs.
+- Replace silent fallback to the default model for an unknown requested model
+  with a clear client error. Keep the default only when the request omits a
+  model.
+- On a valid switch, close the current live session before starting the
+  selected model. Return an explicit error if session creation or startup
+  fails.
+- Keep one live model session in the initial design. Switching back to a
+  previous model reloads it; do not retain multiple warm sessions until
+  resource measurements justify that trade-off.
+
+**Exit condition:** switching between configured models works in Chatbox and
+the selected coding-assistant client; unknown IDs and failed startups are
+reported rather than silently selecting a different model.
+
+## 3. Conversation memory and compaction
+
+For this roadmap, **memory compaction** means reducing the active
+conversation's context; it does not mean persistent cross-chat user memory.
+
+**Goal:** keep long coding and tool-using conversations within the model's
+context budget without losing the active task.
+
+- Maintain a canonical moirai-side transcript containing role, content,
+  system/developer instructions, and internal tool events/results.
+- Track a per-model context budget and use tokenizer-based estimates where
+  available; otherwise use a conservative documented estimate.
+- When nearing the budget, summarize older turns while preserving current
+  goals, constraints, decisions, relevant code context, and unresolved work.
+  Keep recent turns verbatim.
+- Because Moirae does not expose a history-pruning operation, rebuild its
+  session and seed it through the text adapter with the compacted summary and
+  recent context. Make the reload and possible latency visible.
+- Define fallback behavior when summarization fails; never silently drop
+  recent messages or system instructions.
+
+**Exit condition:** long-chat tests demonstrate bounded prompt growth,
+retention of recent constraints and task state, and recovery after a
+compaction-triggered session restart.
+
+## 4. Child-process supervision and resource tracking
+
+**Goal:** manage Moirae and MCP subprocesses as owned resources with visible
+lifecycle and bounded cleanup.
+
+- Centralize process registration for session creation commands, backends,
+  output frontends, and MCP stdio servers. Track role, PID, start time, exit
+  status, and owning session/server.
+- On normal shutdown or session replacement, request graceful exit, wait for
+  a bounded interval, then terminate and reap remaining children. Handle
+  startup failures and gateway shutdown without orphaning processes.
+- Record useful diagnostics: startup and shutdown duration, active child
+  count, exit codes, and per-process CPU/RSS where the platform supports
+  reliable measurement. Keep platform-specific metrics optional.
+- Redact secrets from command/environment diagnostics. Do not automatically
+  kill a model based on resource readings until explicit thresholds and
+  policy are designed.
+- Test repeated model switches, MCP server failures, interrupted startup, and
+  gateway shutdown for leaked processes and descriptors.
+
+**Exit condition:** process ownership and cleanup are observable and tested;
+resource measurements do not alter model behavior by default.
+
+## 5. MCP client and tool registry
+
+**Goal:** let moirai discover and safely invoke explicitly configured MCP
+tools.
+
+- Add an optional MCP dependency and configuration for local stdio servers:
+  server name, command/arguments, environment, working directory, and
+  connection timeout.
+- Initialize servers, enumerate tools, and namespace tools by server to avoid
+  name collisions.
+- Validate each call against the tool's input schema; bound arguments,
+  results, and execution time.
+- Keep server lifecycle and failures visible. Do not silently treat an
+  unavailable server as an empty tool list.
+- Start with allowlisted, read-only tools. Require explicit approval for
+  side-effecting tools.
+
+**Exit condition:** a fake MCP server can start, list tools, receive a valid
+call, and return a result; malformed calls and server failures are rejected
+explicitly.
+
+## 6. Moirai-owned MCP orchestration
+
+**Goal:** let the model use configured MCP tools during one chat completion,
+with moirai managing the loop.
+
+- Define an internal, versioned tool-request envelope for the text-only
+  Moirae output. It must be unambiguous, size-bounded, and parsed strictly.
+- Include only the selected/available tool descriptions in the model prompt.
+- Buffer each model turn until it is classified as a tool request or final
+  answer. Invoke only registered tools with schema-valid arguments.
+- Return tool results to the model as internal follow-up input; cap tool
+  rounds, total elapsed time, and accumulated tool output.
+- Keep internal tool turns separate from the external user transcript so a
+  subsequent user message can reuse the same Moirae session.
+- Implement non-streaming first. Add SSE after intermediate tool requests
+  can be withheld and final-answer streaming is well-defined.
+
+**Exit condition:** an end-to-end fake-model/fake-MCP test verifies
+model → tool → result → final answer, session reuse, bounds, and failure
+handling.
+
+## 7. Coding-agent tool-call compatibility
+
+**Goal:** support IDEs that provide their own workspace tools, separate from
+MCP tools configured in moirai.
+
+- Accept OpenAI-compatible `tools` and `tool_choice` request fields.
+- Represent client-owned tool calls as assistant `tool_calls` responses with
+   correct finish reasons, both streaming and non-streaming.
+- Accept subsequent assistant/tool messages and return tool results to the
+  model through the moirai conversation adapter.
+- Apply per-client tool policies and ensure moirai never executes a
+  client-owned tool unless it is explicitly configured as an MCP tool.
+- Test against Continue Agent mode first; add Cline/Roo only if their request
+  and streaming requirements are met.
+
+**Exit condition:** the selected coding agent can read context and complete a
+safe workspace-tool round trip with moirai; no claim of support based only on
+successful model listing or plain chat.
+
+## 8. Hardening and implementation parity
+
+- Add tests for concurrent HTTP requests, cancellation/disconnect behavior,
+  malformed tool output, prompt injection in tool results, memory
+  compaction, model switching, and session recovery.
+- Verify child-process/resource tracking across Python and C implementations.
+- Review logging and redaction so tool arguments and results are not exposed
+  unintentionally.
+- Measure prompt size, TTFT, tool latency, and model reloads.
+- Port stable orchestration behavior to the C99 gateway, or explicitly keep
+  MCP/agent support Python-only until the port is complete.
+- Add remote MCP transports only after stdio lifecycle, permissions, and
+  error behavior are stable.
+
+## 9. Configuration preflight and readiness
+
+**Goal:** detect invalid setups early and report whether moirai can accept
+requests and whether a selected model session is ready.
+
+- Validate configuration structure, model IDs, command argv, timeouts, and
+  session-root access before serving traffic.
+- Resolve configured executables and report missing or non-executable
+  commands with the model and role that failed.
+- Add a configuration-check mode that does not launch a model or MCP server.
+- Distinguish gateway liveness from model/session readiness. Since models load
+  on demand, report readiness for the selected/active model rather than
+  claiming every configured model is already loaded.
+- Keep health responses useful but avoid returning secrets or sensitive local
+  paths.
+
+**Exit condition:** valid configuration passes preflight; invalid commands,
+paths, or settings fail with actionable diagnostics; health/readiness checks
+accurately describe gateway and model state.
+
+## 10. Bounded request admission and cancellation
+
+**Goal:** prevent concurrent clients from creating unbounded waiting work
+around the single serialized model session.
+
+- Add a bounded generation queue and configurable queue-wait deadline.
+- Return a documented overload response when the queue is full or the wait
+  deadline expires.
+- Define cancellation separately for client disconnect, explicit request
+  cancellation, and total generation timeout. The current Moirae protocol
+  cannot cancel a generation directly.
+- Until engine cancellation exists, choose and document whether moirai drains
+  the reply to preserve session reuse or terminates the child/session to
+  enforce a hard deadline.
+- Track active and queued request counts and test overload, cancellation,
+  timeouts, and recovery without orphaning child processes.
+
+**Exit condition:** load tests show bounded memory/thread growth and predictable
+responses under contention; cancelled or timed-out work leaves a known,
+tested session state.
+
+## 11. Compatibility and security release gate
+
+**Goal:** verify client behavior and ensure the gateway's exposure matches its
+security controls before calling a coding assistant supported.
+
+- Maintain a tested compatibility matrix for Chatbox, Continue Chat, and any
+  agent mode explicitly claimed as supported.
+- Test OpenAI request/response shapes, model selection, streaming and error
+  events, system/context handling, and tool-call round trips for each client.
+- Keep loopback binding as the default. Before allowing non-loopback binding,
+  require authentication, restrictive CORS/origin handling, and explicit
+  documentation of the trust boundary.
+- Verify that secrets are not logged, MCP tool permissions are enforced, and
+  side-effecting tools require the configured approval policy.
+
+**Exit condition:** each supported client passes repeatable integration
+tests, and non-local deployment cannot be enabled without its required
+security controls.
+
+## Dependencies and non-goals
+
+- No Moirae or Ananke changes are planned for the initial phases. If the
+  text-only envelope proves too unreliable, revisit the boundary with explicit
+  evidence before changing the engine protocol.
+- MCP server configuration is opt-in. The gateway remains bound to localhost
+  by default; adding network exposure requires a separate authentication and
+  authorization design.
+- This roadmap does not promise that every OpenAI-compatible coding client
+  works. Compatibility is established per client through request/response
+  tests.

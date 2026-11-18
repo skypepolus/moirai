@@ -15,6 +15,15 @@ class EngineError(RuntimeError):
     pass
 
 
+def _format_messages(messages):
+    if len(messages) == 1 and messages[0][0] == "user":
+        return messages[0][1]
+    transcript = "\n\n".join("[%s]\n%s" % (role.upper(), content)
+                             for role, content in messages)
+    return ("Conversation transcript. Interpret the role labels and respond to the final "
+            "user message.\n\n" + transcript)
+
+
 def _expand(cmd):
     if isinstance(cmd, str):
         cmd = [cmd]
@@ -25,7 +34,7 @@ class Session:
     def __init__(self, model, cfg, session_root, ready_timeout):
         self.model = model
         self.cfg = cfg
-        self.users = []
+        self.messages = []
         self.output = None
         self.backend = None
         out = subprocess.run(_expand(cfg["session_create"]), capture_output=True, text=True)
@@ -111,10 +120,9 @@ class Session:
 class Coordinator:
     """Keeps one live session and reuses it while a conversation continues.
 
-    The engines hold the history, so a request that extends the user turns of
-    the live session sends only its last user message; anything else starts a
-    new session. System messages and earlier assistant turns cannot be supplied
-    (PROTOCOL.md, "Not specified yet") and are not forwarded.
+    The engine holds its prompt and reply history. An exact transcript extension
+    sends only its new user message; a changed or restarted transcript starts a
+    new session with the role-labeled history serialized as user text.
     """
 
     def __init__(self, models, session_root="~/.moirae/session", ready_timeout=900,
@@ -126,28 +134,41 @@ class Coordinator:
         self._lock = threading.Lock()
         self._session = None
 
-    def generate(self, model, users):
+    def generate(self, model, messages):
         """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
         if model not in self.models:
             raise EngineError("unknown model: " + model)
-        if not users:
+        if not messages or messages[-1][0] != "user":
             raise EngineError("no user message")
         with self._lock:
             session = self._session
-            if session is None or session.model != model or session.users != users[:-1]:
+            reuse = (session is not None and session.model == model
+                     and len(messages) == len(session.messages) + 1
+                     and messages[:-1] == session.messages)
+            if not reuse:
                 self._drop()
                 self._session = session = Session(model, self.models[model], self.session_root,
                                                   self.ready_timeout)
+            prompt = messages[-1][1] if reuse else _format_messages(messages)
+            assistant = []
+            reason = None
             try:
-                session.send(users[-1])
+                session.send(prompt)
                 for event in session.events(self.reply_timeout):
+                    if event[0] == "text":
+                        assistant.append(event[1])
+                    elif event[0] == "control" and event[1] in ("think", "/think"):
+                        assistant.append("<%s>" % event[1])
+                    elif event[0] == "end":
+                        reason = event[1]
                     yield event
             except BaseException:
                 self._drop()
                 raise
-            session.users = list(users)
-            if event[1] == "CAN":
+            if reason == "CAN":
                 self._drop()
+            else:
+                session.messages = list(messages) + [("assistant", "".join(assistant))]
 
     def _drop(self):
         session, self._session = self._session, None

@@ -110,15 +110,83 @@ class GatewayTests(unittest.TestCase):
         lines = [l[6:] for l in raw.splitlines() if l.startswith("data: ")]
         self.assertEqual(lines[-1], "[DONE]")
         deltas = [json.loads(l)["choices"][0]["delta"].get("content", "") for l in lines[:-1]]
-        self.assertEqual("".join(deltas), "echo: one")
+        assistant = "".join(deltas)
+        self.assertEqual(assistant, "echo: one")
         first = self.active()
         self.assertEqual(len(first), 1)
-        self.post([{"role": "user", "content": "one"}, {"role": "assistant", "content": "x"},
+        self.post([{"role": "user", "content": "one"},
+                   {"role": "assistant", "content": assistant},
                    {"role": "user", "content": "two"}])
         self.assertEqual(self.active(), first)
         self.post([{"role": "user", "content": "unrelated"}])
         self.assertEqual(len(self.active()), 1)
         self.assertNotEqual(self.active(), first)
+
+    def test_role_context_and_exact_transcript_reuse(self):
+        if self.proc:
+            self.skipTest("role-preserving conversation adapter is Python-only")
+        messages = [
+            {"role": "system", "content": "Answer using the supplied code."},
+            {"role": "developer", "content": [
+                {"type": "text", "text": "Keep the explanation concise."}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Explain this function:\n"},
+                {"type": "text", "text": "def add(a, b):\n    return a + b"}]},
+        ]
+        first_reply = json.loads(self.post(messages))
+        assistant = first_reply["choices"][0]["message"]["content"]
+        session = self.active()
+        self.assertEqual(len(session), 1)
+
+        followup = messages + [
+            {"role": "assistant", "content": assistant},
+            {"role": "user", "content": "What happens when both values are zero?"},
+        ]
+        self.post(followup)
+        self.assertEqual(self.active(), session)
+
+        log_path = Path(self.tmp.name) / session[0] / "log"
+        prompt_log = log_path.read_text()
+        self.assertIn("[SYSTEM]\nAnswer using the supplied code.", prompt_log)
+        self.assertIn("[DEVELOPER]\nKeep the explanation concise.", prompt_log)
+        self.assertIn("def add(a, b):\n    return a + b", prompt_log)
+        self.assertEqual(prompt_log.count("[SYSTEM]"), 1)
+        self.assertTrue(prompt_log.endswith("What happens when both values are zero?\n"))
+
+    def test_changed_assistant_history_restarts_and_is_included(self):
+        if self.proc:
+            self.skipTest("role-preserving conversation adapter is Python-only")
+        self.post([{"role": "user", "content": "first question"}])
+        first = self.active()
+        messages = [
+            {"role": "system", "content": "Use the updated instruction."},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "Edited earlier answer."},
+            {"role": "user", "content": "follow-up"},
+        ]
+        self.post(messages)
+        second = self.active()
+        self.assertNotEqual(second, first)
+        prompt = (Path(self.tmp.name) / second[0] / "log").read_text()
+        self.assertIn("[SYSTEM]\nUse the updated instruction.", prompt)
+        self.assertIn("[ASSISTANT]\nEdited earlier answer.", prompt)
+
+    def test_larger_code_context_is_not_truncated(self):
+        if self.proc:
+            self.skipTest("role-preserving conversation adapter is Python-only")
+        code = "\n".join("value_%d = %d" % (i, i) for i in range(400))
+        self.post([{"role": "user", "content": "Review this code:\n" + code}])
+        prompt = (Path(self.tmp.name) / self.active()[0] / "log").read_text()
+        self.assertIn("value_0 = 0", prompt)
+        self.assertIn("value_399 = 399", prompt)
+
+    def test_rejects_non_text_message_content(self):
+        if self.proc:
+            self.skipTest("role-preserving conversation adapter is Python-only")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post([{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/image.png"}}]}])
+        self.assertEqual(ctx.exception.code, 400)
 
     def test_rejects_non_user_last_message(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:

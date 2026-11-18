@@ -56,4 +56,5 @@ dkms.conf
 
 # moirai
 moirai.json
+moirai.*.json
 build/

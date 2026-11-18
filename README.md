@@ -4,6 +4,8 @@ Coordinator, interface and UI.
 
 The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. It uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)).
 
+See [ARCHITECTURE.ms](ARCHITECTURE.ms) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, and [ROADMAP.md](ROADMAP.md) for planned milestones.
+
 ## Run
 
 ```bash
@@ -18,12 +20,14 @@ Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `G
 ## How it works
 
 - One live session at a time (moirae loads one model's weights). The coordinator creates a session, starts its output frontend and backend, and sends each user turn through the input frontend (ACK, NAK retry, CAN error).
-- Engines keep the history. A request whose earlier user turns match the live session sends only its last user message; anything else (new chat, edited history, another model) closes the session and starts a new one, which reloads the model.
+- The Python gateway accepts `system`, `developer`, `user`, and `assistant` text messages, including text parts in content arrays. On a new or rebuilt session, it serializes the supplied history with role labels into user text. If a request exactly extends the active transcript, it sends only the new user message and reuses the session.
+- This role-labeled transcript is a compatibility adapter, not native role-aware prompting: Moirae still applies its fixed model chat template. The C99 gateway retains its existing user-text-only behavior.
 - `<think>` control tokens are passed through as text so UIs can fold reasoning.
 
 ## Limits
 
-- System prompts, earlier assistant turns and sampling parameters in the request are ignored: the protocol has no way to supply them yet.
+- Tool messages, image/multimodal content, and sampling parameters are not supported. The Python gateway rejects unsupported message roles and non-text content instead of silently dropping them.
+- Continue Chat compatibility has not yet been smoke-tested against the live client. The Python adapter has regression coverage for role context, follow-ups, streaming, and larger text prompts; the C99 gateway does not yet preserve role context.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
 - UIs that send side requests (chat titles, tag suggestions) look like new chats and reset the session; disable those features for now.
 - Local only: it binds to 127.0.0.1 and has no authentication.
