@@ -1,0 +1,100 @@
+"""Client side of the Moirae transport (ananke/docs/PROTOCOL.md)."""
+from __future__ import annotations
+
+import codecs
+
+SOH, STX, ETX, EOT = 0x01, 0x02, 0x03, 0x04
+ACK, NAK, ETB, CAN = 0x06, 0x15, 0x17, 0x18
+SUB, GS, RS, US = 0x1A, 0x1D, 0x1E, 0x1F
+
+
+def _is_text_byte(c: int) -> bool:
+    return 0x07 <= c <= 0x0D or 0x20 <= c <= 0x7E
+
+
+def encode_message(text: str) -> bytes:
+    """Frame one user turn for the input frontend: STX segments ETX."""
+    out = bytearray([STX])
+    run = bytearray()
+
+    def flush() -> None:
+        if run:
+            out.append(RS)
+            out.extend(run)
+            out.append(SUB)
+            run.clear()
+
+    for ch in text:
+        raw = ch.encode("utf-8", "replace")
+        if len(raw) > 1 or _is_text_byte(raw[0]):
+            run.extend(raw)
+        else:
+            flush()
+            out.extend([US])
+            out.extend(b"\\x%02X" % raw[0])
+            out.append(SUB)
+    flush()
+    out.append(ETX)
+    return bytes(out)
+
+
+class ReplyParser:
+    """Turns the output frontend's byte stream into events.
+
+    Events are tuples: ("ready",), ("begin",), ("text", str), ("control", name),
+    ("end", "ETX" | "ETB" | "CAN") and ("eot",).
+    """
+
+    _ENDS = {ETX: "ETX", ETB: "ETB", CAN: "CAN"}
+
+    def __init__(self) -> None:
+        self._in_reply = False
+        self._segment = None
+        self._buf = bytearray()
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def feed(self, data: bytes):
+        for b in data:
+            if self._segment is not None:
+                if b == SUB:
+                    yield from self._finish_segment()
+                else:
+                    self._buf.append(b)
+                continue
+            if not self._in_reply:
+                if b == STX:
+                    self._in_reply = True
+                    yield ("begin",)
+                elif b == SOH:
+                    yield ("ready",)
+                elif b == EOT:
+                    yield ("eot",)
+                continue
+            if b in (RS, GS, US):
+                self._segment = b
+                self._buf.clear()
+            elif b in self._ENDS:
+                tail = self._decoder.decode(b"", final=True)
+                if tail:
+                    yield ("text", tail)
+                self._decoder.reset()
+                self._in_reply = False
+                yield ("end", self._ENDS[b])
+
+    def _finish_segment(self):
+        kind, data = self._segment, bytes(self._buf)
+        self._segment = None
+        if kind == RS:
+            text = self._decoder.decode(data)
+        elif kind == US:
+            text = ""
+            if data[:2] == b"\\x":
+                try:
+                    text = self._decoder.decode(bytes([int(data[2:4], 16)]))
+                except ValueError:
+                    pass
+        else:
+            yield ("control", data.decode("utf-8", "replace"))
+            return
+        if text:
+            yield ("text", text)

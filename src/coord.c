@@ -1,0 +1,338 @@
+#include "coord.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "buf.h"
+#include "wire.h"
+
+struct Session {
+    const Model* model;
+    char id[64];
+    pid_t backend, output;
+    int out_fd;
+    char** users;
+    size_t nusers;
+};
+
+static void sleep_ms(int ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* Starts c with "--session-id sid" and the NULL-terminated extra arguments.
+ * A descriptor argument of -1 is inherited. The child closes every other one. */
+static pid_t spawn(const Cmd* c, const char* sid, const char* const* extra, int in_fd, int out_fd,
+                   int err_fd) {
+    int nextra = 0;
+    while (extra && extra[nextra]) nextra++;
+    char** argv = calloc((size_t)(c->n + nextra) + 3, sizeof *argv);
+    int k = 0;
+    for (int i = 0; i < c->n; i++) argv[k++] = c->v[i];
+    if (sid) {
+        argv[k++] = "--session-id";
+        argv[k++] = (char*)sid;
+    }
+    for (int i = 0; i < nextra; i++) argv[k++] = (char*)extra[i];
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (in_fd >= 0) dup2(in_fd, 0);
+        if (out_fd >= 0) dup2(out_fd, 1);
+        if (err_fd >= 0) dup2(err_fd, 2);
+        long max = sysconf(_SC_OPEN_MAX);
+        for (int fd = 3; fd < (max > 4096 ? 4096 : max); fd++) close(fd);
+        execvp(argv[0], argv);
+        perror(argv[0]);
+        _exit(127);
+    }
+    free(argv);
+    return pid;
+}
+
+/* Runs a command to completion, feeding it `in` and collecting out and err. */
+static int run(const Cmd* c, const char* sid, const char* in, size_t in_n, Buf* out, Buf* err) {
+    int pin[2], pout[2], perr[2];
+    if (pipe(pin) || pipe(pout) || pipe(perr)) return -1;
+    pid_t pid = spawn(c, sid, NULL, pin[0], pout[1], perr[1]);
+    close(pin[0]);
+    close(pout[1]);
+    close(perr[1]);
+    if (pid < 0) return -1;
+    struct pollfd fds[3] = {{pin[1], POLLOUT, 0}, {pout[0], POLLIN, 0}, {perr[0], POLLIN, 0}};
+    size_t sent = 0;
+    if (in_n == 0) {
+        close(pin[1]);
+        fds[0].fd = -1;
+    }
+    while (fds[0].fd >= 0 || fds[1].fd >= 0 || fds[2].fd >= 0) {
+        if (poll(fds, 3, -1) < 0 && errno != EINTR) break;
+        if (fds[0].fd >= 0 && fds[0].revents) {
+            ssize_t w = (fds[0].revents & POLLOUT) ? write(pin[1], in + sent, in_n - sent) : -1;
+            if (w > 0) sent += (size_t)w;
+            if (w < 0 || sent == in_n) {
+                close(pin[1]);
+                fds[0].fd = -1;
+            }
+        }
+        for (int i = 1; i < 3; i++) {
+            if (fds[i].fd < 0 || !fds[i].revents) continue;
+            char tmp[4096];
+            ssize_t r = read(fds[i].fd, tmp, sizeof tmp);
+            if (r > 0) {
+                buf_put(i == 1 ? out : err, tmp, (size_t)r);
+            } else {
+                close(fds[i].fd);
+                fds[i].fd = -1;
+            }
+        }
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void trim(Buf* b) {
+    while (b->n && (b->p[b->n - 1] == '\n' || b->p[b->n - 1] == '\r' || b->p[b->n - 1] == ' '))
+        b->p[--b->n] = '\0';
+}
+
+static int alive(pid_t* pid) {
+    if (*pid <= 0) return 0;
+    if (waitpid(*pid, NULL, WNOHANG) == 0) return 1;
+    *pid = 0;
+    return 0;
+}
+
+static void reap(pid_t* pid, int wait_ms) {
+    long deadline = now_ms() + wait_ms;
+    while (alive(pid) && now_ms() < deadline) sleep_ms(50);
+    if (*pid > 0) {
+        kill(*pid, SIGTERM);
+        deadline = now_ms() + 10000;
+        while (alive(pid) && now_ms() < deadline) sleep_ms(50);
+    }
+    if (*pid > 0) {
+        kill(*pid, SIGKILL);
+        waitpid(*pid, NULL, 0);
+        *pid = 0;
+    }
+}
+
+static void session_close(Session* s) {
+    if (!s) return;
+    if (s->model->shutdown.n && s->id[0]) {
+        Buf o = {0}, e = {0};
+        run(&s->model->shutdown, s->id, NULL, 0, &o, &e);
+        buf_free(&o);
+        buf_free(&e);
+    }
+    int wait_ms = s->model->shutdown.n ? 30000 : 100;
+    reap(&s->backend, wait_ms);
+    reap(&s->output, wait_ms);
+    if (s->out_fd >= 0) close(s->out_fd);
+    for (size_t i = 0; i < s->nusers; i++) free(s->users[i]);
+    free(s->users);
+    free(s);
+}
+
+static void on_start_event(void* ctx, WireEvent ev, const char* d, size_t n) {
+    (void)d;
+    (void)n;
+    if (ev == WIRE_READY) *(int*)ctx = 1;
+}
+
+/* Waits until the output frontend said ready and the backend socket exists. */
+static int wait_ready(Coord* c, Session* s, char* err, size_t errlen) {
+    char path[1024];
+    int ready = 0;
+    WireParser parser;
+    snprintf(path, sizeof path, "%s/%s/backend.sock", c->root, s->id);
+    wire_parser_init(&parser);
+    long deadline = now_ms() + c->ready_ms;
+    struct stat st;
+    int rc = 0;
+    while (!(ready && stat(path, &st) == 0)) {
+        if (!alive(&s->backend) || !alive(&s->output)) {
+            snprintf(err, errlen, "a Moirae process exited during start-up");
+            rc = -1;
+        } else if (now_ms() > deadline) {
+            snprintf(err, errlen, "session start-up timed out");
+            rc = -1;
+        }
+        if (rc) break;
+        if (!ready) {
+            struct pollfd pfd = {s->out_fd, POLLIN, 0};
+            if (poll(&pfd, 1, 200) > 0) {
+                unsigned char tmp[256];
+                ssize_t r = read(s->out_fd, tmp, sizeof tmp);
+                if (r > 0) wire_feed(&parser, tmp, (size_t)r, on_start_event, &ready);
+            }
+        } else {
+            sleep_ms(100);
+        }
+    }
+    wire_parser_free(&parser);
+    return rc;
+}
+
+static Session* session_open(Coord* c, const Model* m, char* err, size_t errlen) {
+    static const char* const output_args[] = {"--stream", "--no-color", NULL};
+    Buf out = {0}, errb = {0};
+    Session* s = calloc(1, sizeof *s);
+    s->model = m;
+    s->out_fd = -1;
+    int rc = run(&m->create, NULL, NULL, 0, &out, &errb);
+    trim(&out);
+    if (rc != 0 || out.n == 0 || out.n >= sizeof s->id) {
+        trim(&errb);
+        snprintf(err, errlen, "session_create failed: %s", errb.p ? errb.p : "");
+        goto fail;
+    }
+    memcpy(s->id, out.p, out.n + 1);
+
+    int pipefd[2];
+    int devnull = open("/dev/null", O_RDONLY);
+    if (pipe(pipefd)) {
+        snprintf(err, errlen, "pipe failed");
+        close(devnull);
+        goto fail;
+    }
+    s->output = spawn(&m->output, s->id, output_args, devnull, pipefd[1], -1);
+    close(pipefd[1]);
+    s->out_fd = pipefd[0];
+    s->backend = spawn(&m->backend, s->id, NULL, devnull, -1, -1);
+    close(devnull);
+    if (wait_ready(c, s, err, errlen) != 0) goto fail;
+    buf_free(&out);
+    buf_free(&errb);
+    return s;
+fail:
+    buf_free(&out);
+    buf_free(&errb);
+    session_close(s);
+    return NULL;
+}
+
+static int session_send(Session* s, const char* text, char* err, size_t errlen) {
+    Buf msg = {0};
+    int result = -1;
+    wire_encode(&msg, text, strlen(text));
+    for (int attempt = 0; attempt < 200; attempt++) {
+        Buf out = {0}, e = {0};
+        int rc = run(&s->model->input, s->id, msg.p, msg.n, &out, &e);
+        char reply = out.n ? out.p[0] : 0;
+        trim(&e);
+        if (reply == 0x06) {
+            result = 0;
+        } else if (reply != 0x15) {
+            snprintf(err, errlen, "prompt rejected (status %d): %s", rc, e.p ? e.p : "");
+            result = -2;
+        }
+        buf_free(&out);
+        buf_free(&e);
+        if (result != -1) break;
+        sleep_ms(50);
+    }
+    buf_free(&msg);
+    if (result == -1) snprintf(err, errlen, "session stayed busy");
+    return result == 0 ? 0 : -1;
+}
+
+typedef struct {
+    CoordEmit emit;
+    void* ctx;
+    int end;
+} ReplyCtx;
+
+static void on_reply_event(void* ctx, WireEvent ev, const char* d, size_t n) {
+    ReplyCtx* r = ctx;
+    if (ev == WIRE_TEXT) r->emit(r->ctx, 0, d, n);
+    else if (ev == WIRE_CONTROL) r->emit(r->ctx, 1, d, n);
+    else if (ev == WIRE_END) r->end = (unsigned char)d[0];
+}
+
+static int session_reply(Coord* c, Session* s, CoordEmit emit, void* ctx, int* end, char* err,
+                         size_t errlen) {
+    WireParser parser;
+    ReplyCtx r = {emit, ctx, 0};
+    wire_parser_init(&parser);
+    while (!r.end) {
+        struct pollfd pfd = {s->out_fd, POLLIN, 0};
+        int p = poll(&pfd, 1, c->reply_ms);
+        unsigned char tmp[4096];
+        ssize_t n = p > 0 ? read(s->out_fd, tmp, sizeof tmp) : -1;
+        if (p <= 0 || n <= 0) {
+            snprintf(err, errlen, "%s", p == 0 ? "timed out waiting for the reply"
+                                               : "output frontend stopped before the reply ended");
+            wire_parser_free(&parser);
+            return -1;
+        }
+        wire_feed(&parser, tmp, (size_t)n, on_reply_event, &r);
+    }
+    wire_parser_free(&parser);
+    *end = r.end;
+    return 0;
+}
+
+static int same_users(const Session* s, char** users, size_t n) {
+    if (s->nusers != n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(s->users[i], users[i]) != 0) return 0;
+    return 1;
+}
+
+static void remember(Session* s, char** users, size_t n) {
+    for (size_t i = 0; i < s->nusers; i++) free(s->users[i]);
+    free(s->users);
+    s->users = calloc(n, sizeof *s->users);
+    s->nusers = n;
+    for (size_t i = 0; i < n; i++) s->users[i] = strdup(users[i]);
+}
+
+int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEmit emit,
+                   void* ctx, int* end, char* err, size_t errlen) {
+    int rc = -1;
+    if (n == 0) {
+        snprintf(err, errlen, "no user message");
+        return -1;
+    }
+    pthread_mutex_lock(&c->lock);
+    if (!c->cur || c->cur->model != model || !same_users(c->cur, users, n - 1)) {
+        session_close(c->cur);
+        c->cur = session_open(c, model, err, errlen);
+    }
+    Session* s = c->cur;
+    if (s && session_send(s, users[n - 1], err, errlen) == 0 &&
+        session_reply(c, s, emit, ctx, end, err, errlen) == 0)
+        rc = 0;
+    if (rc == 0 && *end != 0x18) {
+        remember(s, users, n);
+    } else {
+        session_close(c->cur);
+        c->cur = NULL;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return rc;
+}
+
+void coord_close(Coord* c) {
+    pthread_mutex_lock(&c->lock);
+    session_close(c->cur);
+    c->cur = NULL;
+    pthread_mutex_unlock(&c->lock);
+}

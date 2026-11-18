@@ -1,0 +1,30 @@
+#ifndef MOIRAI_JSON_H
+#define MOIRAI_JSON_H
+
+#include <stddef.h>
+
+#include "buf.h"
+
+typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } JType;
+
+typedef struct JVal {
+    JType type;
+    double num;           /* J_NUM */
+    int boolean;          /* J_BOOL */
+    char* str;            /* J_STR, NUL-terminated; len may be shorter if it holds NUL */
+    size_t len;           /* J_STR length */
+    struct JVal** items;  /* J_ARR elements, J_OBJ values */
+    char** keys;          /* J_OBJ keys */
+    size_t count;
+} JVal;
+
+/* Returns NULL on malformed input. */
+JVal* json_parse(const char* text, size_t len);
+void json_free(JVal* v);
+const JVal* json_get(const JVal* obj, const char* key);
+const char* json_str(const JVal* v); /* NULL unless v is a string */
+
+/* Appends s as a quoted JSON string. s must be UTF-8. */
+void json_put_string(Buf* out, const char* s, size_t n);
+
+#endif

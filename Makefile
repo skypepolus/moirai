@@ -1,0 +1,21 @@
+ANANKE ?= ../ananke
+CC ?= cc
+CFLAGS ?= -O2
+CFLAGS += -std=c99 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -I$(ANANKE)/include
+LDLIBS = -lpthread
+SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c
+HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
+
+.PHONY: all test clean
+all: build/moirai
+
+build/moirai: $(SRC) $(HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SRC) -o $@ $(LDLIBS)
+
+test: build/moirai
+	python3 tests/test_gateway.py
+	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
+
+clean:
+	rm -rf build

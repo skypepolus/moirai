@@ -1,0 +1,57 @@
+"""Stand-in for a Moirae session, speaking PROTOCOL.md without a model.
+
+Roles: session_create, backend, input, output, shutdown. State lives in
+$FAKE_MOIRAE_ROOT/<id>/. The reply to "x" is "echo: x" in two segments.
+"""
+import os
+import sys
+import time
+
+root = os.environ["FAKE_MOIRAE_ROOT"]
+role = sys.argv[1]
+sid = sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else None
+d = os.path.join(root, sid) if sid else None
+
+
+def wait_for(path):
+    while not os.path.exists(path):
+        time.sleep(0.02)
+
+
+if role == "session_create":
+    sid = "%016X" % (int(time.time() * 1000) & 0xFFFFFFFFFFFF)
+    os.makedirs(os.path.join(root, sid))
+    print(sid)
+elif role == "backend":
+    open(os.path.join(d, "backend.sock"), "w").close()
+    wait_for(os.path.join(d, "stop"))
+elif role == "input":
+    data = sys.stdin.buffer.read()
+    if os.path.exists(os.path.join(d, "busy")):
+        sys.stdout.buffer.write(b"\x15")
+    else:
+        text = data[2:-2].decode("utf-8", "replace") if b"\x1f" not in data else "<escaped>"
+        with open(os.path.join(d, "log"), "a") as f:
+            f.write(text + "\n")
+        open(os.path.join(d, "prompt"), "w").write(text)
+        sys.stdout.buffer.write(b"\x06")
+    sys.stdout.buffer.flush()
+elif role == "output":
+    out = sys.stdout.buffer
+    out.write(b"\x01")
+    out.flush()
+    while not os.path.exists(os.path.join(d, "stop")):
+        p = os.path.join(d, "prompt")
+        if os.path.exists(p):
+            text = open(p).read()
+            os.remove(p)
+            out.write(b"\x02\x1eecho: \x1a")
+            out.flush()
+            time.sleep(0.05)
+            out.write(b"\x1e" + text.encode() + b"\x1a\x03")
+            out.flush()
+        time.sleep(0.02)
+    out.write(b"\x04")
+elif role == "shutdown":
+    open(os.path.join(d, "stop"), "w").close()
+    time.sleep(0.2)
