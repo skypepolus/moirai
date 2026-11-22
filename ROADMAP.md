@@ -28,12 +28,14 @@ adding autonomous actions.
   user, and assistant context in a moirai-side adapter rather than silently
   discarding it.
 - The Python gateway now accepts text-only system, developer, user, and
-  assistant messages. On a new or rebuilt session it serializes the supplied
-  transcript with role labels; on an exact transcript extension it reuses the
-  live session and sends only the new user turn.
-- The adapter is not native role-aware prompting, and the C99 gateway has not
-  been updated. Verify the actual Continue Chat request shape and behavior
-  before considering this milestone complete.
+  assistant messages. On a new or rebuilt session it uses the configured
+  catalog template or a role-labeled transcript fallback; on an exact
+  transcript extension it reuses the live session and sends only the new
+  user turn. Some templates do not preserve all roles.
+- The fallback is not native role-aware prompting, and the C99 gateway has
+  not been updated. Aider passed a two-turn live edit smoke test but rebuilt
+  the model session between turns; actual Continue Chat behavior remains
+  unverified.
 - Keep the Moirae-facing transport text-only: adapt the conversation in
   moirai and define how the active session is matched to the client-visible
   transcript.

@@ -9,7 +9,7 @@ import threading
 import time
 
 from . import wire
-from .chat_templates import render as render_chat_template
+from .chat_templates import CATALOG, render as render_chat_template, render_chatml_segments
 
 
 class EngineError(RuntimeError):
@@ -26,6 +26,16 @@ def _format_messages(model, messages):
                              for role, content in messages)
     return ("Conversation transcript. Interpret the role labels and respond to the final "
             "user message.\n\n" + transcript)
+
+
+def _frame_prompt(template, messages, reuse):
+    if reuse:
+        return wire.encode_message(messages[-1][1]), False
+    segments = render_chatml_segments(template, messages)
+    if segments is not None:
+        return wire.encode_segments(segments), True
+    prompt = _format_messages(template, messages)
+    return wire.encode_message(prompt), render_chat_template(template, messages) is not None
 
 
 def _expand(cmd):
@@ -72,8 +82,7 @@ class Session:
             else:
                 time.sleep(0.1)
 
-    def send(self, text, raw=False):
-        message = wire.encode_message(text)
+    def send(self, message, raw=False):
         args = _expand(self.cfg["input_frontend"]) + ["--session-id", self.id]
         if raw:
             args.append("--raw")
@@ -133,6 +142,11 @@ class Coordinator:
 
     def __init__(self, models, session_root="~/.moirae/session", ready_timeout=900,
                  reply_timeout=600):
+        for model, config in models.items():
+            if "chat_template" in config:
+                template = config["chat_template"]
+                if not isinstance(template, str) or template not in CATALOG:
+                    raise ValueError("invalid chat_template for model %s: %r" % (model, template))
         self.models = models
         self.session_root = session_root
         self.ready_timeout = ready_timeout
@@ -155,12 +169,12 @@ class Coordinator:
                 self._drop()
                 self._session = session = Session(model, self.models[model], self.session_root,
                                                   self.ready_timeout)
-            prompt = messages[-1][1] if reuse else _format_messages(model, messages)
-            raw_template = (not reuse and render_chat_template(model, messages) is not None)
+            template = self.models[model].get("chat_template", model)
+            message, raw_template = _frame_prompt(template, messages, reuse)
             assistant = []
             reason = None
             try:
-                session.send(prompt, raw=raw_template)
+                session.send(message, raw=raw_template)
                 for event in session.events(self.reply_timeout):
                     if event[0] == "text":
                         assistant.append(event[1])

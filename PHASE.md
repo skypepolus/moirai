@@ -5,10 +5,11 @@
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real
 Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. MCP and
-coding-agent tool calls are not implemented. The Python gateway now preserves
-supported role-tagged text context through a role-labeled transcript adapter;
-testing with the live Continue Chat client remains pending. The C99 gateway
-retains its prior user-text-only behavior.
+coding-agent tool calls are not implemented. The Python gateway supports
+catalog-backed chat templates and a role-labeled transcript fallback. Aider
+has completed a two-turn live edit smoke test, with a session rebuild between
+turns. Live testing with Continue Chat remains pending. The C99 gateway retains
+its prior user-text-only behavior.
 
 The next phase is to make moirai a reliable boundary for coding-assistant
 clients and a safe orchestrator for tools, without moving agent or MCP logic
@@ -36,7 +37,7 @@ flow.
 ## MVP scope
 
 1. Establish Continue Chat mode as the first coding-assistant client, using
-   the existing OpenAI-compatible endpoint. The Python gateway has an initial
+   the existing OpenAI-compatible endpoint. The Python gateway has a
    text-only role-context adapter; verify actual Continue requests and useful
    code-context behavior before claiming compatibility. Do not claim
    autonomous edit/agent support yet.

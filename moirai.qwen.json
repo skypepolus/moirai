@@ -7,6 +7,7 @@
   "reply_timeout": 600,
   "models": {
     "qwen2.5-32b-q4": {
+      "chat_template": "qwen2.5-32b",
       "session_create": "~/.moirae/bin/qwen2.5/qwen_session_create",
       "backend": "~/.moirae/bin/qwen2.5/32b/q4_k_m/qwen_backend",
       "input_frontend": "~/.moirae/bin/qwen2.5/qwen_input_frontend",
@@ -14,6 +15,7 @@
       "shutdown": "~/.moirae/bin/qwen2.5/qwen_shutdown"
     },
     "qwen2.5-72b-q4": {
+      "chat_template": "qwen2.5-72b",
       "session_create": "~/.moirae/bin/qwen2.5/72b/qwen72_session_create",
       "backend": "~/.moirae/bin/qwen2.5/72b/q4_k_m/qwen72_backend",
       "input_frontend": "~/.moirae/bin/qwen2.5/72b/qwen72_input_frontend",

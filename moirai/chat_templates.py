@@ -30,25 +30,34 @@ def load_catalog():
 CATALOG = load_catalog()
 
 
+def render_chatml_segments(model, messages):
+    spec = CATALOG.get(model)
+    if spec is None or spec["style"] != "chatml":
+        return None
+    messages = list(messages)
+    if not any(role == "system" for role, _ in messages) and spec.get("default_system"):
+        messages.insert(0, ("system", spec["default_system"]))
+    segments = []
+    for role, content in messages:
+        segments.extend([
+            ("control", "<|im_start|>"),
+            ("text", "%s\n%s" % (role, content)),
+            ("control", "<|im_end|>"),
+            ("text", "\n"),
+        ])
+    segments.extend([("control", "<|im_start|>"), ("text", "assistant\n")])
+    return segments
+
+
 def render(model, messages):
     spec = CATALOG.get(model)
     if spec is None:
         return None
 
     style = spec["style"]
-    supplied_roles = {role for role, _ in messages}
     default_system = spec.get("default_system")
     if style == "chatml":
-        parts = []
-        if "system" not in supplied_roles and default_system:
-            parts.append("<|im_start|>system\n%s<|im_end|>\n" % default_system)
-        for role, content in messages:
-            if role == "assistant":
-                parts.append("<|im_start|>assistant\n%s<|im_end|>\n" % content)
-            else:
-                parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
-        parts.append("<|im_start|>assistant\n")
-        return "".join(parts)
+        return "".join(text for _, text in render_chatml_segments(model, messages))
 
     if style == "chatml_no_system":
         parts = []

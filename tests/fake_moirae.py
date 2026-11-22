@@ -30,9 +30,23 @@ elif role == "input":
     if os.path.exists(os.path.join(d, "busy")):
         sys.stdout.buffer.write(b"\x15")
     else:
-        text = data[2:-2].decode("utf-8", "replace") if b"\x1f" not in data else "<escaped>"
+        with open(os.path.join(d, "input_frames"), "ab") as f:
+            f.write(data)
+        segments = []
+        index = 1
+        while index < len(data) - 1:
+            kind = data[index]
+            end = data.index(b"\x1a", index + 1)
+            segment = data[index + 1:end]
+            if kind == 0x1f:
+                segment = bytes([int(segment[2:], 16)])
+            segments.append(segment)
+            index = end + 1
+        text = b"".join(segments).decode("utf-8", "replace")
         with open(os.path.join(d, "log"), "a") as f:
             f.write(text + "\n")
+        with open(os.path.join(d, "input_modes"), "a") as f:
+            f.write("raw\n" if "--raw" in sys.argv else "normal\n")
         open(os.path.join(d, "prompt"), "w").write(text)
         sys.stdout.buffer.write(b"\x06")
     sys.stdout.buffer.flush()

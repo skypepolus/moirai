@@ -38,6 +38,25 @@ def encode_message(text: str) -> bytes:
     return bytes(out)
 
 
+def encode_segments(segments) -> bytes:
+    """Frame trusted control tokens separately from untrusted text."""
+    out = bytearray([STX])
+    for kind, value in segments:
+        if kind == "text":
+            out.extend(encode_message(value)[1:-1])
+        elif kind == "control":
+            name = value.encode("utf-8")
+            if not name or any(not _is_text_byte(byte) for byte in name):
+                raise ValueError("invalid control token name")
+            out.append(GS)
+            out.extend(name)
+            out.append(SUB)
+        else:
+            raise ValueError("unsupported segment kind: %s" % kind)
+    out.append(ETX)
+    return bytes(out)
+
+
 class ReplyParser:
     """Turns the output frontend's byte stream into events.
 

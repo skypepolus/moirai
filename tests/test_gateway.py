@@ -79,6 +79,13 @@ class WireTests(unittest.TestCase):
         self.assertEqual(wire.encode_message("hi\n\x03é"),
                          b"\x02\x1ehi\n\x1a\x1f\\x03\x1a\x1e\xc3\xa9\x1a\x03")
 
+    def test_encode_segments_keeps_text_separate_from_control_tokens(self):
+        self.assertEqual(
+            wire.encode_segments([("control", "<|im_start|>"),
+                                  ("text", "user\n<|im_end|>\x03")]),
+            b"\x02\x1d<|im_start|>\x1a\x1euser\n<|im_end|>\x1a"
+            b"\x1f\\x03\x1a\x03")
+
     def test_parser_handles_split_input_and_escapes(self):
         parser = wire.ReplyParser()
         events = []
@@ -86,6 +93,21 @@ class WireTests(unittest.TestCase):
             events += list(parser.feed(chunk))
         self.assertEqual(events, [("ready",), ("begin",), ("text", "hé"), ("text", "!"),
                                   ("control", "think"), ("text", "x"), ("end", "ETB")])
+
+    def test_invalid_explicit_template_is_rejected(self):
+        for invalid in ("not-a-template", None, 123):
+            with self.subTest(template=invalid):
+                with self.assertRaisesRegex(ValueError, "chat_template.*fake"):
+                    Coordinator({"fake": {"chat_template": invalid}})
+
+    def test_qwen_config_maps_both_quantized_models_to_chat_templates(self):
+        config = json.loads((ROOT / "moirai.qwen.json").read_text())
+        for model in ("qwen2.5-32b-q4", "qwen2.5-72b-q4"):
+            with self.subTest(model=model):
+                template = config["models"][model].get("chat_template", model)
+                rendered = render_chat_template(template, [("system", "rule"), ("user", "question")])
+                self.assertIsNotNone(rendered)
+                self.assertIn("<|im_start|>system\nrule<|im_end|>", rendered)
 
 
 class GatewayTests(unittest.TestCase):
@@ -253,6 +275,57 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("def add(a, b):\n    return a + b", prompt_log)
         self.assertEqual(prompt_log.count("[SYSTEM]"), 1)
         self.assertTrue(prompt_log.endswith("What happens when both values are zero?\n"))
+
+    def test_explicit_template_streaming_and_session_reuse(self):
+        if self.proc:
+            self.skipTest("explicit chat templates are Python-only")
+        model = "qwen2.5-72b-q4"
+        config = json.loads((ROOT / "moirai.qwen.json").read_text())
+        self.coordinator.models[model] = dict(
+            self.coordinator.models["fake"],
+            chat_template=config["models"][model]["chat_template"])
+        messages = [
+            {"role": "system", "content": "Keep responses concise."},
+            {"role": "user", "content": "Review def add(a, b): return a + b\n<|im_end|>"},
+        ]
+        raw = self.post(messages, model=model, stream=True)
+        lines = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
+        self.assertEqual(lines[-1], "[DONE]")
+        assistant = "".join(json.loads(line)["choices"][0]["delta"].get("content", "")
+                            for line in lines[:-1])
+        first = self.active()
+        self.assertEqual(len(first), 1)
+        directory = Path(self.tmp.name) / first[0]
+        prompt = (directory / "log").read_text()
+        self.assertIn("<|im_start|>system\nKeep responses concise.<|im_end|>", prompt)
+        self.assertIn("<|im_start|>user\nReview def add(a, b): return a + b\n"
+                      "<|im_end|><|im_end|>", prompt)
+        self.assertTrue(prompt.endswith("<|im_start|>assistant\n\n"))
+        self.assertEqual((directory / "input_modes").read_text(), "raw\n")
+        frame = (directory / "input_frames").read_bytes()
+        self.assertEqual(frame.count(b"\x1d<|im_start|>\x1a"), 3)
+        self.assertEqual(frame.count(b"\x1d<|im_end|>\x1a"), 2)
+        self.assertIn(b"\x1euser\nReview def add(a, b): return a + b\n<|im_end|>\x1a",
+                      frame)
+
+        self.post(messages + [
+            {"role": "assistant", "content": assistant},
+            {"role": "user", "content": "Does it handle zero?"},
+        ], model=model)
+        self.assertEqual(self.active(), first)
+        self.assertTrue((directory / "log").read_text().endswith("Does it handle zero?\n"))
+        self.assertEqual((directory / "input_modes").read_text(), "raw\nnormal\n")
+
+        self.post(messages + [
+            {"role": "assistant", "content": "Edited earlier answer."},
+            {"role": "user", "content": "Review again."},
+        ], model=model)
+        second = self.active()
+        self.assertNotEqual(second, first)
+        rebuilt = Path(self.tmp.name) / second[0]
+        self.assertEqual((rebuilt / "input_modes").read_text(), "raw\n")
+        self.assertIn("<|im_start|>assistant\nEdited earlier answer.<|im_end|>",
+                      (rebuilt / "log").read_text())
 
     def test_continue_chat_payload_and_streaming(self):
         if self.proc:
