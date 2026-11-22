@@ -32,6 +32,49 @@ class WireTests(unittest.TestCase):
         self.assertIn("<|im_start|>system\nAnswer precisely.<|im_end|>", rendered)
         self.assertIn("<|im_start|>assistant\n", rendered)
 
+    def test_chat_template_catalog_matches_c_layout_catalog(self):
+        from moirai.chat_templates import CATALOG
+
+        ananke = ROOT.parent / "ananke"
+        header = (ananke / "include" / "moirae_chat_templates.h").read_text()
+
+        model_macros = {
+            "qwen2.5-32b": "MOIRAE_CHAT_TEMPLATE_QWEN",
+            "qwen2.5-72b": "MOIRAE_CHAT_TEMPLATE_QWEN",
+            "deepseek-r1": "MOIRAE_CHAT_TEMPLATE_DEEPSEEK",
+            "deepseek-r1-distill-llama-70b": "MOIRAE_CHAT_TEMPLATE_DEEPSEEK",
+            "deepseek-r1-distill-qwen-32b": "MOIRAE_CHAT_TEMPLATE_DEEPSEEK",
+            "deepseek-v2-lite-chat": "MOIRAE_CHAT_TEMPLATE_DEEPSEEK_V2",
+            "kanana-2-30b-a3b-instruct": "MOIRAE_CHAT_TEMPLATE_KANANA",
+            "falcon3-10b-instruct": "MOIRAE_CHAT_TEMPLATE_FALCON3",
+            "falcon3-10b-instruct-1.58bit": "MOIRAE_CHAT_TEMPLATE_FALCON3",
+            "bitnet-b1.58-2b-4t": "MOIRAE_CHAT_TEMPLATE_BITNET",
+            "bitnet-b1.58-2b-4t-bf16": "MOIRAE_CHAT_TEMPLATE_BITNET",
+            "jamba-v0.1": "MOIRAE_CHAT_TEMPLATE_JAMBA",
+            "zamba2-7b-instruct": "MOIRAE_CHAT_TEMPLATE_ZAMBA2",
+            "mamba-codestral-7b": "MOIRAE_CHAT_TEMPLATE_MISTRAL",
+            "granite-4.0-h-small": "MOIRAE_CHAT_TEMPLATE_GRANITE_H",
+            "granite-4.2-8b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
+            "granite-4.2-30b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
+        }
+        self.assertEqual(set(CATALOG), set(model_macros))
+
+        supported_styles = {
+            "chatml", "chatml_empty_system", "chatml_no_system", "deepseek",
+            "deepseek_v2", "granite_h", "falcon", "bitnet", "base", "mistral",
+        }
+        for model, spec in CATALOG.items():
+            macro = model_macros[model]
+            self.assertIn("#define " + macro, header)
+            self.assertIn(spec["style"], supported_styles)
+            rendered = render_chat_template(model, [("user", "hello")])
+            self.assertIsNotNone(rendered, "%s has no Python renderer" % model)
+            self.assertIn("hello", rendered)
+
+        self.assertIn("You are a helpful assistant.", header)
+        self.assertIn("You are a helpful assistant. Please ensure responses are professional",
+                      header)
+
     def test_encode_escapes_non_text(self):
         self.assertEqual(wire.encode_message("hi\n\x03é"),
                          b"\x02\x1ehi\n\x1a\x1f\\x03\x1a\x1e\xc3\xa9\x1a\x03")
@@ -210,6 +253,39 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("def add(a, b):\n    return a + b", prompt_log)
         self.assertEqual(prompt_log.count("[SYSTEM]"), 1)
         self.assertTrue(prompt_log.endswith("What happens when both values are zero?\n"))
+
+    def test_continue_chat_payload_and_streaming(self):
+        if self.proc:
+            self.skipTest("Continue request regression is Python-only")
+        messages = [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Review this function:\n```python\n"},
+                {"type": "text", "text": "def add(a, b):\n    return a + b\n```"}]},
+        ]
+        body = json.dumps({
+            "model": "fake",
+            "messages": messages,
+            "stream": True,
+            "temperature": 0.2,
+            "max_tokens": 256,
+        }).encode()
+        req = urllib.request.Request(
+            self.url + "/v1/chat/completions", body,
+            {"Content-Type": "application/json"})
+        raw = urllib.request.urlopen(req, timeout=30).read().decode()
+        lines = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
+        self.assertEqual(lines[-1], "[DONE]")
+        deltas = [
+            json.loads(line)["choices"][0]["delta"].get("content", "")
+            for line in lines[:-1]
+        ]
+        self.assertIn("echo:", "".join(deltas))
+
+        session = self.active()[0]
+        prompt = (Path(self.tmp.name) / session / "log").read_text()
+        self.assertIn("You are a coding assistant.", prompt)
+        self.assertIn("def add(a, b):", prompt)
 
     def test_changed_assistant_history_restarts_and_is_included(self):
         if self.proc:

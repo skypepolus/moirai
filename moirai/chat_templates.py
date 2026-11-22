@@ -62,6 +62,21 @@ def render(model, messages):
         parts.append("<|im_start|>assistant\n")
         return "".join(parts)
 
+    if style == "chatml_empty_system":
+        parts = ["<|im_start|>system\n<|im_end|>\n"]
+        for role, content in messages:
+            if role in ("system", "developer"):
+                continue
+            if role == "assistant":
+                parts.append("<|im_start|>assistant\n%s<|im_end|>\n" % content)
+            else:
+                parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
+        if spec.get("thinking"):
+            parts.append("<|im_start|>assistant\n<think>\n")
+        else:
+            parts.append("<|im_start|>assistant\n")
+        return "".join(parts)
+
     if style == "deepseek":
         parts = ["<｜begin▁of▁sentence｜>"]
         for role, content in messages:
