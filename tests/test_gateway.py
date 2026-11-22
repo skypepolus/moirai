@@ -193,6 +193,7 @@ class LifecycleTests(unittest.TestCase):
         session.cfg = {"shutdown": ["shutdown"]}
         session.healthy = True
         session.ownership = None
+        session.maintenance_fd = None
         session.output = None
         session.backend = mock.Mock()
         session.backend.wait.side_effect = [

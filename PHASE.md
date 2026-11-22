@@ -13,7 +13,7 @@ its prior user-text-only behavior.
 
 The Python implementation also provides a standalone local terminal chat with
 explicit code-file attachments and same-ID Moirae session restart. Its current
-coverage uses a fake engine; a live terminal UI smoke test remains pending.
+coverage includes a live Qwen terminal-to-gateway handoff.
 It is a chat interface, not an autonomous coding agent, and does not coordinate
 model-resource limits with the HTTP gateway.
 
@@ -21,8 +21,12 @@ The Python gateway and terminal use OS locks and clean-state metadata for
 exclusive ownership and incremental handoff. A private canonical JSON
 conversation links model-specific engine sessions; eligible ChatML histories
 can be replayed to a new model. Incomplete turns and unclean engine sessions
-are rejected, and crash recovery remains manual. Fake-engine coverage does
-not establish live-model replay. The C99 gateway does not participate.
+are rejected on normal resume. Python maintenance commands can inspect and
+fork completed history after a crash, explicitly stop a linked engine, and
+guardedly collect unreferenced engine directories. These commands require
+operator checks for non-cooperating users and have isolated fake-engine tests,
+not live crash tests. A live Qwen 32B/72B/32B replay was exercised. The C99
+gateway does not participate.
 
 The next phase is to make moirai a reliable boundary for coding-assistant
 clients and a safe orchestrator for tools, without moving agent or MCP logic

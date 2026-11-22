@@ -1,0 +1,464 @@
+"""Inspect, fork, stop, and explicitly collect local sessions."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import errno
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+
+from .conversation import Conversation
+from .coordinator import _expand
+from .ownership import OwnershipError, SessionOwnership, _identity, _private_directory, maintenance_lock
+
+ID = re.compile(r"^[0-9A-Fa-f]{16}$")
+OWNER_LOCK = "owner.lock"
+BACKEND_LOCK = "backend.lock"
+
+
+class LockBusy(OwnershipError):
+    pass
+
+
+def _id(value):
+    if not isinstance(value, str) or not ID.fullmatch(value):
+        raise OwnershipError("session ID must contain 16 hexadecimal digits")
+    return value.upper()
+
+
+def _root(path):
+    path = os.path.abspath(os.path.expanduser(path))
+    _private_directory(path, False)
+    return os.path.realpath(path)
+
+
+def _directory(root, session_id):
+    path = os.path.join(root, _id(session_id))
+    _private_directory(path, False)
+    return path
+
+
+def _private_file(fd, description):
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise OwnershipError(description + " must be a private user-owned file")
+
+
+def _exists(path):
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+@contextlib.contextmanager
+def _file_lock(path, create=False):
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    try:
+        _private_file(fd, path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockBusy("lock is held: " + path) from exc
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _lock_state(path):
+    try:
+        with _file_lock(path):
+            return "free"
+    except FileNotFoundError:
+        return "missing"
+    except LockBusy:
+        return "held"
+
+
+def _read_record(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as source:
+        _private_file(source.fileno(), path)
+        try:
+            result = json.load(source)
+        except ValueError as exc:
+            raise OwnershipError("invalid session record: " + path) from exc
+    if not isinstance(result, dict):
+        raise OwnershipError("invalid session record: " + path)
+    return result
+
+
+def _processes(session_id):
+    output = subprocess.run(["ps", "-ww", "-axo", "pid=,command="], check=True,
+                            capture_output=True, text=True).stdout
+    pattern = re.compile(r"(?:^|\s)--session-id(?:=|\s+)" + session_id + r"(?:\s|$)",
+                         re.IGNORECASE)
+    result = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and pattern.search(parts[1]):
+            result.append({"pid": int(parts[0]), "command": parts[1]})
+    return result
+
+
+def _socket_state(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        return "unknown"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(path)
+        except OSError as exc:
+            if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+                return "stale"
+            raise
+    return "listening"
+
+
+def _engine_state(engine_root, session_id):
+    directory = _directory(_root(engine_root), session_id)
+    return {
+        "id": session_id,
+        "engine_root": os.path.realpath(engine_root),
+        "backend_lock": _lock_state(os.path.join(directory, BACKEND_LOCK)),
+        "sockets": {name: _socket_state(os.path.join(directory, name))
+                    for name in ("backend.sock", "output.sock")},
+        "processes": _processes(session_id),
+    }
+
+
+def _assert_stopped(state):
+    if (state["backend_lock"] == "held" or state["processes"]
+            or any(value in ("listening", "unknown") for value in state["sockets"].values())):
+        raise OwnershipError("engine may still be active or its state is unknown: " + state["id"])
+
+
+def _link_identity(link):
+    identity = link.get("identity")
+    if (not isinstance(identity, dict)
+            or not all(isinstance(identity.get(key), str) and identity[key]
+                       for key in ("model", "config_hash", "engine_root"))
+            or not re.fullmatch(r"[0-9a-f]{64}", identity["config_hash"])
+            or not os.path.isabs(identity["engine_root"])):
+        raise OwnershipError("invalid engine link identity")
+    return identity
+
+
+def inspect(ownership_root, conversation_id, show_pending=False):
+    root = _root(ownership_root)
+    conversation_id = _id(conversation_id)
+    directory = _directory(root, conversation_id)
+    data = Conversation.read(os.path.join(directory, "conversation.json"), conversation_id)
+    result = {"id": conversation_id, "status": data["status"], "pending": data["pending"],
+              "complete": data["complete"], "replayable": data["replayable"],
+              "title": data["title"], "message_count": len(data["messages"]),
+              "conversation_lock": _lock_state(os.path.join(directory, "conversation.lock")),
+              "engines": []}
+    if show_pending:
+        result["pending_user"] = data["pending_user"]
+    for link in data["links"]:
+        identity = _link_identity(link)
+        engine_dir = os.path.join(identity["engine_root"], link["id"])
+        if os.path.lexists(engine_dir):
+            state = _engine_state(identity["engine_root"], link["id"])
+            state["directory"] = "present"
+        else:
+            state = {"id": link["id"], "engine_root": identity["engine_root"],
+                     "directory": "missing", "processes": _processes(link["id"])}
+        owner_dir = os.path.join(root, link["id"])
+        if os.path.lexists(owner_dir):
+            _private_directory(owner_dir, False)
+            owner_lock = _lock_state(os.path.join(owner_dir, OWNER_LOCK))
+            owner_path = os.path.join(owner_dir, "session.json")
+            owner = _read_record(owner_path) if os.path.lexists(owner_path) else None
+        else:
+            owner_lock, owner = "missing", None
+        state.update(model=identity["model"], revision=link["revision"],
+                     owner_lock=owner_lock, owner=owner)
+        result["engines"].append(state)
+    return result
+
+
+def _validate_recoverable(data):
+    if data["status"] == "clean" and not data["pending"]:
+        raise OwnershipError("conversation is clean; recovery is not needed")
+    if not data["complete"] or not data["replayable"]:
+        raise OwnershipError("conversation does not have a complete replayable transcript")
+    if any(message.get("controls") for message in data["messages"]):
+        raise OwnershipError("conversation contains model-specific control tokens")
+
+
+def _locked_source_engines(stack, root, conversation_id, data):
+    for link in data["links"]:
+        identity = _link_identity(link)
+        directory = _directory(root, link["id"])
+        stack.enter_context(_file_lock(os.path.join(directory, OWNER_LOCK)))
+        record = _read_record(os.path.join(directory, "session.json"))
+        if (record.get("version") != 1 or record.get("session_id") != link["id"]
+                or record.get("conversation_id", link["id"]) != conversation_id
+                or any(record.get(key) != value for key, value in identity.items())):
+            raise OwnershipError("engine ownership does not match conversation link: " + link["id"])
+        state = _engine_state(identity["engine_root"], link["id"])
+        _assert_stopped(state)
+        engine_dir = _directory(_root(identity["engine_root"]), link["id"])
+        stack.enter_context(_file_lock(os.path.join(engine_dir, "context.meta")))
+        stack.enter_context(_file_lock(os.path.join(engine_dir, BACKEND_LOCK)))
+        state = _engine_state(identity["engine_root"], link["id"])
+        if state["processes"] or any(value in ("listening", "unknown")
+                                     for value in state["sockets"].values()):
+            raise OwnershipError("engine may still be active or its state is unknown: " + link["id"])
+
+
+def fork(ownership_root, conversation_id):
+    root = _root(ownership_root)
+    conversation_id = _id(conversation_id)
+    source = Conversation(root, conversation_id, allow_unclean=True)
+    try:
+        _validate_recoverable(source.data)
+        with contextlib.ExitStack() as stack:
+            _locked_source_engines(stack, root, conversation_id, source.data)
+            for _ in range(100):
+                new_id = secrets.token_hex(8).upper()
+                directory = os.path.join(root, new_id)
+                try:
+                    os.mkdir(directory, 0o700)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OwnershipError("could not allocate a new conversation ID")
+            try:
+                target = Conversation(root, new_id, create=True)
+                try:
+                    target.data["messages"] = copy.deepcopy(source.data["messages"])
+                    target.data["title"] = source.data["title"]
+                    target.data["status"] = "clean"
+                    target.save()
+                finally:
+                    target.close()
+            except BaseException:
+                shutil.rmtree(directory)
+                raise
+        return {"source_id": conversation_id, "conversation_id": new_id,
+                "pending_preserved_in_source": source.data["pending"],
+                "message_count": len(source.data["messages"])}
+    finally:
+        source.close()
+
+
+def stop(ownership_root, session_root, models, conversation_id, engine_id):
+    root = _root(ownership_root)
+    conversation_id, engine_id = _id(conversation_id), _id(engine_id)
+    conversation = Conversation(root, conversation_id, allow_unclean=True)
+    try:
+        link = next((item for item in conversation.data["links"] if item["id"] == engine_id), None)
+        if link is None:
+            raise OwnershipError("engine session is not linked to this conversation")
+        identity = _link_identity(link)
+        model = identity["model"]
+        if model not in models or _identity(model, models[model], session_root) != identity:
+            raise OwnershipError("configured model or engine root does not match the recorded session")
+        command = models[model].get("shutdown")
+        if not command:
+            raise OwnershipError("model has no configured shutdown command")
+        owner = SessionOwnership(root, engine_id, model, models[model], session_root,
+                                 new=False, conversation_id=conversation_id, allow_unclean=True)
+        try:
+            state = _engine_state(session_root, engine_id)
+            if (state["backend_lock"] != "held" and not state["processes"]
+                    and not any(value == "listening" for value in state["sockets"].values())):
+                raise OwnershipError("no running engine or frontend was found")
+            result = subprocess.run(_expand(command) + ["--session-id", engine_id],
+                                    capture_output=True, text=True, timeout=1210)
+            if result.returncode:
+                raise OwnershipError("shutdown failed (exit %d): %s" %
+                                     (result.returncode, result.stderr.strip()))
+            state = _engine_state(session_root, engine_id)
+            _assert_stopped(state)
+            return {"status": "stopped", "engine": state,
+                    "conversation_status": conversation.data["status"],
+                    "pending": conversation.data["pending"]}
+        finally:
+            owner.close()
+    finally:
+        conversation.close()
+
+
+def _conversation_links(entry):
+    if not entry.is_dir(follow_symlinks=False):
+        raise OwnershipError("invalid ownership session directory: " + entry.path)
+    _private_directory(entry.path, False)
+    path = os.path.join(entry.path, "conversation.json")
+    if not _exists(path):
+        if _exists(os.path.join(entry.path, "conversation.lock")):
+            raise OwnershipError("conversation record is missing: " + entry.path)
+        return []
+    return Conversation.read(path, entry.name.upper())["links"]
+
+
+def _references(roots):
+    references = set()
+    for root in roots:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if ID.fullmatch(entry.name):
+                    for link in _conversation_links(entry):
+                        identity = _link_identity(link)
+                        references.add((os.path.realpath(identity["engine_root"]), link["id"]))
+    return references
+
+
+def gc_list(engine_root, roots):
+    engine_root = _root(engine_root)
+    roots = sorted({_root(root) for root in roots})
+    references = _references(roots)
+    candidates = []
+    with os.scandir(engine_root) as entries:
+        for entry in entries:
+            if not ID.fullmatch(entry.name):
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                raise OwnershipError("invalid engine session directory: " + entry.path)
+            session_id = entry.name.upper()
+            if (engine_root, session_id) not in references:
+                candidates.append(session_id)
+    return {"engine_root": engine_root, "ownership_roots": roots,
+            "unreferenced_session_ids": sorted(candidates),
+            "scope": "snapshot of listed roots only; other roots and direct Moirae use are unknown"}
+
+
+def _assert_no_engine_artifacts(directory, session_id):
+    if (_processes(session_id)
+            or any(_exists(os.path.join(directory, name))
+                   for name in ("backend.sock", "output.sock"))):
+        raise OwnershipError("engine processes or socket files are present: " + session_id)
+
+
+def gc_delete(engine_root, roots, session_id):
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise OwnershipError("safe directory deletion is unavailable on this platform")
+    engine_root = _root(engine_root)
+    roots = sorted({_root(root) for root in roots})
+    session_id = _id(session_id)
+    with contextlib.ExitStack() as stack:
+        for root in roots:
+            fd = maintenance_lock(root, exclusive=True)
+            stack.callback(os.close, fd)
+        references = _references(roots)
+        if (engine_root, session_id) in references:
+            raise OwnershipError("engine session is still referenced by a conversation")
+        for root in roots:
+            owner_dir = os.path.join(root, session_id)
+            if _exists(owner_dir):
+                _private_directory(owner_dir, False)
+                lock_path = os.path.join(owner_dir, OWNER_LOCK)
+                if not _exists(lock_path):
+                    raise OwnershipError("owner lock is missing: " + owner_dir)
+                stack.enter_context(_file_lock(lock_path))
+        directory = _directory(engine_root, session_id)
+        stack.enter_context(_file_lock(os.path.join(directory, "context.meta")))
+        stack.enter_context(_file_lock(os.path.join(directory, BACKEND_LOCK), create=True))
+        _assert_no_engine_artifacts(directory, session_id)
+        quarantine = tempfile.mkdtemp(prefix=".moirai-gc-", dir=engine_root)
+        destination = os.path.join(quarantine, session_id)
+        try:
+            os.rename(directory, destination)
+        except OSError:
+            os.rmdir(quarantine)
+            raise
+        try:
+            shutil.rmtree(destination)
+            os.rmdir(quarantine)
+        except OSError as exc:
+            raise OwnershipError("deletion incomplete; inspect quarantine: " + quarantine) from exc
+    return {"status": "deleted", "session_id": session_id, "engine_root": engine_root}
+
+
+def _confirm(action, session_id, supplied):
+    expected = action + " " + session_id
+    if supplied is None:
+        try:
+            supplied = input("Type %s to continue: " % expected)
+        except EOFError as exc:
+            raise OwnershipError("confirmation cancelled; no action taken") from exc
+    if supplied != expected:
+        raise OwnershipError("confirmation did not match; no action taken")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, help="Moirai JSON configuration")
+    parser.add_argument("--other-ownership-root", action="append", default=[],
+                        help="additional ownership root to include in garbage-collection scans")
+    commands = parser.add_subparsers(dest="command", required=True)
+    inspect_parser = commands.add_parser("inspect")
+    inspect_parser.add_argument("conversation_id")
+    inspect_parser.add_argument("--show-pending", action="store_true")
+    fork_parser = commands.add_parser("fork")
+    fork_parser.add_argument("conversation_id")
+    fork_parser.add_argument("--confirm")
+    stop_parser = commands.add_parser("stop")
+    stop_parser.add_argument("conversation_id")
+    stop_parser.add_argument("engine_id")
+    stop_parser.add_argument("--confirm")
+    gc_parser = commands.add_parser("gc")
+    gc_commands = gc_parser.add_subparsers(dest="gc_command", required=True)
+    gc_commands.add_parser("list")
+    delete_parser = gc_commands.add_parser("delete")
+    delete_parser.add_argument("engine_id")
+    delete_parser.add_argument("--quiescent", action="store_true",
+                               help="assert all Moirai, C gateway, and direct Moirae users are stopped")
+    delete_parser.add_argument("--confirm")
+    args = parser.parse_args(argv)
+    try:
+        with open(args.config, encoding="utf-8") as source:
+            config = json.load(source)
+        root = config.get("ownership_root", "~/.moirai/session")
+        engine_root = config.get("session_root", "~/.moirae/session")
+        if args.command == "inspect":
+            result = inspect(root, args.conversation_id, args.show_pending)
+        elif args.command == "fork":
+            conversation_id = _id(args.conversation_id)
+            _confirm("FORK", conversation_id, args.confirm)
+            result = fork(root, conversation_id)
+        elif args.command == "stop":
+            engine_id = _id(args.engine_id)
+            _confirm("STOP", engine_id, args.confirm)
+            result = stop(root, engine_root, config["models"], args.conversation_id, engine_id)
+        elif args.gc_command == "list":
+            result = gc_list(engine_root, [root] + args.other_ownership_root)
+        else:
+            if not args.quiescent:
+                raise OwnershipError("deletion requires --quiescent: stop all users of the engine root")
+            engine_id = _id(args.engine_id)
+            print("Warning: other ownership roots and direct Moirae use cannot be ruled out.",
+                  file=sys.stderr)
+            _confirm("DELETE", engine_id, args.confirm)
+            result = gc_delete(engine_root, [root] + args.other_ownership_root, engine_id)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    except (OwnershipError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print("moirai maintenance: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,285 @@
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from moirai import maintenance
+from moirai.conversation import Conversation
+from moirai.coordinator import Session
+from moirai.ownership import OwnershipError, SessionOwnership, maintenance_lock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE = str(ROOT / "tests" / "fake_moirae.py")
+SOURCE = "1234567890ABCDEF"
+ENGINE = "FEDCBA0987654321"
+ORPHAN = "0123456789ABCDEF"
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.owners = self.root / "owners"
+        self.engines = self.root / "engines"
+        self.other = self.root / "other"
+        for path in (self.owners, self.engines, self.other):
+            path.mkdir(mode=0o700)
+        cmd = lambda role: [sys.executable, FAKE, role]
+        self.model = {role: cmd(role) for role in ("session_create", "backend", "shutdown")}
+        self.model.update(input_frontend=cmd("input"), output_frontend=cmd("output"),
+                          chat_template="qwen2.5-32b")
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({"models": {"fake": self.model},
+                                           "session_root": str(self.engines),
+                                           "ownership_root": str(self.owners),
+                                           "ready_timeout": 5, "reply_timeout": 5}))
+        self.env = dict(os.environ, FAKE_MOIRAE_ROOT=str(self.engines))
+
+    def engine(self, session_id):
+        directory = self.engines / session_id
+        directory.mkdir(mode=0o700)
+        for name in ("context.meta", "backend.lock"):
+            (directory / name).touch(mode=0o600)
+        return directory
+
+    def source(self):
+        self.engine(ENGINE)
+        owner = SessionOwnership(str(self.owners), ENGINE, "fake", self.model,
+                                 str(self.engines), new=True, conversation_id=SOURCE)
+        owner.save("active", 1)
+        owner.close()
+        (self.owners / SOURCE).mkdir(mode=0o700)
+        conversation = Conversation(str(self.owners), SOURCE, create=True)
+        conversation.data["title"] = "Recovered title"
+        conversation.data["messages"] = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "answer", "controls": []},
+        ]
+        conversation.add_link(SimpleNamespace(id=ENGINE, model="fake", cfg=self.model),
+                              str(self.engines), 2)
+        conversation.begin("unfinished", True)
+        conversation.close()
+        return self.owners / SOURCE / "conversation.json"
+
+    def test_fork_preserves_pending_and_replays_completed_history(self):
+        source = self.source()
+        before = source.read_bytes()
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            report = maintenance.inspect(str(self.owners), SOURCE)
+            self.assertNotIn("pending_user", report)
+            self.assertEqual(maintenance.inspect(str(self.owners), SOURCE, True)["pending_user"],
+                             "unfinished")
+            result = maintenance.fork(str(self.owners), SOURCE)
+        self.assertEqual(source.read_bytes(), before)
+        fork_id = result["conversation_id"]
+        record = Conversation.read(str(self.owners / fork_id / "conversation.json"), fork_id)
+        self.assertEqual((record["status"], record["pending"], record["title"]),
+                         ("clean", False, "Recovered title"))
+        self.assertEqual(record["links"], [])
+        self.assertEqual([m["content"] for m in record["messages"]], ["first", "answer"])
+        result = subprocess.run([sys.executable, "-m", "moirai.terminal", "--config",
+                                 str(self.config), "--model", "fake", "--resume", fork_id],
+                                cwd=ROOT, env=self.env, input="next\n/quit\n",
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("echo:", result.stdout)
+        updated = Conversation.read(str(self.owners / fork_id / "conversation.json"), fork_id)
+        self.assertNotEqual(updated["links"][0]["id"], ENGINE)
+        log = (self.engines / updated["links"][0]["id"] / "log").read_text()
+        self.assertIn("first", log)
+        self.assertIn("answer", log)
+        self.assertNotIn("unfinished", log)
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_fork_refuses_active_or_uncertain_engines(self):
+        self.source()
+        lock_path = self.engines / ENGINE / "backend.lock"
+        with lock_path.open("r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(maintenance, "_processes", return_value=[]):
+                with self.assertRaises(OwnershipError):
+                    maintenance.fork(str(self.owners), SOURCE)
+        lock_path.unlink()
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            with self.assertRaises(FileNotFoundError):
+                maintenance.fork(str(self.owners), SOURCE)
+
+    def test_fork_refuses_incomplete_or_control_token_history(self):
+        source = self.source()
+        for field, value in (("complete", False), ("replayable", False)):
+            data = json.loads(source.read_text())
+            data[field] = value
+            source.write_text(json.dumps(data))
+            with self.assertRaises(OwnershipError):
+                maintenance.fork(str(self.owners), SOURCE)
+            data[field] = True
+            source.write_text(json.dumps(data))
+        data["messages"][1]["controls"] = ["think"]
+        source.write_text(json.dumps(data))
+        with self.assertRaises(OwnershipError):
+            maintenance.fork(str(self.owners), SOURCE)
+
+    def test_inspect_reports_missing_engine_and_owner(self):
+        self.source()
+        os.rename(self.engines / ENGINE, self.engines / "saved")
+        os.rename(self.owners / ENGINE, self.owners / "saved")
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            engine = maintenance.inspect(str(self.owners), SOURCE)["engines"][0]
+        self.assertEqual((engine["directory"], engine["owner_lock"], engine["owner"]),
+                         ("missing", "missing", None))
+
+    def test_gc_blocks_references_corruption_and_root_locks(self):
+        self.source()
+        self.engine(ORPHAN)
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            result = maintenance.gc_list(str(self.engines), [str(self.owners)])
+            self.assertEqual(result["unreferenced_session_ids"], [ORPHAN])
+            with self.assertRaisesRegex(OwnershipError, "referenced"):
+                maintenance.gc_delete(str(self.engines), [str(self.owners)], ENGINE)
+            fd = maintenance_lock(str(self.owners))
+            try:
+                with self.assertRaises(OwnershipError):
+                    maintenance.gc_delete(str(self.engines), [str(self.owners)], ORPHAN)
+            finally:
+                os.close(fd)
+            corrupt = self.other / "AAAAAAAAAAAAAAAA"
+            corrupt.mkdir(mode=0o700)
+            (corrupt / "conversation.json").write_text("{")
+            os.chmod(corrupt / "conversation.json", 0o600)
+            with self.assertRaises(OwnershipError):
+                maintenance.gc_delete(str(self.engines),
+                                      [str(self.owners), str(self.other)], ORPHAN)
+        self.assertTrue((self.engines / ORPHAN).is_dir())
+
+    def test_exclusive_maintenance_lock_blocks_engine_creation(self):
+        fd = maintenance_lock(str(self.owners), exclusive=True)
+        try:
+            with mock.patch("moirai.coordinator.subprocess.run") as create:
+                with self.assertRaises(OwnershipError):
+                    Session("fake", self.model, str(self.engines), 5,
+                            ownership_root=str(self.owners))
+                create.assert_not_called()
+        finally:
+            os.close(fd)
+
+    def test_gc_checks_other_roots_and_deletes_only_unreferenced(self):
+        self.source()
+        self.engine(ORPHAN)
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            self.assertIn(ENGINE, maintenance.gc_list(
+                str(self.engines), [str(self.other)])["unreferenced_session_ids"])
+            self.assertNotIn(ENGINE, maintenance.gc_list(
+                str(self.engines), [str(self.other), str(self.owners)])["unreferenced_session_ids"])
+            result = maintenance.gc_delete(str(self.engines),
+                                           [str(self.owners), str(self.other)], ORPHAN)
+        self.assertEqual(result["status"], "deleted")
+        self.assertFalse((self.engines / ORPHAN).exists())
+        self.assertTrue((self.engines / ENGINE).is_dir())
+
+    def test_gc_refuses_locks_sockets_and_symlinks(self):
+        directory = self.engine(ORPHAN)
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            with (directory / "backend.lock").open("r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(OwnershipError):
+                    maintenance.gc_delete(str(self.engines), [str(self.owners)], ORPHAN)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.bind(str(directory / "backend.sock"))
+            with self.assertRaises(OwnershipError):
+                maintenance.gc_delete(str(self.engines), [str(self.owners)], ORPHAN)
+            (directory / "backend.sock").unlink()
+            (directory / "context.meta").unlink()
+            (directory / "context.meta").symlink_to(self.config)
+            with self.assertRaises(OSError):
+                maintenance.gc_delete(str(self.engines), [str(self.owners)], ORPHAN)
+        self.assertTrue(directory.is_dir())
+
+    def test_gc_refuses_detected_processes(self):
+        directory = self.engine(ORPHAN)
+        with mock.patch.object(maintenance, "_processes", return_value=[{"pid": 42}]):
+            with self.assertRaises(OwnershipError):
+                maintenance.gc_delete(str(self.engines), [str(self.owners)], ORPHAN)
+        self.assertTrue(directory.exists())
+
+    def test_gc_reports_quarantine_when_removal_fails(self):
+        self.engine(ORPHAN)
+        with mock.patch.object(maintenance, "_processes", return_value=[]), \
+                mock.patch.object(maintenance.shutil, "rmtree", side_effect=PermissionError("blocked")):
+            with self.assertRaisesRegex(OwnershipError, "inspect quarantine"):
+                maintenance.gc_delete(str(self.engines), [str(self.owners)], ORPHAN)
+        quarantines = list(self.engines.glob(".moirai-gc-*"))
+        self.assertEqual(len(quarantines), 1)
+        self.assertTrue((quarantines[0] / ORPHAN).is_dir())
+        self.assertFalse((self.engines / ORPHAN).exists())
+
+    def test_cli_requires_explicit_deletion_acknowledgements(self):
+        self.engine(ORPHAN)
+        base = [sys.executable, "-m", "moirai.maintenance", "--config", str(self.config),
+                "gc", "delete", ORPHAN]
+        for args in (["--confirm", "DELETE " + ORPHAN],
+                     ["--quiescent", "--confirm", "wrong"]):
+            result = subprocess.run(base + args, cwd=ROOT, env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((self.engines / ORPHAN).is_dir())
+        result = subprocess.run(base + ["--quiescent", "--confirm", "DELETE " + ORPHAN],
+                                cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.engines / ORPHAN).exists())
+
+    def test_stop_runs_only_configured_shutdown_and_preserves_record(self):
+        source = self.source()
+        before = source.read_bytes()
+        proc = subprocess.Popen([sys.executable, FAKE, "backend", "--session-id", ENGINE],
+                                env=self.env)
+        def cleanup_process():
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+        self.addCleanup(cleanup_process)
+        for _ in range(100):
+            if (self.engines / ENGINE / "backend.sock").exists():
+                break
+            proc.poll()
+            time.sleep(0.02)
+        rejected = subprocess.run(
+            [sys.executable, "-m", "moirai.maintenance", "--config", str(self.config),
+             "stop", SOURCE, ENGINE, "--confirm", "wrong"],
+            cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIsNone(proc.poll())
+        self.assertFalse((self.engines / ENGINE / "stop").exists())
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_ROOT": str(self.engines)}):
+            result = maintenance.stop(str(self.owners), str(self.engines),
+                                      {"fake": self.model}, SOURCE, ENGINE)
+        proc.wait(timeout=5)
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(source.read_bytes(), before)
+        self.assertTrue(result["pending"])
+
+    def test_failed_shutdown_preserves_pending_record(self):
+        source = self.source()
+        before = source.read_bytes()
+        active = {"id": ENGINE, "backend_lock": "held", "processes": [],
+                  "sockets": {"backend.sock": "missing", "output.sock": "missing"}}
+        failure = SimpleNamespace(returncode=1, stderr="shutdown failed")
+        with mock.patch.object(maintenance, "_engine_state", return_value=active), \
+                mock.patch.object(maintenance.subprocess, "run", return_value=failure):
+            with self.assertRaisesRegex(OwnershipError, "shutdown failed"):
+                maintenance.stop(str(self.owners), str(self.engines),
+                                 {"fake": self.model}, SOURCE, ENGINE)
+        self.assertEqual(source.read_bytes(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

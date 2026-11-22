@@ -9,23 +9,28 @@ import re
 import stat
 import tempfile
 
-from .ownership import OwnershipError, _identity, _private_directory
+from .ownership import OwnershipError, _identity, _private_directory, maintenance_lock
 
 
 class Conversation:
-    def __init__(self, root, session_id, create=False, complete=True):
+    def __init__(self, root, session_id, create=False, complete=True, allow_unclean=False):
         if not re.fullmatch(r"[0-9A-Fa-f]{16}", session_id):
             raise OwnershipError("session ID must contain 16 hexadecimal digits")
         self.id = session_id.upper()
         root = os.path.abspath(os.path.expanduser(root))
         _private_directory(root, True)
-        self.directory = os.path.join(root, self.id)
-        if not os.path.isdir(self.directory):
-            raise OwnershipError("session has no ownership record; legacy sessions cannot be resumed")
-        _private_directory(self.directory, False)
-        self.path = os.path.join(self.directory, "conversation.json")
-        self.fd = os.open(os.path.join(self.directory, "conversation.lock"),
-                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.maintenance_fd = maintenance_lock(root)
+        try:
+            self.directory = os.path.join(root, self.id)
+            if not os.path.isdir(self.directory):
+                raise OwnershipError("session has no ownership record; legacy sessions cannot be resumed")
+            _private_directory(self.directory, False)
+            self.path = os.path.join(self.directory, "conversation.json")
+            self.fd = os.open(os.path.join(self.directory, "conversation.lock"),
+                              os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except BaseException:
+            os.close(self.maintenance_fd)
+            raise
         try:
             info = os.fstat(self.fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -35,9 +40,9 @@ class Conversation:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise OwnershipError("session is owned by another process") from exc
+            if create and os.path.lexists(self.path):
+                raise OwnershipError("conversation already exists for new session")
             if create:
-                if os.path.lexists(self.path):
-                    raise OwnershipError("conversation already exists for new session")
                 self.data = {"version": 1, "id": self.id, "title": None,
                              "complete": complete, "pending": False,
                              "pending_user": None, "replayable": True, "status": "active",
@@ -45,17 +50,26 @@ class Conversation:
                 self.save()
             else:
                 self.data = self._load()
-                if self.data["pending"]:
-                    raise OwnershipError("conversation has an incomplete turn; inspect it before resuming")
-                if self.data["status"] != "clean":
-                    raise OwnershipError("conversation is unclean; inspect it before resuming")
+                if not allow_unclean:
+                    self._require_clean()
         except BaseException:
             os.close(self.fd)
+            os.close(self.maintenance_fd)
             raise
 
     def _load(self):
+        return self.read(self.path, self.id)
+
+    def _require_clean(self):
+        if self.data["pending"]:
+            raise OwnershipError("conversation has an incomplete turn; inspect it before resuming")
+        if self.data["status"] != "clean":
+            raise OwnershipError("conversation is unclean; inspect it before resuming")
+
+    @staticmethod
+    def read(path, session_id):
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(fd, "r", encoding="utf-8") as f:
                 info = os.fstat(f.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -70,7 +84,7 @@ class Conversation:
                     "replayable", "status", "messages", "links"}
         valid = (isinstance(data, dict) and required.issubset(data)
                  and data.get("version") == 1
-                 and data.get("id") == self.id
+                 and data.get("id") == session_id
                  and (data.get("title") is None or isinstance(data.get("title"), str))
                  and type(data.get("complete")) is bool and type(data.get("pending")) is bool
                  and type(data.get("replayable")) is bool
@@ -90,7 +104,7 @@ class Conversation:
                                 for s in m.get("segments", []))
                         for m in data["messages"])
         if valid:
-            valid = self._valid_links(data["links"], len(data["messages"]))
+            valid = Conversation._valid_links(data["links"], len(data["messages"]))
         if not valid:
             raise OwnershipError("invalid canonical conversation")
         return data
@@ -186,4 +200,7 @@ class Conversation:
         return [(m["role"], m["content"]) for m in self.data["messages"]]
 
     def close(self):
-        os.close(self.fd)
+        try:
+            os.close(self.fd)
+        finally:
+            os.close(self.maintenance_fd)

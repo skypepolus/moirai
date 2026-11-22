@@ -12,7 +12,7 @@ import time
 from . import wire
 from .chat_templates import CATALOG, render as render_chat_template, render_chatml_segments
 from .conversation import Conversation
-from .ownership import OwnershipError, SessionOwnership
+from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 
 
 class EngineError(RuntimeError):
@@ -92,15 +92,17 @@ class Session:
         self.healthy = False
         self.turns = 0
         self.managed = False
-        if session_id is not None:
-            self.id = session_id.upper()
-        else:
-            out = subprocess.run(_expand(cfg["session_create"]), capture_output=True, text=True)
-            self.id = out.stdout.strip()
-            if out.returncode != 0 or not self.id:
-                raise EngineError("session_create failed: " + out.stderr.strip())
+        self.maintenance_fd = maintenance_lock(ownership_root)
+        self.id = None
         activated = False
         try:
+            if session_id is not None:
+                self.id = session_id.upper()
+            else:
+                out = subprocess.run(_expand(cfg["session_create"]), capture_output=True, text=True)
+                self.id = out.stdout.strip()
+                if out.returncode != 0 or not self.id:
+                    raise EngineError("session_create failed: " + out.stderr.strip())
             self.ownership = SessionOwnership(ownership_root, self.id, model, cfg, session_root,
                                               new=session_id is None,
                                               conversation_id=conversation_id)
@@ -118,9 +120,14 @@ class Session:
                 elif activated:
                     self._abort_start()
             finally:
-                if self.ownership is not None:
-                    self.ownership.close()
+                try:
+                    if self.ownership is not None:
+                        self.ownership.close()
+                finally:
                     self.ownership = None
+                    if self.maintenance_fd is not None:
+                        os.close(self.maintenance_fd)
+                        self.maintenance_fd = None
             raise
 
     def _abort_start(self):
@@ -189,9 +196,14 @@ class Session:
         try:
             return self._close()
         finally:
-            if self.ownership is not None:
-                self.ownership.close()
+            try:
+                if self.ownership is not None:
+                    self.ownership.close()
+            finally:
                 self.ownership = None
+                if self.maintenance_fd is not None:
+                    os.close(self.maintenance_fd)
+                    self.maintenance_fd = None
 
     def _close(self):
         shutdown = self.cfg.get("shutdown")

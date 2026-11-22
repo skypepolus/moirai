@@ -27,9 +27,9 @@ the existing C gateway's current behavior and do not imply feature parity.
 - A stopped conversation can be restarted by its printed ID. The UI can switch
   models and set a title; it does not display old messages or execute workspace
   actions.
-- Fake-engine tests cover same-ID restart and shutdown; live-model validation
-  remains pending. The Python UI and gateway coordinate session ownership but
-  do not enforce model resource limits.
+- Fake-engine tests cover same-ID restart and shutdown. A live Qwen
+  terminal-to-gateway handoff was exercised. The Python UI and gateway
+  coordinate session ownership but do not enforce model resource limits.
 - Future work: visible conversation history and any workspace actions with
   explicit approval; no autonomous tool calls yet.
 
@@ -51,10 +51,17 @@ owned by only one of them at a time.
   processes must use the same ownership root.
 - An opt-in gateway API accepts a session ID and one new user turn, avoiding
   replay of the full transcript. It can report and release its active session.
-- Fake-engine tests cover contention, handoff, model switches, stale links, owner
-  crashes, and failures. Live engine validation, recovery tooling, token-budget
-  preflight, XML import/export, and visible history remain future work. Stored
-  prompts and code use restrictive local permissions but are not encrypted.
+- Python maintenance commands inspect crashes, explicitly stop linked engines,
+  fork completed replayable history without altering the pending source turn,
+  and list or explicitly delete unreferenced engine directories. Deletion
+  requires operator-confirmed quiescence and cannot prove that omitted roots
+  or non-cooperating processes are inactive.
+- Fake-engine tests cover contention, handoff, model switches, stale links,
+  recovery, and guarded collection. Live Qwen handoff and 32B/72B replay were
+  exercised; recovery and collection have not been tested with live crashes.
+  Token-budget preflight, XML import/export, and visible history remain future
+  work. Stored prompts and code use restrictive local permissions but are not
+  encrypted.
 - Different sessions may have different owners. Decide model concurrency and
   resource limits separately; direct Moirae processes and the C99 gateway do
   not honor the Python ownership locks.

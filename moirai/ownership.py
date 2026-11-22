@@ -25,6 +25,26 @@ def _private_directory(path, create):
         raise OwnershipError("session ownership directory must be private and user-owned: " + path)
 
 
+def maintenance_lock(root, exclusive=False):
+    root = os.path.abspath(os.path.expanduser(root))
+    _private_directory(root, True)
+    fd = os.open(os.path.join(root, ".maintenance.lock"),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise OwnershipError("maintenance lock must be a private user-owned file")
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OwnershipError("session maintenance or active sessions hold the root lock") from exc
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _identity(model, cfg, session_root):
     config = json.dumps(cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return {"model": model, "config_hash": hashlib.sha256(config.encode()).hexdigest(),
@@ -33,18 +53,23 @@ def _identity(model, cfg, session_root):
 
 class SessionOwnership:
     def __init__(self, root, session_id, model, cfg, session_root, new,
-                 conversation_id=None):
+                 conversation_id=None, allow_unclean=False):
         if not re.fullmatch(r"[0-9A-Fa-f]{16}", session_id):
             raise OwnershipError("session ID must contain 16 hexadecimal digits")
         root = os.path.abspath(os.path.expanduser(root))
         _private_directory(root, True)
-        self.directory = os.path.join(root, session_id.upper())
-        if not new and not os.path.isdir(self.directory):
-            raise OwnershipError("session has no ownership record; legacy sessions cannot be resumed")
-        _private_directory(self.directory, new)
-        self.record_path = os.path.join(self.directory, "session.json")
-        self.fd = os.open(os.path.join(self.directory, "owner.lock"),
-                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.maintenance_fd = maintenance_lock(root)
+        try:
+            self.directory = os.path.join(root, session_id.upper())
+            if not new and not os.path.isdir(self.directory):
+                raise OwnershipError("session has no ownership record; legacy sessions cannot be resumed")
+            _private_directory(self.directory, new)
+            self.record_path = os.path.join(self.directory, "session.json")
+            self.fd = os.open(os.path.join(self.directory, "owner.lock"),
+                              os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except BaseException:
+            os.close(self.maintenance_fd)
+            raise
         try:
             info = os.fstat(self.fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -55,23 +80,27 @@ class SessionOwnership:
             except BlockingIOError as exc:
                 raise OwnershipError("session is owned by another process") from exc
             identity = _identity(model, cfg, session_root)
+            if new and os.path.lexists(self.record_path):
+                raise OwnershipError("ownership record already exists for new session")
             if new:
-                if os.path.lexists(self.record_path):
-                    raise OwnershipError("ownership record already exists for new session")
                 self.record = dict(identity, version=1, session_id=session_id.upper(),
                                    conversation_id=(conversation_id or session_id).upper(),
                                    status="active", turns=0)
             else:
                 self.record = self._load()
-                self._validate(session_id, identity)
-                if self.record.get("conversation_id", session_id.upper()) != (
-                        conversation_id or session_id).upper():
-                    raise OwnershipError("engine session belongs to another conversation; use its conversation ID")
+                self._validate(session_id, identity, allow_unclean)
+                self._validate_conversation_id(session_id, conversation_id)
         except BaseException:
             os.close(self.fd)
+            os.close(self.maintenance_fd)
             raise
 
-    def _validate(self, session_id, identity):
+    def _validate_conversation_id(self, session_id, conversation_id):
+        if self.record.get("conversation_id", session_id.upper()) != (
+                conversation_id or session_id).upper():
+            raise OwnershipError("engine session belongs to another conversation; use its conversation ID")
+
+    def _validate(self, session_id, identity, allow_unclean=False):
         if any(self.record.get(key) != value for key, value in identity.items()):
             raise OwnershipError("session model or configuration does not match")
         if (self.record.get("version") != 1
@@ -79,7 +108,9 @@ class SessionOwnership:
                 or type(self.record.get("turns")) is not int
                 or self.record["turns"] < 0):
             raise OwnershipError(INVALID_RECORD)
-        if self.record.get("status") != "clean":
+        if self.record.get("status") not in ("active", "clean"):
+            raise OwnershipError(INVALID_RECORD)
+        if not allow_unclean and self.record.get("status") != "clean":
             raise OwnershipError("session is unclean; inspect and recover it before resuming")
 
     def _load(self):
@@ -119,4 +150,7 @@ class SessionOwnership:
                 os.unlink(path)
 
     def close(self):
-        os.close(self.fd)
+        try:
+            os.close(self.fd)
+        finally:
+            os.close(self.maintenance_fd)

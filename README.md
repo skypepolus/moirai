@@ -54,7 +54,8 @@ must remain compatible with a reused engine session.
 The Python gateway and terminal UI coordinate ownership of a given session,
 but do not enforce a limit on different models running simultaneously. Check
 available resources before starting another model. The UI and handoff have
-fake-engine coverage; live-model testing is still pending.
+fake-engine coverage. A live Qwen terminal-to-gateway handoff and a
+32B-to-72B-to-32B replay round trip have also been exercised.
 
 ### Session ownership and handoff
 
@@ -86,11 +87,61 @@ or the selected engine session is unclean. An owner crash releases the
 OS lock but can leave live children, stale sockets, or incomplete history.
 An interrupted or failed turn remains pending and blocks automatic resume;
 an unclean conversation also blocks switching models.
-There is currently no built-in recovery command. Existing sessions with ownership
-metadata but no transcript can resume their original engine; their incomplete
-history cannot be replayed to another model. Sessions without ownership metadata
-are rejected. Direct Moirae processes and
+Existing sessions with ownership metadata but no transcript can resume their
+original engine; their incomplete history cannot be replayed to another model.
+Sessions without ownership metadata are rejected. Direct Moirae processes and
 the C99 gateway do not participate in this Python ownership scheme.
+
+### Crash inspection, recovery, and garbage collection
+
+These Python-only commands use the same configuration as the gateway. Replace
+the example IDs and configuration path with your own:
+
+```sh
+python3 -m moirai.maintenance --config moirai.qwen.json inspect CONVERSATION_ID
+python3 -m moirai.maintenance --config moirai.qwen.json inspect CONVERSATION_ID --show-pending
+python3 -m moirai.maintenance --config moirai.qwen.json stop CONVERSATION_ID ENGINE_ID
+python3 -m moirai.maintenance --config moirai.qwen.json fork CONVERSATION_ID
+python3 -m moirai.maintenance --config moirai.qwen.json gc list
+python3 -m moirai.maintenance --config moirai.qwen.json gc delete ENGINE_ID --quiescent
+```
+
+Inspection reports the canonical state, locks, linked engine directories,
+sockets, and processes whose arguments contain the engine ID. The pending user
+text is shown only with `--show-pending`; process command lines can also contain
+sensitive arguments. If necessary, `stop` explicitly
+invokes the recorded engine model's configured shutdown command after identity
+and ownership checks. It does not kill processes by name or mark the
+conversation clean. It fails if the shutdown command fails or evidence of
+activity remains.
+
+`fork` requires a stopped source with a complete, replayable transcript and no
+model-specific controls. It creates a new, clean conversation containing only
+completed messages and the title. The original conversation, its pending turn,
+and its engine history remain unchanged. Resume the returned conversation ID
+normally; a new engine is created and seeded on the next message.
+
+`gc list` is a snapshot of engine IDs not referenced by conversations in the
+configured ownership root. Pass `--other-ownership-root PATH` **before** `gc`
+once for every additional ownership root to include. Unknown-ownership sessions
+are listed too. Listing does not delete anything. Deletion requires selecting
+one ID, the `--quiescent` assertion, and typing `DELETE <ENGINE_ID>` at the
+confirmation prompt. Fork and stop similarly require typed confirmations;
+scripts may supply the exact text with `--confirm`.
+
+**Before deletion, stop all users of the engine root**, including direct Moirae
+processes, the C gateway, older Moirai versions, and processes using any omitted
+ownership roots. Include every known ownership root in the scan. Locks protect
+only cooperating current Python Moirai processes in the specified roots;
+`--quiescent` is your assertion, not proof. Process and socket checks cannot
+identify every possible user, and an unlisted root may still reference a
+candidate. Deletion refuses referenced or locked sessions, detected processes,
+and any remaining socket files, including stale ones. It moves the selected
+directory to a private quarantine under the engine root before removing it. If
+removal fails, the error identifies the quarantine for manual inspection. It does
+not remove external KV files, PID links, ownership records, or stale sockets.
+Do not delete those artifacts or force locks without separately verifying them.
+Recovery and deletion have isolated fake-engine tests, not live crash tests.
 
 The Python gateway exposes an opt-in incremental handoff API:
 
