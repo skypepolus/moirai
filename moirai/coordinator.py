@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import select
 import subprocess
 import sys
@@ -10,6 +11,8 @@ import time
 
 from . import wire
 from .chat_templates import CATALOG, render as render_chat_template, render_chatml_segments
+from .conversation import Conversation
+from .ownership import OwnershipError, SessionOwnership
 
 
 class EngineError(RuntimeError):
@@ -44,22 +47,87 @@ def _expand(cmd):
     return [os.path.expanduser(part) for part in cmd]
 
 
+def _reap(proc, timeout):
+    if proc is None:
+        return True
+    try:
+        status = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print("moirai: process %s did not exit; terminating" % proc.pid, file=sys.stderr)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            print("moirai: process %s did not terminate; killing" % proc.pid, file=sys.stderr)
+            proc.kill()
+            proc.wait()
+        return False
+    if status != 0:
+        print("moirai: process %s exited with status %s" % (proc.pid, status), file=sys.stderr)
+        return False
+    return True
+
+
+def _resume_directory(session_root, session_id):
+    if not re.fullmatch(r"[0-9A-Fa-f]{16}", session_id):
+        raise EngineError("session ID must contain 16 hexadecimal digits")
+    directory = os.path.join(os.path.expanduser(session_root), session_id.upper())
+    if not os.path.isdir(directory):
+        raise EngineError("session directory does not exist: " + directory)
+    if any(os.path.lexists(os.path.join(directory, name))
+           for name in ("backend.sock", "output.sock")):
+        raise EngineError("session has active or stale sockets; stop and inspect it first")
+    return directory
+
+
 class Session:
-    def __init__(self, model, cfg, session_root, ready_timeout):
+    def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
+                 ownership_root="~/.moirai/session", conversation_id=None):
         self.model = model
         self.cfg = cfg
         self.messages = []
         self.output = None
         self.backend = None
-        out = subprocess.run(_expand(cfg["session_create"]), capture_output=True, text=True)
-        self.id = out.stdout.strip()
-        if out.returncode != 0 or not self.id:
-            raise EngineError("session_create failed: " + out.stderr.strip())
+        self.ownership = None
+        self.healthy = False
+        self.turns = 0
+        self.managed = False
+        if session_id is not None:
+            self.id = session_id.upper()
+        else:
+            out = subprocess.run(_expand(cfg["session_create"]), capture_output=True, text=True)
+            self.id = out.stdout.strip()
+            if out.returncode != 0 or not self.id:
+                raise EngineError("session_create failed: " + out.stderr.strip())
+        activated = False
         try:
-            self._start(os.path.join(os.path.expanduser(session_root), self.id), ready_timeout)
+            self.ownership = SessionOwnership(ownership_root, self.id, model, cfg, session_root,
+                                              new=session_id is None,
+                                              conversation_id=conversation_id)
+            self.turns = self.ownership.record["turns"]
+            directory = (_resume_directory(session_root, self.id) if session_id is not None else
+                         os.path.join(os.path.expanduser(session_root), self.id))
+            self.ownership.save("active", self.turns)
+            activated = True
+            self._start(directory, ready_timeout)
+            self.healthy = True
         except BaseException:
-            self.close()
+            try:
+                if activated and session_id is None:
+                    self.close()
+                elif activated:
+                    self._abort_start()
+            finally:
+                if self.ownership is not None:
+                    self.ownership.close()
+                    self.ownership = None
             raise
+
+    def _abort_start(self):
+        for proc in (self.backend, self.output):
+            _reap(proc, 0.1)
+        if self.output is not None and self.output.stdout:
+            self.output.stdout.close()
 
     def _start(self, directory, ready_timeout):
         sid = ["--session-id", self.id]
@@ -83,6 +151,7 @@ class Session:
                 time.sleep(0.1)
 
     def send(self, message, raw=False):
+        self.healthy = False
         args = _expand(self.cfg["input_frontend"]) + ["--session-id", self.id]
         if raw:
             args.append("--raw")
@@ -110,26 +179,49 @@ class Session:
                 if event[0] in ("text", "control"):
                     yield event
                 elif event[0] == "end":
+                    if event[1] != "CAN":
+                        self.healthy = True
+                        self.turns += 1
                     yield event
                     return
 
     def close(self):
+        try:
+            return self._close()
+        finally:
+            if self.ownership is not None:
+                self.ownership.close()
+                self.ownership = None
+
+    def _close(self):
         shutdown = self.cfg.get("shutdown")
-        if shutdown and self.id:
-            subprocess.run(_expand(shutdown) + ["--session-id", self.id], capture_output=True)
+        clean = self._shutdown() and self.healthy
         for proc in (self.backend, self.output):
-            if proc is None:
-                continue
-            try:
-                proc.wait(timeout=30 if shutdown else 0.1)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            if not _reap(proc, 30 if shutdown else 0.1):
+                clean = False
         if self.output is not None and self.output.stdout:
             self.output.stdout.close()
+        if clean and self.ownership is not None:
+            self.ownership.save("clean", self.turns)
+        return clean
+
+    def _shutdown(self):
+        shutdown = self.cfg.get("shutdown")
+        if not shutdown or not self.id:
+            return False
+        try:
+            # Qwen shutdown allows up to 600 seconds for each of two sockets.
+            result = subprocess.run(_expand(shutdown) + ["--session-id", self.id],
+                                    capture_output=True, timeout=1210)
+            if result.returncode:
+                print("moirai: session shutdown failed (exit %d): %s" %
+                      (result.returncode, result.stderr.decode("utf-8", "replace").strip()),
+                      file=sys.stderr)
+                return False
+            return True
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print("moirai: session shutdown failed: %s" % exc, file=sys.stderr)
+            return False
 
 
 class Coordinator:
@@ -141,7 +233,7 @@ class Coordinator:
     """
 
     def __init__(self, models, session_root="~/.moirae/session", ready_timeout=900,
-                 reply_timeout=600):
+                 reply_timeout=600, ownership_root="~/.moirai/session"):
         for model, config in models.items():
             if "chat_template" in config:
                 template = config["chat_template"]
@@ -151,51 +243,245 @@ class Coordinator:
         self.session_root = session_root
         self.ready_timeout = ready_timeout
         self.reply_timeout = reply_timeout
+        self.ownership_root = ownership_root
         self._lock = threading.Lock()
+        self._closing = threading.Event()
         self._session = None
+        self._conversation = None
 
-    def generate(self, model, messages):
+    def generate(self, model, messages, session_id=None):
         """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
         if model not in self.models:
             raise EngineError("unknown model: " + model)
         if not messages or messages[-1][0] != "user":
             raise EngineError("no user message")
         with self._lock:
-            session = self._session
-            reuse = (session is not None and session.model == model
-                     and len(messages) == len(session.messages) + 1
-                     and messages[:-1] == session.messages)
-            if not reuse:
-                self._drop()
-                self._session = session = Session(model, self.models[model], self.session_root,
-                                                  self.ready_timeout)
+            if self._closing.is_set():
+                raise EngineError("coordinator is shutting down")
+            session, reuse = self._select_session(model, messages, session_id)
+            conversation = self._conversation
+            if session_id is not None:
+                yield ("session", conversation.id)
             template = self.models[model].get("chat_template", model)
-            message, raw_template = _frame_prompt(template, messages, reuse)
-            assistant = []
-            reason = None
+            canonical_messages = self._canonical_messages(template, messages, reuse, session_id)
+            prompt_messages = canonical_messages if session_id is not None else messages
+            message, raw_template = _frame_prompt(template, prompt_messages, reuse)
+            yield from self._run_turn(session, conversation, template, messages,
+                                      canonical_messages, message, raw_template, reuse,
+                                      session_id is not None)
+
+    def _canonical_messages(self, template, messages, reuse, session_id):
+        conversation = self._conversation
+        if session_id is not None:
+            canonical = conversation.messages() + messages
+            if not reuse:
+                self._validate_replay(template, conversation)
+        elif reuse:
+            canonical = conversation.messages() + messages[-1:]
+        else:
+            canonical = list(messages)
+        spec = CATALOG.get(template, {})
+        if (not conversation.data["messages"] and not reuse
+                and spec.get("style") == "chatml" and spec.get("default_system")
+                and not any(role == "system" for role, _ in canonical)):
+            canonical.insert(0, ("system", spec["default_system"]))
+        return canonical
+
+    def _run_turn(self, session, conversation, template, messages, canonical,
+                  message, raw_template, reuse, managed):
+        assistant, controls, segments = [], [], []
+        reason = None
+        try:
+            conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") == "chatml")
+            session.send(message, raw=raw_template)
+            for event in session.events(self.reply_timeout):
+                if event[0] == "end":
+                    reason = event[1]
+                    if reason != "CAN":
+                        if not reuse and managed and conversation.data["messages"] and reason == "ETB":
+                            raise EngineError("replayed conversation or reply exceeded the engine limit")
+                        conversation.finish(canonical, "".join(assistant), controls, segments,
+                                            reason, session.id)
+                else:
+                    self._collect_segment(event, assistant, controls, segments)
+                yield event
+        except BaseException:
+            session.healthy = False
+            self._drop()
+            raise
+        if reason == "CAN":
+            self._drop()
+        else:
+            session.messages = list(messages) + [("assistant", "".join(assistant))]
+
+    @staticmethod
+    def _collect_segment(event, assistant, controls, segments):
+        segments.append({"type": event[0], "value": event[1]})
+        if event[0] == "text":
+            assistant.append(event[1])
+        elif event[0] == "control":
+            controls.append(event[1])
+            if event[1] in ("think", "/think"):
+                assistant.append("<%s>" % event[1])
+
+    @staticmethod
+    def _validate_replay(template, conversation):
+        if not conversation.data["complete"]:
+            raise OwnershipError("legacy conversation is incomplete and cannot be migrated")
+        if not conversation.data["messages"]:
+            return
+        if not conversation.data["replayable"]:
+            raise OwnershipError("source template does not support safe conversation replay")
+        if any(message.get("controls") for message in conversation.data["messages"]):
+            raise OwnershipError("conversation contains model-specific control tokens and cannot be migrated")
+        if CATALOG.get(template, {}).get("style") != "chatml":
+            raise OwnershipError("target model does not have a supported lossless replay template")
+
+    def open_managed(self, model, session_id="new"):
+        with self._lock:
+            if self._closing.is_set():
+                raise EngineError("coordinator is shutting down")
+            if model not in self.models:
+                raise EngineError("unknown model: " + model)
+            if not self.models[model].get("shutdown"):
+                raise EngineError("managed sessions require a configured shutdown command")
+            self._select_session(model, [], session_id)
+            return self._conversation.id
+
+    def _select_session(self, model, messages, session_id):
+        session = self._session
+        if session_id is not None:
+            return self._select_managed_session(model, session_id)
+        if session is not None and session.managed:
+            raise OwnershipError("release the active managed session first")
+        reuse = (session is not None and session.model == model
+                 and len(messages) == len(session.messages) + 1
+                 and messages[:-1] == session.messages)
+        if not reuse:
+            if not self._drop():
+                raise EngineError("previous session did not shut down cleanly")
+            self._session = session = Session(model, self.models[model], self.session_root,
+                                              self.ready_timeout,
+                                              ownership_root=self.ownership_root)
             try:
-                session.send(message, raw=raw_template)
-                for event in session.events(self.reply_timeout):
-                    if event[0] == "text":
-                        assistant.append(event[1])
-                    elif event[0] == "control" and event[1] in ("think", "/think"):
-                        assistant.append("<%s>" % event[1])
-                    elif event[0] == "end":
-                        reason = event[1]
-                    yield event
+                self._conversation = Conversation(self.ownership_root, session.id, create=True)
+                self._conversation.add_link(session, self.session_root, 0)
             except BaseException:
                 self._drop()
                 raise
-            if reason == "CAN":
+        return session, reuse
+
+    def _select_managed_session(self, model, session_id):
+        session = self._session
+        if session is not None and (session_id == "new" or not session.managed
+                                    or self._conversation.id != session_id.upper()):
+            raise OwnershipError("release the active gateway session first")
+        if session is None:
+            self._open_conversation(model, session_id)
+        elif session.model != model:
+            self._switch_model(model)
+        return self._session, self._session.turns > 0
+
+    def _open_conversation(self, model, session_id):
+        cfg = self.models[model]
+        path = os.path.join(os.path.expanduser(self.ownership_root), session_id.upper(),
+                            "conversation.json")
+        if session_id == "new" or not os.path.lexists(path):
+            session = Session(model, cfg, self.session_root, self.ready_timeout,
+                              session_id=None if session_id == "new" else session_id,
+                              ownership_root=self.ownership_root)
+            self._session = session
+            try:
+                self._conversation = Conversation(self.ownership_root, session.id, create=True,
+                                                  complete=session_id == "new" or session.turns == 0)
+                self._conversation.add_link(session, self.session_root, 0)
+            except BaseException:
                 self._drop()
-            else:
-                session.messages = list(messages) + [("assistant", "".join(assistant))]
+                raise
+        else:
+            self._conversation = Conversation(self.ownership_root, session_id)
+            try:
+                self._start_link(model)
+            except BaseException:
+                self._drop()
+                raise
+        self._session.managed = True
+
+    def _start_link(self, model):
+        conversation = self._conversation
+        cfg = self.models[model]
+        link = conversation.matching_link(model, cfg, self.session_root)
+        if link is None:
+            self._validate_replay(cfg.get("chat_template", model), conversation)
+        if conversation.data["status"] != "active":
+            conversation.set_status("active")
+        session = Session(model, cfg, self.session_root, self.ready_timeout,
+                          session_id=link["id"] if link else None,
+                          ownership_root=self.ownership_root, conversation_id=conversation.id)
+        self._session = session
+        session.managed = True
+        if link is None:
+            conversation.add_link(session, self.session_root, None)
+
+    def _switch_model(self, model):
+        cfg = self.models[model]
+        if self._conversation.matching_link(model, cfg, self.session_root) is None:
+            self._validate_replay(cfg.get("chat_template", model), self._conversation)
+        session, self._session = self._session, None
+        try:
+            clean = session.close()
+        except BaseException:
+            self._drop()
+            raise
+        if not clean:
+            self._drop()
+            raise OwnershipError("session did not shut down cleanly")
+        try:
+            self._start_link(model)
+        except BaseException:
+            self._drop()
+            raise
 
     def _drop(self):
         session, self._session = self._session, None
-        if session is not None:
-            session.close()
+        conversation, self._conversation = self._conversation, None
+        try:
+            clean = (session.close() if session is not None else
+                     conversation is None or conversation.data["status"] == "clean")
+            if conversation is not None and clean and not conversation.data["pending"]:
+                conversation.set_status("clean")
+            return clean
+        finally:
+            if conversation is not None:
+                conversation.close()
+
+    def release(self, session_id):
+        with self._lock:
+            if self._session is None or self._conversation.id != session_id.upper():
+                raise OwnershipError("session is not active in this gateway")
+            if not self._drop():
+                raise OwnershipError("session did not shut down cleanly")
+
+    def current(self):
+        with self._lock:
+            if self._session is None:
+                return None
+            return {"session_id": self._conversation.id, "model": self._session.model,
+                    "engine_session_id": self._session.id,
+                    "title": self._conversation.data["title"],
+                    "managed": self._session.managed}
+
+    def set_title(self, session_id, title):
+        if not isinstance(title, str):
+            raise ValueError("title must be a string")
+        with self._lock:
+            if (self._session is None or not self._session.managed
+                    or self._conversation.id != session_id.upper()):
+                raise OwnershipError("session is not active in this gateway")
+            self._conversation.data["title"] = title or None
+            self._conversation.save()
 
     def close(self):
+        self._closing.set()
         with self._lock:
             self._drop()

@@ -1,0 +1,437 @@
+import json
+import os
+import re
+import select
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE = str(ROOT / "tests" / "fake_moirae.py")
+
+
+class OwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sessions = self.root / "engine"
+        self.sessions.mkdir()
+        self.ownership = self.root / "ownership"
+        cmd = lambda role: [sys.executable, FAKE, role]
+        model = {role: cmd(role) for role in ("session_create", "backend", "shutdown")}
+        model.update(input_frontend=cmd("input"), output_frontend=cmd("output"),
+                     chat_template="qwen2.5-32b")
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({"models": {"fake": model, "other": model},
+                                           "session_root": str(self.sessions),
+                                           "ownership_root": str(self.ownership),
+                                           "ready_timeout": 5, "reply_timeout": 5}))
+        self.env = dict(os.environ, FAKE_MOIRAE_ROOT=str(self.sessions))
+        self.processes = []
+        self.addCleanup(self.cleanup_processes)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.url = "http://127.0.0.1:%d" % self.port
+
+    def cleanup_processes(self):
+        for directory in self.sessions.iterdir():
+            (directory / "stop").touch()
+            (directory / "release").touch()
+        for proc in self.processes:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not any((d / "backend.sock").exists() for d in self.sessions.iterdir()):
+                return
+            time.sleep(0.05)
+
+    def terminal(self, *args):
+        proc = subprocess.Popen([sys.executable, "-m", "moirai.terminal", "--config",
+                                 str(self.config), "--model", "fake", *args],
+                                cwd=ROOT, env=self.env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.processes.append(proc)
+        return proc
+
+    def start_terminal(self, *args):
+        proc = self.terminal(*args)
+        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "terminal did not start")
+        first = proc.stdout.readline()
+        match = re.search(r"Session: ([0-9A-F]{16})", first)
+        self.assertIsNotNone(match, first)
+        return proc, match.group(1)
+
+    def start_gateway(self):
+        proc = subprocess.Popen([sys.executable, "-m", "moirai", "--config", str(self.config),
+                                 "--port", str(self.port)],
+                                cwd=ROOT, env=self.env, stderr=subprocess.DEVNULL)
+        self.processes.append(proc)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                self.fail("gateway exited during startup")
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("gateway did not start")
+
+    def request(self, path, body):
+        request = urllib.request.Request(self.url + path, json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+        return urllib.request.urlopen(request, timeout=15)
+
+    def completion(self, session_id, text, model="fake", stream=False):
+        return self.request("/v1/chat/completions",
+                            {"model": model, "messages": [{"role": "user", "content": text}],
+                             "moirai_session_id": session_id, "stream": stream})
+
+    def test_terminal_gateway_handoff_and_contention(self):
+        self.start_gateway()
+        terminal, session_id = self.start_terminal()
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(session_id, "second")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("owned by another", conflict.exception.read().decode())
+        self.assertIsNone(terminal.poll())
+
+        terminal.stdin.write("first\n/quit\n")
+        terminal.stdin.flush()
+        _, stderr = terminal.communicate(timeout=10)
+        self.assertEqual(terminal.returncode, 0, stderr)
+        directory = self.sessions / session_id
+        with self.completion(session_id, "second") as response:
+            result = json.load(response)
+        self.assertEqual(result["moirai_session_id"], session_id)
+        self.assertEqual(result["choices"][0]["message"]["content"], "echo: second")
+        competing = self.terminal("--resume", session_id)
+        _, stderr = competing.communicate(input="", timeout=10)
+        self.assertNotEqual(competing.returncode, 0)
+        self.assertIn("owned by another", stderr)
+
+        with self.request("/v1/moirai/sessions/%s/release" % session_id, {}) as response:
+            self.assertEqual(json.load(response)["status"], "released")
+        resumed = self.terminal("--resume", session_id)
+        stdout, stderr = resumed.communicate(input="third\n/quit\n", timeout=10)
+        self.assertEqual(resumed.returncode, 0, stderr)
+        self.assertIn("assistant> echo: third", stdout)
+        self.assertEqual((directory / "input_modes").read_text(), "raw\nnormal\nnormal\n")
+        self.assertTrue((directory / "log").read_text().endswith("third\n"))
+        record = json.loads((self.ownership / session_id / "session.json").read_text())
+        self.assertEqual((record["status"], record["turns"]), ("clean", 3))
+        state_dir = self.ownership / session_id
+        self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+        for path in (state_dir / "owner.lock", state_dir / "session.json"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertNotIn("first", json.dumps(record))
+
+    def test_gateway_new_streaming_and_explicit_release(self):
+        self.start_gateway()
+        with self.completion("new", "one", stream=True) as response:
+            session_id = response.headers["X-Moirai-Session-Id"]
+            self.assertIn("data: [DONE]", response.read().decode())
+        self.assertRegex(session_id, r"^[0-9A-F]{16}$")
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion("new", "another")
+        self.assertEqual(conflict.exception.code, 409)
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.request("/v1/chat/completions",
+                         {"model": "fake", "messages": [{"role": "user", "content": "ordinary"}]})
+        self.assertEqual(conflict.exception.code, 409)
+        with self.request("/v1/moirai/sessions/%s/release" % session_id, {}) as response:
+            self.assertEqual(response.status, 200)
+
+    def test_managed_request_rejects_full_transcript(self):
+        self.start_gateway()
+        body = {"model": "fake", "moirai_session_id": "new",
+                "messages": [{"role": "user", "content": "one"},
+                             {"role": "assistant", "content": "answer"},
+                             {"role": "user", "content": "two"}]}
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("/v1/chat/completions", body)
+        self.assertEqual(error.exception.code, 400)
+        self.assertIn("one new user message", error.exception.read().decode())
+        self.assertEqual(list(self.sessions.iterdir()), [])
+
+    def test_gateway_regular_session_can_be_identified_and_handed_off(self):
+        self.start_gateway()
+        with self.request("/v1/chat/completions",
+                          {"model": "fake", "messages": [{"role": "user", "content": "first"}]}) as response:
+            self.assertIn("first", json.load(response)["choices"][0]["message"]["content"])
+        with urllib.request.urlopen(self.url + "/v1/moirai/session", timeout=10) as response:
+            current = json.load(response)["session"]
+        session_id = current["session_id"]
+        self.assertEqual((current["model"], current["managed"]), ("fake", False))
+        with self.request("/v1/moirai/sessions/%s/release" % session_id, {}) as response:
+            self.assertEqual(response.status, 200)
+        terminal = self.terminal("--resume", session_id)
+        stdout, stderr = terminal.communicate(input="second\n/quit\n", timeout=10)
+        self.assertEqual(terminal.returncode, 0, stderr)
+        self.assertIn("assistant> echo: second", stdout)
+
+    def test_crashed_owner_cannot_be_resumed_automatically(self):
+        terminal, session_id = self.start_terminal()
+        terminal.kill()
+        terminal.wait(timeout=5)
+        self.start_gateway()
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(session_id, "must not run")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("unclean", conflict.exception.read().decode())
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(session_id, "must not switch", model="other")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("unclean", conflict.exception.read().decode())
+        self.assertEqual(len(list(self.sessions.iterdir())), 1)
+        record = json.loads((self.ownership / session_id / "session.json").read_text())
+        self.assertEqual(record["status"], "active")
+        self.assertFalse((self.sessions / session_id / "stop").exists())
+
+    def test_failed_generation_does_not_mark_session_clean(self):
+        self.env["FAKE_MOIRAE_REPLY_FAIL"] = "1"
+        terminal, session_id = self.start_terminal()
+        terminal.stdin.write("fail\n")
+        terminal.stdin.flush()
+        _, stderr = terminal.communicate(timeout=10)
+        self.assertNotEqual(terminal.returncode, 0)
+        self.assertIn("backend failed", stderr)
+        record = json.loads((self.ownership / session_id / "session.json").read_text())
+        self.assertEqual(record["status"], "active")
+        self.assertEqual(record["turns"], 0)
+
+    def test_failed_shutdown_prevents_ordinary_model_replacement(self):
+        self.env["FAKE_MOIRAE_SHUTDOWN_FAIL"] = "1"
+        self.start_gateway()
+        body = {"model": "fake", "messages": [{"role": "user", "content": "first"}]}
+        with self.request("/v1/chat/completions", body):
+            pass
+        body["model"] = "other"
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("/v1/chat/completions", body)
+        self.assertEqual(error.exception.code, 502)
+        self.assertIn("did not shut down cleanly", error.exception.read().decode())
+        self.assertEqual(len(list(self.sessions.iterdir())), 1)
+
+    def test_different_sessions_can_have_different_owners(self):
+        first, first_id = self.start_terminal()
+        second, second_id = self.start_terminal()
+        self.assertNotEqual(first_id, second_id)
+        for proc in (first, second):
+            proc.stdin.write("/quit\n")
+            proc.stdin.flush()
+            _, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, stderr)
+
+    def test_legacy_without_ownership_is_rejected(self):
+        legacy = self.sessions / "0000000000000001"
+        legacy.mkdir()
+        self.start_gateway()
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(legacy.name, "no")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("legacy sessions", conflict.exception.read().decode())
+
+    def test_model_switch_replays_history_and_replaces_stale_links(self):
+        self.start_gateway()
+        with self.completion("new", "remember cobalt") as response:
+            first = json.load(response)
+        sid = first["moirai_session_id"]
+        answer = first["choices"][0]["message"]["content"]
+        with self.request("/v1/moirai/sessions/%s/title" % sid, {"title": "Cobalt"}) as response:
+            self.assertEqual(response.status, 200)
+        with self.completion(sid, "what did I say?", model="other") as response:
+            self.assertEqual(json.load(response)["moirai_session_id"], sid)
+        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
+            current = json.load(response)["session"]
+        target_id = current["engine_session_id"]
+        self.assertNotEqual(target_id, sid)
+        self.assertEqual(current["title"], "Cobalt")
+        competing = self.terminal("--resume", sid)
+        _, stderr = competing.communicate(input="", timeout=10)
+        self.assertNotEqual(competing.returncode, 0)
+        self.assertIn("owned by another", stderr)
+        self.assertFalse((self.sessions / sid / "backend.sock").exists())
+        prompt = (self.sessions / target_id / "log").read_text()
+        self.assertIn("remember cobalt", prompt)
+        self.assertIn(answer, prompt)
+        self.assertIn("what did I say?", prompt)
+        with self.completion(sid, "continue", model="fake") as response:
+            self.assertEqual(json.load(response)["moirai_session_id"], sid)
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+        self.assertEqual((self.sessions / sid / "input_modes").read_text(), "raw\n")
+        record_path = self.ownership / sid / "conversation.json"
+        conversation = json.loads(record_path.read_text())
+        self.assertEqual(conversation["title"], "Cobalt")
+        self.assertFalse(conversation["pending"])
+        self.assertEqual(len(conversation["links"]), 3)
+        self.assertEqual([link["revision"] for link in conversation["links"]], [3, 5, 7])
+        self.assertEqual([message["role"] for message in conversation["messages"]],
+                         ["system", "user", "assistant", "user", "assistant", "user", "assistant"])
+        self.assertEqual(stat.S_IMODE(record_path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((record_path.parent / "conversation.lock").stat().st_mode),
+                         0o600)
+
+    def test_interrupted_turn_is_not_resumed(self):
+        self.env["FAKE_MOIRAE_HOLD_REPLY"] = "1"
+        terminal, sid = self.start_terminal()
+        terminal.stdin.write("unfinished\n")
+        terminal.stdin.flush()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (self.sessions / sid / "waiting").exists():
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("generation did not start")
+        terminal.kill()
+        terminal.wait(timeout=5)
+        conversation = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertTrue(conversation["pending"])
+        self.assertEqual(conversation["pending_user"], "unfinished")
+        self.assertEqual(conversation["messages"], [])
+        self.start_gateway()
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(sid, "do not run")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("incomplete turn", conflict.exception.read().decode())
+
+    def test_control_tokens_block_replay_without_stopping_source(self):
+        self.env["FAKE_MOIRAE_CONTROL"] = "1"
+        self.start_gateway()
+        with self.completion("new", "hello") as response:
+            sid = json.load(response)["moirai_session_id"]
+        record = json.loads((self.ownership / sid / "conversation.json").read_text())
+        assistant = record["messages"][-1]
+        self.assertEqual(assistant["controls"], ["think"])
+        self.assertEqual(assistant["segments"][0], {"type": "control", "value": "think"})
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(sid, "next", model="other")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("control tokens", conflict.exception.read().decode())
+        self.assertTrue((self.sessions / sid / "backend.sock").exists())
+        with self.completion(sid, "continue") as response:
+            self.assertEqual(response.status, 200)
+        record = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertEqual(record["messages"][2]["controls"], ["think"])
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+
+    def test_unsupported_target_template_does_not_stop_source(self):
+        config = json.loads(self.config.read_text())
+        config["models"]["other"] = dict(config["models"]["other"],
+                                          chat_template="kanana-2-30b-a3b-instruct")
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        with self.completion("new", "hello") as response:
+            sid = json.load(response)["moirai_session_id"]
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(sid, "next", model="other")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("supported lossless replay template", conflict.exception.read().decode())
+        self.assertTrue((self.sessions / sid / "backend.sock").exists())
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+
+    def test_changed_conversation_does_not_reuse_engine_by_length(self):
+        terminal, sid = self.start_terminal()
+        terminal.stdin.write("first\n/quit\n")
+        terminal.stdin.flush()
+        _, stderr = terminal.communicate(timeout=10)
+        self.assertEqual(terminal.returncode, 0, stderr)
+        path = self.ownership / sid / "conversation.json"
+        conversation = json.loads(path.read_text())
+        conversation["messages"][1]["content"] = "changed"
+        path.write_text(json.dumps(conversation))
+        self.start_gateway()
+        with self.completion(sid, "next") as response:
+            self.assertEqual(response.status, 200)
+        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
+            target_id = json.load(response)["session"]["engine_session_id"]
+        self.assertNotEqual(target_id, sid)
+        self.assertIn("changed", (self.sessions / target_id / "log").read_text())
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+
+    def test_gateway_hands_off_switched_engine_to_terminal(self):
+        self.start_gateway()
+        with self.completion("new", "first") as response:
+            sid = json.load(response)["moirai_session_id"]
+        with self.completion(sid, "second", model="other"):
+            pass
+        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
+            engine_id = json.load(response)["session"]["engine_session_id"]
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+        terminal = self.terminal("--model", "other", "--resume", sid)
+        stdout, stderr = terminal.communicate(input="third\n/quit\n", timeout=10)
+        self.assertEqual(terminal.returncode, 0, stderr)
+        self.assertIn("assistant> echo: third", stdout)
+        self.assertEqual((self.sessions / engine_id / "input_modes").read_text(), "raw\nnormal\n")
+        record = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertEqual(len(record["links"]), 2)
+        self.assertEqual(record["links"][-1]["revision"], len(record["messages"]))
+
+    def test_replay_cut_short_is_not_committed(self):
+        terminal, sid = self.start_terminal()
+        terminal.stdin.write("first\n/quit\n")
+        terminal.stdin.flush()
+        _, stderr = terminal.communicate(timeout=10)
+        self.assertEqual(terminal.returncode, 0, stderr)
+        self.env["FAKE_MOIRAE_REPLY_ETB"] = "1"
+        self.start_gateway()
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.completion(sid, "next", model="other")
+        self.assertEqual(error.exception.code, 502)
+        self.assertIn("exceeded the engine limit", error.exception.read().decode())
+        conversation = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertTrue(conversation["pending"])
+        self.assertEqual(conversation["pending_user"], "next")
+        self.assertEqual(len(conversation["messages"]), 3)
+        self.assertEqual(conversation["links"][0]["revision"], 3)
+        self.assertIsNone(conversation["links"][1]["revision"])
+
+    def test_incomplete_legacy_history_can_resume_but_not_switch(self):
+        sid = "0000000000000001"
+        (self.sessions / sid).mkdir()
+        sys.path.insert(0, str(ROOT))
+        from moirai.ownership import SessionOwnership
+        model = json.loads(self.config.read_text())["models"]["fake"]
+        owner = SessionOwnership(str(self.ownership), sid, "fake", model,
+                                 str(self.sessions), new=True)
+        owner.save("clean", 1)
+        owner.close()
+        terminal = self.terminal("--resume", sid)
+        stdout, stderr = terminal.communicate(input="continued\n/quit\n", timeout=10)
+        self.assertEqual(terminal.returncode, 0, stderr)
+        self.assertIn("assistant> echo: continued", stdout)
+        record = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertFalse(record["complete"])
+        self.start_gateway()
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.completion(sid, "switch", model="other")
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertIn("incomplete", conflict.exception.read().decode())
+
+
+if __name__ == "__main__":
+    unittest.main()

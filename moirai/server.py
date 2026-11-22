@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .coordinator import Coordinator, EngineError
+from .ownership import OwnershipError
 
 _THINK = re.compile(r"^</?think>$")
 
@@ -96,30 +98,100 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"object": "list", "data": [
                 {"id": name, "object": "model", "created": created, "owned_by": "moirae"}
                 for name in self.coordinator.models]})
+        elif path == "/v1/moirai/session":
+            self._json(200, {"session": self.coordinator.current()})
         else:
             self._error(404, "not found")
 
     def do_POST(self):
-        if self.path.split("?")[0].rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+        path = self.path.split("?")[0].rstrip("/")
+        release = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/release", path)
+        if release:
+            return self._release(release.group(1))
+        title = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/title", path)
+        if title:
+            return self._set_title(title.group(1))
+        if path not in ("/v1/chat/completions", "/chat/completions"):
             return self._error(404, "not found")
+        return self._chat_completion()
+
+    def _release(self, session_id):
+        self.close_connection = True
+        try:
+            self.coordinator.release(session_id)
+        except OwnershipError as exc:
+            return self._error(409, str(exc))
+        except OSError as exc:
+            return self._error(500, str(exc))
+        return self._json(200, {"status": "released"})
+
+    def _set_title(self, session_id):
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            self.coordinator.set_title(session_id, body["title"])
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._error(400, "bad request: %s" % exc)
+        except OwnershipError as exc:
+            return self._error(409, str(exc))
+        except OSError as exc:
+            return self._error(500, str(exc))
+        return self._json(200, {"status": "updated"})
+
+    def _chat_completion(self):
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             messages = chat_messages(body.get("messages"))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._error(400, "bad request: %s" % exc)
-        if "model" not in body:
-            model = self.default_model
-        else:
-            model = body["model"]
-            if not isinstance(model, str):
-                return self._error(400, "model must be a string")
-            if model not in self.coordinator.models:
-                return self._error(404, "unknown model: " + model)
-        events = visible(self.coordinator.generate(model, messages))
-        if body.get("stream"):
-            self._stream(model, events)
-        else:
-            self._complete(model, events)
+        model = self._model(body)
+        if model is None:
+            return
+        try:
+            session_id = self._session_id(body, model, messages)
+        except ValueError as exc:
+            return self._error(400, str(exc))
+        return self._generate_response(body, model, messages, session_id)
+
+    def _model(self, body):
+        model = body.get("model", self.default_model)
+        if not isinstance(model, str):
+            self._error(400, "model must be a string")
+            return None
+        if model not in self.coordinator.models:
+            self._error(404, "unknown model: " + model)
+            return None
+        return model
+
+    def _session_id(self, body, model, messages):
+        if "moirai_session_id" not in body:
+            return None
+        session_id = body.get("moirai_session_id")
+        if (not isinstance(session_id, str)
+                or (session_id != "new" and not re.fullmatch(r"[0-9A-Fa-f]{16}", session_id))):
+            raise ValueError("moirai_session_id must be 'new' or a 16-digit session ID")
+        if len(messages) != 1 or messages[0][0] != "user" or "model" not in body:
+            raise ValueError("managed sessions require a model and one new user message")
+        if not self.coordinator.models[model].get("shutdown"):
+            raise ValueError("managed sessions require a configured shutdown command")
+        return session_id
+
+    def _generate_response(self, body, model, messages, session_id):
+        generation = self.coordinator.generate(model, messages, session_id)
+        try:
+            if session_id is not None:
+                try:
+                    session_id = next(generation)[1]
+                except OwnershipError as exc:
+                    return self._error(409, str(exc))
+                except (EngineError, OSError) as exc:
+                    return self._error(502, str(exc))
+            events = visible(generation)
+            if body.get("stream"):
+                self._stream(model, events, session_id)
+            else:
+                self._complete(model, events, session_id)
+        finally:
+            generation.close()
 
     def _chunk(self, cid, model, delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
@@ -129,26 +201,30 @@ class Handler(BaseHTTPRequestHandler):
     def _finish(reason):
         return "length" if reason == "ETB" else "stop"
 
-    def _complete(self, model, events):
+    def _complete(self, model, events, session_id=None):
         text, reason = [], "ETX"
         try:
             for piece, end in events:
                 text.append(piece)
                 reason = end or reason
-        except EngineError as exc:
+        except OwnershipError as exc:
+            return self._error(409, str(exc))
+        except (EngineError, OSError) as exc:
             return self._error(502, str(exc))
         if reason == "CAN":
             return self._error(502, "the backend failed while generating")
-        self._json(200, {
+        response = {
             "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
             "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(text)},
-                         "finish_reason": self._finish(reason)}]})
+                         "finish_reason": self._finish(reason)}]}
+        if session_id is not None:
+            response["moirai_session_id"] = session_id
+        self._json(200, response)
 
-    def _stream(self, model, events):
+    def _stream(self, model, events, session_id=None):
         cid = "chatcmpl-" + uuid.uuid4().hex
-        self._headers(200, "text/event-stream",
-                      [("Cache-Control", "no-cache"), ("Connection", "close")])
+        self._stream_headers(session_id)
         self.end_headers()
         self.close_connection = True
         alive = True
@@ -172,9 +248,15 @@ class Handler(BaseHTTPRequestHandler):
                     emit(self._chunk(cid, model, {}, self._finish(end)))
                 elif piece:
                     emit(self._chunk(cid, model, {"content": piece}))
-        except EngineError as exc:
+        except (EngineError, OwnershipError, OSError) as exc:
             emit({"error": {"message": str(exc)}})
         emit(b"[DONE]")
+
+    def _stream_headers(self, session_id):
+        headers = [("Cache-Control", "no-cache"), ("Connection", "close")]
+        if session_id is not None:
+            headers.append(("X-Moirai-Session-Id", session_id))
+        self._headers(200, "text/event-stream", headers)
 
 
 def main(argv=None):
@@ -187,18 +269,37 @@ def main(argv=None):
         config = json.load(f)
     coordinator = Coordinator(
         config["models"], config.get("session_root", "~/.moirae/session"),
-        config.get("ready_timeout", 900), config.get("reply_timeout", 600))
+        config.get("ready_timeout", 900), config.get("reply_timeout", 600),
+        config.get("ownership_root", "~/.moirai/session"))
     Handler.coordinator = coordinator
     Handler.default_model = config.get("default_model") or next(iter(config["models"]))
     host = args.host or config.get("host", "127.0.0.1")
     port = args.port or config.get("port", 8080)
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    print("moirai: listening on http://%s:%d/v1" % (host, port), file=sys.stderr)
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise KeyboardInterrupt
+
+    previous = {}
     try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, stop)
+        print("moirai: listening on http://%s:%d/v1" % (host, port), file=sys.stderr)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
-        coordinator.close()
+        stopping = True
+        try:
+            try:
+                server.server_close()
+            finally:
+                coordinator.close()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)

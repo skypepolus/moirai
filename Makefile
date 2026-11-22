@@ -15,6 +15,8 @@ build/moirai: $(SRC) $(HDR)
 
 test: build/moirai
 	python3 tests/test_gateway.py
+	python3 tests/test_terminal.py
+	python3 tests/test_ownership.py
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
 
 clean:

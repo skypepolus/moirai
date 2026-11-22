@@ -1,5 +1,8 @@
 import json
 import os
+import signal
+import contextlib
+import io
 import subprocess
 import socket
 import time
@@ -10,16 +13,202 @@ import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from moirai import wire  # noqa: E402
 from moirai.chat_templates import render as render_chat_template  # noqa: E402
-from moirai.coordinator import Coordinator  # noqa: E402
+from moirai.coordinator import Coordinator, EngineError, Session  # noqa: E402
 from moirai.server import Handler  # noqa: E402
 
 FAKE = str(ROOT / "tests" / "fake_moirae.py")
+
+
+@unittest.skipIf(os.environ.get("MOIRAI_BIN"), "Python gateway lifecycle tests")
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sessions = self.root / "sessions"
+        self.sessions.mkdir()
+        cmd = lambda role: [sys.executable, FAKE, role]
+        model = {role: cmd(role) for role in ("session_create", "backend", "shutdown")}
+        model["input_frontend"], model["output_frontend"] = cmd("input"), cmd("output")
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({"models": {"fake": model},
+                                           "session_root": str(self.sessions),
+                                           "ownership_root": str(self.root / "ownership"),
+                                           "ready_timeout": 5, "reply_timeout": 5}))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.url = "http://127.0.0.1:%d" % self.port
+        self.processes = []
+        self.addCleanup(self.cleanup_processes)
+
+    def cleanup_processes(self):
+        for directory in self.sessions.iterdir():
+            (directory / "stop").touch()
+            (directory / "release").touch()
+        for proc in self.processes:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def start_gateway(self, hold_reply=False):
+        # Reproduce a detached launcher that inherited an ignored SIGINT.
+        launcher = ("import os, signal, sys; "
+                    "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                    "os.execv(sys.executable, [sys.executable, '-m', 'moirai'] + sys.argv[1:])")
+        env = dict(os.environ, FAKE_MOIRAE_ROOT=str(self.sessions))
+        if hold_reply:
+            env["FAKE_MOIRAE_HOLD_REPLY"] = "1"
+        proc = subprocess.Popen([sys.executable, "-c", launcher, "--config",
+                                 str(self.config), "--port", str(self.port)],
+                                cwd=ROOT, env=env, start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.processes.append(proc)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                self.fail("gateway exited during startup: %s" % proc.returncode)
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=1) as response:
+                    self.assertEqual(json.load(response)["status"], "ok")
+                return proc
+            except OSError:
+                time.sleep(0.05)
+        self.fail("gateway did not start")
+
+    def post(self, messages):
+        body = json.dumps({"model": "fake", "messages": messages}).encode()
+        request = urllib.request.Request(self.url + "/v1/chat/completions", body,
+                                         {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)["choices"][0]["message"]["content"]
+
+    def check_shutdown_and_restart(self, sig):
+        proc = self.start_gateway()
+        first = [{"role": "user", "content": "remember cobalt"}]
+        answer = self.post(first)
+        active = [d for d in self.sessions.iterdir() if not (d / "stop").exists()]
+        self.assertEqual(len(active), 1)
+        old = active[0]
+        pids = [int((old / (role + ".pid")).read_text())
+                for role in ("backend", "output")]
+        proc.send_signal(sig)
+        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertTrue((old / "stop").exists())
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+        restarted = self.start_gateway()
+        followup = first + [{"role": "assistant", "content": answer},
+                            {"role": "user", "content": "what did I say?"}]
+        self.post(followup)
+        active = [d for d in self.sessions.iterdir() if not (d / "stop").exists()]
+        self.assertEqual(len(active), 1)
+        self.assertNotEqual(active[0], old)
+        prompt = (active[0] / "log").read_text()
+        self.assertIn("remember cobalt", prompt)
+        self.assertIn(answer, prompt)
+        self.assertIn("what did I say?", prompt)
+        restarted.send_signal(signal.SIGTERM)
+        self.assertEqual(restarted.wait(timeout=10), 0)
+
+    def test_detached_sigint_shutdown_and_restart(self):
+        self.check_shutdown_and_restart(signal.SIGINT)
+
+    def test_detached_sigterm_shutdown_and_restart(self):
+        self.check_shutdown_and_restart(signal.SIGTERM)
+
+    def test_shutdown_waits_for_active_generation(self):
+        proc = self.start_gateway(hold_reply=True)
+        result = []
+
+        def request():
+            try:
+                result.append(self.post([{"role": "user", "content": "in flight"}]))
+            except Exception as exc:
+                result.append(exc)
+
+        thread = threading.Thread(target=request, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            sessions = list(self.sessions.iterdir())
+            if sessions and (sessions[0] / "waiting").exists():
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("generation did not start")
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        self.assertIsNone(proc.poll())
+        proc.send_signal(signal.SIGINT)
+        (sessions[0] / "release").touch()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result, ["echo: in flight"])
+        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertTrue((sessions[0] / "stop").exists())
+
+    def test_closing_rejects_queued_generation(self):
+        coordinator = Coordinator({"fake": {}})
+        coordinator._lock.acquire()
+        started = threading.Event()
+        errors = []
+
+        def generate():
+            started.set()
+            try:
+                list(coordinator.generate("fake", [("user", "hello")]))
+            except EngineError as exc:
+                errors.append(str(exc))
+
+        request = threading.Thread(target=generate)
+        request.start()
+        self.assertTrue(started.wait(timeout=2))
+        thread = threading.Thread(target=coordinator.close)
+        thread.start()
+        try:
+            self.assertTrue(coordinator._closing.wait(timeout=2))
+        finally:
+            coordinator._lock.release()
+            thread.join(timeout=2)
+            request.join(timeout=2)
+        self.assertEqual(errors, ["coordinator is shutting down"])
+
+    def test_shutdown_timeout_still_terminates_and_reaps_children(self):
+        session = object.__new__(Session)
+        session.id = "test"
+        session.cfg = {"shutdown": ["shutdown"]}
+        session.healthy = True
+        session.ownership = None
+        session.output = None
+        session.backend = mock.Mock()
+        session.backend.wait.side_effect = [
+            subprocess.TimeoutExpired("backend", 30),
+            subprocess.TimeoutExpired("backend", 10),
+            None,
+        ]
+        stderr = io.StringIO()
+        with mock.patch("moirai.coordinator.subprocess.run",
+                        side_effect=subprocess.TimeoutExpired("shutdown", 1210)), \
+                contextlib.redirect_stderr(stderr):
+            session.close()
+        self.assertIn("session shutdown failed", stderr.getvalue())
+        session.backend.terminate.assert_called_once()
+        session.backend.kill.assert_called_once()
+        self.assertEqual(session.backend.wait.call_count, 3)
 
 
 class WireTests(unittest.TestCase):
@@ -117,6 +306,8 @@ class GatewayTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.ownership = tempfile.TemporaryDirectory()
+        self.addCleanup(self.ownership.cleanup)
         os.environ["FAKE_MOIRAE_ROOT"] = self.tmp.name
         binary = os.environ.get("MOIRAI_BIN")
         self.proc = None
@@ -128,7 +319,8 @@ class GatewayTests(unittest.TestCase):
             models[model] = {r: cmd(r) for r in ("session_create", "backend", "shutdown")}
             models[model]["input_frontend"] = cmd("input")
             models[model]["output_frontend"] = cmd("output")
-        self.coordinator = Coordinator(models, self.tmp.name, ready_timeout=20, reply_timeout=20)
+        self.coordinator = Coordinator(models, self.tmp.name, ready_timeout=20, reply_timeout=20,
+                                       ownership_root=self.ownership.name)
         Handler.coordinator, Handler.default_model = self.coordinator, "fake"
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.server.server_port
@@ -144,6 +336,7 @@ class GatewayTests(unittest.TestCase):
         cfg = os.path.join(self.tmp.name + ".json")
         with open(cfg, "w") as f:
             json.dump({"models": fake, "session_root": self.tmp.name,
+                       "ownership_root": self.ownership.name,
                        "ready_timeout": 20, "reply_timeout": 20}, f)
         self.cfg = cfg
         with socket.socket() as s:

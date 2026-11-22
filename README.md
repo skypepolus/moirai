@@ -17,6 +17,101 @@ In the chat UI add an OpenAI-compatible connection with base URL `http://127.0.0
 
 Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `GET /health`.
 
+## Native terminal chat
+
+The Python terminal UI runs a dedicated local Moirae session directly, without
+the HTTP gateway or third-party packages. Its selected model must have a
+configured shutdown command:
+
+```sh
+python3 -m moirai.terminal --config moirai.qwen.json --model qwen2.5-32b-q4
+```
+
+It streams replies. Type `/help` for commands, `/paste` for multiline input,
+or `/file PATH` to attach an explicitly selected UTF-8 file (up to 256 KiB) to
+the next message. Paths containing spaces must be quoted. `/model ID` switches
+models within the conversation, and `/title TEXT` sets its optional title
+(`/title` clears it). `/quit`, EOF, SIGINT,
+or SIGTERM shuts down the session. No workspace files are edited and no commands or tools
+are executed on the model's behalf. An unsuccessful shutdown is reported and
+requires inspection before resuming.
+
+The UI prints the Moirai conversation ID. After a clean shutdown, resume it
+with a configured model and the same conversation ID:
+
+```sh
+python3 -m moirai.terminal --config moirai.qwen.json \
+  --model qwen2.5-32b-q4 --resume 0000000000000001
+```
+
+Replace the example ID with the printed ID. A matching linked Moirae session
+reloads its token history and rebuilds the KV cache. Otherwise Moirai creates a
+new engine session and replays the conversation on the next user message, subject
+to the replay restrictions below. The terminal does not yet display old messages.
+Configuration hashes cannot detect changed binary or weight contents; those
+must remain compatible with a reused engine session.
+
+The Python gateway and terminal UI coordinate ownership of a given session,
+but do not enforce a limit on different models running simultaneously. Check
+available resources before starting another model. The UI and handoff have
+fake-engine coverage; live-model testing is still pending.
+
+### Session ownership and handoff
+
+The Python gateway and terminal hold an exclusive conversation lock under
+`~/.moirai/session/<16-hex-conversation-id>/` while it is active, including
+engine shutdown and history updates. They also lock each active Moirae session.
+Set `ownership_root` in the configuration to use another private
+directory. All cooperating processes must use the same `ownership_root`;
+different roots do not share locks. `conversation.json` stores the optional
+title, clean/unclean state, canonical messages, reply segments, pending user turn, and links to
+Moirae session IDs and their matching conversation revisions. Moirae's token
+history remains under `~/.moirae/session/`. Files and directories are private
+to the user but not encrypted: transcripts can contain prompts, replies, and
+attached code. Do not delete lock files to force an unlock.
+
+A matching link is reused only when its model, configuration, engine root, and
+conversation content match. A stale link is left untouched and a new engine
+session is created. Replay currently requires both source and target to use a
+supported ChatML template and rejects conversations containing model-specific
+output control tokens. Model state is not copied: the target receives a
+rendered transcript and rebuilds its own context. There is no token-budget
+preflight; oversized prompts are rejected by the engine, and a replay ending
+with `ETB` is conservatively treated as incomplete. XML import/export is not
+implemented.
+
+A conversation can transfer to the other interface after a clean shutdown.
+Resume is rejected if ownership metadata is missing, the conversation is locked,
+or the selected engine session is unclean. An owner crash releases the
+OS lock but can leave live children, stale sockets, or incomplete history.
+An interrupted or failed turn remains pending and blocks automatic resume;
+an unclean conversation also blocks switching models.
+There is currently no built-in recovery command. Existing sessions with ownership
+metadata but no transcript can resume their original engine; their incomplete
+history cannot be replayed to another model. Sessions without ownership metadata
+are rejected. Direct Moirae processes and
+the C99 gateway do not participate in this Python ownership scheme.
+
+The Python gateway exposes an opt-in incremental handoff API:
+
+- `GET /v1/moirai/session` reports the active conversation, title, model and
+  engine session ID, or `null`.
+- `POST /v1/moirai/sessions/<id>/release` cleanly shuts down and releases it.
+- `POST /v1/moirai/sessions/<id>/title` with `{"title":"My chat"}` changes its
+  title; use an empty string to clear it.
+- Include `"moirai_session_id": "new"` or an existing ID in a chat completion,
+  along with an explicit `model` and **exactly one new user message**. A
+  different model switches the conversation using the replay rules above.
+  Do not send the full transcript. The
+  ID appears in `moirai_session_id` in a non-streaming response or the
+  `X-Moirai-Session-Id` header for streaming.
+
+The ID returned is the stable conversation ID, not necessarily the active engine
+session ID. The gateway keeps a managed session until explicitly released or shut
+down; other requests cannot replace it. Release an ordinary active gateway session
+before starting a managed one. Standard OpenAI-compatible requests retain
+their existing transcript-based behavior when no managed session is active.
+
 ## How it works
 
 - One live session at a time (moirae loads one model's weights). The coordinator creates a session, starts its output frontend and backend, and sends each user turn through the input frontend (ACK, NAK retry, CAN error).
@@ -25,6 +120,15 @@ Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `G
 - Model chat layouts are shared through `ananke/chat_templates.json` and `ananke/include/moirae_chat_templates.h`. On a new or rebuilt session the Python gateway renders matching catalog templates and sends them to the frontend in raw mode. ChatML template control tokens are sent as protocol control segments, while message contents remain text. An optional per-model `chat_template` selects a catalog ID independently of the API model ID; invalid explicit IDs fail at startup. See `moirai.qwen.json` for examples.
 - Without a matching catalog template, the Python gateway serializes multi-message history with role labels into user text and the frontend applies its fixed template. This is a compatibility adapter, not native role-aware prompting. Some catalog templates do not preserve all roles; verify their behavior before using them with coding assistants. The C99 gateway ignores `chat_template` and retains its user-text-only behavior.
 - `<think>` control tokens are passed through as text so UIs can fold reasoning.
+- The Python gateway handles SIGINT and SIGTERM, including SIGINT inherited as
+  ignored by a detached launcher. It stops accepting connections, waits for an
+  active generation, then invokes the configured session shutdown command and
+  reaps the backend and output frontend. Shutdown-command failures are logged;
+  the command has a 1,210-second limit to allow Qwen's two socket shutdown
+  waits. Unresponsive child processes are terminated and then killed if necessary.
+- After a gateway restart, ordinary requests create a new engine session and
+  clients must send the conversation history again. Explicit managed-session
+  requests may instead resume a cleanly stopped session by ID.
 
 ## Limits
 
@@ -32,6 +136,9 @@ Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `G
 - Non-ChatML catalog renderers currently send literal template markers as text, not protocol control tokens; their live compatibility is not established.
 - Continue Chat compatibility has not yet been smoke-tested against the live client. The Python adapter has regression coverage for role context, follow-ups, streaming, and larger text prompts; the C99 gateway does not yet preserve role context.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
+- Python gateway shutdown waits for active generation and is not an immediate
+  cancellation mechanism. A stuck frontend or engine can delay shutdown; forced
+  termination of the gateway itself cannot guarantee child cleanup.
 - UIs that send side requests (chat titles, tag suggestions) look like new chats and reset the session; disable those features for now.
 - Local only: it binds to 127.0.0.1 and has no authentication.
 

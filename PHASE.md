@@ -11,15 +11,29 @@ has completed a two-turn live edit smoke test, with a session rebuild between
 turns. Live testing with Continue Chat remains pending. The C99 gateway retains
 its prior user-text-only behavior.
 
+The Python implementation also provides a standalone local terminal chat with
+explicit code-file attachments and same-ID Moirae session restart. Its current
+coverage uses a fake engine; a live terminal UI smoke test remains pending.
+It is a chat interface, not an autonomous coding agent, and does not coordinate
+model-resource limits with the HTTP gateway.
+
+The Python gateway and terminal use OS locks and clean-state metadata for
+exclusive ownership and incremental handoff. A private canonical JSON
+conversation links model-specific engine sessions; eligible ChatML histories
+can be replayed to a new model. Incomplete turns and unclean engine sessions
+are rejected, and crash recovery remains manual. Fake-engine coverage does
+not establish live-model replay. The C99 gateway does not participate.
+
 The next phase is to make moirai a reliable boundary for coding-assistant
 clients and a safe orchestrator for tools, without moving agent or MCP logic
-into Moirae.
+into Moirae. Implement the planned features in Python first; defer
+high-performance C versions until the Python feature set is complete.
 
 ## Architectural boundary
 
 - **Moirai owns:** chat API compatibility, conversation adaptation, MCP
   client connections, tool selection and validation, tool execution, and the
-  bounded agent loop.
+  bounded agent loop, including the native terminal interface.
 - **Moirae owns:** model inference and its existing text-based session
   protocol. The initial implementation should not require Moirae or Ananke
   changes.
@@ -41,6 +55,8 @@ flow.
    text-only role-context adapter; verify actual Continue requests and useful
    code-context behavior before claiming compatibility. Do not claim
    autonomous edit/agent support yet.
+   The standalone terminal UI is an additional local chat path and does not
+   replace this compatibility target.
 2. Add optional, explicitly configured local stdio MCP servers to the Python
    gateway. Discover tools and validate calls against their advertised input
    schemas.
@@ -65,6 +81,10 @@ flow.
 - Serialize model generation consistently with the existing one-live-session
   coordinator. Define cancellation and client-disconnect behavior for active
   tool calls.
+- Hold the per-session ownership lock through engine shutdown and history
+  updates; reject simultaneous ownership. On crash, verify child processes and
+  reconcile incomplete history before allowing a handoff. Resource limits for
+  different sessions remain a separate decision.
 - Keep streaming correct: do not leak a provisional tool-request envelope as
   assistant text. Initially, streaming may begin only after tool orchestration
   has reached the final answer.
@@ -79,8 +99,8 @@ flow.
   return explicit errors and do not leave a corrupted reusable session.
 - The current Chatbox path and existing Python/C gateway tests remain
   functional.
-- C99 MCP/tool parity is either implemented in a later phase or clearly
-  documented as unsupported; it must not be implied by Python-only support.
+- C99 MCP/tool parity is deferred until the planned Python features are
+  complete; it must not be implied by Python-only support.
 
 ## Out of scope for this phase
 

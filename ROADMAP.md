@@ -1,10 +1,14 @@
 # Moirai roadmap
 
-This roadmap builds from the current local OpenAI-compatible gateway toward
-coding-assistant use and moirai-owned MCP orchestration. The architecture
-boundary is deliberate: Moirai stays a text-generation engine; moirai owns
+This roadmap builds from the local OpenAI-compatible gateway and standalone
+terminal chat toward coding-assistant use and moirai-owned MCP orchestration.
+The architecture boundary is deliberate: Moirae stays a text-generation engine; moirai owns
 conversation adaptation, process/resource supervision, and tool policy and
 execution.
+
+Implement and validate planned features in Python first. Defer the
+high-performance C versions until the Python feature set is complete; preserve
+the existing C gateway's current behavior and do not imply feature parity.
 
 ## 0. Local chat gateway — complete
 
@@ -15,6 +19,49 @@ execution.
   shutdown.
 - Fake-session tests for both gateway implementations.
 - Chatbox smoke test with a real Qwen2.5-32B Q4_K_M model.
+
+## Native terminal chat — initial implementation
+
+- The Python terminal UI starts its own Moirae session, streams chat, and
+  attaches explicitly selected text files to a user message.
+- A stopped conversation can be restarted by its printed ID. The UI can switch
+  models and set a title; it does not display old messages or execute workspace
+  actions.
+- Fake-engine tests cover same-ID restart and shutdown; live-model validation
+  remains pending. The Python UI and gateway coordinate session ownership but
+  do not enforce model resource limits.
+- Future work: visible conversation history and any workspace actions with
+  explicit approval; no autonomous tool calls yet.
+
+## Per-session ownership and history — Python implementation
+
+**Goal:** allow the gateway and standalone UI to coexist while each session is
+owned by only one of them at a time.
+
+- Python stores a private JSON conversation, optional title, pending turn, and
+  model-specific engine links under `~/.moirai/session/<16-hex-conversation-id>/`.
+  Engine records retain identity, configuration hash, clean status, and turn
+  count. Moirae's token history remains under `~/.moirae/session/`.
+- The Python gateway and terminal hold OS-backed conversation and engine locks
+  through shutdown. Matching links resume only with the original configuration;
+  supported ChatML conversations can instead be replayed to a new target session.
+  Model-specific output controls and incomplete legacy transcripts prevent
+  replay; unclean sessions prevent automatic resume. A crash releases the
+  lock but does not prove child processes or history are safe. Cooperating
+  processes must use the same ownership root.
+- An opt-in gateway API accepts a session ID and one new user turn, avoiding
+  replay of the full transcript. It can report and release its active session.
+- Fake-engine tests cover contention, handoff, model switches, stale links, owner
+  crashes, and failures. Live engine validation, recovery tooling, token-budget
+  preflight, XML import/export, and visible history remain future work. Stored
+  prompts and code use restrictive local permissions but are not encrypted.
+- Different sessions may have different owners. Decide model concurrency and
+  resource limits separately; direct Moirae processes and the C99 gateway do
+  not honor the Python ownership locks.
+
+**Exit condition:** tests cover competing gateway/UI ownership, clean handoff,
+crash recovery, incomplete readable history, and independent sessions, without
+changing existing gateway behavior or implying unimplemented concurrency guarantees.
 
 ## 1. Coding-assistant chat compatibility — in progress
 
@@ -75,8 +122,8 @@ conversation's context; it does not mean persistent cross-chat user memory.
 **Goal:** keep long coding and tool-using conversations within the model's
 context budget without losing the active task.
 
-- Maintain a canonical moirai-side transcript containing role, content,
-  system/developer instructions, and internal tool events/results.
+- Extend the existing canonical text transcript to cover internal tool events
+  and results when tool orchestration is implemented.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current
@@ -176,17 +223,16 @@ MCP tools configured in moirai.
 safe workspace-tool round trip with moirai; no claim of support based only on
 successful model listing or plain chat.
 
-## 8. Hardening and implementation parity
+## 8. Python hardening
 
 - Add tests for concurrent HTTP requests, cancellation/disconnect behavior,
   malformed tool output, prompt injection in tool results, memory
   compaction, model switching, and session recovery.
-- Verify child-process/resource tracking across Python and C implementations.
+- Verify Python child-process/resource tracking.
 - Review logging and redaction so tool arguments and results are not exposed
   unintentionally.
 - Measure prompt size, TTFT, tool latency, and model reloads.
-- Port stable orchestration behavior to the C99 gateway, or explicitly keep
-  MCP/agent support Python-only until the port is complete.
+- Keep MCP/agent support Python-only until the later C implementation.
 - Add remote MCP transports only after stdio lifecycle, permissions, and
   error behavior are stable.
 
@@ -249,6 +295,13 @@ security controls before calling a coding assistant supported.
 **Exit condition:** each supported client passes repeatable integration
 tests, and non-local deployment cannot be enabled without its required
 security controls.
+
+## 12. High-performance C implementation — deferred
+
+After the planned Python feature set is complete and validated, implement
+high-performance C versions. Preserve the Python versions as behavioral
+references, test feature and lifecycle parity, and benchmark performance
+before making performance claims.
 
 ## Dependencies and non-goals
 

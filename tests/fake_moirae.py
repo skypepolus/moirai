@@ -23,8 +23,11 @@ if role == "session_create":
     os.makedirs(os.path.join(root, sid))
     print(sid)
 elif role == "backend":
+    with open(os.path.join(d, "backend.pid"), "w") as f:
+        f.write(str(os.getpid()))
     open(os.path.join(d, "backend.sock"), "w").close()
     wait_for(os.path.join(d, "stop"))
+    os.remove(os.path.join(d, "backend.sock"))
 elif role == "input":
     data = sys.stdin.buffer.read()
     if os.path.exists(os.path.join(d, "busy")):
@@ -51,6 +54,10 @@ elif role == "input":
         sys.stdout.buffer.write(b"\x06")
     sys.stdout.buffer.flush()
 elif role == "output":
+    if os.path.exists(os.path.join(d, "stop")):
+        os.remove(os.path.join(d, "stop"))
+    with open(os.path.join(d, "output.pid"), "w") as f:
+        f.write(str(os.getpid()))
     out = sys.stdout.buffer
     out.write(b"\x01")
     out.flush()
@@ -59,13 +66,24 @@ elif role == "output":
         if os.path.exists(p):
             text = open(p).read()
             os.remove(p)
-            out.write(b"\x02\x1eecho: \x1a")
+            if os.environ.get("FAKE_MOIRAE_HOLD_REPLY"):
+                open(os.path.join(d, "waiting"), "w").close()
+                wait_for(os.path.join(d, "release"))
+            if os.environ.get("FAKE_MOIRAE_CONTROL"):
+                out.write(b"\x02\x1dthink\x1a\x1eecho: \x1a")
+            else:
+                out.write(b"\x02\x1eecho: \x1a")
             out.flush()
             time.sleep(0.05)
-            out.write(b"\x1e" + text.encode() + b"\x1a\x03")
+            end = (b"\x18" if os.environ.get("FAKE_MOIRAE_REPLY_FAIL")
+                   else b"\x17" if os.environ.get("FAKE_MOIRAE_REPLY_ETB") else b"\x03")
+            out.write(b"\x1e" + text.encode() + b"\x1a" + end)
             out.flush()
         time.sleep(0.02)
     out.write(b"\x04")
 elif role == "shutdown":
     open(os.path.join(d, "stop"), "w").close()
     time.sleep(0.2)
+    if os.environ.get("FAKE_MOIRAE_SHUTDOWN_FAIL"):
+        print("simulated shutdown failure", file=sys.stderr)
+        sys.exit(1)

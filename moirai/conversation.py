@@ -1,0 +1,189 @@
+"""Private, locked canonical conversations and their Moirae session links."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+
+from .ownership import OwnershipError, _identity, _private_directory
+
+
+class Conversation:
+    def __init__(self, root, session_id, create=False, complete=True):
+        if not re.fullmatch(r"[0-9A-Fa-f]{16}", session_id):
+            raise OwnershipError("session ID must contain 16 hexadecimal digits")
+        self.id = session_id.upper()
+        root = os.path.abspath(os.path.expanduser(root))
+        _private_directory(root, True)
+        self.directory = os.path.join(root, self.id)
+        if not os.path.isdir(self.directory):
+            raise OwnershipError("session has no ownership record; legacy sessions cannot be resumed")
+        _private_directory(self.directory, False)
+        self.path = os.path.join(self.directory, "conversation.json")
+        self.fd = os.open(os.path.join(self.directory, "conversation.lock"),
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(self.fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077):
+                raise OwnershipError("conversation lock must be a private user-owned file")
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise OwnershipError("session is owned by another process") from exc
+            if create:
+                if os.path.lexists(self.path):
+                    raise OwnershipError("conversation already exists for new session")
+                self.data = {"version": 1, "id": self.id, "title": None,
+                             "complete": complete, "pending": False,
+                             "pending_user": None, "replayable": True, "status": "active",
+                             "messages": [], "links": []}
+                self.save()
+            else:
+                self.data = self._load()
+                if self.data["pending"]:
+                    raise OwnershipError("conversation has an incomplete turn; inspect it before resuming")
+                if self.data["status"] != "clean":
+                    raise OwnershipError("conversation is unclean; inspect it before resuming")
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def _load(self):
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                info = os.fstat(f.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) & 0o077):
+                    raise OwnershipError("conversation must be a private user-owned file")
+                data = json.load(f)
+        except FileNotFoundError as exc:
+            raise OwnershipError("session has no canonical conversation; legacy sessions cannot be migrated") from exc
+        except ValueError as exc:
+            raise OwnershipError("invalid canonical conversation") from exc
+        required = {"version", "id", "title", "complete", "pending", "pending_user",
+                    "replayable", "status", "messages", "links"}
+        valid = (isinstance(data, dict) and required.issubset(data)
+                 and data.get("version") == 1
+                 and data.get("id") == self.id
+                 and (data.get("title") is None or isinstance(data.get("title"), str))
+                 and type(data.get("complete")) is bool and type(data.get("pending")) is bool
+                 and type(data.get("replayable")) is bool
+                 and data.get("status") in ("active", "clean")
+                 and (data.get("pending_user") is None or isinstance(data.get("pending_user"), str))
+                 and data.get("pending") == (data.get("pending_user") is not None)
+                 and isinstance(data.get("messages"), list) and isinstance(data.get("links"), list))
+        if valid:
+            valid = all(isinstance(m, dict) and m.get("role") in
+                        ("system", "developer", "user", "assistant")
+                        and isinstance(m.get("content"), str)
+                        and isinstance(m.get("controls", []), list)
+                        and all(isinstance(c, str) for c in m.get("controls", []))
+                        and isinstance(m.get("segments", []), list)
+                        and all(isinstance(s, dict) and s.get("type") in ("text", "control")
+                                and isinstance(s.get("value"), str)
+                                for s in m.get("segments", []))
+                        for m in data["messages"])
+        if valid:
+            valid = self._valid_links(data["links"], len(data["messages"]))
+        if not valid:
+            raise OwnershipError("invalid canonical conversation")
+        return data
+
+    @staticmethod
+    def _valid_links(links, message_count):
+        valid = all(isinstance(link, dict)
+                    and isinstance(link.get("id"), str)
+                    and re.fullmatch(r"[0-9A-F]{16}", link["id"])
+                    and isinstance(link.get("identity"), dict)
+                    and (link.get("revision") is None
+                         or type(link.get("revision")) is int
+                         and 0 <= link["revision"] <= message_count)
+                    and ((link.get("revision") is None and link.get("digest") is None)
+                         or (isinstance(link.get("digest"), str)
+                             and re.fullmatch(r"[0-9a-f]{64}", link["digest"])))
+                    for link in links)
+        if not valid:
+            return False
+        ids = [link["id"] for link in links]
+        return len(ids) == len(set(ids))
+
+    def save(self):
+        fd, path = tempfile.mkstemp(prefix=".conversation-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=True, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path, self.path)
+            directory_fd = os.open(self.directory, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def matching_link(self, model, cfg, session_root):
+        identity = _identity(model, cfg, session_root)
+        revision = len(self.data["messages"])
+        digest = self._digest()
+        return next((link for link in reversed(self.data["links"])
+                     if link["identity"] == identity and link["revision"] == revision
+                     and link["digest"] == digest), None)
+
+    def _digest(self):
+        payload = json.dumps(self.data["messages"], sort_keys=True, ensure_ascii=True,
+                             separators=(",", ":")).encode()
+        return hashlib.sha256(payload).hexdigest()
+
+    def add_link(self, session, session_root, revision):
+        self.data["links"].append({"id": session.id,
+                                   "identity": _identity(session.model, session.cfg, session_root),
+                                   "revision": revision,
+                                   "digest": self._digest() if revision is not None else None})
+        self.save()
+
+    def begin(self, user, replayable):
+        self.data["pending"] = True
+        self.data["pending_user"] = user
+        self.data["replayable"] = self.data["replayable"] and replayable
+        self.save()
+
+    def set_status(self, status):
+        self.data["status"] = status
+        self.save()
+
+    def finish(self, messages, assistant, controls, segments, reason, session_id):
+        previous = self.data["messages"]
+        prefix = [(m["role"], m["content"]) for m in previous]
+        if messages[:len(prefix)] == prefix:
+            records = previous + [{"role": role, "content": content}
+                                  for role, content in messages[len(prefix):]]
+        else:
+            records = [{"role": role, "content": content} for role, content in messages]
+        self.data["messages"] = records + [
+            {"role": "assistant", "content": assistant, "controls": controls,
+             "segments": segments, "finish_reason": reason}]
+        for link in self.data["links"]:
+            if link["id"] == session_id:
+                link["revision"] = len(self.data["messages"])
+                link["digest"] = self._digest()
+                break
+        else:
+            raise OwnershipError("active engine session is not linked to the conversation")
+        self.data["pending"] = False
+        self.data["pending_user"] = None
+        self.save()
+
+    def messages(self):
+        return [(m["role"], m["content"]) for m in self.data["messages"]]
+
+    def close(self):
+        os.close(self.fd)
