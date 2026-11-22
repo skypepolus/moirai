@@ -9,13 +9,17 @@ import threading
 import time
 
 from . import wire
+from .chat_templates import render as render_chat_template
 
 
 class EngineError(RuntimeError):
     pass
 
 
-def _format_messages(messages):
+def _format_messages(model, messages):
+    rendered = render_chat_template(model, messages)
+    if rendered is not None:
+        return rendered
     if len(messages) == 1 and messages[0][0] == "user":
         return messages[0][1]
     transcript = "\n\n".join("[%s]\n%s" % (role.upper(), content)
@@ -68,11 +72,13 @@ class Session:
             else:
                 time.sleep(0.1)
 
-    def send(self, text):
+    def send(self, text, raw=False):
         message = wire.encode_message(text)
+        args = _expand(self.cfg["input_frontend"]) + ["--session-id", self.id]
+        if raw:
+            args.append("--raw")
         for _ in range(200):
-            run = subprocess.run(_expand(self.cfg["input_frontend"]) + ["--session-id", self.id],
-                                 input=message, capture_output=True)
+            run = subprocess.run(args, input=message, capture_output=True)
             reply = run.stdout[:1]
             if reply == bytes([wire.ACK]):
                 return
@@ -149,11 +155,12 @@ class Coordinator:
                 self._drop()
                 self._session = session = Session(model, self.models[model], self.session_root,
                                                   self.ready_timeout)
-            prompt = messages[-1][1] if reuse else _format_messages(messages)
+            prompt = messages[-1][1] if reuse else _format_messages(model, messages)
+            raw_template = (not reuse and render_chat_template(model, messages) is not None)
             assistant = []
             reason = None
             try:
-                session.send(prompt)
+                session.send(prompt, raw=raw_template)
                 for event in session.events(self.reply_timeout):
                     if event[0] == "text":
                         assistant.append(event[1])

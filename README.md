@@ -22,6 +22,7 @@ Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `G
 - One live session at a time (moirae loads one model's weights). The coordinator creates a session, starts its output frontend and backend, and sends each user turn through the input frontend (ACK, NAK retry, CAN error).
 - Model IDs are the exact configured IDs returned by `GET /v1/models`. Requests that omit `model` use the configured default, or the first configured model if no default is set. An unknown model returns HTTP 404 rather than silently selecting another model. Switching models closes the active session before starting the selected one.
 - The Python gateway accepts `system`, `developer`, `user`, and `assistant` text messages, including text parts in content arrays. On a new or rebuilt session, it serializes the supplied history with role labels into user text. If a request exactly extends the active transcript, it sends only the new user message and reuses the session.
+- Model chat layouts are shared through `ananke/chat_templates.json` and `ananke/include/moirae_chat_templates.h`. Moirai uses the JSON catalog to render supported model prompts; Moirae frontends use the C layouts through Ananke.
 - This role-labeled transcript is a compatibility adapter, not native role-aware prompting: Moirae still applies its fixed model chat template. The C99 gateway retains its existing user-text-only behavior.
 - `<think>` control tokens are passed through as text so UIs can fold reasoning.
 

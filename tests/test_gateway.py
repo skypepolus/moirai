@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from moirai import wire  # noqa: E402
+from moirai.chat_templates import render as render_chat_template  # noqa: E402
 from moirai.coordinator import Coordinator  # noqa: E402
 from moirai.server import Handler  # noqa: E402
 
@@ -22,6 +23,15 @@ FAKE = str(ROOT / "tests" / "fake_moirae.py")
 
 
 class WireTests(unittest.TestCase):
+    def test_shared_qwen_template_is_available(self):
+        rendered = render_chat_template(
+            "qwen2.5-32b",
+            [("system", "Answer precisely."),
+             ("user", "hello")],
+        )
+        self.assertIn("<|im_start|>system\nAnswer precisely.<|im_end|>", rendered)
+        self.assertIn("<|im_start|>assistant\n", rendered)
+
     def test_encode_escapes_non_text(self):
         self.assertEqual(wire.encode_message("hi\n\x03é"),
                          b"\x02\x1ehi\n\x1a\x1f\\x03\x1a\x1e\xc3\xa9\x1a\x03")
