@@ -130,10 +130,10 @@ creating persistent cross-chat user memory.
 **Goal:** keep long coding and tool-using conversations within the model's
 context budget while preserving and retrieving earlier conversation history.
 
-**Status:** the Python history CLI can explicitly rebuild and search a private
-per-conversation SQLite FTS5 index of completed canonical messages. It returns
-message references and rejects stale indexes. Vector search, MCP exposure,
-automatic indexing, and compaction remain future work.
+**Status:** the Python history CLI can explicitly rebuild and search private
+per-conversation SQLite full-text and local embedding indexes of completed
+canonical messages. Both return message references and reject stale indexes.
+MCP exposure, automatic indexing, and compaction remain future work.
 
 - Extend the existing canonical text transcript to cover internal tool events
   and results when tool orchestration is implemented.
@@ -141,10 +141,11 @@ automatic indexing, and compaction remain future work.
   rebuildable SQLite full-text index of completed messages or chunks, with
   conversation IDs and message positions for retrieving source excerpts.
   Start with explicit search before integrating it into compaction.
-- Add semantic vector search using embeddings alongside full-text search.
-  SQLite needs a vector extension or separate similarity-search implementation;
-  select and document the implementation and embedding model. Prefer local
-  embeddings, record their model/version, and rebuild them when needed.
+- The optional semantic index uses local Sentence Transformers embeddings or
+  Moirae's native Metal MiniLM provider and exact cosine search over SQLite-stored
+  vectors. It records model, provider, and runtime identity and rejects stale
+  indexes. Evaluate retrieval quality and scaling
+  before selecting an approximate vector-search extension.
 - Treat the index as derived data: detect stale or incomplete indexing, report
   failures, and support rebuilding after crashes without changing canonical
   history. Synchronize deletions with indexed text and embeddings. Protect

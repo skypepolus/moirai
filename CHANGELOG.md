@@ -14,6 +14,10 @@
 - Python CLI to rebuild and search a private per-conversation SQLite FTS5
   index of completed messages. Search returns source message references and
   rejects stale indexes; canonical history remains authoritative.
+- Optional local semantic history search with chunked Sentence Transformers
+  embeddings and exact cosine similarity over SQLite-stored vectors.
+- Optional Moirae Metal MiniLM embeddings for semantic search, with provider
+  and runtime identity checks.
 
 ### Changed
 
@@ -25,7 +29,7 @@
 
 ### Limitations
 
-- Vector search, automatic indexing, MCP history retrieval, compaction, and
+- Automatic indexing, MCP history retrieval, compaction, and
   model-driven tool calls are not implemented.
 - C99 does not have Python's managed conversation, recovery, or MCP features.
 - Continue Chat, real MCP-server interoperability, and live crash recovery

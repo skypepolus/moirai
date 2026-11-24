@@ -173,6 +173,85 @@ changes during indexing or search, retry after rebuilding. Interrupted rebuilds
 may leave private `.history-*.sqlite3` temporary files. Removing a conversation
 directory also removes its index, but is not secure erasure.
 
+#### Semantic search
+
+Semantic search is optional and uses a trusted local Sentence Transformers
+model. For example, with Python 3.12, set up the dependencies and download
+the English `all-MiniLM-L6-v2` model once:
+
+```sh
+python3.12 -m venv .venv-vector
+.venv-vector/bin/python -m pip install -r requirements-vector.txt
+HF_HUB_DISABLE_TELEMETRY=1 .venv-vector/bin/python - <<'PY'
+import os
+from huggingface_hub import snapshot_download
+
+snapshot_download(
+    "sentence-transformers/all-MiniLM-L6-v2",
+    local_dir=os.path.expanduser("~/.moirai/models/all-MiniLM-L6-v2"),
+    allow_patterns=["config.json", "config_sentence_transformers.json",
+                    "sentence_bert_config.json", "modules.json",
+                    "1_Pooling/config.json", "model.safetensors", "tokenizer.json",
+                    "tokenizer_config.json", "special_tokens_map.json", "vocab.txt"],
+)
+PY
+```
+
+Only the model download uses the network; history indexing and queries load
+the local model with `local_files_only=True`. The default provider runs on the CPU. Review the
+model and its license before use. The dependencies and model require
+substantial disk space. Then, for an existing conversation:
+
+```sh
+.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
+  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2"
+.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
+  vector-search 0000000000000001 "Where did we discuss the lantern?" \
+  --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" --limit 5
+```
+
+For the optional Moirae Metal provider on Apple Silicon, build the backend and
+convert the same model into FP32 weights outside the model directory:
+
+```sh
+make -C ../moirae minilm
+mkdir -p "$HOME/.moirai/weights"
+.venv-vector/bin/python ../ananke/tools/minilm_export/convert_safetensors_aot.py \
+  --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" \
+  --output "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot"
+.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
+  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" \
+  --provider native --native-bin ../moirae/build/minilm/minilm \
+  --native-weights "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot"
+.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
+  vector-search 0000000000000001 "Where did we discuss the lantern?" \
+  --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" \
+  --provider native --native-bin ../moirae/build/minilm/minilm \
+  --native-weights "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot" --limit 5
+```
+
+The native provider uses the local fast tokenizer in Moirai and runs MiniLM
+inference in a separate Metal process. It supports the specified MiniLM model
+configuration only and requires `minilm.metallib` next to the executable.
+Use trusted model, executable, library, and weights paths.
+
+The private `history-vectors.sqlite3` index is separate from the full-text
+index and is also unencrypted derived data. Messages are split into overlapping
+token-based chunks; results contain the best matching chunk per message, a
+zero-based message position, and cosine similarity. Exact cosine search scans
+all chunks, so cost grows with conversation size. Empty or tokenless messages
+are not indexed; queries beyond the model's token limit are rejected. Retrieval
+quality is model-dependent, and the example model is intended for English.
+Models with a default embedding prompt are not supported. No automatic
+retrieval or MCP access is implemented.
+
+The model files and embedding-library versions are fingerprinted. Native indexes
+also fingerprint the executable, Metal library, and converted weights. Rebuild the
+vector index after the conversation, model, provider, or relevant runtime changes.
+Failed or interrupted rebuilds do not replace the previous index; interruption
+may leave private `.history-vectors-*.sqlite3` temporary files. Treat the model
+directory as trusted, since loading a model uses the installed ML libraries.
+
 The Python gateway exposes an opt-in incremental handoff API:
 
 - `GET /v1/moirai/session` reports the active conversation, title, model and

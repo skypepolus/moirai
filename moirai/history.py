@@ -134,6 +134,18 @@ def main(argv=None):
     search_parser.add_argument("conversation_id")
     search_parser.add_argument("query", help="SQLite FTS5 query")
     search_parser.add_argument("--limit", type=int, default=10)
+    vector_rebuild = commands.add_parser("vector-rebuild")
+    vector_rebuild.add_argument("conversation_id")
+    vector_rebuild.add_argument("--model-dir", required=True, help="local embedding model directory")
+    vector_search = commands.add_parser("vector-search")
+    vector_search.add_argument("conversation_id")
+    vector_search.add_argument("query", help="semantic search query")
+    vector_search.add_argument("--model-dir", required=True, help="local embedding model directory")
+    vector_search.add_argument("--limit", type=int, default=10)
+    for vector_parser in (vector_rebuild, vector_search):
+        vector_parser.add_argument("--provider", choices=("python", "native"), default="python")
+        vector_parser.add_argument("--native-bin", help="native MiniLM executable")
+        vector_parser.add_argument("--native-weights", help="native MiniLM AOT weights")
     args = parser.parse_args(argv)
     try:
         with open(args.config, encoding="utf-8") as source:
@@ -145,11 +157,20 @@ def main(argv=None):
             raise OwnershipError("ownership_root must be a non-empty path")
         if args.command == "rebuild":
             result = rebuild(root, args.conversation_id)
-        else:
+        elif args.command == "search":
             result = search(root, args.conversation_id, args.query, args.limit)
+        else:
+            from . import history_vectors
+            if args.command == "vector-rebuild":
+                result = history_vectors.rebuild(root, args.conversation_id, args.model_dir,
+                                                 args.provider, args.native_bin, args.native_weights)
+            else:
+                result = history_vectors.search(root, args.conversation_id, args.query,
+                                                args.model_dir, args.limit, args.provider,
+                                                args.native_bin, args.native_weights)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
-    except (OwnershipError, OSError, ValueError, sqlite3.Error) as exc:
+    except (RuntimeError, OSError, ValueError, sqlite3.Error) as exc:
         print("moirai history: %s" % exc, file=sys.stderr)
         return 1
 
