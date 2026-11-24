@@ -133,7 +133,9 @@ context budget while preserving and retrieving earlier conversation history.
 **Status:** the Python history CLI can explicitly rebuild and search private
 per-conversation SQLite full-text and local embedding indexes of completed
 canonical messages. Both return message references and reject stale indexes.
-MCP exposure, automatic indexing, and compaction remain future work.
+An optional read-only stdio MCP server exposes one configured conversation,
+with snapshot-bound source retrieval. Automatic indexing and compaction remain
+future work.
 
 - Extend the existing canonical text transcript to cover internal tool events
   and results when tool orchestration is implemented.
@@ -150,11 +152,19 @@ MCP exposure, automatic indexing, and compaction remain future work.
   failures, and support rebuilding after crashes without changing canonical
   history. Synchronize deletions with indexed text and embeddings. Protect
   index files and backups as sensitive conversation data.
-- Expose read-only search and source retrieval through a local MCP server,
-  with explicit conversation scope and bounded results. Return references to
-  the original messages and treat retrieved text as untrusted data.
+- The read-only local MCP server provides scoped search and bounded,
+  snapshot-checked source retrieval; returned conversation text is marked
+  untrusted.
   Model-initiated retrieval depends on the future tool-orchestration loop;
   the current MCP CLI only invokes tools explicitly.
+- In an isolated Granite 4.0 H Small Q4_K_M experiment, native tool-call
+  tokens triggered a real semantic MCP search and the model answered from its
+  result; ordinary and quoted tool-call text did not trigger a call. This
+  used a test harness, not the gateway or terminal. The coordinator still
+  needs native tool framing, bounded orchestration, visible failure handling,
+  and lifecycle and replay validation before model-driven retrieval can be
+  enabled. Mamba-Codestral has not reliably requested tools in the tested
+  text-only protocol.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current

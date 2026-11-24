@@ -168,6 +168,33 @@ def rebuild(root, conversation_id, model_dir, provider="python", native_bin=None
         return _rebuild(root, conversation_id, embedder)
 
 
+def _append_chunks(connection, embedder, messages, start):
+    batch = []
+    count = 0
+
+    def flush():
+        if not batch:
+            return
+        vectors = embedder.encode([item[3] for item in batch])
+        if len(vectors) != len(batch):
+            raise OwnershipError("embedding model returned the wrong number of vectors")
+        connection.executemany("INSERT INTO chunks VALUES (?, ?, ?, ?)",
+                               ((position, begin, end,
+                                 struct.pack("<%df" % embedder.dimensions, *vector))
+                                for (position, begin, end, _), vector in zip(batch, vectors)))
+        batch.clear()
+
+    for position in range(start, len(messages)):
+        text = messages[position]["content"]
+        for begin, end in embedder.chunks(text):
+            batch.append((position, begin, end, text[begin:end]))
+            count += 1
+            if len(batch) == BATCH_SIZE:
+                flush()
+    flush()
+    return count
+
+
 def _rebuild(root, conversation_id, embedder):
     directory, conversation_id = history._conversation(root, conversation_id)
     messages, digest = history._snapshot(directory, conversation_id)
@@ -183,32 +210,11 @@ def _rebuild(root, conversation_id, embedder):
                 connection.execute("CREATE TABLE chunks (position INTEGER NOT NULL, "
                                    "start INTEGER NOT NULL, end INTEGER NOT NULL, "
                                    "vector BLOB NOT NULL)")
+                connection.execute("CREATE TABLE progress (message_count INTEGER NOT NULL)")
                 connection.execute("INSERT INTO metadata VALUES (?, ?, ?, ?)",
                                    (INDEX_VERSION, conversation_id, digest, _identity(embedder)))
-                batch = []
-                count = 0
-
-                def flush():
-                    if not batch:
-                        return
-                    vectors = embedder.encode([item[3] for item in batch])
-                    if len(vectors) != len(batch):
-                        raise OwnershipError("embedding model returned the wrong number of vectors")
-                    connection.executemany("INSERT INTO chunks VALUES (?, ?, ?, ?)",
-                                           ((position, start, end,
-                                             struct.pack("<%df" % embedder.dimensions, *vector))
-                                            for (position, start, end, _), vector
-                                            in zip(batch, vectors)))
-                    batch.clear()
-
-                for position, message in enumerate(messages):
-                    text = message["content"]
-                    for start, end in embedder.chunks(text):
-                        batch.append((position, start, end, text[start:end]))
-                        count += 1
-                        if len(batch) == BATCH_SIZE:
-                            flush()
-                flush()
+                connection.execute("INSERT INTO progress VALUES (?)", (len(messages),))
+                count = _append_chunks(connection, embedder, messages, 0)
         finally:
             connection.close()
         if history._snapshot(directory, conversation_id)[1] != digest:
@@ -228,6 +234,85 @@ def _rebuild(root, conversation_id, embedder):
             os.close(fd)
     finally:
         if os.path.exists(temporary):
+            os.unlink(temporary)
+    return {"conversation_id": conversation_id, "indexed_messages": len(messages),
+            "indexed_chunks": count, "model_sha256": embedder.identity["model_sha256"]}
+
+
+def update(root, conversation_id, model_dir, provider="python", native_bin=None,
+           native_weights=None):
+    with _embedding(model_dir, provider, native_bin, native_weights) as embedder:
+        return _update(root, conversation_id, embedder)
+
+
+def _update(root, conversation_id, embedder):
+    directory, conversation_id = history._conversation(root, conversation_id)
+    index = os.path.join(directory, INDEX_NAME)
+    if not os.path.lexists(index):
+        return _rebuild(root, conversation_id, embedder)
+    history._private_index(index)
+    messages, digest = history._snapshot(directory, conversation_id)
+    temporary = None
+    try:
+        source = sqlite3.connect(Path(index).as_uri() + "?mode=ro", uri=True)
+        try:
+            metadata = source.execute(
+                "SELECT version, conversation_id, digest, model FROM metadata").fetchall()
+            has_progress = source.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='progress'").fetchone()[0]
+            if len(metadata) != 1:
+                raise OwnershipError("invalid vector index metadata; rebuild it")
+            version, indexed_id, old_digest, identity = metadata[0]
+            if version != INDEX_VERSION or indexed_id != conversation_id:
+                raise OwnershipError("vector index is incompatible; rebuild it")
+            if not has_progress or identity != _identity(embedder):
+                return _rebuild(root, conversation_id, embedder)
+            progress = source.execute("SELECT message_count FROM progress").fetchall()
+            if (len(progress) != 1 or type(progress[0][0]) is not int or
+                    progress[0][0] < 0):
+                raise OwnershipError("invalid vector index progress; rebuild it")
+            previous_count = progress[0][0]
+            if (previous_count > len(messages) or
+                    history._message_digest(messages[:previous_count]) != old_digest):
+                return _rebuild(root, conversation_id, embedder)
+            if previous_count == len(messages):
+                embedder.close()
+                embedder.check_model()
+                if history._snapshot(directory, conversation_id)[1] != digest:
+                    raise OwnershipError("conversation changed during indexing; retry")
+                return {"conversation_id": conversation_id, "indexed_messages": len(messages),
+                        "indexed_chunks": 0, "model_sha256": embedder.identity["model_sha256"]}
+            fd, temporary = tempfile.mkstemp(
+                prefix=".history-vectors-", suffix=".sqlite3", dir=directory)
+            os.close(fd)
+            target = sqlite3.connect(temporary)
+            try:
+                source.backup(target)
+                with target:
+                    count = _append_chunks(target, embedder, messages, previous_count)
+                    target.execute("UPDATE metadata SET digest = ?", (digest,))
+                    target.execute("UPDATE progress SET message_count = ?", (len(messages),))
+            finally:
+                target.close()
+        finally:
+            source.close()
+        if history._snapshot(directory, conversation_id)[1] != digest:
+            raise OwnershipError("conversation changed during indexing; retry")
+        embedder.close()
+        embedder.check_model()
+        fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, index)
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
             os.unlink(temporary)
     return {"conversation_id": conversation_id, "indexed_messages": len(messages),
             "indexed_chunks": count, "model_sha256": embedder.identity["model_sha256"]}

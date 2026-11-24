@@ -37,9 +37,13 @@ def _conversation(root, conversation_id):
 
 def _snapshot(directory, conversation_id):
     data = Conversation.read(os.path.join(directory, "conversation.json"), conversation_id)
-    payload = json.dumps(data["messages"], sort_keys=True, ensure_ascii=True,
+    return data["messages"], _message_digest(data["messages"])
+
+
+def _message_digest(messages):
+    payload = json.dumps(messages, sort_keys=True, ensure_ascii=True,
                          separators=(",", ":")).encode()
-    return data["messages"], hashlib.sha256(payload).hexdigest()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _private_index(path):

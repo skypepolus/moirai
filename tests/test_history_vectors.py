@@ -131,6 +131,83 @@ class VectorTests(unittest.TestCase):
             self.assertEqual(index.read_bytes(), before)
             self.assertEqual(list(self.directory.glob(".history-vectors-*.sqlite3")), [])
 
+    def test_incremental_update_indexes_only_new_messages_and_recovers_edits(self):
+        with mock.patch.object(history_vectors, "LocalEmbedder", FakeEmbedder):
+            history_vectors.update(str(self.owners), SESSION, str(self.model))
+            conversation = Conversation(str(self.owners), SESSION, allow_unclean=True)
+            conversation.data["messages"].append({"role": "user", "content": "new feline"})
+            conversation.save()
+            conversation.close()
+            original = FakeEmbedder.encode
+            encoded = []
+
+            def capture(instance, texts):
+                encoded.extend(texts)
+                return original(instance, texts)
+
+            with mock.patch.object(FakeEmbedder, "encode", capture):
+                report = history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertEqual(encoded, ["new feline"])
+            self.assertEqual(report["indexed_messages"], 3)
+            self.assertEqual(history_vectors.search(
+                str(self.owners), SESSION, "feline", str(self.model))["results"][0]
+                ["message_index"], 0)
+            conversation = Conversation(str(self.owners), SESSION, allow_unclean=True)
+            conversation.data["messages"][0]["content"] = "changed"
+            conversation.save()
+            conversation.close()
+            with mock.patch.object(FakeEmbedder, "encode", capture):
+                history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertIn("changed", encoded)
+
+    def test_failed_incremental_update_preserves_previous_index(self):
+        with mock.patch.object(history_vectors, "LocalEmbedder", FakeEmbedder):
+            history_vectors.rebuild(str(self.owners), SESSION, str(self.model))
+            index = self.directory / history_vectors.INDEX_NAME
+            before = index.read_bytes()
+            conversation = Conversation(str(self.owners), SESSION, allow_unclean=True)
+            conversation.data["messages"].append({"role": "user", "content": "new feline"})
+            conversation.save()
+            conversation.close()
+            with mock.patch.object(FakeEmbedder, "encode", side_effect=RuntimeError("failed")):
+                with self.assertRaisesRegex(RuntimeError, "failed"):
+                    history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual(list(self.directory.glob(".history-vectors-*.sqlite3")), [])
+
+    def test_incremental_update_rebuilds_legacy_and_changed_model_indexes(self):
+        with mock.patch.object(history_vectors, "LocalEmbedder", FakeEmbedder):
+            history_vectors.rebuild(str(self.owners), SESSION, str(self.model))
+            index = self.directory / history_vectors.INDEX_NAME
+            with sqlite3.connect(index) as db:
+                db.execute("DROP TABLE progress")
+            report = history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertGreater(report["indexed_chunks"], 0)
+            with sqlite3.connect(index) as db:
+                self.assertEqual(db.execute("SELECT message_count FROM progress").fetchone(), (2,))
+            self.model.write_text("model-2")
+            report = history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertGreater(report["indexed_chunks"], 0)
+            self.assertEqual(history_vectors.search(
+                str(self.owners), SESSION, "cat", str(self.model))["results"][0]
+                ["message_index"], 0)
+
+    def test_incremental_update_rejects_concurrent_history_change(self):
+        with mock.patch.object(history_vectors, "LocalEmbedder", FakeEmbedder):
+            history_vectors.rebuild(str(self.owners), SESSION, str(self.model))
+            index = self.directory / history_vectors.INDEX_NAME
+            before = index.read_bytes()
+            conversation = Conversation(str(self.owners), SESSION, allow_unclean=True)
+            conversation.data["messages"].append({"role": "user", "content": "new feline"})
+            conversation.save()
+            conversation.close()
+            snapshot = history._snapshot(str(self.directory), SESSION)
+            with mock.patch.object(history, "_snapshot", side_effect=[snapshot, ([], "changed")]):
+                with self.assertRaisesRegex(OwnershipError, "changed during indexing"):
+                    history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual(list(self.directory.glob(".history-vectors-*.sqlite3")), [])
+
     def test_invalid_vectors_and_index_are_rejected(self):
         for vector in ([0, 0, 0], [float("nan"), 1, 0], [1, 2]):
             with self.assertRaises(OwnershipError):
@@ -177,8 +254,29 @@ class VectorTests(unittest.TestCase):
             self.assertEqual(history_vectors.search(
                 str(self.owners), SESSION, "cat", str(self.model), **options)
                 ["results"][0]["message_index"], 0)
+            report = history_vectors.update(str(self.owners), SESSION, str(self.model))
+            self.assertGreater(report["indexed_chunks"], 0)
+            self.assertEqual(history_vectors.search(
+                str(self.owners), SESSION, "cat", str(self.model))["results"][0]
+                ["message_index"], 0)
             with self.assertRaisesRegex(OwnershipError, "requires --native-bin"):
                 history_vectors.rebuild(str(self.owners), SESSION, str(self.model), "native")
+
+    @unittest.skipUnless(LIVE_MODEL, "set MOIRAI_TEST_EMBEDDING_MODEL for local model test")
+    def test_real_model_incremental_update(self):
+        history_vectors.update(str(self.owners), SESSION, LIVE_MODEL)
+        conversation = Conversation(str(self.owners), SESSION, allow_unclean=True)
+        conversation.data["messages"].append(
+            {"role": "user", "content": "A telescope observes stars."})
+        conversation.save()
+        conversation.close()
+        report = history_vectors.update(str(self.owners), SESSION, LIVE_MODEL)
+        self.assertEqual(report["indexed_messages"], 3)
+        self.assertEqual(report["indexed_chunks"], 1)
+        results = history_vectors.search(
+            str(self.owners), SESSION, "astronomical observation with a telescope",
+            LIVE_MODEL)["results"]
+        self.assertEqual(results[0]["message_index"], 2)
 
     def test_native_rejects_mismatched_weights_and_model_configuration(self):
         from moirai.history_native import NativeEmbedder

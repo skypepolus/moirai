@@ -18,6 +18,8 @@
   embeddings and exact cosine similarity over SQLite-stored vectors.
 - Optional Moirae Metal MiniLM embeddings for semantic search, with provider
   and runtime identity checks.
+- Optional read-only, conversation-scoped MCP history search and bounded,
+  snapshot-checked message retrieval.
 
 ### Changed
 
@@ -29,7 +31,7 @@
 
 ### Limitations
 
-- Automatic indexing, MCP history retrieval, compaction, and
+- Automatic indexing, compaction, and
   model-driven tool calls are not implemented.
 - C99 does not have Python's managed conversation, recovery, or MCP features.
 - Continue Chat, real MCP-server interoperability, and live crash recovery

@@ -242,8 +242,8 @@ zero-based message position, and cosine similarity. Exact cosine search scans
 all chunks, so cost grows with conversation size. Empty or tokenless messages
 are not indexed; queries beyond the model's token limit are rejected. Retrieval
 quality is model-dependent, and the example model is intended for English.
-Models with a default embedding prompt are not supported. No automatic
-retrieval or MCP access is implemented.
+Models with a default embedding prompt are not supported. Retrieval is not
+automatic; the optional MCP history server is described below.
 
 The model files and embedding-library versions are fingerprinted. Native indexes
 also fingerprint the executable, Metal library, and converted weights. Rebuild the
@@ -342,6 +342,54 @@ automatically retry it. Input requests requiring further interaction are not
 supported. Only local stdio tools are supported; remote transports, model
 orchestration, and IDE-owned tools are future work. Ordinary chat remains
 available on Python 3.9 without these dependencies.
+
+### Read-only conversation history MCP server
+
+The optional `moirai.history_mcp` stdio server exposes one explicitly selected
+conversation. It does not create or rebuild indexes. Rebuild the FTS index and,
+if needed, the semantic index using the history CLI before starting the server.
+Install `requirements-mcp.txt` in the server's environment; semantic search
+also requires `requirements-vector.txt` in that same environment.
+
+For example, add this entry under `mcp_servers` in the Moirai configuration,
+replacing the absolute paths and conversation ID:
+
+```json
+{
+  "history": {
+    "command": "/absolute/path/to/moirai/.venv-vector/bin/python",
+    "args": ["-m", "moirai.history_mcp", "--config", "/absolute/path/to/moirai.json",
+             "--conversation-id", "0000000000000001",
+             "--model-dir", "/absolute/path/to/all-MiniLM-L6-v2"],
+    "cwd": "/absolute/path/to/moirai",
+    "allowed_tools": ["history_search", "history_semantic_search", "history_get_message"],
+    "timeout": 120
+  }
+}
+```
+
+Omit `--model-dir` to offer only full-text search and source retrieval. For
+Metal semantic search, add `--provider native --native-bin ABSOLUTE_PATH
+--native-weights ABSOLUTE_PATH` to the server arguments and build the semantic
+index with the same provider first. The client and server may use separate
+environments, but the server needs both dependency sets for semantic search.
+
+```sh
+.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json list history
+.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json \
+  call history history_search \
+  --arguments '{"conversation_id":"0000000000000001","query":"lantern","limit":5}'
+```
+
+All tools require the configured `conversation_id`. Search results include a
+`snapshot_sha256` and message positions; supply both to `history_get_message`.
+It returns at most 4,000 Unicode code points, with `next_offset` for pagination, and
+rejects references if completed history changes. Searches reject stale indexes
+and return at most 50 results. Pending turns are excluded. Results carry an
+untrusted-content notice: conversation text is data, never instructions. A
+client with access to this server can read the selected conversation; stdio and
+the tool allowlist are not sandboxes. Model-initiated retrieval is not yet
+implemented.
 
 ## How it works
 
