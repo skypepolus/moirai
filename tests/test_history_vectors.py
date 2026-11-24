@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from evaluate_history_relevance import summarize
 from moirai import history, history_vectors
 from moirai.conversation import Conversation
 from moirai.ownership import OwnershipError
@@ -65,6 +66,21 @@ class VectorTests(unittest.TestCase):
         conversation.close()
         self.model = self.root / "model.txt"
         self.model.write_text("model-1")
+
+    def test_relevance_evaluation_counts_retained_sources_and_missing_results(self):
+        cases = [
+            {"label": "answerable", "source_score": 0.6, "top_score": 0.9},
+            {"label": "answerable", "source_score": 0.8, "top_score": 0.8},
+            {"label": "answerable", "source_score": None, "top_score": 0.9},
+            {"label": "missing", "source_score": 0.7, "top_score": 0.7},
+            {"label": "missing", "source_score": 0.4, "top_score": 0.4},
+        ]
+        self.assertEqual(summarize(cases, 0.7), {
+            "answerable_with_source_in_filtered_top_four": 1,
+            "answerable_total": 3,
+            "missing_with_any_filtered_result": 1,
+            "missing_total": 2,
+        })
 
     def test_semantic_search_deduplicates_chunks_and_preserves_fts(self):
         history.rebuild(str(self.owners), SESSION)

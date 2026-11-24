@@ -162,8 +162,32 @@ future work.
   may invoke only the scoped semantic history tool.
 - The opt-in Granite path uses native tool-call tokens, bounded rounds and
   output, timeouts, and visible failures. A real Q4_K_M model exercised gateway,
-  same-engine restart, and terminal retrieval. Mamba-Codestral has not reliably
-  requested tools in the tested text-only protocol.
+  same-engine restart, and terminal retrieval.
+- Mamba-Codestral is not enabled for history memory. A local native Mistral
+  tool-frame probe with Q4_K_M and FP16 produced distinct tool-call controls
+  and correctly answered three recall prompts using real scoped MCP results.
+  Both precisions also treated an unrelated, low-similarity search result as
+  the answer to an absent memory. In a Q4_K_M follow-up, explicit grounding
+  guidance did not prevent that answer and suppressed searches for the three
+  valid recall prompts. These small probes do not establish reliable grounding;
+  investigate retrieval relevance and missing-memory behavior before enabling
+  this path. Managed-session reuse, failure handling, and malformed native
+  calls also remain to be tested end to end for Codestral.
+- A synthetic MiniLM cosine-score evaluation uses five calibration and five
+  held-out topics, each with an answerable and a missing-attribute query. A
+  threshold chosen to exclude all five calibration missing cases retained two
+  of five calibration answers. On the held-out topics, it retained one of five
+  answers and still admitted a result for one of five missing cases. In local
+  Codestral Q4_K_M and FP16 tool round trips, that same experimental filter
+  allowed a high-scoring excerpt that did not answer the question; both models
+  invented an answer. For another question the filter removed the answer, and
+  Q4_K_M invented an answer even though the result list was empty. These small,
+  synthetic experiments do not justify a production threshold.
+  Run `python tests/evaluate_history_relevance.py --model-dir /path/to/local/model`
+  with the optional vector dependencies to reproduce the score evaluation.
+  Extend the evaluation with representative data and investigate answer
+  verification or explicit uncertainty, rather than relying on cosine scores
+  alone.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current
