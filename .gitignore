@@ -58,3 +58,4 @@ dkms.conf
 moirai.json
 moirai.*.json
 build/
+.venv-mcp/

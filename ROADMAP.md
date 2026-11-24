@@ -121,16 +121,34 @@ work.
 the selected coding-assistant client; unknown IDs and failed startups are
 reported rather than silently selecting a different model.
 
-## 3. Conversation memory and compaction
+## 3. Conversation memory, search, and compaction
 
 For this roadmap, **memory compaction** means reducing the active
-conversation's context; it does not mean persistent cross-chat user memory.
+conversation's context, not deleting canonical history or automatically
+creating persistent cross-chat user memory.
 
 **Goal:** keep long coding and tool-using conversations within the model's
-context budget without losing the active task.
+context budget while preserving and retrieving earlier conversation history.
 
 - Extend the existing canonical text transcript to cover internal tool events
   and results when tool orchestration is implemented.
+- Keep the full canonical conversation as the source of truth. Build a private,
+  rebuildable SQLite full-text index of completed messages or chunks, with
+  conversation IDs and message positions for retrieving source excerpts.
+  Start with explicit search before integrating it into compaction.
+- Add semantic vector search using embeddings alongside full-text search.
+  SQLite needs a vector extension or separate similarity-search implementation;
+  select and document the implementation and embedding model. Prefer local
+  embeddings, record their model/version, and rebuild them when needed.
+- Treat the index as derived data: detect stale or incomplete indexing, report
+  failures, and support rebuilding after crashes without changing canonical
+  history. Synchronize deletions with indexed text and embeddings. Protect
+  index files and backups as sensitive conversation data.
+- Expose read-only search and source retrieval through a local MCP server,
+  with explicit conversation scope and bounded results. Return references to
+  the original messages and treat retrieved text as untrusted data.
+  Model-initiated retrieval depends on the future tool-orchestration loop;
+  the current MCP CLI only invokes tools explicitly.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current
@@ -142,7 +160,9 @@ context budget without losing the active task.
 - Define fallback behavior when summarization fails; never silently drop
   recent messages or system instructions.
 
-**Exit condition:** long-chat tests demonstrate bounded prompt growth,
+**Exit condition:** tests demonstrate full-text and semantic retrieval with
+correct source references, index recovery and deletion handling, and
+long-chat compaction with bounded prompt growth, preserved canonical history,
 retention of recent constraints and task state, and recovery after a
 compaction-triggered session restart.
 
@@ -186,9 +206,18 @@ tools.
 - Start with allowlisted, read-only tools. Require explicit approval for
   side-effecting tools.
 
+**Status:** the Python-only opt-in CLI launches a selected stdio server,
+discovers paginated tools, validates arguments, and invokes an allowlisted tool
+after explicit confirmation. It closes the server after each command and
+reports failures without retrying uncertain calls. Fake-server tests cover
+discovery, invocation, lifecycle, validation, and failures. The allowlist is
+not a sandbox or proof of read-only behavior. Automatic model-driven calls,
+remote servers, and gateway endpoints remain unimplemented.
+
 **Exit condition:** a fake MCP server can start, list tools, receive a valid
 call, and return a result; malformed calls and server failures are rejected
-explicitly.
+explicitly. Real-server interoperability and additional lifecycle hardening
+remain to be validated.
 
 ## 6. Moirai-owned MCP orchestration
 

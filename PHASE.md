@@ -4,8 +4,10 @@
 
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real
-Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. MCP and
-coding-agent tool calls are not implemented. The Python gateway supports
+Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. An optional
+Python CLI can discover and explicitly call configured local MCP tools; it is
+not connected to the model or gateway. Coding-agent tool calls are not
+implemented. The Python gateway supports
 catalog-backed chat templates and a role-labeled transcript fallback. Aider
 has completed a two-turn live edit smoke test, with a session rebuild between
 turns. Live testing with Continue Chat remains pending. The C99 gateway retains
@@ -49,7 +51,7 @@ high-performance C versions until the Python feature set is complete.
   MCP servers can be executed inside moirai. Keep these distinct from tools
   that the coding client must run.
 
-See [ARCHITECTURE.ms](ARCHITECTURE.ms) for the existing request and session
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the existing request and session
 flow.
 
 ## MVP scope
@@ -61,9 +63,9 @@ flow.
    autonomous edit/agent support yet.
    The standalone terminal UI is an additional local chat path and does not
    replace this compatibility target.
-2. Add optional, explicitly configured local stdio MCP servers to the Python
-   gateway. Discover tools and validate calls against their advertised input
-   schemas.
+2. Extend the optional, explicitly configured local stdio MCP client beyond its
+   current standalone CLI once gateway policy and lifecycle are designed.
+   The CLI discovers tools and validates explicitly confirmed calls.
 3. Add a bounded moirai-side loop for its configured MCP tools. Because the
    Moirae output protocol is plain text, the MVP may use a strict internal
    tool-request envelope. Buffer a model turn until moirai can distinguish a

@@ -2,9 +2,9 @@
 
 Coordinator, interface and UI.
 
-The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. It uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)).
+The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. The gateway uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); the optional MCP CLI has separate dependencies.
 
-See [ARCHITECTURE.ms](ARCHITECTURE.ms) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, and [ROADMAP.md](ROADMAP.md) for planned milestones.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, and [ROADMAP.md](ROADMAP.md) for planned milestones.
 
 ## Run
 
@@ -163,6 +163,77 @@ down; other requests cannot replace it. Release an ordinary active gateway sessi
 before starting a managed one. Standard OpenAI-compatible requests retain
 their existing transcript-based behavior when no managed session is active.
 
+## Local MCP tools
+
+The optional Python MCP CLI starts one configured local stdio server per
+command, discovers its tools, and shuts the server down afterward. It does not
+start Moirae or expose tool execution through the HTTP gateway. Model-driven
+tool calls are not implemented.
+
+Use Python 3.11 or newer for MCP and install the optional dependencies into a
+virtual environment:
+
+```sh
+python3.11 -m venv .venv-mcp
+.venv-mcp/bin/python -m pip install -r requirements-mcp.txt
+```
+
+Add a server to your Moirai JSON configuration, replacing the example command
+and tool with a trusted server and its actual tool name:
+
+```json
+{
+  "mcp_servers": {
+    "local": {
+      "command": "/absolute/path/to/trusted-mcp-server",
+      "args": [],
+      "cwd": "/absolute/path/to/workspace",
+      "env": {},
+      "allowed_tools": ["read_file"],
+      "timeout": 30
+    }
+  }
+}
+```
+
+`command` is required; `args`, `cwd`, `env`, `allowed_tools`, and `timeout`
+are optional. The default allowlist is empty and the timeout is 30 seconds.
+The SDK passes a minimal inherited environment plus explicitly configured
+`env` values. Prefer narrowly scoped server credentials and avoid storing
+secrets in configuration files.
+
+```sh
+.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json list local
+.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json \
+  call local read_file --arguments '{"path":"README.md"}'
+```
+
+Listing starts the server and returns its tools with an `allowed` flag.
+Calling requires an allowlisted, advertised tool, a JSON object matching its
+input schema, and confirmation after displaying the tool and arguments. For
+non-interactive use, `--confirm "CALL local/read_file"` supplies that
+confirmation. Output is JSON on stdout; diagnostics and prompts go to stderr.
+Arguments can be visible in process listings and diagnostics: do not pass
+secrets this way. Tool-reported errors produce a nonzero exit status.
+
+**Trust the server before configuring it:** starting a stdio server runs its
+executable with your user permissions. The allowlist restricts which tools
+Moirai calls, but is not a sandbox and does not prove a tool is read-only;
+server annotations are not an authorization policy. Start with tools you have
+independently verified as read-only. Review all arguments and any potentially
+side-effecting operation before confirming. Results and server diagnostics
+may contain sensitive or untrusted data.
+
+Operations have a configured timeout, a 256 KiB serialized argument and result
+limit, and bounded discovery pagination. Result limits are checked after the
+SDK receives and decodes a message; they do not bound a server's resource use.
+External JSON Schema references are not fetched. On timeout, interruption, or
+connection failure, a tool may already have executed; Moirai does not
+automatically retry it. Input requests requiring further interaction are not
+supported. Only local stdio tools are supported; remote transports, model
+orchestration, and IDE-owned tools are future work. Ordinary chat remains
+available on Python 3.9 without these dependencies.
+
 ## How it works
 
 - One live session at a time (moirae loads one model's weights). The coordinator creates a session, starts its output frontend and backend, and sends each user turn through the input frontend (ACK, NAK retry, CAN error).
@@ -216,6 +287,10 @@ model switch.
 ```bash
 make test    # wire codec and gateway against a fake moirae session
 ```
+
+MCP integration tests are skipped if the optional dependencies are unavailable.
+Run them with the MCP environment using
+`.venv-mcp/bin/python -m unittest discover -s tests -p test_mcp.py`.
 
 ## C99 version
 
