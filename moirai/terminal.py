@@ -92,6 +92,8 @@ def _print_reply(events):
             print(_display(event[1]), end="", flush=True)
         elif event[0] == "control" and event[1] in ("think", "/think"):
             print("<%s>" % event[1], end="", flush=True)
+        elif event[0] == "warning":
+            print("\n[Memory warning: %s]" % _display(event[1]), flush=True)
         elif event[0] == "end":
             reason = event[1]
     print()

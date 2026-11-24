@@ -69,6 +69,17 @@ elif role == "output":
             if os.environ.get("FAKE_MOIRAE_HOLD_REPLY"):
                 open(os.path.join(d, "waiting"), "w").close()
                 wait_for(os.path.join(d, "release"))
+            if os.environ.get("FAKE_MOIRAE_HISTORY_TOOL"):
+                if "<tool_response>" in text:
+                    out.write(b"\x02\x1eremembered answer\x1a\x03")
+                    out.flush()
+                    continue
+                if "request history" in text:
+                    out.write(b'\x02\x1d<tool_call>\x1a\x1e'
+                              b'{"name":"history_semantic_search","arguments":'
+                              b'{"query":"old fact"}}\x1a\x1d</tool_call>\x1a\x03')
+                    out.flush()
+                    continue
             if os.environ.get("FAKE_MOIRAE_CONTROL"):
                 out.write(b"\x02\x1dthink\x1a\x1eecho: \x1a")
             else:

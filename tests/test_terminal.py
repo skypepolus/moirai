@@ -1,4 +1,6 @@
 import json
+import contextlib
+import io
 import os
 import re
 import signal
@@ -14,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from moirai.coordinator import EngineError, Session  # noqa: E402
 from moirai.ownership import SessionOwnership  # noqa: E402
+from moirai.terminal import _print_reply  # noqa: E402
 
 FAKE = str(ROOT / "tests" / "fake_moirae.py")
 
@@ -70,6 +73,26 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(list(self.sessions.iterdir()), [directory])
         self.assertEqual((directory / "input_modes").read_text(), "raw\nnormal\n")
         self.assertTrue((directory / "log").read_text().endswith("Does it handle zero?\n"))
+
+    def test_memory_warning_is_visible(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _print_reply(iter([("warning", "history retrieval failed: unavailable"),
+                               ("text", "answer"), ("end", "ETX")]))
+        self.assertIn("[Memory warning: history retrieval failed: unavailable]", output.getvalue())
+        self.assertIn("answer", output.getvalue())
+
+    def test_managed_history_failure_continues_with_warning(self):
+        config = json.loads(self.config.read_text())
+        config["models"]["fake"]["chat_template"] = "granite-4.0-h-small"
+        config["models"]["fake"]["history_memory"] = {"model_dir": str(self.root / "missing")}
+        self.config.write_text(json.dumps(config))
+        self.env["FAKE_MOIRAE_HISTORY_TOOL"] = "1"
+        result = self.run_terminal("request history\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[Memory warning: history retrieval failed:", result.stdout)
+        self.assertIn("[Memory warning: history indexing failed:", result.stdout)
+        self.assertIn("remembered answer", result.stdout)
 
     def test_invalid_or_active_session_is_not_started_or_shutdown(self):
         invalid = self.run_terminal("", "--model", "fake", "--resume", "../bad")

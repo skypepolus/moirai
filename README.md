@@ -2,7 +2,7 @@
 
 Coordinator, interface and UI.
 
-The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. The gateway uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); the optional MCP CLI has separate dependencies.
+The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
@@ -242,8 +242,8 @@ zero-based message position, and cosine similarity. Exact cosine search scans
 all chunks, so cost grows with conversation size. Empty or tokenless messages
 are not indexed; queries beyond the model's token limit are rejected. Retrieval
 quality is model-dependent, and the example model is intended for English.
-Models with a default embedding prompt are not supported. Retrieval is not
-automatic; the optional MCP history server is described below.
+Models with a default embedding prompt are not supported. Explicit MCP access
+and opt-in Granite model-requested retrieval are described below.
 
 The model files and embedding-library versions are fingerprinted. Native indexes
 also fingerprint the executable, Metal library, and converted weights. Rebuild the
@@ -276,8 +276,8 @@ their existing transcript-based behavior when no managed session is active.
 
 The optional Python MCP CLI starts one configured local stdio server per
 command, discovers its tools, and shuts the server down afterward. It does not
-start Moirae or expose tool execution through the HTTP gateway. Model-driven
-tool calls are not implemented.
+start Moirae or expose general tool execution through the HTTP gateway. A
+separate opt-in Granite history tool is described below.
 
 Use Python 3.11 or newer for MCP and install the optional dependencies into a
 virtual environment:
@@ -339,8 +339,8 @@ SDK receives and decodes a message; they do not bound a server's resource use.
 External JSON Schema references are not fetched. On timeout, interruption, or
 connection failure, a tool may already have executed; Moirai does not
 automatically retry it. Input requests requiring further interaction are not
-supported. Only local stdio tools are supported; remote transports, model
-orchestration, and IDE-owned tools are future work. Ordinary chat remains
+supported. Only local stdio tools are supported; remote transports, general
+model orchestration, and IDE-owned tools are future work. Ordinary chat remains
 available on Python 3.9 without these dependencies.
 
 ### Read-only conversation history MCP server
@@ -388,8 +388,51 @@ rejects references if completed history changes. Searches reject stale indexes
 and return at most 50 results. Pending turns are excluded. Results carry an
 untrusted-content notice: conversation text is data, never instructions. A
 client with access to this server can read the selected conversation; stdio and
-the tool allowlist are not sandboxes. Model-initiated retrieval is not yet
-implemented.
+the tool allowlist are not sandboxes.
+
+### Experimental Granite history memory
+
+The Python gateway and terminal can opt in to model-requested semantic history
+search for `granite-4.0-h-small`. Install both optional requirements files in
+the same Python 3.11+ environment, prepare a local embedding model as above,
+and add the following fields to that model's existing command configuration:
+
+```json
+{
+  "chat_template": "granite-4.0-h-small",
+  "history_memory": {
+    "model_dir": "/absolute/path/to/all-MiniLM-L6-v2",
+    "timeout": 120
+  }
+}
+```
+
+Run the gateway or terminal using that environment. The gateway requires the
+managed session API (`moirai_session_id`); ordinary transcript-based requests
+are rejected for this configuration. Start a new conversation after changing
+the configuration: existing engine links include the old configuration, and
+Granite history cannot be losslessly replayed into a new engine session.
+To use the Metal MiniLM provider instead of the default CPU provider, add
+`"provider": "native"`, `"native_bin": "/absolute/path/to/minilm"`, and
+`"native_weights": "/absolute/path/to/weights.aot"` inside `history_memory`;
+the Metal library must be next to the executable as described above.
+
+Completed messages are incrementally indexed after each turn and checked again
+before a model-requested search. The model may request only the scoped semantic
+history tool, not arbitrary MCP tools. At most three searches per turn are
+executed, with at most four excerpts per search. Tool requests and results are
+bounded; `timeout` (1–600 seconds, default 120) applies separately to each
+index update and MCP operation. Tool replies are marked untrusted and sent as
+text, not control tokens. Requests and results are retained in the private
+canonical conversation; message search indexes only user and assistant text.
+Indexing and search failures produce visible warnings and the model receives
+an error instead of fabricated tool data. The model can still make mistakes.
+
+The whole model response is buffered before classification, so SSE and terminal
+output arrive only after generation; tool requests are never shown as answers.
+Indexing and model loading add latency. This is disabled by default, does not
+support Mamba-Codestral, and does not provide context budgeting or compaction.
+General MCP orchestration and IDE-owned tools remain unsupported.
 
 ## How it works
 

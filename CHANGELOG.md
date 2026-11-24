@@ -20,6 +20,8 @@
   and runtime identity checks.
 - Optional read-only, conversation-scoped MCP history search and bounded,
   snapshot-checked message retrieval.
+- Experimental opt-in Granite history memory for managed Python conversations,
+  with incremental indexing and model-requested semantic MCP search.
 
 ### Changed
 
@@ -31,8 +33,8 @@
 
 ### Limitations
 
-- Automatic indexing, compaction, and
-  model-driven tool calls are not implemented.
+- Automatic indexing and model-driven calls are limited to opt-in Granite
+  history memory. General tool orchestration and compaction are not implemented.
 - C99 does not have Python's managed conversation, recovery, or MCP features.
-- Continue Chat, real MCP-server interoperability, and live crash recovery
-  remain unverified.
+- Continue Chat, third-party MCP-server interoperability, and live crash
+  recovery remain unverified.

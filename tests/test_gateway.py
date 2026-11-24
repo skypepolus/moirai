@@ -439,6 +439,67 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(self.active()), 1)
         self.assertNotEqual(self.active(), first)
 
+    def test_managed_history_tool_streaming_and_reuse(self):
+        if self.proc:
+            self.skipTest("model-driven history is Python-only")
+        model = "granite"
+        self.coordinator.models[model] = dict(
+            self.coordinator.models["fake"], chat_template="granite-4.0-h-small",
+            history_memory={"model_dir": "local-model"})
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_HISTORY_TOOL": "1"}), \
+                mock.patch("moirai.history_memory.update_index") as update, \
+                mock.patch("moirai.history_memory.search", return_value={
+                    "results": [{"excerpt": "old fact"}], "content_notice": "untrusted"}) as search:
+            raw = self.post([{"role": "user", "content": "request history"}],
+                            model=model, stream=True, moirai_session_id="new")
+            lines = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
+            self.assertEqual(lines[-1], "[DONE]")
+            chunks = [json.loads(line) for line in lines[:-1]]
+            answer = "".join(chunk["choices"][0]["delta"].get("content", "") for chunk in chunks)
+            self.assertEqual(answer, "remembered answer")
+            search.assert_called_once()
+            self.assertEqual(search.call_args.args[-1], "old fact")
+            session = self.coordinator.current()["session_id"]
+            directory = Path(self.tmp.name) / self.coordinator.current()["engine_session_id"]
+            self.assertEqual((directory / "input_modes").read_text(), "raw\nraw\n")
+            conversation = json.loads((Path(self.ownership.name) / session /
+                                       "conversation.json").read_text())
+            self.assertEqual([message["content"] for message in conversation["messages"]],
+                             ["request history", "remembered answer"])
+            self.assertEqual(conversation["messages"][-1]["tool_events"][0]["arguments"],
+                             {"query": "old fact"})
+            self.assertEqual(conversation["messages"][-1]["tool_events"][0]["result"]["results"],
+                             [{"excerpt": "old fact"}])
+            self.assertEqual(update.call_count, 2)
+            self.post([{"role": "user", "content": "hello"}],
+                      model=model, moirai_session_id=session)
+            self.assertEqual(self.coordinator.current()["session_id"], session)
+            self.assertEqual((directory / "input_modes").read_text(), "raw\nraw\nraw\n")
+            self.coordinator.release(session)
+            self.post([{"role": "user", "content": "hello again"}],
+                      model=model, moirai_session_id=session)
+            self.assertEqual(self.coordinator.current()["engine_session_id"], directory.name)
+            self.assertEqual((directory / "input_modes").read_text(), "raw\nraw\nraw\nraw\n")
+
+    def test_history_memory_warning_is_visible(self):
+        if self.proc:
+            self.skipTest("model-driven history is Python-only")
+        model = "granite"
+        self.coordinator.models[model] = dict(
+            self.coordinator.models["fake"], chat_template="granite-4.0-h-small",
+            history_memory={"model_dir": "local-model"})
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_HISTORY_TOOL": "1"}), \
+                mock.patch("moirai.history_memory.update_index",
+                           side_effect=RuntimeError("index unavailable")), \
+                mock.patch("moirai.history_memory.search") as search:
+            reply = json.loads(self.post([{"role": "user", "content": "request history"}],
+                                         model=model, moirai_session_id="new"))
+            answer = reply["choices"][0]["message"]["content"]
+            self.assertIn("[Memory warning: history retrieval failed: index unavailable]", answer)
+            self.assertIn("[Memory warning: history indexing failed: index unavailable]", answer)
+            self.assertIn("remembered answer", answer)
+            search.assert_not_called()
+
     def test_role_context_and_exact_transcript_reuse(self):
         if self.proc:
             self.skipTest("role-preserving conversation adapter is Python-only")

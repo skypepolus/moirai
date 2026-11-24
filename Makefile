@@ -21,6 +21,7 @@ test: build/moirai
 	python3 -m unittest discover -s tests -p test_history.py
 	python3 -m unittest discover -s tests -p test_history_vectors.py
 	python3 -m unittest discover -s tests -p test_history_mcp.py
+	python3 -m unittest discover -s tests -p test_history_memory.py
 	python3 -m unittest discover -s tests -p test_mcp.py
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
 

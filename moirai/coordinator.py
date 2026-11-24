@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import select
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -251,6 +252,9 @@ class Coordinator:
                 template = config["chat_template"]
                 if not isinstance(template, str) or template not in CATALOG:
                     raise ValueError("invalid chat_template for model %s: %r" % (model, template))
+            if "history_memory" in config:
+                from .history_memory import validate_config
+                validate_config(config["history_memory"], config.get("chat_template", model))
         self.models = models
         self.session_root = session_root
         self.ready_timeout = ready_timeout
@@ -267,6 +271,9 @@ class Coordinator:
             raise EngineError("unknown model: " + model)
         if not messages or messages[-1][0] != "user":
             raise EngineError("no user message")
+        memory = self.models[model].get("history_memory")
+        if memory is not None and session_id is None:
+            raise EngineError("history memory requires a managed conversation")
         with self._lock:
             if self._closing.is_set():
                 raise EngineError("coordinator is shutting down")
@@ -277,10 +284,16 @@ class Coordinator:
             template = self.models[model].get("chat_template", model)
             canonical_messages = self._canonical_messages(template, messages, reuse, session_id)
             prompt_messages = canonical_messages if session_id is not None else messages
-            message, raw_template = _frame_prompt(template, prompt_messages, reuse)
+            if memory is not None:
+                from . import history_memory
+                prompt = (history_memory.user_prompt(messages[-1][1]) if reuse else
+                          history_memory.initial_prompt(messages[-1][1]))
+                message, raw_template = wire.encode_segments(prompt), True
+            else:
+                message, raw_template = _frame_prompt(template, prompt_messages, reuse)
             yield from self._run_turn(session, conversation, template, messages,
                                       canonical_messages, message, raw_template, reuse,
-                                      session_id is not None)
+                                      session_id is not None, memory)
 
     def _canonical_messages(self, template, messages, reuse, session_id):
         conversation = self._conversation
@@ -300,20 +313,32 @@ class Coordinator:
         return canonical
 
     def _run_turn(self, session, conversation, template, messages, canonical,
-                  message, raw_template, reuse, managed):
-        assistant, controls, segments = [], [], []
+                  message, raw_template, reuse, managed, memory):
+        assistant, controls, segments, tool_events = [], [], [], []
         reason = None
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") == "chatml")
             session.send(message, raw=raw_template)
-            for event in session.events(self.reply_timeout):
+            events = (self._memory_events(session, conversation, memory, tool_events)
+                      if memory is not None
+                      else session.events(self.reply_timeout))
+            for event in events:
                 if event[0] == "end":
                     reason = event[1]
                     if reason != "CAN":
                         if not reuse and managed and conversation.data["messages"] and reason == "ETB":
                             raise EngineError("replayed conversation or reply exceeded the engine limit")
                         conversation.finish(canonical, "".join(assistant), controls, segments,
-                                            reason, session.id)
+                                            reason, session.id, tool_events)
+                        if memory is not None:
+                            try:
+                                from .history_memory import update_index
+                                update_index(self.ownership_root, conversation.id, memory)
+                            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                                yield ("warning", "history indexing failed: %s" % exc)
+                elif event[0] == "warning":
+                    yield event
+                    continue
                 else:
                     self._collect_segment(event, assistant, controls, segments)
                 yield event
@@ -325,6 +350,46 @@ class Coordinator:
             self._drop()
         else:
             session.messages = list(messages) + [("assistant", "".join(assistant))]
+
+    def _memory_events(self, session, conversation, memory, tool_events):
+        from . import history_memory
+
+        for round_number in range(history_memory.MAX_ROUNDS + 1):
+            events, size, reason = [], 0, None
+            for event in session.events(self.reply_timeout):
+                if event[0] == "end":
+                    reason = event[1]
+                    break
+                size += len(event[1].encode("utf-8"))
+                if size > 256 * 1024:
+                    raise EngineError("history memory model output exceeds the size limit")
+                events.append(event)
+            if reason is None:
+                raise EngineError("history memory model reply did not end")
+            has_call = any(event == ("control", "<tool_call>") or
+                           event == ("control", "</tool_call>") for event in events)
+            if not has_call:
+                yield from events
+                yield ("end", reason)
+                return
+            if reason != "ETX":
+                raise EngineError("history tool request did not complete")
+            try:
+                query = history_memory.parse_call(events)
+            except (ValueError, RecursionError) as exc:
+                raise EngineError("invalid history tool request: %s" % exc) from exc
+            if round_number == history_memory.MAX_ROUNDS:
+                raise EngineError("history tool request limit exceeded")
+            try:
+                history_memory.update_index(self.ownership_root, conversation.id, memory)
+                result = history_memory.search(self.ownership_root, conversation.id, memory, query)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                warning = "history retrieval failed: %s" % exc
+                yield ("warning", warning)
+                result = {"error": warning}
+            tool_events.append({"name": history_memory.TOOL_NAME,
+                                "arguments": {"query": query}, "result": result})
+            session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
 
     @staticmethod
     def _collect_segment(event, assistant, controls, segments):
@@ -344,8 +409,10 @@ class Coordinator:
             return
         if not conversation.data["replayable"]:
             raise OwnershipError("source template does not support safe conversation replay")
-        if any(message.get("controls") for message in conversation.data["messages"]):
-            raise OwnershipError("conversation contains model-specific control tokens and cannot be migrated")
+        if any(message.get("controls") or message.get("tool_events")
+               for message in conversation.data["messages"]):
+            raise OwnershipError("conversation contains model-specific control tokens or tool events "
+                                 "and cannot be migrated")
         if CATALOG.get(template, {}).get("style") != "chatml":
             raise OwnershipError("target model does not have a supported lossless replay template")
 

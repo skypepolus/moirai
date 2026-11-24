@@ -102,6 +102,12 @@ class Conversation:
                         and all(isinstance(s, dict) and s.get("type") in ("text", "control")
                                 and isinstance(s.get("value"), str)
                                 for s in m.get("segments", []))
+                        and isinstance(m.get("tool_events", []), list)
+                        and all(isinstance(event, dict)
+                                and isinstance(event.get("name"), str)
+                                and isinstance(event.get("arguments"), dict)
+                                and isinstance(event.get("result"), dict)
+                                for event in m.get("tool_events", []))
                         for m in data["messages"])
         if valid:
             valid = Conversation._valid_links(data["links"], len(data["messages"]))
@@ -174,7 +180,8 @@ class Conversation:
         self.data["status"] = status
         self.save()
 
-    def finish(self, messages, assistant, controls, segments, reason, session_id):
+    def finish(self, messages, assistant, controls, segments, reason, session_id,
+               tool_events=None):
         previous = self.data["messages"]
         prefix = [(m["role"], m["content"]) for m in previous]
         if messages[:len(prefix)] == prefix:
@@ -182,9 +189,11 @@ class Conversation:
                                   for role, content in messages[len(prefix):]]
         else:
             records = [{"role": role, "content": content} for role, content in messages]
-        self.data["messages"] = records + [
-            {"role": "assistant", "content": assistant, "controls": controls,
-             "segments": segments, "finish_reason": reason}]
+        response = {"role": "assistant", "content": assistant, "controls": controls,
+                    "segments": segments, "finish_reason": reason}
+        if tool_events:
+            response["tool_events"] = tool_events
+        self.data["messages"] = records + [response]
         for link in self.data["links"]:
             if link["id"] == session_id:
                 link["revision"] = len(self.data["messages"])

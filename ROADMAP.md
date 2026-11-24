@@ -134,11 +134,14 @@ context budget while preserving and retrieving earlier conversation history.
 per-conversation SQLite full-text and local embedding indexes of completed
 canonical messages. Both return message references and reject stale indexes.
 An optional read-only stdio MCP server exposes one configured conversation,
-with snapshot-bound source retrieval. Automatic indexing and compaction remain
+with snapshot-bound source retrieval. Experimental opt-in Granite memory
+indexes completed turns and supports model-requested semantic history search
+in managed Python sessions. General automatic memory and compaction remain
 future work.
 
-- Extend the existing canonical text transcript to cover internal tool events
-  and results when tool orchestration is implemented.
+- The Granite history path retains internal tool requests and results alongside
+  the final canonical assistant message; general tool-event replay remains
+  future work.
 - Keep the full canonical conversation as the source of truth. Build a private,
   rebuildable SQLite full-text index of completed messages or chunks, with
   conversation IDs and message positions for retrieving source excerpts.
@@ -155,16 +158,12 @@ future work.
 - The read-only local MCP server provides scoped search and bounded,
   snapshot-checked source retrieval; returned conversation text is marked
   untrusted.
-  Model-initiated retrieval depends on the future tool-orchestration loop;
-  the current MCP CLI only invokes tools explicitly.
-- In an isolated Granite 4.0 H Small Q4_K_M experiment, native tool-call
-  tokens triggered a real semantic MCP search and the model answered from its
-  result; ordinary and quoted tool-call text did not trigger a call. This
-  used a test harness, not the gateway or terminal. The coordinator still
-  needs native tool framing, bounded orchestration, visible failure handling,
-  and lifecycle and replay validation before model-driven retrieval can be
-  enabled. Mamba-Codestral has not reliably requested tools in the tested
-  text-only protocol.
+  The MCP CLI only invokes tools explicitly; the separate Granite memory path
+  may invoke only the scoped semantic history tool.
+- The opt-in Granite path uses native tool-call tokens, bounded rounds and
+  output, timeouts, and visible failures. A real Q4_K_M model exercised gateway,
+  same-engine restart, and terminal retrieval. Mamba-Codestral has not reliably
+  requested tools in the tested text-only protocol.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current
@@ -227,8 +226,10 @@ discovers paginated tools, validates arguments, and invokes an allowlisted tool
 after explicit confirmation. It closes the server after each command and
 reports failures without retrying uncertain calls. Fake-server tests cover
 discovery, invocation, lifecycle, validation, and failures. The allowlist is
-not a sandbox or proof of read-only behavior. Automatic model-driven calls,
-remote servers, and gateway endpoints remain unimplemented.
+not a sandbox or proof of read-only behavior. The separate experimental
+Granite history path is restricted to the built-in semantic history server;
+general model-driven calls, remote servers, and gateway endpoints remain
+unimplemented.
 
 **Exit condition:** a fake MCP server can start, list tools, receive a valid
 call, and return a result; malformed calls and server failures are rejected
@@ -239,6 +240,10 @@ remain to be validated.
 
 **Goal:** let the model use configured MCP tools during one chat completion,
 with moirai managing the loop.
+
+**Status:** an opt-in Granite-specific loop supports only the built-in
+conversation-scoped semantic history tool in managed Python sessions. General
+configured MCP tools and IDE tool calls are not supported.
 
 - Define an internal, versioned tool-request envelope for the text-only
   Moirae output. It must be unambiguous, size-bounded, and parsed strictly.

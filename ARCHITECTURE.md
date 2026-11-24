@@ -8,7 +8,8 @@ Moirai is the local coordinator and API boundary between chat clients and
 Moirae. It exposes an OpenAI-compatible chat-completions API and drives
 configured Moirae command-line tools through the wire protocol. Moirae remains
 the inference engine; API adaptation, session coordination, and future tool
-orchestration belong in moirai.
+orchestration belong in moirai. An experimental Granite-specific history
+tool loop also runs in Moirai.
 
 ## System overview
 
@@ -36,7 +37,8 @@ The repository currently has two gateway implementations:
 - **Python:** `moirai/server.py` handles HTTP and OpenAI response formatting;
   `moirai/coordinator.py` owns Moirae process/session lifecycle and
   serialization; `moirai/wire.py` encodes prompts and parses reply events.
-  It uses the Python standard library.
+  Baseline chat uses the Python standard library; optional history memory
+  requires the MCP and embedding dependencies.
 - **C99:** `src/main.c` handles configuration, HTTP, and response formatting;
   `src/coord.c` owns process/session lifecycle; `src/wire.c` handles the
   protocol; `src/json.c` and `src/buf.c` provide JSON and buffer utilities.
@@ -125,8 +127,9 @@ of coordination with non-participating processes.
   not enforced globally.
 - Chat clients that issue auxiliary generations (for titles or tags) can
   replace the active conversation.
-- The Python and C gateways do not currently implement MCP or model-driven
-  tool calls.
+- The Python gateway supports an opt-in Granite semantic history tool for
+  managed sessions only. General MCP orchestration and the C gateway's
+  model-driven tool calls are not implemented.
 
 ## MCP boundary
 
@@ -135,14 +138,13 @@ tools, and invokes an allowlisted tool after explicit confirmation. It is
 separate from the gateway and model. Its allowlist is not a sandbox; see the
 README for setup and safety limitations.
 
-Future gateway-side implementation could prompt the model to emit a
-strictly delimited tool request, validate it, invoke an MCP tool, and feed the
-result into a follow-up generation. The gateway would need to track these
-internal turns separately from the chat client's user-message history so
-tool execution does not break session reuse. Prompt-guided tool requests are
-less reliable than native structured calls, so malformed requests must fail
-closed and the loop must have bounded steps. Model-driven tool orchestration
-is not implemented.
+The experimental Granite path recognizes native tool-call control tokens,
+validates one bounded semantic history request, calls the scoped local MCP
+history server, and supplies its untrusted result in a follow-up generation.
+It limits rounds, buffers replies, and retains tool events separately from
+client-visible conversation text. Completed messages are incrementally indexed
+with a timed worker. Failures are visible to the client and the model. General
+configured-tool orchestration and tool-event replay are not implemented.
 
 ## Build and tests
 

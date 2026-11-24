@@ -55,6 +55,8 @@ def visible(events):
             yield event[1], None
         elif event[0] == "control" and _THINK.match(event[1]):
             yield event[1], None
+        elif event[0] == "warning":
+            yield "\n[Memory warning: %s]\n" % event[1], None
         elif event[0] == "end":
             yield "", event[1]
 
