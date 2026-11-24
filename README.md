@@ -4,7 +4,7 @@ Coordinator, interface and UI.
 
 The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. The gateway uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); the optional MCP CLI has separate dependencies.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, and [ROADMAP.md](ROADMAP.md) for planned milestones.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Run
 
@@ -142,6 +142,36 @@ removal fails, the error identifies the quarantine for manual inspection. It doe
 not remove external KV files, PID links, ownership records, or stale sockets.
 Do not delete those artifacts or force locks without separately verifying them.
 Recovery and deletion have isolated fake-engine tests, not live crash tests.
+
+### Search completed conversation history
+
+The Python history CLI builds a private, per-conversation SQLite FTS5 index
+from the canonical conversation's completed messages. It works with clean or
+unclean conversations and does not index a pending user turn:
+
+```sh
+python3 -m moirai.history --config moirai.qwen.json rebuild 0000000000000001
+python3 -m moirai.history --config moirai.qwen.json search 0000000000000001 'lantern'
+python3 -m moirai.history --config moirai.qwen.json search 0000000000000001 '"cobalt lantern"' --limit 5
+```
+
+Replace the example ID and configuration with your own. The query uses SQLite
+FTS5 syntax; quote phrases as shown. Results are JSON with the conversation ID,
+zero-based canonical message positions, roles, and bounded excerpts. Results
+are ranked by FTS relevance, not conversation order; `--limit` is 1-50.
+Search is scoped to the specified conversation and is explicit: neither the
+gateway nor the model automatically retrieves history. SQLite must support
+FTS5; the CLI reports errors if it does not or a query is invalid. Queries can
+appear in process listings, and results contain conversation text.
+
+The `history.sqlite3` file lives beside `conversation.json` and is a derived,
+unencrypted copy of sensitive content. It is private to the user, but backups
+and filesystem snapshots may retain copies. Rebuild it after canonical messages
+change; searches reject a missing, stale or incompatible index. A rebuild
+replaces the index only after a complete snapshot is written. If a conversation
+changes during indexing or search, retry after rebuilding. Interrupted rebuilds
+may leave private `.history-*.sqlite3` temporary files. Removing a conversation
+directory also removes its index, but is not secure erasure.
 
 The Python gateway exposes an opt-in incremental handoff API:
 

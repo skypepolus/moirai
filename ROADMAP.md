@@ -130,6 +130,11 @@ creating persistent cross-chat user memory.
 **Goal:** keep long coding and tool-using conversations within the model's
 context budget while preserving and retrieving earlier conversation history.
 
+**Status:** the Python history CLI can explicitly rebuild and search a private
+per-conversation SQLite FTS5 index of completed canonical messages. It returns
+message references and rejects stale indexes. Vector search, MCP exposure,
+automatic indexing, and compaction remain future work.
+
 - Extend the existing canonical text transcript to cover internal tool events
   and results when tool orchestration is implemented.
 - Keep the full canonical conversation as the source of truth. Build a private,

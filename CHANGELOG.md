@@ -1,0 +1,32 @@
+# Changelog
+
+## Unreleased
+
+### Added
+
+- Python and C99 local OpenAI-compatible chat gateways.
+- Python terminal chat, canonical conversation history, session ownership,
+  clean handoff, model switching, and supported ChatML replay.
+- Python crash inspection, recovery by forking completed history, and
+  guarded collection of unreferenced engine sessions.
+- Optional Python MCP CLI for discovery and explicitly confirmed calls to
+  configured local stdio servers.
+- Python CLI to rebuild and search a private per-conversation SQLite FTS5
+  index of completed messages. Search returns source message references and
+  rejects stale indexes; canonical history remains authoritative.
+
+### Changed
+
+- Python gateway supports catalog-backed chat templates and text role history;
+  unknown model IDs are rejected.
+- Renamed the component architecture document to `ARCHITECTURE.md` and added
+  an umbrella architecture document. The roadmap includes full-text search,
+  vector search, MCP retrieval, and context compaction.
+
+### Limitations
+
+- Vector search, automatic indexing, MCP history retrieval, compaction, and
+  model-driven tool calls are not implemented.
+- C99 does not have Python's managed conversation, recovery, or MCP features.
+- Continue Chat, real MCP-server interoperability, and live crash recovery
+  remain unverified.
