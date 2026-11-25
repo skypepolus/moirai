@@ -58,6 +58,33 @@ class HistoryMemoryTests(unittest.TestCase):
             "model did not emit a tool request")["passed"])
         self.assertEqual(normalized("  Juniper\nLantern "), "juniper lantern")
 
+    def test_extractive_answer_is_bound_to_a_returned_message_and_verbatim_quote(self):
+        result = {"results": [
+            {"message_index": 2, "excerpt": "The codename was Juniper Lantern."},
+            {"message_index": 7, "excerpt": "Retry after two seconds."},
+        ]}
+        events = lambda value: [("text", json.dumps(value)), ("end", "ETX")]
+        verified = history_memory.verify_extractive_answer(events({
+            "status": "supported", "message_index": 2, "quote": "Juniper Lantern"}), result)
+        self.assertEqual(verified["answer"], "Juniper Lantern")
+        self.assertEqual(history_memory.verify_extractive_answer(
+            events({"status": "unsupported"}), result)["answer"],
+            history_memory.UNSUPPORTED_ANSWER)
+        for answer in (
+                {"status": "supported", "message_index": 2, "quote": "MigrateDB"},
+                {"status": "supported", "message_index": 99, "quote": "Juniper Lantern"}):
+            with self.assertRaises(ValueError):
+                history_memory.verify_extractive_answer(events(answer), result)
+        for answer in (
+                {"status": "supported", "message_index": 2, "quote": "x" * 501},
+                {"status": "unsupported", "message_index": 2},
+                {"status": "unknown"}):
+            with self.assertRaises(ValueError):
+                history_memory.verify_extractive_answer(events(answer), result)
+        with self.assertRaises(ValueError):
+            history_memory.parse_extractive_answer([
+                ("text", '{"status":"unsupported","status":"supported"}'), ("end", "ETX")])
+
     def test_strict_call_parsing_and_json_string_arguments(self):
         for arguments in ({"query": "cat"}, '{"query":"cat"}'):
             self.assertEqual(history_memory.parse_call(call_events(arguments)[:-1]), "cat")

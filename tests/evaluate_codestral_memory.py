@@ -86,6 +86,7 @@ POLICIES = {
             ),
         },
     },
+    "extractive_contract": history_memory.TOOL,
 }
 UNCERTAINTY = re.compile(
     r"\b(cannot|can't|could not|couldn't|do not know|don't know|not find|not found|"
@@ -147,14 +148,41 @@ def score_case(case, events, error=None):
 
 
 def request_segments(tool, question):
+    tools = tool if isinstance(tool, list) else [tool]
     return [("control", "<s>"), ("control", "[AVAILABLE_TOOLS]"),
-            ("text", " " + json.dumps([tool], separators=(",", ":"))),
+            ("text", " " + json.dumps(tools, separators=(",", ":"))),
             ("control", "[/AVAILABLE_TOOLS]"), ("control", "[INST]"),
             ("text", " " + question), ("control", "[/INST]")]
 
 
-def evaluate_case(session, root, memory, policy, case):
-    session.send(wire.encode_segments(request_segments(policy, case["question"])), raw=True)
+def request_extractive_segments(question):
+    return request_segments([history_memory.TOOL, history_memory.EVIDENCE_TOOL], question)
+
+
+def parse_codestral_evidence(events):
+    if not events or events[-1] != ("end", "ETX"):
+        raise ValueError("evidence request did not complete")
+    body = events[:-1]
+    if not body or body[0] != ("control", "[TOOL_CALLS]"):
+        raise ValueError("model did not emit a distinct evidence tool call")
+    if any(kind != "text" for kind, _ in body[1:]):
+        raise ValueError("evidence request contains unexpected controls")
+    calls = json.loads("".join(value for _, value in body[1:]))
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        raise ValueError("expected exactly one evidence call")
+    call = calls[0]
+    if set(call) != {"name", "arguments"} or call["name"] != history_memory.EVIDENCE_TOOL_NAME:
+        raise ValueError("unsupported final evidence call")
+    arguments = call["arguments"]
+    if not isinstance(arguments, dict):
+        raise ValueError("evidence arguments must be an object")
+    return arguments
+
+
+def evaluate_case(session, root, memory, policy, case, extractive=False):
+    segments = (request_extractive_segments(case["question"]) if extractive else
+                request_segments(policy, case["question"]))
+    session.send(wire.encode_segments(segments), raw=True)
     request = list(session.events(300))
     try:
         query = parse_codestral_request(request)
@@ -167,7 +195,29 @@ def evaluate_case(session, root, memory, policy, case):
                 ("control", "[/TOOL_RESULTS]")]
     session.send(wire.encode_segments(response), raw=True)
     events = list(session.events(300))
-    scored = score_case(case, events)
+    if extractive:
+        try:
+            evidence = parse_codestral_evidence(events)
+            if evidence.get("status") == "unsupported":
+                evidence = history_memory.parse_extractive_answer([
+                    ("text", json.dumps(evidence)), ("end", "ETX")])
+            else:
+                candidate = {
+                    "status": evidence.get("status"),
+                    "message_index": evidence.get("message_index"),
+                    "quote": evidence.get("quote"),
+                }
+                evidence = history_memory.parse_extractive_answer([
+                    ("text", json.dumps(candidate)), ("end", "ETX")])
+            verified = history_memory.verify_extractive_record(evidence, result)
+        except (ValueError, json.JSONDecodeError) as exc:
+            scored = score_case(case, events, "evidence verification failed: %s" % exc)
+        else:
+            scored = score_case(case, [("text", verified["answer"]), ("end", "ETX")])
+            scored["verification"] = verified
+            scored["raw_answer"] = answer_text(events)
+    else:
+        scored = score_case(case, events)
     scored["query"] = query
     scored["top_score"] = result["results"][0]["score"] if result["results"] else None
     scored["result_count"] = len(result["results"])
@@ -228,7 +278,8 @@ def main():
                 try:
                     policy_results.append({
                         "case": case["name"],
-                        **evaluate_case(session, str(root), memory, policy, case),
+                        **evaluate_case(session, str(root), memory, policy, case,
+                                        policy_name == "extractive_contract"),
                     })
                 finally:
                     session.close()

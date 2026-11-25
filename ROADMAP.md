@@ -201,6 +201,21 @@ future work.
   --model-dir /path/to/local/model --output /tmp/codestral-eval.json`; repeat
   with `--precision fp16`. The evaluator requires the Codestral and MiniLM
   assets but is not part of the default test suite.
+- A model-independent evidence gate now parses a strict, duplicate-safe
+  envelope and permits a supported answer only when its `message_index`
+  appears in the actual search results and its quote is a non-empty,
+  byte-for-byte substring of the returned excerpt. An unsupported envelope
+  becomes a fixed fallback instead of trusting generated uncertainty prose.
+  This verifies provenance and prevents altered or invented citations, but
+  cannot prove that a genuine excerpt answers the question or detects a
+  semantically irrelevant quote. A second native Mistral
+  `history_submit_evidence` tool was evaluated as a way to obtain the envelope:
+  Q4_K_M and FP16 both completed ordinary searches but answered in prose and
+  submitted no evidence tool call in 7/7 cases. Simplifying the Q4 tool schema
+  from conditional `oneOf` to a flat object did not change this result. The
+  deterministic gate therefore correctly rejected every result. Keep Codestral memory disabled;
+  only enable a model path after it reliably supplies source-bound evidence,
+  with semantic answer-relevance still measured separately.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current

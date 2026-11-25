@@ -14,10 +14,12 @@ from .ownership import OwnershipError
 
 
 MAX_CALL_BYTES = 8192
+MAX_ANSWER_BYTES = 8192
 MAX_RESULT_BYTES = 16 * 1024
 MAX_ROUNDS = 3
 MAX_RESULTS = 4
 TOOL_NAME = "history_semantic_search"
+EVIDENCE_TOOL_NAME = "history_submit_evidence"
 TOOL = {
     "type": "function",
     "function": {
@@ -30,6 +32,35 @@ TOOL = {
         },
     },
 }
+EVIDENCE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": EVIDENCE_TOOL_NAME,
+        "description": (
+            "Submit the final history answer. Use a verbatim quote from one search result, "
+            "or declare the requested fact unsupported."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["supported", "unsupported"]},
+                "message_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Required when status is supported",
+                },
+                "quote": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Required verbatim result excerpt when supported",
+                },
+            },
+            "required": ["status"],
+            "additionalProperties": False,
+        },
+    },
+}
+UNSUPPORTED_ANSWER = "I could not find that information in the conversation history."
 
 
 def validate_config(config, template):
@@ -98,18 +129,8 @@ def tool_response(result):
 
 
 def _json_object(text):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON field")
-            result[key] = value
-        return result
-
-    def constant(value):
-        raise ValueError("invalid JSON value: " + value)
-
-    value = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    value = json.loads(text, object_pairs_hook=_reject_duplicate_pairs,
+                       parse_constant=_reject_json_constant)
     if not isinstance(value, dict):
         raise ValueError("tool request must be a JSON object")
     return value
@@ -135,6 +156,70 @@ def parse_call(events):
     if not isinstance(query, str) or not query.strip() or len(query) > history.MAX_QUERY:
         raise ValueError("invalid history search query")
     return query
+
+
+def parse_extractive_answer(events):
+    if not events or events[-1] != ("end", "ETX"):
+        raise ValueError("history answer did not complete")
+    body = events[:-1]
+    if any(kind != "text" for kind, _ in body):
+        raise ValueError("history answer must contain only text")
+    text = "".join(value for _, value in body)
+    if len(text.encode("utf-8")) > MAX_ANSWER_BYTES:
+        raise ValueError("history answer exceeds size limit")
+    answer = json.loads(text, object_pairs_hook=_reject_duplicate_pairs,
+                        parse_constant=_reject_json_constant)
+    if not isinstance(answer, dict):
+        raise ValueError("history answer must be a JSON object")
+    status = answer.get("status")
+    if status == "unsupported":
+        if set(answer) != {"status"}:
+            raise ValueError("unsupported history answer has unexpected fields")
+        return answer
+    if status != "supported" or set(answer) != {"status", "message_index", "quote"}:
+        raise ValueError("unsupported or invalid history answer format")
+    if type(answer["message_index"]) is not int or answer["message_index"] < 0:
+        raise ValueError("history evidence has an invalid message index")
+    quote = answer["quote"]
+    if (not isinstance(quote, str) or not quote.strip()
+            or len(quote) > history.MAX_EXCERPT):
+        raise ValueError("history evidence has an invalid quote")
+    return answer
+
+
+def verify_extractive_record(answer, results):
+    if answer["status"] == "unsupported":
+        return {"status": "unsupported", "answer": UNSUPPORTED_ANSWER}
+    if not isinstance(results, dict) or not isinstance(results.get("results"), list):
+        raise ValueError("history evidence has invalid search results")
+    source = next((item for item in results["results"]
+                   if isinstance(item, dict)
+                   and item.get("message_index") == answer["message_index"]),
+                  None)
+    if source is None:
+        raise ValueError("history evidence references a message outside the search results")
+    excerpt, quote = source.get("excerpt"), answer["quote"]
+    if not isinstance(excerpt, str) or quote not in excerpt:
+        raise ValueError("history answer quote is not present in the cited excerpt")
+    return {"status": "supported", "answer": quote,
+            "message_index": answer["message_index"], "quote": answer["quote"]}
+
+
+def verify_extractive_answer(events, results):
+    return verify_extractive_record(parse_extractive_answer(events), results)
+
+
+def _reject_duplicate_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError("invalid JSON value: " + value)
 
 
 def update_index(root, conversation_id, config):
