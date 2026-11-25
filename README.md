@@ -542,6 +542,9 @@ limits are preflighted at startup.
   `503` with `Retry-After: 1`; they are not queued indefinitely.
 - Client-owned tool results are limited to 256 KiB and encoded as text data;
   control-looking content cannot create protocol control segments.
+- `GET /v1/moirai/metrics` exposes aggregate-only admission, first-visible-event,
+  generation, engine-start, disconnect-drain, and MCP timing counters. It does
+  not include prompts, model output, tool arguments, or tool results.
 - Python gateway shutdown waits for active generation and is not an immediate
   cancellation mechanism. A stuck frontend or engine can delay shutdown; forced
   termination of the gateway itself cannot guarantee child cleanup.

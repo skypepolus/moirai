@@ -34,8 +34,10 @@ gateway does not participate.
 Phase 8 hardens the Python implementation without moving agent or MCP logic
 into Moirae. It adds explicit evidence for malformed model output, disconnect
 and cancellation behavior, concurrent access, prompt-injection framing,
-redaction, and session recovery. C99 support is deferred until the Python
-feature set is complete.
+redaction, aggregate performance measurements, and session recovery. The
+hardening checkpoint is complete; the next phase adds configuration readiness,
+followed by stricter queue and cancellation policy. C99 support is
+deferred until the Python feature set is complete.
 
 ## Architectural boundary
 

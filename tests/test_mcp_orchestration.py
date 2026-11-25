@@ -35,6 +35,17 @@ class MCPOrchestrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_orchestration.parse_call(
                 call, {"other/echo"})
+        secret_name = "private-tool-secret"
+        private_call = [
+            ("control", "<tool_call>"),
+            ("text", json.dumps({
+                "name": secret_name, "arguments": {"text": "hello"},
+            })),
+            ("control", "</tool_call>"),
+        ]
+        with self.assertRaises(ValueError) as error:
+            mcp_orchestration.parse_call(private_call, {"other/echo"})
+        self.assertNotIn(secret_name, str(error.exception))
 
     def test_parse_client_call_accepts_json_string_arguments_only_when_enabled(self):
         call = [
@@ -93,6 +104,9 @@ class MCPOrchestrationTests(unittest.TestCase):
         self.assertEqual(events, [("text", "done"), ("end", "ETX")])
         self.assertEqual(tool_events[0]["name"], "local/echo")
         self.assertTrue(session.send.called)
+        self.assertEqual(coordinator.metrics()["mcp_tool_calls"], 1)
+        self.assertGreaterEqual(
+            coordinator.metrics()["mcp_tool_seconds_total"], 0)
 
     def test_round_limit_never_executes_extra_call(self):
         coordinator = Coordinator({})

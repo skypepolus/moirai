@@ -284,6 +284,24 @@ class Coordinator:
         self.mcp_servers = mcp_servers or {}
         self._lock = threading.Lock()
         self._closing = threading.Event()
+        self._metrics_lock = threading.Lock()
+        self._metrics = {
+            "generations_started": 0,
+            "active_generations": 0,
+            "busy_rejections": 0,
+            "disconnects_drained": 0,
+            "generation_seconds_total": 0.0,
+            "generation_seconds_max": 0.0,
+            "first_event_seconds_total": 0.0,
+            "first_event_seconds_max": 0.0,
+            "first_events": 0,
+            "model_input_bytes_total": 0,
+            "model_input_bytes_max": 0,
+            "engine_sessions_started": 0,
+            "mcp_tool_calls": 0,
+            "mcp_tool_seconds_total": 0.0,
+            "mcp_tool_seconds_max": 0.0,
+        }
         self._session = None
         self._conversation = None
         self._orchestration_tools = set()
@@ -291,13 +309,62 @@ class Coordinator:
     @contextlib.contextmanager
     def admission(self):
         if not self._lock.acquire(blocking=False):
+            with self._metrics_lock:
+                self._metrics["busy_rejections"] += 1
             raise BusyError("coordinator is busy")
+        started = time.monotonic()
+        accepted = False
         try:
             if self._closing.is_set():
                 raise EngineError("coordinator is shutting down")
+            with self._metrics_lock:
+                self._metrics["generations_started"] += 1
+                self._metrics["active_generations"] = 1
+                accepted = True
             yield
         finally:
             self._lock.release()
+            if accepted:
+                elapsed = time.monotonic() - started
+                with self._metrics_lock:
+                    self._metrics["active_generations"] = 0
+                    self._metrics["generation_seconds_total"] += elapsed
+                    self._metrics["generation_seconds_max"] = max(
+                        self._metrics["generation_seconds_max"], elapsed)
+
+    def note_disconnect_drained(self):
+        with self._metrics_lock:
+            self._metrics["disconnects_drained"] += 1
+
+    def metrics(self):
+        with self._metrics_lock:
+            return dict(self._metrics)
+
+    def note_metric(self, name, amount=1):
+        with self._metrics_lock:
+            self._metrics[name] += amount
+
+    def note_metric_bytes(self, label, size):
+        with self._metrics_lock:
+            self._metrics[label + "_bytes_total"] += size
+            self._metrics[label + "_bytes_max"] = max(
+                self._metrics[label + "_bytes_max"], size)
+
+    def note_first_event(self, started):
+        elapsed = max(0.0, time.monotonic() - started)
+        with self._metrics_lock:
+            self._metrics["first_events"] += 1
+            self._metrics["first_event_seconds_total"] += elapsed
+            self._metrics["first_event_seconds_max"] = max(
+                self._metrics["first_event_seconds_max"], elapsed)
+
+    def note_mcp_tool_call(self, started):
+        elapsed = max(0.0, time.monotonic() - started)
+        with self._metrics_lock:
+            self._metrics["mcp_tool_calls"] += 1
+            self._metrics["mcp_tool_seconds_total"] += elapsed
+            self._metrics["mcp_tool_seconds_max"] = max(
+                self._metrics["mcp_tool_seconds_max"], elapsed)
 
     def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False):
         """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
@@ -319,6 +386,8 @@ class Coordinator:
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
             session, reuse = self._select_session(model, messages, session_id)
+            if not reuse:
+                self.note_metric("engine_sessions_started", 1)
             conversation = self._conversation
             if session_id is not None:
                 yield ("session", conversation.id)
@@ -340,6 +409,8 @@ class Coordinator:
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, messages[-1][1], reuse, memory, summary,
                 tool_catalog, client_tools)
+            input_bytes = len(message)
+            self.note_metric_bytes("model_input", input_bytes)
             yield from self._run_turn(session, conversation, template, messages,
                                       canonical_messages, message, raw_template, reuse,
                                       session_id is not None, memory, orchestration,
@@ -582,7 +653,11 @@ class Coordinator:
                 raise EngineError("MCP tool request limit exceeded")
             try:
                 name, arguments = mcp_orchestration.parse_call(events, allowed)
-                result = mcp_orchestration.call(registry, name, arguments)
+                tool_started = time.monotonic()
+                try:
+                    result = mcp_orchestration.call(registry, name, arguments)
+                finally:
+                    self.note_mcp_tool_call(tool_started)
                 framed = mcp_orchestration.response({
                     "tool": name, "result": result["result"],
                 })

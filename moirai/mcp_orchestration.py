@@ -151,8 +151,7 @@ def parse_call(events, allowed_names, allow_string_arguments=False):
     if not isinstance(call["arguments"], dict):
         raise ValueError("tool call arguments must be an object")
     if call["name"] not in allowed_names:
-        raise ValueError("unsupported tool name: %s" % json.dumps(
-            call["name"], ensure_ascii=True))
+        raise ValueError("unsupported tool name")
     return call["name"], call["arguments"]
 
 

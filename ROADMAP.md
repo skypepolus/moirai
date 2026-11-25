@@ -444,7 +444,7 @@ Granite-H Metal libraries beside its backend executable.
 
 ## 8. Python hardening
 
-**Status:** in progress. Client and MCP tool parsing now distinguishes exact
+**Status:** complete for the current Python scope. Client and MCP tool parsing now distinguishes exact
 OpenAI client tool calls from namespaced configured MCP calls, including
 OpenAI-style JSON-string arguments. Live Continue CLI validation and the
 existing fake regression suite provide the baseline; hardening focuses on
@@ -471,6 +471,11 @@ capped at 256 KiB, and control-looking text in results remains in text
 segments rather than becoming protocol controls. Concurrent generation requests
 are rejected immediately with `503` and `Retry-After: 1` instead of entering an
 unbounded queue; the active request continues and retains its session state.
+`/v1/moirai/metrics` reports aggregate active/admitted/busy/disconnect counts,
+input bytes, first-visible-event and generation timing, engine-session starts,
+and configured MCP-call timing without request payloads. Redaction tests reject
+unsupported tool names without echoing them, and process diagnostics remain
+command/environment-free.
 
 ## 9. Configuration preflight and readiness
 

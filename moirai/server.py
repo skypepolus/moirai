@@ -151,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
                 for name in self.coordinator.models]})
         elif path == "/v1/moirai/session":
             self._json(200, {"session": self.coordinator.current()})
+        elif path == "/v1/moirai/metrics":
+            self._json(200, {"metrics": self.coordinator.metrics()})
         else:
             self._error(404, "not found")
 
@@ -231,6 +233,7 @@ class Handler(BaseHTTPRequestHandler):
         return session_id
 
     def _generate_response(self, body, model, messages, session_id, tools=()):
+        started = time.monotonic()
         try:
             with self.coordinator.admission():
                 generation = self.coordinator.generate(
@@ -243,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                             return self._error(409, str(exc))
                         except (EngineError, OSError) as exc:
                             return self._error(502, str(exc))
-                    events = visible(generation)
+                    events = self._timed_events(visible(generation), started)
                     if body.get("stream"):
                         self._stream(model, events, session_id)
                     else:
@@ -256,6 +259,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         except EngineError as exc:
             return self._error(503, str(exc))
+
+    def _timed_events(self, events, started):
+        first = True
+        for event in events:
+            if first:
+                self.coordinator.note_first_event(started)
+                first = False
+            yield event
 
     def _chunk(self, cid, model, delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
@@ -323,6 +334,8 @@ class Handler(BaseHTTPRequestHandler):
         except (EngineError, OwnershipError, OSError) as exc:
             emit({"error": {"message": str(exc)}})
         emit(b"[DONE]")
+        if not alive:
+            self.coordinator.note_disconnect_drained()
 
     def _stream_headers(self, session_id):
         headers = [("Cache-Control", "no-cache"), ("Connection", "close")]

@@ -416,6 +416,17 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(errors, [(503, "1")])
         self.assertEqual(len(replies), 1)
         self.assertIn("echo: first", replies[0])
+        metrics = json.load(urllib.request.urlopen(
+            self.url + "/v1/moirai/metrics"))["metrics"]
+        self.assertEqual(metrics["busy_rejections"], 1)
+        self.assertEqual(metrics["generations_started"], 1)
+        self.assertEqual(metrics["active_generations"], 0)
+        self.assertEqual(metrics["first_events"], 1)
+        self.assertEqual(metrics["engine_sessions_started"], 1)
+        self.assertGreater(metrics["model_input_bytes_total"], 0)
+        self.assertGreater(metrics["generation_seconds_total"], 0)
+        self.assertGreaterEqual(metrics["generation_seconds_max"], 0)
+        self.assertGreaterEqual(metrics["first_event_seconds_total"], 0)
 
     def test_oversized_client_tool_result_is_rejected_without_session_change(self):
         if self.proc:
@@ -473,6 +484,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(consumed, ["text", "end"])
         self.assertTrue(handler.close_connection)
         handler.wfile.write.assert_called_once()
+        self.assertEqual(self.coordinator.metrics()["disconnects_drained"], 1)
 
     def test_omitted_model_uses_default(self):
         reply = json.loads(self.post([{"role": "user", "content": "hello"}], model=None))
