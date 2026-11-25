@@ -14,6 +14,7 @@ from .coordinator import Coordinator, EngineError
 from .ownership import OwnershipError
 
 _THINK = re.compile(r"^</?think>$")
+MAX_REQUEST_BYTES = 1024 * 1024
 
 
 def message_text(content):
@@ -185,7 +186,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_completion(self):
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            length = int(self.headers.get("Content-Length", 0))
+            if length <= 0 or length > MAX_REQUEST_BYTES:
+                raise ValueError("request body must be between 1 byte and 1 MiB")
+            body = json.loads(self.rfile.read(length))
             messages = chat_messages(body.get("messages"))
             tools = client_tools(body)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:

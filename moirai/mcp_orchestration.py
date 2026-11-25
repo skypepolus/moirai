@@ -130,7 +130,10 @@ def parse_call(events, allowed_names, allow_string_arguments=False):
         return result
     def constant(value):
         raise ValueError("invalid JSON value: " + value)
-    call = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    try:
+        call = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("tool call JSON is invalid") from exc
     if not isinstance(call, dict):
         raise ValueError("tool call must be an object")
     if set(call) != {"name", "arguments"}:
@@ -140,8 +143,11 @@ def parse_call(events, allowed_names, allow_string_arguments=False):
     if allow_string_arguments and isinstance(call["arguments"], str):
         if len(call["arguments"].encode("utf-8")) > MAX_CALL_BYTES:
             raise ValueError("MCP tool call exceeds size limit")
-        call["arguments"] = json.loads(
-            call["arguments"], object_pairs_hook=pairs, parse_constant=constant)
+        try:
+            call["arguments"] = json.loads(
+                call["arguments"], object_pairs_hook=pairs, parse_constant=constant)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("tool call arguments JSON is invalid") from exc
     if not isinstance(call["arguments"], dict):
         raise ValueError("tool call arguments must be an object")
     if call["name"] not in allowed_names:

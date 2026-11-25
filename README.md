@@ -536,6 +536,8 @@ limits are preflighted at startup.
   context, follow-ups, streaming, and larger text prompts; the C99 gateway does
   not yet preserve role context or client-owned tools.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
+- Chat-completions bodies are limited to 1 MiB before JSON parsing, including
+  conversation, tool schemas, and tool-result text.
 - Python gateway shutdown waits for active generation and is not an immediate
   cancellation mechanism. A stuck frontend or engine can delay shutdown; forced
   termination of the gateway itself cannot guarantee child cleanup.

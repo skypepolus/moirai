@@ -1,17 +1,18 @@
-# Current phase: coding-assistant and MCP foundation
+# Current phase: Python hardening
 
 ## Status
 
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real
-Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. An optional
-Python CLI can discover and explicitly call configured local MCP tools; it is
-not connected to the model or gateway. Coding-agent tool calls are not
-implemented. The Python gateway supports
-catalog-backed chat templates and a role-labeled transcript fallback. Aider
-has completed a two-turn live edit smoke test, with a session rebuild between
-turns. Live testing with Continue Chat remains pending. The C99 gateway retains
-its prior user-text-only behavior.
+Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. The Python
+MCP CLI and managed gateway can discover and orchestrate configured local stdio
+tools with namespaced, allowlisted calls. Client-owned coding-agent tools are
+also supported for Granite-H: Moirai returns OpenAI `tool_calls`, accepts the
+subsequent tool result, and never executes the client-owned action. The Python
+gateway supports catalog-backed chat templates and a role-labeled transcript
+fallback. Continue CLI 1.5.47 completed a live read-only Granite-H
+workspace-tool round trip, and Aider completed an earlier two-turn live edit
+smoke test. The C99 gateway retains its prior user-text-only behavior.
 
 The Python implementation also provides a standalone local terminal chat with
 explicit code-file attachments and same-ID Moirae session restart. Its current
@@ -30,10 +31,11 @@ operator checks for non-cooperating users and have isolated fake-engine tests,
 not live crash tests. A live Qwen 32B/72B/32B replay was exercised. The C99
 gateway does not participate.
 
-The next phase is to make moirai a reliable boundary for coding-assistant
-clients and a safe orchestrator for tools, without moving agent or MCP logic
-into Moirae. Implement the planned features in Python first; defer
-high-performance C versions until the Python feature set is complete.
+Phase 8 hardens the Python implementation without moving agent or MCP logic
+into Moirae. It adds explicit evidence for malformed model output, disconnect
+and cancellation behavior, concurrent access, prompt-injection framing,
+redaction, and session recovery. C99 support is deferred until the Python
+feature set is complete.
 
 ## Architectural boundary
 
@@ -54,27 +56,14 @@ high-performance C versions until the Python feature set is complete.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the existing request and session
 flow.
 
-## MVP scope
+## Completed foundation
 
-1. Establish Continue Chat mode as the first coding-assistant client, using
-   the existing OpenAI-compatible endpoint. The Python gateway has a
-   text-only role-context adapter; verify actual Continue requests and useful
-   code-context behavior before claiming compatibility. Do not claim
-   autonomous edit/agent support yet.
-   The standalone terminal UI is an additional local chat path and does not
-   replace this compatibility target.
-2. Extend the optional, explicitly configured local stdio MCP client beyond its
-   current standalone CLI once gateway policy and lifecycle are designed.
-   The CLI discovers tools and validates explicitly confirmed calls.
-3. Add a bounded moirai-side loop for its configured MCP tools. Because the
-   Moirae output protocol is plain text, the MVP may use a strict internal
-   tool-request envelope. Buffer a model turn until moirai can distinguish a
-   tool request from a final answer.
-4. Track client-visible conversation history separately from internal tool
-   requests and results, so tool rounds do not invalidate Moirae session
-   reuse.
-5. Add fake-MCP and fake-model integration tests before exercising a real
-   MCP server and model.
+1. Continue CLI uses the Python OpenAI endpoint with role-aware context.
+2. Local stdio MCP discovery, allowlists, schema checks, lifecycle cleanup, and
+   explicit CLI confirmation are implemented.
+3. Managed Granite-H sessions can run bounded configured-MCP loops.
+4. Client-visible and internal tool events remain separate.
+5. Client-owned and MCP tool paths have fake-model and real-protocol coverage.
 
 ## Safety and reliability requirements
 
@@ -85,8 +74,7 @@ flow.
 - Start with read-only tools. Require explicit user approval before enabling
   side-effecting tools.
 - Serialize model generation consistently with the existing one-live-session
-  coordinator. Define cancellation and client-disconnect behavior for active
-  tool calls.
+  coordinator. Define and test cancellation and disconnect behavior.
 - Hold the per-session ownership lock through engine shutdown and history
   updates; reject simultaneous ownership. On crash, verify child processes and
   reconcile incomplete history before allowing a handoff. Resource limits for
@@ -95,16 +83,16 @@ flow.
   assistant text. Initially, streaming may begin only after tool orchestration
   has reached the final answer.
 
-## Completion criteria
+## Phase 8 exit criteria
 
-- A coding-assistant chat request can include relevant code context and get a
-  useful answer through moirai.
-- A configured fake MCP tool can be discovered, called, validated, and
-  followed by a final model answer.
-- Invalid calls, timeouts, tool errors, disconnects, and tool-round limits
-  return explicit errors and do not leave a corrupted reusable session.
-- The current Chatbox path and existing Python/C gateway tests remain
-  functional.
+- Malformed model tool calls and oversized or untrusted results fail
+  explicitly without exposing sensitive payloads.
+- Client disconnects and cancellation boundaries leave the engine session in
+  a known, tested state.
+- Concurrent request rejection and process/resource diagnostics remain
+  deterministic.
+- Prompt injection through tool results remains data, not protocol controls.
+- The Continue, Chatbox, and existing Python/C gateway paths remain covered.
 - C99 MCP/tool parity is deferred until the planned Python features are
   complete; it must not be implied by Python-only support.
 

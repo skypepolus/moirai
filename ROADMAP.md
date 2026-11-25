@@ -425,14 +425,15 @@ one tool-call delta and one `tool_calls` finish reason. Request-scoped client
 tools take precedence over configured memory or MCP behavior; moirai records
 them as client-owned events and never executes them.
 
-Tool results currently use the existing managed-session continuation path.
-Only Granite-H's native tool template is supported, and `required`/specific
-tool choices are validated but do not yet force a request. Cline/Roo and a
-real Continue Agent workspace round trip remain unverified.
+Tool results use the existing managed-session or standard transcript
+continuation path. Only Granite-H's native tool template is supported, and
+`required`/specific tool choices are validated but do not yet force a request.
+Cline/Roo and write-capable Continue Agent actions remain unverified.
 
 **Exit condition:** the selected coding agent can read context and complete a
 safe workspace-tool round trip with moirai; no claim of support based only on
-successful model listing or plain chat.
+successful model listing or plain chat. This condition is met for Continue
+CLI read-only agent use.
 
 **Current checkpoint:** fake-model non-streaming and SSE round trips, result
 continuation, validation, session reuse, and separation from configured history
@@ -442,6 +443,12 @@ Moirai completed with the correct answer. The installed Q4 runtime needs the
 Granite-H Metal libraries beside its backend executable.
 
 ## 8. Python hardening
+
+**Status:** in progress. Client and MCP tool parsing now distinguishes exact
+OpenAI client tool calls from namespaced configured MCP calls, including
+OpenAI-style JSON-string arguments. Live Continue CLI validation and the
+existing fake regression suite provide the baseline; hardening focuses on
+failure behavior rather than expanding supported clients.
 
 - Add tests for concurrent HTTP requests, cancellation/disconnect behavior,
   malformed tool output, prompt injection in tool results, memory
@@ -453,6 +460,13 @@ Granite-H Metal libraries beside its backend executable.
 - Keep MCP/agent support Python-only until the later C implementation.
 - Add remote MCP transports only after stdio lifecycle, permissions, and
   error behavior are stable.
+
+**Checkpoint:** chat-completions request bodies are capped at 1 MiB before JSON
+parsing. Client and MCP tool JSON now converts malformed nested/string argument
+failures into redacted errors without echoing payloads, and malformed client
+tool output is verified to drop the unhealthy session and recover on the next
+request. A streaming write failure is tested to keep draining the model output
+so disconnects preserve the completed session state.
 
 ## 9. Configuration preflight and readiness
 

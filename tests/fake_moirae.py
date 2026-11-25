@@ -82,6 +82,12 @@ elif role == "output":
                     continue
             if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):
                 if '"tool_call_id":' not in text:
+                    if os.environ.get("FAKE_MOIRAE_MALFORMED_CLIENT_TOOL"):
+                        out.write(b'\x02\x1d<tool_call>\x1a\x1e'
+                                  b'{"name":"read_file","arguments":"token-secret"}'
+                                  b'\x1a\x1d</tool_call>\x1a\x03')
+                        out.flush()
+                        continue
                     if '"name": "Read"' in text:
                         out.write(b'\x02\x1d<tool_call>\x1a\x1e'
                                   b'{"name":"Read","arguments":{"filepath":"README.md"}}'

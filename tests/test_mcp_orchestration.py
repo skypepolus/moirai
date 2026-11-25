@@ -52,6 +52,22 @@ class MCPOrchestrationTests(unittest.TestCase):
                 call, {"Read"}, allow_string_arguments=True),
             ("Read", {"filepath": "README.md"}))
 
+    def test_parse_call_rejects_invalid_string_arguments_without_payload(self):
+        secret = "token-secret"
+        call = [
+            ("control", "<tool_call>"),
+            ("text", json.dumps({
+                "name": "Read",
+                "arguments": '{"filepath":"' + secret,
+            })),
+            ("control", "</tool_call>"),
+        ]
+        with self.assertRaisesRegex(
+                ValueError, "tool call arguments JSON is invalid") as error:
+            mcp_orchestration.parse_call(
+                call, {"Read"}, allow_string_arguments=True)
+        self.assertNotIn(secret, str(error.exception))
+
     def test_tool_loop_executes_once_and_sends_untrusted_result(self):
         coordinator = Coordinator({})
         coordinator.mcp_servers = {}

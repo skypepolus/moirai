@@ -389,6 +389,45 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
 
+    def test_oversized_chat_request_is_rejected_before_parsing(self):
+        with socket.create_connection(
+                ("127.0.0.1", self.server.server_port), timeout=5) as client:
+            client.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 1048577\r\n\r\n")
+            client.shutdown(socket.SHUT_WR)
+            chunks = []
+            while chunk := client.recv(4096):
+                chunks.append(chunk)
+            response = b"".join(chunks)
+        self.assertIn(b" 400 ", response)
+        self.assertIn(b"1 MiB", response)
+        self.assertEqual(self.active(), [])
+
+    def test_stream_disconnect_drains_all_generation_events(self):
+        consumed = []
+
+        def events():
+            consumed.append("text")
+            yield "first", None
+            consumed.append("end")
+            yield "", "ETX"
+
+        handler = object.__new__(Handler)
+        handler._stream_headers = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler.wfile = mock.Mock()
+        handler.wfile.write.side_effect = BrokenPipeError()
+        handler.close_connection = False
+
+        handler._stream("fake", events())
+
+        self.assertEqual(consumed, ["text", "end"])
+        self.assertTrue(handler.close_connection)
+        handler.wfile.write.assert_called_once()
+
     def test_omitted_model_uses_default(self):
         reply = json.loads(self.post([{"role": "user", "content": "hello"}], model=None))
         self.assertEqual(reply["model"], "fake")
@@ -529,6 +568,38 @@ class GatewayTests(unittest.TestCase):
                 self.post([{"role": "user", "content": "hello"}],
                           tools=[invalid])
             self.assertEqual(ctx.exception.code, 400)
+
+    def test_malformed_client_tool_output_redacts_payload_and_recovers(self):
+        if self.proc:
+            self.skipTest("tool protocol is Python gateway")
+        self.coordinator.models["granite"] = dict(
+            self.coordinator.models["fake"], chat_template="granite-4.0-h-small")
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object"},
+            },
+        }]
+        env = {
+            "FAKE_MOIRAE_CLIENT_TOOL": "1",
+            "FAKE_MOIRAE_MALFORMED_CLIENT_TOOL": "1",
+        }
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.post(
+                    [{"role": "user", "content": "inspect README"}],
+                    model="granite", tools=tools)
+        self.assertEqual(ctx.exception.code, 502)
+        body = ctx.exception.read().decode()
+        self.assertIn("invalid client tool request", body)
+        self.assertNotIn("token-secret", body)
+        self.assertEqual(self.active(), [])
+
+        reply = json.loads(self.post(
+            [{"role": "user", "content": "hello"}], model="granite"))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        self.assertIn("echo:", reply["choices"][0]["message"]["content"])
 
     def test_client_owned_tool_call_streaming_shape(self):
         if self.proc:
