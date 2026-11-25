@@ -1,8 +1,9 @@
 """Runs Moirae sessions and turns user messages into streamed replies."""
 from __future__ import annotations
 
-import os
+import contextlib
 import json
+import os
 import re
 import select
 import sqlite3
@@ -20,6 +21,10 @@ from . import resources
 
 
 class EngineError(RuntimeError):
+    pass
+
+
+class BusyError(EngineError):
     pass
 
 
@@ -283,7 +288,18 @@ class Coordinator:
         self._conversation = None
         self._orchestration_tools = set()
 
-    def generate(self, model, messages, session_id=None, client_tools=None):
+    @contextlib.contextmanager
+    def admission(self):
+        if not self._lock.acquire(blocking=False):
+            raise BusyError("coordinator is busy")
+        try:
+            if self._closing.is_set():
+                raise EngineError("coordinator is shutting down")
+            yield
+        finally:
+            self._lock.release()
+
+    def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False):
         """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
         if model not in self.models:
             raise EngineError("unknown model: " + model)
@@ -300,9 +316,8 @@ class Coordinator:
             raise EngineError("compaction requires a managed conversation")
         if client_tools and self.models[model].get("chat_template", model) != "granite-4.0-h-small":
             raise EngineError("client-owned tools currently require the Granite-H template")
-        with self._lock:
-            if self._closing.is_set():
-                raise EngineError("coordinator is shutting down")
+        context = contextlib.nullcontext() if _admitted else self.admission()
+        with context:
             session, reuse = self._select_session(model, messages, session_id)
             conversation = self._conversation
             if session_id is not None:

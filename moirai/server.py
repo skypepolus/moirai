@@ -10,7 +10,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .coordinator import Coordinator, EngineError
+from .coordinator import BusyError, Coordinator, EngineError
+from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
 
 _THINK = re.compile(r"^</?think>$")
@@ -52,10 +53,13 @@ def chat_messages(messages):
             tool_id = message.get("tool_call_id")
             if not isinstance(tool_id, str) or not tool_id:
                 raise ValueError("tool messages require tool_call_id")
-            result.append(("user", json.dumps({
+            payload = json.dumps({
                 "tool_call_id": tool_id,
                 "content": message_text(content),
-            }, ensure_ascii=True)))
+            }, ensure_ascii=True)
+            if len(payload.encode("utf-8")) > MAX_RESULT_BYTES:
+                raise ValueError("tool result exceeds 256 KiB")
+            result.append(("user", payload))
         else:
             result.append((role, message_text(content)))
     if result[-1][0] != "user":
@@ -227,23 +231,31 @@ class Handler(BaseHTTPRequestHandler):
         return session_id
 
     def _generate_response(self, body, model, messages, session_id, tools=()):
-        generation = self.coordinator.generate(
-            model, messages, session_id, tools or None)
         try:
-            if session_id is not None:
+            with self.coordinator.admission():
+                generation = self.coordinator.generate(
+                    model, messages, session_id, tools or None, _admitted=True)
                 try:
-                    session_id = next(generation)[1]
-                except OwnershipError as exc:
-                    return self._error(409, str(exc))
-                except (EngineError, OSError) as exc:
-                    return self._error(502, str(exc))
-            events = visible(generation)
-            if body.get("stream"):
-                self._stream(model, events, session_id)
-            else:
-                self._complete(model, events, session_id)
-        finally:
-            generation.close()
+                    if session_id is not None:
+                        try:
+                            session_id = next(generation)[1]
+                        except OwnershipError as exc:
+                            return self._error(409, str(exc))
+                        except (EngineError, OSError) as exc:
+                            return self._error(502, str(exc))
+                    events = visible(generation)
+                    if body.get("stream"):
+                        self._stream(model, events, session_id)
+                    else:
+                        self._complete(model, events, session_id)
+                finally:
+                    generation.close()
+        except BusyError:
+            self._headers(503, extra=[
+                ("Content-Length", "0"), ("Retry-After", "1")])
+            self.end_headers()
+        except EngineError as exc:
+            return self._error(503, str(exc))
 
     def _chunk(self, cid, model, delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),

@@ -161,7 +161,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=10), 0)
         self.assertTrue((sessions[0] / "stop").exists())
 
-    def test_closing_rejects_queued_generation(self):
+    def test_busy_generation_is_not_queued_during_closing(self):
         coordinator = Coordinator({"fake": {}})
         coordinator._lock.acquire()
         started = threading.Event()
@@ -185,7 +185,7 @@ class LifecycleTests(unittest.TestCase):
             coordinator._lock.release()
             thread.join(timeout=2)
             request.join(timeout=2)
-        self.assertEqual(errors, ["coordinator is shutting down"])
+        self.assertEqual(errors, ["coordinator is busy"])
 
     def test_shutdown_timeout_still_terminates_and_reaps_children(self):
         session = object.__new__(Session)
@@ -388,6 +388,52 @@ class GatewayTests(unittest.TestCase):
         reply = json.loads(self.post([{"role": "user", "content": "hello"}]))
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+
+    def test_busy_coordinator_rejects_concurrent_gateway_request(self):
+        if self.proc:
+            self.skipTest("concurrency policy is Python-only")
+        replies, errors = [], []
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_HOLD_REPLY": "1"}):
+            thread = threading.Thread(target=lambda: replies.append(
+                self.post([{"role": "user", "content": "first"}])))
+            thread.start()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                sessions = list(Path(self.tmp.name).iterdir())
+                if sessions and (sessions[0] / "waiting").exists():
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("generation did not reach the hold point")
+            try:
+                self.post([{"role": "user", "content": "second"}])
+            except urllib.error.HTTPError as exc:
+                errors.append((exc.code, exc.headers.get("Retry-After")))
+            finally:
+                (sessions[0] / "release").touch()
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [(503, "1")])
+        self.assertEqual(len(replies), 1)
+        self.assertIn("echo: first", replies[0])
+
+    def test_oversized_client_tool_result_is_rejected_without_session_change(self):
+        if self.proc:
+            self.skipTest("tool protocol is Python gateway")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post([
+                {"role": "tool", "tool_call_id": "call_test",
+                 "content": "x" * (256 * 1024)},
+            ], tools=[{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object"},
+                },
+            }])
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("256 KiB", ctx.exception.read().decode())
+        self.assertEqual(self.active(), [])
 
     def test_oversized_chat_request_is_rejected_before_parsing(self):
         with socket.create_connection(

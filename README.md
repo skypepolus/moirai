@@ -538,6 +538,10 @@ limits are preflighted at startup.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
 - Chat-completions bodies are limited to 1 MiB before JSON parsing, including
   conversation, tool schemas, and tool-result text.
+- One generation runs at a time. Additional chat-completions requests receive
+  `503` with `Retry-After: 1`; they are not queued indefinitely.
+- Client-owned tool results are limited to 256 KiB and encoded as text data;
+  control-looking content cannot create protocol control segments.
 - Python gateway shutdown waits for active generation and is not an immediate
   cancellation mechanism. A stuck frontend or engine can delay shutdown; forced
   termination of the gateway itself cannot guarantee child cleanup.

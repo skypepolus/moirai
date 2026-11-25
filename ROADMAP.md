@@ -466,7 +466,11 @@ parsing. Client and MCP tool JSON now converts malformed nested/string argument
 failures into redacted errors without echoing payloads, and malformed client
 tool output is verified to drop the unhealthy session and recover on the next
 request. A streaming write failure is tested to keep draining the model output
-so disconnects preserve the completed session state.
+so disconnects preserve the completed session state. Client tool results are
+capped at 256 KiB, and control-looking text in results remains in text
+segments rather than becoming protocol controls. Concurrent generation requests
+are rejected immediately with `503` and `Retry-After: 1` instead of entering an
+unbounded queue; the active request continues and retains its session state.
 
 ## 9. Configuration preflight and readiness
 
