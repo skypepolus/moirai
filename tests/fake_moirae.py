@@ -80,6 +80,13 @@ elif role == "output":
                               b'{"query":"old fact"}}\x1a\x1d</tool_call>\x1a\x03')
                     out.flush()
                     continue
+            if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):
+                if '"tool_call_id":' not in text:
+                    out.write(b'\x02\x1d<tool_call>\x1a\x1e'
+                              b'{"name":"read_file","arguments":{"path":"README.md"}}'
+                              b'\x1a\x1d</tool_call>\x1a\x03')
+                    out.flush()
+                    continue
             if os.environ.get("FAKE_MOIRAE_CONTROL"):
                 out.write(b"\x02\x1dthink\x1a\x1eecho: \x1a")
             else:

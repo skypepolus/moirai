@@ -40,12 +40,54 @@ def chat_messages(messages):
         if not isinstance(message, dict):
             raise ValueError("each message must be an object")
         role = message.get("role")
-        if role not in ("system", "developer", "user", "assistant"):
+        if role not in ("system", "developer", "user", "assistant", "tool"):
             raise ValueError("unsupported message role: %s" % role)
-        result.append((role, message_text(message.get("content"))))
+        content = message.get("content")
+        if role == "assistant" and message.get("tool_calls") is not None:
+            if content is not None and not isinstance(content, str):
+                raise ValueError("assistant tool-call content must be a string or null")
+            result.append(("assistant", content or ""))
+        elif role == "tool":
+            tool_id = message.get("tool_call_id")
+            if not isinstance(tool_id, str) or not tool_id:
+                raise ValueError("tool messages require tool_call_id")
+            result.append(("user", json.dumps({
+                "tool_call_id": tool_id,
+                "content": message_text(content),
+            }, ensure_ascii=True)))
+        else:
+            result.append((role, message_text(content)))
     if result[-1][0] != "user":
-        raise ValueError("the last message must come from the user")
+        raise ValueError("the last message must come from the user or a tool")
     return result
+
+
+def client_tools(body):
+    tools = body.get("tools", [])
+    if not isinstance(tools, list):
+        raise ValueError("tools must be an array")
+    normalized = []
+    names = set()
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            raise ValueError("only function tools are supported")
+        function = tool.get("function")
+        if (not isinstance(function, dict) or
+                not isinstance(function.get("name"), str) or
+                not function["name"] or function["name"] in names or
+                not isinstance(function.get("parameters", {}), dict)):
+            raise ValueError("function tools require distinct names and object parameters")
+        names.add(function["name"])
+        normalized.append(tool)
+    choice = body.get("tool_choice", "auto")
+    if choice not in ("auto", "none", "required") and not (
+            isinstance(choice, dict) and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict)
+            and choice["function"].get("name") in names):
+        raise ValueError("invalid tool_choice")
+    if normalized and choice == "none":
+        return []
+    return normalized
 
 
 def visible(events):
@@ -53,6 +95,8 @@ def visible(events):
     for event in events:
         if event[0] == "text":
             yield event[1], None
+        elif event[0] == "client_tool_call":
+            yield {"tool_calls": [event[1]]}, None
         elif event[0] == "control" and _THINK.match(event[1]):
             yield event[1], None
         elif event[0] == "warning":
@@ -143,6 +187,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             messages = chat_messages(body.get("messages"))
+            tools = client_tools(body)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._error(400, "bad request: %s" % exc)
         model = self._model(body)
@@ -152,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
             session_id = self._session_id(body, model, messages)
         except ValueError as exc:
             return self._error(400, str(exc))
-        return self._generate_response(body, model, messages, session_id)
+        return self._generate_response(body, model, messages, session_id, tools)
 
     def _model(self, body):
         model = body.get("model", self.default_model)
@@ -177,8 +222,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("managed sessions require a configured shutdown command")
         return session_id
 
-    def _generate_response(self, body, model, messages, session_id):
-        generation = self.coordinator.generate(model, messages, session_id)
+    def _generate_response(self, body, model, messages, session_id, tools=()):
+        generation = self.coordinator.generate(
+            model, messages, session_id, tools or None)
         try:
             if session_id is not None:
                 try:
@@ -201,13 +247,16 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _finish(reason):
-        return "length" if reason == "ETB" else "stop"
+        return "length" if reason == "ETB" else "tool_calls" if reason == "TOOL" else "stop"
 
     def _complete(self, model, events, session_id=None):
-        text, reason = [], "ETX"
+        text, reason, tool_calls = [], "ETX", []
         try:
             for piece, end in events:
-                text.append(piece)
+                if isinstance(piece, dict):
+                    tool_calls.extend(piece["tool_calls"])
+                else:
+                    text.append(piece)
                 reason = end or reason
         except OwnershipError as exc:
             return self._error(409, str(exc))
@@ -215,11 +264,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(502, str(exc))
         if reason == "CAN":
             return self._error(502, "the backend failed while generating")
+        message = {"role": "assistant", "content": "".join(text) or None}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
         response = {
             "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
             "created": int(time.time()), "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(text)},
-                         "finish_reason": self._finish(reason)}]}
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "tool_calls" if tool_calls else self._finish(reason)}]}
         if session_id is not None:
             response["moirai_session_id"] = session_id
         self._json(200, response)
@@ -248,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
                     if end == "CAN":
                         emit({"error": {"message": "the backend failed while generating"}})
                     emit(self._chunk(cid, model, {}, self._finish(end)))
+                elif isinstance(piece, dict):
+                    emit(self._chunk(cid, model, piece))
                 elif piece:
                     emit(self._chunk(cid, model, {"content": piece}))
         except (EngineError, OwnershipError, OSError) as exc:

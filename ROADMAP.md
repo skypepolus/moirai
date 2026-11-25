@@ -418,9 +418,26 @@ MCP tools configured in moirai.
 - Test against Continue Agent mode first; add Cline/Roo only if their request
   and streaming requirements are met.
 
+**Status:** the Python Granite-H gateway validates and advertises client-owned
+function tools, emits bounded model requests as OpenAI `tool_calls`, and accepts
+tool results for a same-session continuation. SSE emits one tool-call delta and
+one `tool_calls` finish reason. Request-scoped client tools take precedence over
+configured memory or MCP behavior; moirai records them as client-owned events
+and never executes them.
+
+Tool results currently use the existing managed-session continuation path.
+Only Granite-H's native tool template is supported, and `required`/specific
+tool choices are validated but do not yet force a request. Cline/Roo and a
+real Continue Agent workspace round trip remain unverified.
+
 **Exit condition:** the selected coding agent can read context and complete a
 safe workspace-tool round trip with moirai; no claim of support based only on
 successful model listing or plain chat.
+
+**Current checkpoint:** fake-model non-streaming and SSE round trips, result
+continuation, validation, session reuse, and separation from configured history
+tools pass. The full Moirai suite passes 161 tests with 5 optional skips.
+Exit remains conditional on a real coding-agent tool round trip.
 
 ## 8. Python hardening
 

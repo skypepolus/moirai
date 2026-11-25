@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import select
 import sqlite3
@@ -282,7 +283,7 @@ class Coordinator:
         self._conversation = None
         self._orchestration_tools = set()
 
-    def generate(self, model, messages, session_id=None):
+    def generate(self, model, messages, session_id=None, client_tools=None):
         """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
         if model not in self.models:
             raise EngineError("unknown model: " + model)
@@ -297,6 +298,8 @@ class Coordinator:
         compaction = self.models[model].get("compaction")
         if compaction is not None and session_id is None:
             raise EngineError("compaction requires a managed conversation")
+        if client_tools and self.models[model].get("chat_template", model) != "granite-4.0-h-small":
+            raise EngineError("client-owned tools currently require the Granite-H template")
         with self._lock:
             if self._closing.is_set():
                 raise EngineError("coordinator is shutting down")
@@ -321,10 +324,11 @@ class Coordinator:
                 self._orchestration_tools = {tool["name"] for tool in tool_catalog}
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, messages[-1][1], reuse, memory, summary,
-                tool_catalog)
+                tool_catalog, client_tools)
             yield from self._run_turn(session, conversation, template, messages,
                                       canonical_messages, message, raw_template, reuse,
-                                      session_id is not None, memory, orchestration)
+                                      session_id is not None, memory, orchestration,
+                                      client_tools)
 
     def _maybe_compact(self, model, template, prompt_messages, reuse, config):
         if config is None:
@@ -339,7 +343,20 @@ class Coordinator:
         return compaction.compacted_messages(summary, recent), False, summary, True
 
     def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary,
-                     tools=None):
+                     tools=None, client_tools=None):
+        if client_tools is not None:
+            from . import mcp_orchestration
+            if reuse:
+                return wire.encode_segments(
+                    mcp_orchestration.response(json.loads(user))), True
+            normalized = []
+            for tool in client_tools:
+                copied = dict(tool["function"])
+                copied["name"] = tool["function"]["name"]
+                copied["inputSchema"] = tool["function"]["parameters"]
+                normalized.append(copied)
+            return wire.encode_segments(
+                mcp_orchestration.initial_prompt(user, normalized)), True
         if tools is not None:
             from . import mcp_orchestration
             return wire.encode_segments(
@@ -416,13 +433,16 @@ class Coordinator:
         return canonical
 
     def _run_turn(self, session, conversation, template, messages, canonical,
-                  message, raw_template, reuse, managed, memory, orchestration=None):
+                  message, raw_template, reuse, managed, memory, orchestration=None,
+                  client_tools=None):
         assistant, controls, segments, tool_events = [], [], [], []
         reason = None
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") == "chatml")
             session.send(message, raw=raw_template)
-            if memory is not None:
+            if client_tools is not None:
+                events = self._client_tool_events(session, client_tools, tool_events)
+            elif memory is not None:
                 events = self._memory_events(session, conversation, memory, tool_events)
             elif orchestration is not None:
                 events = self._mcp_events(session, orchestration, tool_events)
@@ -436,7 +456,7 @@ class Coordinator:
                             raise EngineError("replayed conversation or reply exceeded the engine limit")
                         conversation.finish(canonical, "".join(assistant), controls, segments,
                                             reason, session.id, tool_events)
-                        if memory is not None:
+                        if memory is not None and client_tools is None:
                             try:
                                 from .history_memory import update_index
                                 update_index(self.ownership_root, conversation.id, memory)
@@ -556,6 +576,35 @@ class Coordinator:
             tool_events.append({"name": name, "arguments": arguments,
                                 "result": result["result"]})
             session.send(wire.encode_segments(framed), raw=True)
+
+    def _client_tool_events(self, session, tools, tool_events):
+        from . import mcp_orchestration
+
+        allowed = {tool["function"]["name"] for tool in tools}
+        events, reason = self._bounded_reply_events(session, "client tool model output")
+        has_call = any(event == ("control", "<tool_call>") or
+                       event == ("control", "</tool_call>") for event in events)
+        if not has_call:
+            yield from events
+            yield ("end", reason)
+            return
+        if reason != "ETX":
+            raise EngineError("client tool request did not complete")
+        try:
+            name, arguments = mcp_orchestration.parse_call(events, allowed)
+        except ValueError as exc:
+            raise EngineError("invalid client tool request: %s" % exc) from exc
+        call_id = "call_" + __import__("uuid").uuid4().hex
+        call = {
+            "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(
+                arguments, ensure_ascii=True, allow_nan=False)},
+        }
+        tool_events.append({"name": name, "arguments": arguments,
+                            "result": {"client_owned": True,
+                                       "tool_call_id": call_id}})
+        yield ("client_tool_call", call)
+        yield ("end", "TOOL")
 
     def _bounded_reply_events(self, session, description):
         events, size, reason = [], 0, None

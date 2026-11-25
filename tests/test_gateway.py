@@ -433,6 +433,89 @@ class GatewayTests(unittest.TestCase):
                   if record["running"]]
         self.assertEqual(len(active), 2)
 
+    def test_client_owned_tool_call_and_result_round_trip(self):
+        if self.proc:
+            self.skipTest("tool protocol is Python gateway")
+        self.coordinator.models["granite"] = dict(
+            self.coordinator.models["fake"], chat_template="granite-4.0-h-small",
+            history_memory={"provider": "native"})
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }]
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_CLIENT_TOOL": "1"}):
+            reply = json.loads(self.post(
+                [{"role": "user", "content": "inspect README"}],
+                model="granite", moirai_session_id="new", tools=tools,
+                tool_choice="auto"))
+            choice = reply["choices"][0]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertIsNone(choice["message"]["content"])
+            self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"],
+                             "read_file")
+            call_id = choice["message"]["tool_calls"][0]["id"]
+            session_id = reply["moirai_session_id"]
+            continued = json.loads(self.post([
+                {"role": "tool", "tool_call_id": call_id,
+                 "content": "README contents"}],
+                model="granite", moirai_session_id=session_id, tools=tools))
+            self.assertEqual(continued["choices"][0]["finish_reason"], "stop")
+            self.assertNotIn("tool_calls", continued["choices"][0]["message"])
+
+    def test_client_tools_are_validated_and_never_executed_by_moirai(self):
+        for invalid in (
+                {"type": "other"},
+                {"type": "function", "function": {"name": "", "parameters": {}}},
+                {"type": "function", "function": {"name": "x", "parameters": []}}):
+            with self.subTest(tool=invalid), self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.post([{"role": "user", "content": "hello"}],
+                          tools=[invalid])
+            self.assertEqual(ctx.exception.code, 400)
+
+    def test_client_owned_tool_call_streaming_shape(self):
+        if self.proc:
+            self.skipTest("tool protocol is Python gateway")
+        self.coordinator.models["granite"] = dict(
+            self.coordinator.models["fake"], chat_template="granite-4.0-h-small")
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }]
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_CLIENT_TOOL": "1"}):
+            raw = self.post(
+                [{"role": "user", "content": "inspect README"}],
+                model="granite", stream=True, moirai_session_id="new", tools=tools)
+        lines = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
+        self.assertEqual(lines[-1], "[DONE]")
+        chunks = [json.loads(line) for line in lines[:-1]]
+        calls = [
+            chunk for chunk in chunks
+            if chunk["choices"][0]["delta"].get("tool_calls")
+        ]
+        finishes = [
+            chunk["choices"][0]["finish_reason"] for chunk in chunks
+            if chunk["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["choices"][0]["delta"]["tool_calls"][0]
+                         ["function"]["name"], "read_file")
+        self.assertEqual(finishes, ["tool_calls"])
+
     def test_streaming_and_session_reuse(self):
         raw = self.post([{"role": "user", "content": "one"}], stream=True)
         lines = [l[6:] for l in raw.splitlines() if l.startswith("data: ")]
