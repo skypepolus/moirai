@@ -131,6 +131,27 @@ class HistoryMemoryTests(unittest.TestCase):
                 list(self.coordinator._memory_events(session, self.conversation, self.config, []))
             search.assert_not_called()
 
+    def test_tool_call_suspends_once_and_never_retries_after_restart_failure(self):
+        session = mock.Mock(model="model")
+        session.events.side_effect = [
+            iter(call_events({"query": "cat"})),
+        ]
+        conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator = Coordinator({})
+        coordinator.models["model"] = {"pressure_suspend": {}}
+        with mock.patch.object(coordinator, "_suspend_for_memory_pressure",
+                               return_value=(session, True)) as suspend, \
+                mock.patch.object(history_memory, "update_index"), \
+                mock.patch.object(history_memory, "search",
+                                  return_value={"results": []}) as search, \
+                mock.patch.object(coordinator, "_resume_after_memory_pressure",
+                                  side_effect=EngineError("restart failed")):
+            with self.assertRaisesRegex(EngineError, "restart failed"):
+                list(coordinator._memory_events(
+                    session, conversation, self.config, []))
+        suspend.assert_called_once_with(session)
+        search.assert_called_once()
+
     def test_independent_evidence_replaces_model_answer_or_reports_fallback(self):
         memory = dict(self.config, evidence_model_dir="evidence-model",
                       evidence_native_bin="evidence-bin",

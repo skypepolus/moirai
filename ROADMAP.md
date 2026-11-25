@@ -297,10 +297,12 @@ memory-pressure policy remain future work.
   read-only and never changes model behavior; unavailable process samples are
   reported as missing rather than failing the session.
 - A conservative pressure-suspension policy can now be configured and tested,
-  but no automatic suspension is wired into tool execution. It requires a
+  and is now wired into the Granite history tool boundary. It requires a
   resumable session, warning/critical memory state, and a minimum estimated
-  tool duration. Shutdown/resume orchestration remains pending until tool
-  duration metadata and no-retry semantics are explicit.
+  tool duration. Moirai shuts down cleanly before tool execution and resumes
+  the same engine session afterward. Restart failure aborts the turn and the
+  tool is never retried. This remains opt-in and limited to the built-in,
+  read-only history tool.
 
 **Exit condition:** process ownership and cleanup are observable and tested;
 resource measurements do not alter model behavior by default.

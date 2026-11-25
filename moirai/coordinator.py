@@ -208,10 +208,11 @@ class Session:
         shutdown = self.cfg.get("shutdown")
         clean = self._shutdown() and self.healthy
         processes = getattr(self, "processes", None)
+        timeout = 30 if shutdown else 0.1
         for proc in (self.backend, self.output):
-            if not (processes.reap(proc, 30 if shutdown else 0.1)
-                    if processes is not None else _reap_legacy(proc,
-                        30 if shutdown else 0.1)):
+            reaped = (processes.reap(proc, timeout) if processes is not None
+                      else _reap_legacy(proc, timeout))
+            if not reaped:
                 clean = False
         if self.output is not None and self.output.stdout:
             self.output.stdout.close()
@@ -467,6 +468,7 @@ class Coordinator:
             if round_number == history_memory.MAX_ROUNDS:
                 raise EngineError("history tool request limit exceeded")
             retrieval_attempted = True
+            session, suspended = self._suspend_for_memory_pressure(session)
             try:
                 history_memory.update_index(self.ownership_root, conversation.id, memory)
                 result = history_memory.search(self.ownership_root, conversation.id, memory, query)
@@ -494,7 +496,33 @@ class Coordinator:
                         yield ("warning", "history evidence verification failed: %s" % exc)
             tool_events.append({"name": history_memory.TOOL_NAME,
                                 "arguments": {"query": query}, "result": result})
+            if suspended:
+                session = self._resume_after_memory_pressure(session)
             session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
+
+    def _suspend_for_memory_pressure(self, session):
+        config = self.models.get(session.model, {}).get("pressure_suspend")
+        if config is None:
+            return session, False
+        from .pressure import should_suspend
+        try:
+            memory = resources.system_memory()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return session, False
+        if not should_suspend(
+                memory, config.get("estimated_tool_seconds"), True, config):
+            return session, False
+        if not session.close():
+            raise EngineError("model did not suspend cleanly before tool execution")
+        self._session = None
+        return session, True
+
+    def _resume_after_memory_pressure(self, suspended_session):
+        self._start_link(suspended_session.model)
+        if self._session is None or self._session.id != suspended_session.id:
+            raise EngineError("suspended model did not resume the same engine session")
+        self._session.healthy = True
+        return self._session
 
     @staticmethod
     def _collect_segment(event, assistant, controls, segments):

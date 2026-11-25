@@ -445,6 +445,21 @@ generation model's tokenizer and a conservative context budget:
 }
 ```
 
+Long read-only history searches can optionally suspend the model under macOS
+memory pressure:
+
+```json
+"pressure_suspend": {
+  "min_tool_seconds": 10,
+  "estimated_tool_seconds": 10
+}
+```
+
+This applies only after a complete validated history tool request. Moirai
+shuts the model down cleanly, executes the read-only search once, then resumes
+the same engine session and sends the result. Restart failure aborts the turn;
+the tool is never retried.
+
 When the rendered active transcript exceeds `context_tokens - reserve_tokens`,
 Moirai closes the active engine session, asks a temporary same-model session to
 summarize only the older prefix, then starts a fresh session with that system
