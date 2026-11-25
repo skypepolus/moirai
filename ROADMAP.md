@@ -345,12 +345,23 @@ discovery, invocation, lifecycle, validation, and failures. The allowlist is
 not a sandbox or proof of read-only behavior. The separate experimental
 Granite history path is restricted to the built-in semantic history server;
 general model-driven calls, remote servers, and gateway endpoints remain
-unimplemented.
+unimplemented. A validated registry lists configured servers, allowlists,
+timeouts, and environment key names without exposing values. Server names are
+namespace-safe and `server/tool` identities are validated. MCP stdio patching
+is serialized so concurrent operations cannot overwrite the SDK process hook.
 
 **Exit condition:** a fake MCP server can start, list tools, receive a valid
 call, and return a result; malformed calls and server failures are rejected
 explicitly. Real-server interoperability and additional lifecycle hardening
 remain to be validated.
+
+**Current exit evidence:** the MCP test suite now covers real stdio lifecycle,
+pagination, explicit confirmation, schema validation, allowlist enforcement,
+timeouts, crashes, SIGTERM cleanup, interrupted startup cleanup, namespaced
+registry lookup, all-server preflight, redacted environment diagnostics, and
+serialized SDK process hooking. The fake MCP server is a real protocol server,
+not an in-process mock. The phase is complete for local stdio and can proceed
+to Phase 6 orchestration; remote transports remain out of scope.
 
 ## 6. Moirai-owned MCP orchestration
 

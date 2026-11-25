@@ -55,6 +55,42 @@ class MCPTests(unittest.TestCase):
         self.assertTrue((self.root / "stopped").exists())
         self.assertFalse(json.loads(result.stdout)["processes"][0]["running"])
 
+    def test_registry_lists_servers_without_secret_values(self):
+        self.server["env"] = {"MCP_TEST_STATE": str(self.root),
+                              "API_TOKEN": "must-not-appear"}
+        self.server["allowed_tools"] = ["echo"]
+        self.save()
+        result = self.cli("registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = json.loads(result.stdout)
+        self.assertEqual(listed["servers"]["local"]["environment_keys"],
+                         ["API_TOKEN", "MCP_TEST_STATE"])
+        self.assertNotIn("must-not-appear", result.stdout)
+        self.assertEqual(listed["servers"]["local"]["allowed_tools"], ["echo"])
+
+    def test_registry_rejects_ambiguous_names_and_unallowed_namespace(self):
+        from moirai.mcp_cli import MCPCommandError
+        from moirai.mcp_registry import MCPRegistry
+
+        with self.assertRaisesRegex(MCPCommandError, "cannot contain"):
+            MCPRegistry({"mcp_servers": {"local/other": self.server}})
+        registry = MCPRegistry({"mcp_servers": {"local": self.server}})
+        self.assertEqual(registry.validate_namespaced_tool("local/echo"),
+                         ("local", "echo"))
+        with self.assertRaisesRegex(MCPCommandError, "allowed_tools"):
+            registry.validate_namespaced_tool("local/unknown")
+
+    def test_registry_preflights_all_servers_before_any_start(self):
+        config = {"mcp_servers": {
+            "local": self.server,
+            "broken": dict(self.server, timeout=0),
+        }}
+        self.config.write_text(json.dumps(config))
+        result = self.cli("registry")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("timeout", result.stderr)
+        self.assertFalse((self.root / "pid").exists())
+
     def test_interactive_confirmation_keeps_stdout_as_json(self):
         result = self.cli("call", "local", "echo", "--arguments", '{"text":"hello"}',
                           input_text="CALL local/echo\n")
@@ -188,6 +224,16 @@ class MCPTests(unittest.TestCase):
         self.assertIn("interrupted", stderr)
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
+
+    def test_concurrent_stdio_operations_fail_before_patching_sdk(self):
+        from moirai import mcp_cli
+
+        acquired = mcp_cli._STDIO_PATCH_LOCK.acquire(blocking=False)
+        self.assertTrue(acquired)
+        try:
+            self.assertFalse(mcp_cli._STDIO_PATCH_LOCK.acquire(blocking=False))
+        finally:
+            mcp_cli._STDIO_PATCH_LOCK.release()
 
     def test_external_schema_references_do_not_fetch(self):
         from moirai.mcp_cli import MCPCommandError, _validate_arguments

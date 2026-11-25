@@ -285,6 +285,14 @@ The SDK passes a minimal inherited environment plus explicitly configured
 `env` values. Prefer narrowly scoped server credentials and avoid storing
 secrets in configuration files.
 
+Use `registry` to inspect configured servers without exposing environment
+values. Tool identities use the `server/tool` namespace for future
+orchestration:
+
+```sh
+../.venv/bin/python -m moirai.mcp_cli --config moirai.json registry
+```
+
 ```sh
 ../.venv/bin/python -m moirai.mcp_cli --config moirai.json list local
 ../.venv/bin/python -m moirai.mcp_cli --config moirai.json \

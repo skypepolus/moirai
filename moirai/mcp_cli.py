@@ -7,10 +7,12 @@ import math
 import os
 import signal
 import sys
+import threading
 
 MAX_BYTES = 256 * 1024
 MAX_TOOLS = 256
 MAX_PAGES = 32
+_STDIO_PATCH_LOCK = threading.Lock()
 
 
 class MCPCommandError(RuntimeError):
@@ -148,11 +150,14 @@ async def _run(server, action, tool_name, arguments):
     async def register_process(*args, **kwargs):
         return registry.register("mcp_server", await original_create(*args, **kwargs))
 
+    if not _STDIO_PATCH_LOCK.acquire(blocking=False):
+        raise MCPCommandError("another MCP server operation is already active")
     stdio._create_platform_compatible_process = register_process
     try:
         return await _run_with_client(params, server, action, tool_name, arguments, registry)
     finally:
         stdio._create_platform_compatible_process = original_create
+        _STDIO_PATCH_LOCK.release()
 
 
 async def _run_with_client(params, server, action, tool_name, arguments, registry):
@@ -241,6 +246,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="Moirai JSON configuration")
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("registry")
     list_parser = commands.add_parser("list")
     list_parser.add_argument("server")
     call_parser = commands.add_parser("call")
@@ -252,6 +258,10 @@ def main(argv=None):
     try:
         with open(args.config, encoding="utf-8") as source:
             config = _object(json.load(source), "configuration")
+        if args.action == "registry":
+            from .mcp_registry import MCPRegistry
+            print(_encode({"servers": MCPRegistry(config).list()}, "MCP registry"))
+            return 0
         server = _server(config, args.server)
         arguments = None
         tool_name = None
