@@ -104,6 +104,23 @@ class MCPTests(unittest.TestCase):
         self.assertIn("may have executed", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_interrupted_server_start_leaves_no_child(self):
+        process = subprocess.Popen(
+            [sys.executable, "-m", "moirai.mcp_cli", "--config", str(self.config),
+             "list", "local"], cwd=ROOT, stdout=subprocess.PIPE,
+             stderr=subprocess.PIPE, text=True)
+        time.sleep(0.2)
+        deadline = time.monotonic() + 5
+        while not (self.root / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((self.root / "pid").exists())
+        child_pid = int((self.root / "pid").read_text())
+        process.terminate()
+        process.communicate(timeout=10)
+        self.assertIsNotNone(process.poll())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
     def test_invalid_configuration_and_start_failure_are_visible(self):
         self.server["timeout"] = 0
         self.save()

@@ -242,6 +242,7 @@ def _reject_json_constant(value):
 def update_index(root, conversation_id, config):
     payload = json.dumps({"root": root, "conversation_id": conversation_id, "config": config})
     registry = ProcessRegistry()
+    registry.set_label("history_index")
     process = registry.register("history_index", subprocess.Popen(
         [sys.executable, "-m", "moirai.history_memory", "--index-worker"],
         cwd=os.path.dirname(os.path.dirname(__file__)), stdin=subprocess.PIPE,

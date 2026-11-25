@@ -3,7 +3,7 @@ import sys
 import unittest
 from unittest import mock
 
-from moirai.processes import ProcessRegistry
+from moirai.processes import ProcessRegistry, global_snapshot
 
 
 class ProcessRegistryTests(unittest.TestCase):
@@ -43,6 +43,19 @@ class ProcessRegistryTests(unittest.TestCase):
             self.assertEqual(registry.snapshot()[0]["resource"], sample)
         process.poll.return_value = 0
         self.assertIsNone(registry.snapshot()[0]["resource"])
+
+    def test_global_snapshot_labels_registries_without_commands_or_env(self):
+        registry = ProcessRegistry()
+        registry.set_label("test:secret-free")
+        process = mock.Mock(pid=123)
+        process.poll.return_value = 0
+        registry.register("worker", process)
+        records = global_snapshot()
+        matching = [record for record in records
+                    if record["registry"] == "test:secret-free"]
+        self.assertEqual(len(matching), 1)
+        self.assertNotIn("command", matching[0])
+        self.assertNotIn("env", matching[0])
 
 
 if __name__ == "__main__":

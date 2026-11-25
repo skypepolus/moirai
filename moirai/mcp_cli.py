@@ -142,6 +142,7 @@ async def _run(server, action, tool_name, arguments):
     params = StdioServerParameters(command=server["command"], args=server["args"],
                                    cwd=server["cwd"], env=server["env"])
     registry = ProcessRegistry()
+    registry.set_label("mcp:%s" % params.command)
     original_create = stdio._create_platform_compatible_process
 
     async def register_process(*args, **kwargs):

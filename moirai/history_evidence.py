@@ -74,6 +74,7 @@ class ExtractiveEvidence:
         self.model_dir = os.path.abspath(os.path.expanduser(model_dir))
         self.null_margin = null_margin
         self.processes = ProcessRegistry()
+        self.processes.set_label("tinyroberta")
         self.executable = os.path.abspath(os.path.expanduser(executable))
         self.weights = os.path.abspath(os.path.expanduser(weights))
         self.library = str(Path(self.executable).with_name("tinyroberta.metallib"))

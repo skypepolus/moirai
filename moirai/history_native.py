@@ -44,6 +44,7 @@ def _source_model_sha(model_dir):
 class NativeEmbedder(LocalEmbedder):
     def __init__(self, model_dir, executable, weights):
         self.processes = ProcessRegistry()
+        self.processes.set_label("minilm")
         self.path, fingerprint = _fingerprint(model_dir)
         self.executable = os.path.abspath(os.path.expanduser(executable))
         self.weights = os.path.abspath(os.path.expanduser(weights))

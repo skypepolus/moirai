@@ -14,7 +14,7 @@ from . import wire
 from .chat_templates import CATALOG, render as render_chat_template, render_chatml_segments
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
-from .processes import ProcessRegistry
+from .processes import ProcessRegistry, global_snapshot
 from . import resources
 
 
@@ -109,6 +109,7 @@ class Session:
                          os.path.join(os.path.expanduser(session_root), self.id))
             self.ownership.save("active", self.turns)
             activated = True
+            self.processes.set_label("session:%s" % self.id)
             self._start(directory, ready_timeout)
             self.healthy = True
         except BaseException:
@@ -688,6 +689,10 @@ class Coordinator:
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 result["memory_error"] = str(exc)
             return result
+
+    def process_diagnostics(self):
+        with self._lock:
+            return global_snapshot()
 
     def set_title(self, session_id, title):
         if not isinstance(title, str):

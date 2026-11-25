@@ -211,6 +211,13 @@ class LifecycleTests(unittest.TestCase):
         session.backend.kill.assert_called_once()
         self.assertEqual(session.backend.wait.call_count, 3)
 
+    def test_process_registry_global_diagnostics_are_redacted(self):
+        from moirai.processes import global_snapshot
+
+        records = global_snapshot()
+        self.assertTrue(all("command" not in record and "env" not in record
+                            for record in records))
+
 
 class WireTests(unittest.TestCase):
     def test_shared_qwen_template_is_available(self):
@@ -421,6 +428,10 @@ class GatewayTests(unittest.TestCase):
         third_session = self.active()
         self.assertEqual(len(third_session), 1)
         self.assertNotEqual(third_session, second_session)
+
+        active = [record for record in self.coordinator.process_diagnostics()
+                  if record["running"]]
+        self.assertEqual(len(active), 2)
 
     def test_streaming_and_session_reuse(self):
         raw = self.post([{"role": "user", "content": "one"}], stream=True)

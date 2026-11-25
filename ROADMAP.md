@@ -296,6 +296,10 @@ memory-pressure policy remain future work.
   with `memory_pressure -Q` and running-child CPU/RSS with `ps`. The sampler is
   read-only and never changes model behavior; unavailable process samples are
   reported as missing rather than failing the session.
+- Global diagnostics include all registries created by the process while
+  exposing only role, PID, timing, status, cleanliness, resource values, and a
+  supplied registry label—not commands or environment values. Repeated model
+  switches were tested to leave only the active session's two children.
 - A conservative pressure-suspension policy can now be configured and tested,
   and is now wired into the Granite history tool boundary. It requires a
   resumable session, warning/critical memory state, and a minimum estimated
@@ -306,6 +310,15 @@ memory-pressure policy remain future work.
 
 **Exit condition:** process ownership and cleanup are observable and tested;
 resource measurements do not alter model behavior by default.
+
+**Current exit evidence:** 149 Python tests pass (5 optional tests skipped).
+They cover bounded clean/failed/forced reaping, repeated model switches leaving
+only two active engine children, interrupted MCP startup cleanup, registered
+index/MiniLM/QA/MCP children, and redacted global snapshots. The macOS sampler
+is read-only; pressure-gated suspension is opt-in, limited to the validated
+history tool, and does not retry after restart failure. Phase 4 is operationally
+complete for the current Python/local-stdio scope; centralized monitoring UI
+and cross-process service aggregation remain polish rather than exit blockers.
 
 ## 5. MCP client and tool registry
 

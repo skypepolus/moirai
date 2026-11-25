@@ -9,10 +9,20 @@ import time
 from . import resources
 
 
+_registries = []
+_registries_lock = threading.Lock()
+
+
 class ProcessRegistry:
     def __init__(self):
         self._lock = threading.Lock()
         self._records = []
+        self.label = None
+        with _registries_lock:
+            _registries.append(self)
+
+    def set_label(self, label):
+        self.label = label
 
     def register(self, role, process):
         if process is None:
@@ -91,3 +101,18 @@ class ProcessRegistry:
 
     def report(self):
         return json.dumps(self.snapshot(), sort_keys=True)
+
+
+def global_snapshot():
+    with _registries_lock:
+        registries = list(_registries)
+    result = []
+    for registry in registries:
+        for record in registry.snapshot():
+            record["registry"] = registry.label
+            result.append(record)
+    return result
+
+
+def active_global():
+    return [record for record in global_snapshot() if record["running"]]
