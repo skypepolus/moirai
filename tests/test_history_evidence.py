@@ -1,0 +1,54 @@
+import unittest
+from unittest import mock
+
+from moirai.history_evidence import ExtractiveEvidence
+from moirai.ownership import OwnershipError
+
+
+class HistoryEvidenceTests(unittest.TestCase):
+    def verifier(self, margin=1.0):
+        verifier = ExtractiveEvidence.__new__(ExtractiveEvidence)
+        verifier.model_dir = "model"
+        verifier.null_margin = margin
+        return verifier
+
+    def test_selects_highest_margin_source_and_emits_only_exact_span(self):
+        verifier = self.verifier()
+        verifier._predict = mock.Mock(side_effect=[
+            {"start": 4, "end": 7, "margin": 1.5},
+            {"start": 0, "end": 6, "margin": 4.0},
+        ])
+        result = verifier.verify("question", {"results": [
+            {"message_index": 5, "excerpt": "The codename"},
+            {"message_index": 8, "excerpt": "Friday noon"},
+        ]})
+        self.assertEqual(result, {
+            "status": "supported", "answer": "Friday", "quote": "Friday",
+            "message_index": 8, "margin": 4.0,
+        })
+
+    def test_no_supported_span_returns_explicit_unsupported_result(self):
+        verifier = self.verifier()
+        verifier._predict = mock.Mock(return_value=None)
+        self.assertEqual(verifier.verify(
+            "question", {"results": [{"message_index": 1, "excerpt": "source"}]}),
+            {"status": "unsupported", "answer": None})
+
+    def test_invalid_inputs_are_rejected(self):
+        verifier = self.verifier()
+        for question, results in (
+                ("", {"results": []}),
+                ("x" * 4097, {"results": []}),
+                ("question", {"results": [{}]})):
+            with self.assertRaises(OwnershipError):
+                verifier.verify(question, results)
+
+    def test_null_margin_is_validated_before_model_loading(self):
+        with mock.patch("moirai.history_evidence._load_model") as load:
+            with self.assertRaisesRegex(OwnershipError, "null margin"):
+                ExtractiveEvidence("model", 21)
+            load.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

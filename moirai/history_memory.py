@@ -65,7 +65,8 @@ UNSUPPORTED_ANSWER = "I could not find that information in the conversation hist
 
 def validate_config(config, template):
     if not isinstance(config, dict) or set(config) - {
-            "model_dir", "provider", "native_bin", "native_weights", "timeout"}:
+            "model_dir", "provider", "native_bin", "native_weights", "timeout",
+            "evidence_model_dir", "evidence_null_margin"}:
         raise ValueError("history_memory must be an object with supported fields")
     if template != "granite-4.0-h-small":
         raise ValueError("history_memory requires the granite-4.0-h-small chat template")
@@ -84,6 +85,13 @@ def validate_config(config, template):
     timeout = config.get("timeout", 120)
     if type(timeout) not in (int, float) or not 1 <= timeout <= 600:
         raise ValueError("history_memory timeout must be between 1 and 600 seconds")
+    evidence_model_dir = config.get("evidence_model_dir")
+    if evidence_model_dir is not None and (
+            not isinstance(evidence_model_dir, str) or not evidence_model_dir):
+        raise ValueError("history_memory evidence_model_dir must be a non-empty path")
+    evidence_null_margin = config.get("evidence_null_margin", 1.0)
+    if type(evidence_null_margin) not in (int, float) or not 0 <= evidence_null_margin <= 20:
+        raise ValueError("history_memory evidence_null_margin must be between 0 and 20")
 
 
 def _role(role, text):

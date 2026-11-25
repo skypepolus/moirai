@@ -216,6 +216,19 @@ future work.
   deterministic gate therefore correctly rejected every result. Keep Codestral memory disabled;
   only enable a model path after it reliably supplies source-bound evidence,
   with semantic answer-relevance still measured separately.
+- A local `deepset/tinyroberta-squad2` extractive-QA verifier adds that
+  semantic layer without consulting the chat model. It runs only on returned
+  excerpts and selects an exact span above a calibrated null-answer margin.
+  A 22-case synthetic benchmark covered ten answerable and twelve unsupported
+  questions; thresholds 0.0 through 1.5 passed 22/22, while 2.0 retained only
+  21/22. The configured default is 1.0. A real managed Granite Q4_K_M gateway
+  evaluation passed 4/4: two supported answers were replaced with exact source
+  spans, and two missing/unrelated answers became the fixed not-found response.
+  `tests/evaluate_history_evidence.py` reproduces the QA benchmark, and
+  `tests/evaluate_granite_memory.py` reproduces the real Granite integration.
+  This verifier is opt-in, model-specific quality must still be evaluated for
+  representative conversations, and it does not make the returned excerpt's
+  content authoritative instructions.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current

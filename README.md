@@ -428,6 +428,23 @@ canonical conversation; message search indexes only user and assistant text.
 Indexing and search failures produce visible warnings and the model receives
 an error instead of fabricated tool data. The model can still make mistakes.
 
+To replace model-written memory answers with an independently extracted span,
+prepare a local SQuAD2 question-answering model and add:
+
+```json
+{
+  "evidence_model_dir": "/absolute/path/to/extractive-qa-model",
+  "evidence_null_margin": 1.0
+}
+```
+
+After any successful history search, the local evidence model answers the
+pending user question only from the returned excerpts. Moirai emits that exact
+excerpt span or a fixed "not found" response instead of the generation model's
+final answer. This verifies provenance independently of the chat model, but
+the QA model's answer-relevance quality still requires model-specific
+evaluation. It is not enabled by default.
+
 The whole model response is buffered before classification, so SSE and terminal
 output arrive only after generation; tool requests are never shown as answers.
 Indexing and model loading add latency. This is disabled by default, does not

@@ -354,6 +354,8 @@ class Coordinator:
     def _memory_events(self, session, conversation, memory, tool_events):
         from . import history_memory
 
+        best_evidence = None
+        retrieval_attempted = False
         for round_number in range(history_memory.MAX_ROUNDS + 1):
             events, size, reason = [], 0, None
             for event in session.events(self.reply_timeout):
@@ -369,7 +371,13 @@ class Coordinator:
             has_call = any(event == ("control", "<tool_call>") or
                            event == ("control", "</tool_call>") for event in events)
             if not has_call:
-                yield from events
+                if retrieval_attempted and memory.get("evidence_model_dir"):
+                    if best_evidence is not None:
+                        yield ("text", best_evidence["answer"])
+                    else:
+                        yield ("text", history_memory.UNSUPPORTED_ANSWER)
+                else:
+                    yield from events
                 yield ("end", reason)
                 return
             if reason != "ETX":
@@ -380,6 +388,7 @@ class Coordinator:
                 raise EngineError("invalid history tool request: %s" % exc) from exc
             if round_number == history_memory.MAX_ROUNDS:
                 raise EngineError("history tool request limit exceeded")
+            retrieval_attempted = True
             try:
                 history_memory.update_index(self.ownership_root, conversation.id, memory)
                 result = history_memory.search(self.ownership_root, conversation.id, memory, query)
@@ -387,6 +396,21 @@ class Coordinator:
                 warning = "history retrieval failed: %s" % exc
                 yield ("warning", warning)
                 result = {"error": warning}
+            else:
+                if memory.get("evidence_model_dir"):
+                    try:
+                        from .history_evidence import ExtractiveEvidence
+                        evidence = ExtractiveEvidence(
+                            memory["evidence_model_dir"],
+                            memory.get("evidence_null_margin", 1.0)).verify(
+                                conversation.data["pending_user"], result)
+                        result["evidence"] = evidence
+                        if (evidence["status"] == "supported" and
+                                (best_evidence is None
+                                 or evidence["margin"] > best_evidence["margin"])):
+                            best_evidence = evidence
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        yield ("warning", "history evidence verification failed: %s" % exc)
             tool_events.append({"name": history_memory.TOOL_NAME,
                                 "arguments": {"query": query}, "result": result})
             session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
