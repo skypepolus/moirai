@@ -1,7 +1,9 @@
+from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
-from moirai.history_evidence import ExtractiveEvidence
+from moirai.history_evidence import ExtractiveEvidence, _source_model_sha
 from moirai.ownership import OwnershipError
 
 
@@ -48,6 +50,14 @@ class HistoryEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(OwnershipError, "null margin"):
                 ExtractiveEvidence("model", "bin", "weights", 21)
             load.assert_not_called()
+
+    def test_source_hash_uses_manifest_when_checkpoint_is_removed(self):
+        digest = "a" * 64
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "aot-manifest.json").write_text(
+                '{"source_sha256":{"model.safetensors":"%s"}}' % digest)
+            self.assertEqual(_source_model_sha(str(root)), digest)
 
 
 if __name__ == "__main__":

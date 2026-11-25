@@ -177,46 +177,32 @@ directory also removes its index, but is not secure erasure.
 
 Semantic search is optional and uses a trusted local Sentence Transformers
 model. Moirae owns the local auxiliary model layout. With Python 3.12, set up
-the dependencies and install the pinned English `all-MiniLM-L6-v2` model:
+the tokenizer dependencies and install the pinned English
+`all-MiniLM-L6-v2` AOT model:
 
 ```sh
-python3.12 -m venv .venv-vector
-.venv-vector/bin/python -m pip install -r requirements-vector.txt
-make -C ../moirae auxiliary_models \
-  PYTHON="$(pwd)/.venv-vector/bin/python"
+python3.12 -m venv ../.venv
+../.venv/bin/python -m pip install -r ../requirements.txt
+make -C ../moirae auxiliary_native \
+  PYTHON="$(pwd)/../.venv/bin/python" \
+  AOT_ACCEPT_FLAGS='--accept-license apache-2.0 --accept-license cc-by-4.0'
 ```
 
-Only the model download uses the network; history indexing and queries load
-the local model with `local_files_only=True`. The default provider runs on the CPU. Review the
-model and its license before use. The dependencies and model require
-substantial disk space. Then, for an existing conversation:
+Only installation uses the network; history indexing and queries run through
+the local Moirae Metal process. Review the model and license before accepting
+it. The streaming installer removes the original Safetensors checkpoint after
+conversion. Then, for an existing conversation:
 
 ```sh
-.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
-  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2"
-.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
-  vector-search 0000000000000001 "Where did we discuss the lantern?" \
-  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" --limit 5
-```
-
-For the optional Moirae Metal provider on Apple Silicon, build the backend and
-convert the same model into FP32 weights outside the model directory:
-
-```sh
-make -C ../moirae minilm
-mkdir -p "$HOME/.moirai/weights"
-.venv-vector/bin/python ../ananke/tools/minilm_export/convert_safetensors_aot.py \
-  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" \
-  --output "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot"
-.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
+../.venv/bin/python -m moirai.history --config moirai.qwen.json \
   vector-rebuild 0000000000000001 --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" \
   --provider native --native-bin ../moirae/build/minilm/minilm \
-  --native-weights "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot"
-.venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
+  --native-weights "$HOME/.moirae/weights/all-MiniLM-L6-v2.aot"
+../.venv/bin/python -m moirai.history --config moirai.qwen.json \
   vector-search 0000000000000001 "Where did we discuss the lantern?" \
-  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" \
+  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" --limit 5 \
   --provider native --native-bin ../moirae/build/minilm/minilm \
-  --native-weights "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot" --limit 5
+  --native-weights "$HOME/.moirae/weights/all-MiniLM-L6-v2.aot"
 ```
 
 The native provider uses the local fast tokenizer in Moirai and runs MiniLM
@@ -272,8 +258,7 @@ Use Python 3.11 or newer for MCP and install the optional dependencies into a
 virtual environment:
 
 ```sh
-python3.11 -m venv .venv-mcp
-.venv-mcp/bin/python -m pip install -r requirements-mcp.txt
+../.venv/bin/python -m pip install -r requirements-mcp.txt
 ```
 
 Add a server to your Moirai JSON configuration, replacing the example command
@@ -301,8 +286,8 @@ The SDK passes a minimal inherited environment plus explicitly configured
 secrets in configuration files.
 
 ```sh
-.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json list local
-.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json \
+../.venv/bin/python -m moirai.mcp_cli --config moirai.json list local
+../.venv/bin/python -m moirai.mcp_cli --config moirai.json \
   call local read_file --arguments '{"path":"README.md"}'
 ```
 
@@ -346,7 +331,7 @@ replacing the absolute paths and conversation ID:
 ```json
 {
   "history": {
-    "command": "/absolute/path/to/moirai/.venv-vector/bin/python",
+    "command": "/absolute/path/to/myth-of-er/.venv/bin/python",
     "args": ["-m", "moirai.history_mcp", "--config", "/absolute/path/to/moirai.json",
              "--conversation-id", "0000000000000001",
              "--model-dir", "/absolute/path/to/all-MiniLM-L6-v2"],
@@ -364,8 +349,8 @@ index with the same provider first. The client and server may use separate
 environments, but the server needs both dependency sets for semantic search.
 
 ```sh
-.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json list history
-.venv-mcp/bin/python -m moirai.mcp_cli --config moirai.json \
+../.venv/bin/python -m moirai.mcp_cli --config moirai.json list history
+../.venv/bin/python -m moirai.mcp_cli --config moirai.json \
   call history history_search \
   --arguments '{"conversation_id":"0000000000000001","query":"lantern","limit":5}'
 ```
@@ -501,7 +486,7 @@ make test    # wire codec and gateway against a fake moirae session
 
 MCP integration tests are skipped if the optional dependencies are unavailable.
 Run them with the MCP environment using
-`.venv-mcp/bin/python -m unittest discover -s tests -p test_mcp.py`.
+`../.venv/bin/python -m unittest discover -s tests -p test_mcp.py`.
 
 ## C99 version
 

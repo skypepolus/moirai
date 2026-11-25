@@ -58,7 +58,8 @@ dkms.conf
 moirai.json
 moirai.*.json
 build/
-.venv-mcp/
-.venv-vector/
+.venv
+.venv-*
+.venv_*
 __pycache__/
 *.py[cod]

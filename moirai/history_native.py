@@ -24,6 +24,22 @@ def _sha256(path):
     return digest.hexdigest()
 
 
+def _source_model_sha(model_dir):
+    source = os.path.join(model_dir, "model.safetensors")
+    if os.path.exists(source):
+        return _sha256(source)
+    try:
+        with open(os.path.join(model_dir, "aot-manifest.json"), encoding="utf-8") as stream:
+            manifest = json.load(stream)
+        digest = manifest["source_sha256"]["model.safetensors"]
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise OwnershipError("native model source hash metadata is missing") from exc
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)):
+        raise OwnershipError("native model source hash metadata is invalid")
+    return digest
+
+
 class NativeEmbedder(LocalEmbedder):
     def __init__(self, model_dir, executable, weights):
         self.path, fingerprint = _fingerprint(model_dir)
@@ -35,7 +51,7 @@ class NativeEmbedder(LocalEmbedder):
             payload_digest = hashlib.sha256()
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 payload_digest.update(block)
-        model_sha = _sha256(os.path.join(self.path, "model.safetensors"))
+        model_sha = _source_model_sha(self.path)
         if (len(header) != 64 or header[:8] != b"MINILM01" or
                 header[8:16] != struct.pack("<II", 2, 0) or
                 header[16:48].hex() != model_sha or

@@ -210,6 +210,16 @@ class VectorTests(unittest.TestCase):
             with self.assertRaisesRegex(OwnershipError, "requires --native-bin"):
                 history_vectors.rebuild(str(self.owners), SESSION, str(self.model), "native")
 
+    def test_native_source_hash_uses_manifest_without_checkpoint(self):
+        from moirai.history_native import _source_model_sha
+
+        digest = "b" * 64
+        model = self.root / "metadata-only"
+        model.mkdir()
+        (model / "aot-manifest.json").write_text(
+            '{"source_sha256":{"model.safetensors":"%s"}}' % digest)
+        self.assertEqual(_source_model_sha(str(model)), digest)
+
     def test_incremental_update_rejects_concurrent_history_change(self):
         with mock.patch.object(history_vectors, "LocalEmbedder", FakeEmbedder):
             history_vectors.rebuild(str(self.owners), SESSION, str(self.model))
