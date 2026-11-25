@@ -420,10 +420,10 @@ MCP tools configured in moirai.
 
 **Status:** the Python Granite-H gateway validates and advertises client-owned
 function tools, emits bounded model requests as OpenAI `tool_calls`, and accepts
-tool results for a same-session continuation. SSE emits one tool-call delta and
-one `tool_calls` finish reason. Request-scoped client tools take precedence over
-configured memory or MCP behavior; moirai records them as client-owned events
-and never executes them.
+tool results for managed and standard transcript-based continuations. SSE emits
+one tool-call delta and one `tool_calls` finish reason. Request-scoped client
+tools take precedence over configured memory or MCP behavior; moirai records
+them as client-owned events and never executes them.
 
 Tool results currently use the existing managed-session continuation path.
 Only Granite-H's native tool template is supported, and `required`/specific
@@ -436,8 +436,10 @@ successful model listing or plain chat.
 
 **Current checkpoint:** fake-model non-streaming and SSE round trips, result
 continuation, validation, session reuse, and separation from configured history
-tools pass. The full Moirai suite passes 161 tests with 5 optional skips.
-Exit remains conditional on a real coding-agent tool round trip.
+tools pass. Continue CLI 1.5.47 completed a live read-only Granite-H Q4 round
+trip against `README.md`: the client executed `Read`, returned its result, and
+Moirai completed with the correct answer. The installed Q4 runtime needs the
+Granite-H Metal libraries beside its backend executable.
 
 ## 8. Python hardening
 

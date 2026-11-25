@@ -356,7 +356,7 @@ class Coordinator:
                 copied["inputSchema"] = tool["function"]["parameters"]
                 normalized.append(copied)
             return wire.encode_segments(
-                mcp_orchestration.initial_prompt(user, normalized)), True
+                mcp_orchestration.client_initial_prompt(user, normalized)), True
         if tools is not None:
             from . import mcp_orchestration
             return wire.encode_segments(
@@ -591,7 +591,8 @@ class Coordinator:
         if reason != "ETX":
             raise EngineError("client tool request did not complete")
         try:
-            name, arguments = mcp_orchestration.parse_call(events, allowed)
+            name, arguments = mcp_orchestration.parse_call(
+                events, allowed, allow_string_arguments=True)
         except ValueError as exc:
             raise EngineError("invalid client tool request: %s" % exc) from exc
         call_id = "call_" + __import__("uuid").uuid4().hex

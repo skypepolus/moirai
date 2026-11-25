@@ -36,6 +36,22 @@ class MCPOrchestrationTests(unittest.TestCase):
             mcp_orchestration.parse_call(
                 call, {"other/echo"})
 
+    def test_parse_client_call_accepts_json_string_arguments_only_when_enabled(self):
+        call = [
+            ("control", "<tool_call>"),
+            ("text", json.dumps({
+                "name": "Read",
+                "arguments": '{"filepath":"README.md"}',
+            })),
+            ("control", "</tool_call>"),
+        ]
+        with self.assertRaisesRegex(ValueError, "arguments must be an object"):
+            mcp_orchestration.parse_call(call, {"Read"})
+        self.assertEqual(
+            mcp_orchestration.parse_call(
+                call, {"Read"}, allow_string_arguments=True),
+            ("Read", {"filepath": "README.md"}))
+
     def test_tool_loop_executes_once_and_sends_untrusted_result(self):
         coordinator = Coordinator({})
         coordinator.mcp_servers = {}
@@ -89,6 +105,16 @@ class MCPOrchestrationTests(unittest.TestCase):
         self.assertTrue(raw)
         self.assertTrue(message)
         prompt.assert_called_once_with("hello", [{"name": "local/echo"}])
+
+    def test_client_turn_catalog_uses_exact_tool_name(self):
+        prompt = mcp_orchestration.client_initial_prompt(
+            "hello", [{"name": "Read", "inputSchema": {
+                "type": "object", "properties": {"filepath": {"type": "string"}},
+            }}])
+        rendered = "".join(value for _, value in prompt)
+        self.assertIn("exact listed tool name", rendered)
+        self.assertIn('{"name":"Read","arguments":{}}', rendered)
+        self.assertNotIn("server/tool", rendered)
 
     @unittest.skipUnless(
         __import__("importlib").util.find_spec("mcp"),

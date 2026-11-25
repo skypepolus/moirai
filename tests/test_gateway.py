@@ -470,6 +470,56 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(continued["choices"][0]["finish_reason"], "stop")
             self.assertNotIn("tool_calls", continued["choices"][0]["message"])
 
+    def test_non_managed_continue_tool_round_trip_reuses_session(self):
+        if self.proc:
+            self.skipTest("tool protocol is Python gateway")
+        self.coordinator.models["granite"] = dict(
+            self.coordinator.models["fake"], chat_template="granite-4.0-h-small")
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a workspace file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }]
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_CLIENT_TOOL": "1"}):
+            first_messages = [
+                {"role": "system", "content": "You are a coding assistant."},
+                {"role": "user", "content": "Summarize README.md"},
+            ]
+            reply = json.loads(self.post(
+                first_messages, model="granite", tools=tools, tool_choice="auto",
+                stream=False))
+            call = reply["choices"][0]["message"]["tool_calls"][0]
+            session_before = self.active()
+            continuation = first_messages + [{
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [call],
+            }, {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": "# Myth of Er",
+            }]
+            continued = json.loads(self.post(
+                continuation, model="granite", tools=tools, tool_choice="auto",
+                stream=False))
+
+        self.assertEqual(reply["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(call["function"]["name"], "read_file")
+        self.assertEqual(continued["choices"][0]["finish_reason"], "stop")
+        self.assertNotIn("tool_calls", continued["choices"][0]["message"])
+        self.assertIn("echo:", continued["choices"][0]["message"]["content"])
+        self.assertEqual(self.active(), session_before)
+        engine_log = (Path(self.tmp.name) / session_before[0] / "log").read_text()
+        self.assertIn("<tool_response>", engine_log)
+        self.assertIn(call["id"], engine_log)
+
     def test_client_tools_are_validated_and_never_executed_by_moirai(self):
         for invalid in (
                 {"type": "other"},

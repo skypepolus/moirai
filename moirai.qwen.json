@@ -22,6 +22,14 @@
       "output_frontend": "~/.moirae/bin/qwen2.5/72b/qwen72_output_frontend",
       "shutdown": "~/.moirae/bin/qwen2.5/72b/qwen72_shutdown"
     },
+    "granite-4.0-h-small-q4": {
+      "chat_template": "granite-4.0-h-small",
+      "session_create": "~/.moirae/bin/granite-4.0-h-small/granite_h_session_create",
+      "backend": "~/.moirae/bin/granite-4.0-h-small/q4_k_m/granite_h_backend",
+      "input_frontend": "~/.moirae/bin/granite-4.0-h-small/granite_h_input_frontend",
+      "output_frontend": "~/.moirae/bin/granite-4.0-h-small/granite_h_output_frontend",
+      "shutdown": "~/.moirae/bin/granite-4.0-h-small/granite_h_shutdown"
+    },
     "granite-4.2-8b-q4": {
       "session_create": "~/.moirae/bin/granite-4.2/8b/granite_session_create",
       "backend": "~/.moirae/bin/granite-4.2/8b/q4_k_m/granite_backend",

@@ -327,9 +327,10 @@ Tool names are namespaced as `server/tool`; model output must use Granite's
 native `<tool_call>` control tokens. Moirai buffers the turn, validates the
 tool against the registry, executes it once, records the internal event, and
 returns the result as untrusted `<tool_response>` text. Only managed
-Granite-H sessions are currently supported. General chat templates, remote
-MCP transports, client-owned IDE tools, and side-effecting tool policy remain
-out of scope.
+Granite-H sessions are currently supported. Client-owned IDE tools use the
+separate OpenAI tool-call path described in "Continue CLI tool compatibility";
+Moirai does not execute those calls. General chat templates, remote MCP
+transports, and side-effecting tool policy remain out of scope.
 
 **Trust the server before configuring it:** starting a stdio server runs its
 executable with your user permissions. The allowlist restricts which tools
@@ -460,7 +461,8 @@ The whole model response is buffered before classification, so SSE and terminal
 output arrive only after generation; tool requests are never shown as answers.
 Indexing and model loading add latency. This is disabled by default, does not
 support Mamba-Codestral, and does not provide context budgeting or compaction.
-General MCP orchestration and IDE-owned tools remain unsupported.
+General MCP orchestration uses the separate configured-server path. IDE-owned
+tools use the client-owned OpenAI tool-call path below.
 
 ### Conversation compaction
 
@@ -524,9 +526,15 @@ limits are preflighted at startup.
 
 ## Limits
 
-- Tool messages, image/multimodal content, and sampling parameters are not supported. The Python gateway rejects unsupported message roles and non-text content instead of silently dropping them.
+- Image/multimodal content and sampling parameters are not supported. Tool
+  messages are accepted only for Granite-H client-owned tool continuation; the
+  Python gateway rejects unsupported message content instead of silently
+  dropping it.
 - Non-ChatML catalog renderers currently send literal template markers as text, not protocol control tokens; their live compatibility is not established.
-- Continue Chat compatibility has not yet been smoke-tested against the live client. The Python adapter has regression coverage for role context, follow-ups, streaming, and larger text prompts; the C99 gateway does not yet preserve role context.
+- Continue CLI 1.5.47 has completed a live, read-only workspace-tool round trip
+  with Granite-H. The Python adapter also has regression coverage for role
+  context, follow-ups, streaming, and larger text prompts; the C99 gateway does
+  not yet preserve role context or client-owned tools.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
 - Python gateway shutdown waits for active generation and is not an immediate
   cancellation mechanism. A stuck frontend or engine can delay shutdown; forced
@@ -551,6 +559,32 @@ Aider is not established. Repo mapping was disabled because the local SciPy
 binary failed to load; auto-commits were disabled to avoid extra model requests
 that can replace the active session. Use the model already loaded to avoid a
 model switch.
+
+## Continue CLI tool compatibility
+
+Continue CLI (`cn`) can use a local Moirai OpenAI endpoint without VS Code.
+Configure a Granite-H model with the `tool_use` capability:
+
+```yaml
+capabilities:
+  - tool_use
+roles:
+  - chat
+```
+
+For a read-only validation:
+
+```bash
+cn --config ~/.continue/config.yaml --readonly -p \
+  "Read README.md and report its first heading. Do not modify files."
+```
+
+Moirai returns client-owned calls as OpenAI `tool_calls`; Continue executes the
+tool and sends a role `tool` result in the next request. Moirai accepts
+OpenAI-style JSON-string or object arguments, validates the requested name, and
+never executes the client-owned tool itself. A live Granite-H Q4 round trip
+with Continue CLI 1.5.47 successfully read `README.md` and answered
+`# myth-of-er`.
 
 ## Test
 
