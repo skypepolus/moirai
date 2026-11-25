@@ -56,6 +56,8 @@ class ProcessRegistry:
             records = []
             for record in self._records:
                 process = record["process"]
+                running = (process.poll() is None if hasattr(process, "poll")
+                           else getattr(process, "returncode", None) is None)
                 records.append({
                     "role": record["role"],
                     "pid": record["pid"],
@@ -63,12 +65,20 @@ class ProcessRegistry:
                     "finished_at": record.get("finished_at"),
                     "status": record.get("status"),
                     "clean": record.get("clean"),
-                    "running": process.poll() is None,
+                    "running": running,
                 })
             return records
 
     def active(self):
         return [record for record in self.snapshot() if record["running"]]
+
+    def reap_all(self, timeout=10, terminate_timeout=10):
+        clean = True
+        for record in self._records:
+            if record["process"].poll() is None:
+                if not self.reap(record["process"], timeout, terminate_timeout):
+                    clean = False
+        return clean
 
     def report(self):
         return json.dumps(self.snapshot(), sort_keys=True)

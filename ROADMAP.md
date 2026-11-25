@@ -287,9 +287,11 @@ lifecycle and bounded cleanup.
 **Status:** a Python process registry now records model backend and output
 frontend roles, PIDs, start/finish timestamps, exit status, and clean state.
 The coordinator reports active child state in its current-session snapshot and
-uses the registry's bounded terminate/kill reaper. Clean, nonzero, and forced
-termination behavior has focused tests. MCP and auxiliary MiniLM/QA child
-supervision is not yet registered centrally.
+uses the registry's bounded terminate/kill reaper. Index workers, native MiniLM,
+native TinyRoBERTa, and MCP stdio children are also registered; MCP command
+results include a post-shutdown child snapshot. Clean, nonzero, and forced
+termination behavior has focused tests. Per-process CPU/RSS, shared global
+reporting, and memory-pressure policy remain future work.
 
 **Exit condition:** process ownership and cleanup are observable and tested;
 resource measurements do not alter model behavior by default.

@@ -43,7 +43,9 @@ class MCPTests(unittest.TestCase):
         tools = json.loads(listed.stdout)["tools"]
         self.assertEqual({tool["name"] for tool in tools}, {"echo", "failure", "slow", "crash"})
         self.assertTrue(all(tool["allowed"] for tool in tools))
+        self.assertEqual(len(json.loads(listed.stdout)["processes"]), 1)
         self.assertTrue((self.root / "stopped").exists())
+        self.assertFalse(json.loads(listed.stdout)["processes"][0]["running"])
         (self.root / "stopped").unlink()
         result = self.cli("call", "local", "echo", "--arguments", '{"text":"hello"}',
                           "--confirm", "CALL local/echo")
@@ -51,6 +53,7 @@ class MCPTests(unittest.TestCase):
         self.assertIn("echo: hello", json.dumps(json.loads(result.stdout)))
         self.assertEqual((self.root / "calls").read_text(), "hello\n")
         self.assertTrue((self.root / "stopped").exists())
+        self.assertFalse(json.loads(result.stdout)["processes"][0]["running"])
 
     def test_interactive_confirmation_keeps_stdout_as_json(self):
         result = self.cli("call", "local", "echo", "--arguments", '{"text":"hello"}',

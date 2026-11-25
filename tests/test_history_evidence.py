@@ -59,6 +59,21 @@ class HistoryEvidenceTests(unittest.TestCase):
                 '{"source_sha256":{"model.safetensors":"%s"}}' % digest)
             self.assertEqual(_source_model_sha(str(root)), digest)
 
+    def test_native_process_is_registered_and_finished_on_close(self):
+            verifier = ExtractiveEvidence.__new__(ExtractiveEvidence)
+            verifier.stderr = mock.Mock()
+            verifier.failed = False
+            verifier.process = mock.Mock()
+            process = verifier.process
+            verifier.process.returncode = 0
+            verifier.process.stdin = mock.Mock()
+            verifier.process.stdout = mock.Mock()
+            verifier.process.poll.return_value = 0
+            verifier.processes = mock.Mock()
+            verifier.close()
+            verifier.processes.reap.assert_called_once_with(
+                process, timeout=10, terminate_timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

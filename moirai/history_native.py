@@ -14,6 +14,7 @@ import time
 
 from .history_vectors import LocalEmbedder, _fingerprint, _normalize
 from .ownership import OwnershipError
+from .processes import ProcessRegistry
 
 
 def _sha256(path):
@@ -42,6 +43,7 @@ def _source_model_sha(model_dir):
 
 class NativeEmbedder(LocalEmbedder):
     def __init__(self, model_dir, executable, weights):
+        self.processes = ProcessRegistry()
         self.path, fingerprint = _fingerprint(model_dir)
         self.executable = os.path.abspath(os.path.expanduser(executable))
         self.weights = os.path.abspath(os.path.expanduser(weights))
@@ -125,9 +127,9 @@ class NativeEmbedder(LocalEmbedder):
         self.process = None
         self.failed = False
         try:
-            self.process = subprocess.Popen(
+            self.process = self.processes.register("minilm", subprocess.Popen(
                 [self.executable, "--weights", self.weights, "--library", self.library],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, bufsize=0)
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, bufsize=0))
             os.set_blocking(self.process.stdin.fileno(), False)
             os.set_blocking(self.process.stdout.fileno(), False)
         except OSError:
@@ -204,17 +206,9 @@ class NativeEmbedder(LocalEmbedder):
         self.process = None
         if process.stdin:
             process.stdin.close()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        reaped = self.processes.reap(process, timeout=10, terminate_timeout=5)
         error = None
-        if process.returncode and not self.failed:
+        if not reaped and not self.failed:
             error = self._error("exited with status %d" % process.returncode)
         if process.stdout:
             process.stdout.close()

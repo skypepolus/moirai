@@ -11,6 +11,7 @@ import tempfile
 
 from . import history
 from .ownership import OwnershipError
+from .processes import ProcessRegistry
 
 
 MAX_CALL_BYTES = 8192
@@ -240,26 +241,23 @@ def _reject_json_constant(value):
 
 def update_index(root, conversation_id, config):
     payload = json.dumps({"root": root, "conversation_id": conversation_id, "config": config})
-    process = subprocess.Popen(
+    registry = ProcessRegistry()
+    process = registry.register("history_index", subprocess.Popen(
         [sys.executable, "-m", "moirai.history_memory", "--index-worker"],
         cwd=os.path.dirname(os.path.dirname(__file__)), stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
     try:
         try:
             _, stderr = process.communicate(payload, timeout=config.get("timeout", 120))
         except subprocess.TimeoutExpired as exc:
+            process.terminate()
             raise OwnershipError("history indexing timed out") from exc
         if process.returncode:
             raise OwnershipError(stderr.strip()[-1000:] or
                                  "indexing process exited with status %d" % process.returncode)
     finally:
         if process.poll() is None:
-            process.terminate()
-            try:
-                process.communicate(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
+            registry.reap(process, timeout=0.1, terminate_timeout=15)
 
 
 def _update_index_in_process(root, conversation_id, config):

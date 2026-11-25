@@ -136,30 +136,56 @@ async def _run(server, action, tool_name, arguments):
     import anyio
     from mcp import Client, StdioServerParameters
     from mcp.types import CallToolResult
+    from mcp.client import stdio
+    from .processes import ProcessRegistry
 
     params = StdioServerParameters(command=server["command"], args=server["args"],
                                    cwd=server["cwd"], env=server["env"])
+    registry = ProcessRegistry()
+    original_create = stdio._create_platform_compatible_process
+
+    async def register_process(*args, **kwargs):
+        return registry.register("mcp_server", await original_create(*args, **kwargs))
+
+    stdio._create_platform_compatible_process = register_process
+    try:
+        return await _run_with_client(params, server, action, tool_name, arguments, registry)
+    finally:
+        stdio._create_platform_compatible_process = original_create
+
+
+async def _run_with_client(params, server, action, tool_name, arguments, registry):
+    import anyio
+    from mcp import Client
+    from mcp.types import CallToolResult
+
     with anyio.fail_after(server["timeout"]):
         async with Client(params, read_timeout_seconds=server["timeout"]) as client:
             tools = await _discover(client)
             if action == "list":
-                return {"tools": [
+                result = {"tools": [
                     dict(tool.model_dump(mode="json", by_alias=True, exclude_none=True),
                          allowed=name in server["allowed_tools"])
                     for name, tool in sorted(tools.items())]}
-            if tool_name not in tools:
-                raise MCPCommandError("configured tool was not advertised by the server")
-            _validate_arguments(tools[tool_name], arguments)
-            try:
-                result = await client.session.call_tool(tool_name, arguments,
-                                                        read_timeout_seconds=server["timeout"],
-                                                        allow_input_required=True)
-            except RuntimeError as exc:
-                raise MCPCommandError("tool result is invalid or unsupported; "
-                                      "the call may have executed: " + str(exc)) from exc
-            if not isinstance(result, CallToolResult):
-                raise MCPCommandError("tool requested additional input; it was not retried")
-            return {"result": result.model_dump(mode="json", by_alias=True, exclude_none=True)}
+            else:
+                if tool_name not in tools:
+                    raise MCPCommandError("configured tool was not advertised by the server")
+                _validate_arguments(tools[tool_name], arguments)
+                try:
+                    call = await client.session.call_tool(
+                        tool_name, arguments, read_timeout_seconds=server["timeout"],
+                        allow_input_required=True)
+                except RuntimeError as exc:
+                    raise MCPCommandError("tool result is invalid or unsupported; "
+                                          "the call may have executed: " + str(exc)) from exc
+                if not isinstance(call, CallToolResult):
+                    raise MCPCommandError("tool requested additional input; it was not retried")
+                result = {
+                    "result": call.model_dump(
+                        mode="json", by_alias=True, exclude_none=True),
+                }
+    result["processes"] = registry.snapshot()
+    return result
 
 
 def _interrupt(_signum, _frame):

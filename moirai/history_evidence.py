@@ -13,6 +13,7 @@ import time
 
 from . import history
 from .ownership import OwnershipError
+from .processes import ProcessRegistry
 
 
 MAX_QUESTION_CHARS = history.MAX_QUERY
@@ -72,6 +73,7 @@ class ExtractiveEvidence:
             raise OwnershipError("evidence null margin must be between 0 and 20")
         self.model_dir = os.path.abspath(os.path.expanduser(model_dir))
         self.null_margin = null_margin
+        self.processes = ProcessRegistry()
         self.executable = os.path.abspath(os.path.expanduser(executable))
         self.weights = os.path.abspath(os.path.expanduser(weights))
         self.library = str(Path(self.executable).with_name("tinyroberta.metallib"))
@@ -91,9 +93,9 @@ class ExtractiveEvidence:
         self.process = None
         self.failed = False
         try:
-            self.process = subprocess.Popen(
+            self.process = self.processes.register("tinyroberta", subprocess.Popen(
                 [self.executable, "--weights", self.weights, "--library", self.library],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, bufsize=0)
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, bufsize=0))
             os.set_blocking(self.process.stdin.fileno(), False)
             os.set_blocking(self.process.stdout.fileno(), False)
         except OSError:
@@ -203,17 +205,9 @@ class ExtractiveEvidence:
         self.process = None
         if process.stdin:
             process.stdin.close()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        reaped = self.processes.reap(process, timeout=10, terminate_timeout=5)
         error = None
-        if process.returncode and not self.failed:
+        if not reaped and not self.failed:
             error = self._error("exited with status %d" % process.returncode)
         if process.stdout:
             process.stdout.close()
