@@ -284,6 +284,13 @@ lifecycle and bounded cleanup.
 - Test repeated model switches, MCP server failures, interrupted startup, and
   gateway shutdown for leaked processes and descriptors.
 
+**Status:** a Python process registry now records model backend and output
+frontend roles, PIDs, start/finish timestamps, exit status, and clean state.
+The coordinator reports active child state in its current-session snapshot and
+uses the registry's bounded terminate/kill reaper. Clean, nonzero, and forced
+termination behavior has focused tests. MCP and auxiliary MiniLM/QA child
+supervision is not yet registered centrally.
+
 **Exit condition:** process ownership and cleanup are observable and tested;
 resource measurements do not alter model behavior by default.
 

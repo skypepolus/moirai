@@ -14,6 +14,7 @@ from . import wire
 from .chat_templates import CATALOG, render as render_chat_template, render_chatml_segments
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
+from .processes import ProcessRegistry
 
 
 class EngineError(RuntimeError):
@@ -48,25 +49,19 @@ def _expand(cmd):
     return [os.path.expanduser(part) for part in cmd]
 
 
-def _reap(proc, timeout):
-    if proc is None:
+def _reap_legacy(process, timeout):
+    if process is None:
         return True
     try:
-        status = proc.wait(timeout=timeout)
+        return process.wait(timeout=timeout) == 0
     except subprocess.TimeoutExpired:
-        print("moirai: process %s did not exit; terminating" % proc.pid, file=sys.stderr)
-        proc.terminate()
+        process.terminate()
         try:
-            proc.wait(timeout=10)
+            process.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            print("moirai: process %s did not terminate; killing" % proc.pid, file=sys.stderr)
-            proc.kill()
-            proc.wait()
+            process.kill()
+            process.wait()
         return False
-    if status != 0:
-        print("moirai: process %s exited with status %s" % (proc.pid, status), file=sys.stderr)
-        return False
-    return True
 
 
 def _resume_directory(session_root, session_id):
@@ -93,6 +88,7 @@ class Session:
         self.healthy = False
         self.turns = 0
         self.managed = False
+        self.processes = ProcessRegistry()
         self.maintenance_fd = maintenance_lock(ownership_root)
         self.id = None
         activated = False
@@ -133,16 +129,17 @@ class Session:
 
     def _abort_start(self):
         for proc in (self.backend, self.output):
-            _reap(proc, 0.1)
+            self.processes.reap(proc, 0.1)
         if self.output is not None and self.output.stdout:
             self.output.stdout.close()
 
     def _start(self, directory, ready_timeout):
         sid = ["--session-id", self.id]
-        self.output = subprocess.Popen(
+        self.output = self.processes.register("output_frontend", subprocess.Popen(
             _expand(self.cfg["output_frontend"]) + sid + ["--stream", "--no-color"],
-            stdout=subprocess.PIPE)
-        self.backend = subprocess.Popen(_expand(self.cfg["backend"]) + sid)
+            stdout=subprocess.PIPE))
+        self.backend = self.processes.register(
+            "backend", subprocess.Popen(_expand(self.cfg["backend"]) + sid))
         parser = wire.ReplyParser()
         deadline = time.monotonic() + ready_timeout
         ready = False
@@ -209,8 +206,11 @@ class Session:
     def _close(self):
         shutdown = self.cfg.get("shutdown")
         clean = self._shutdown() and self.healthy
+        processes = getattr(self, "processes", None)
         for proc in (self.backend, self.output):
-            if not _reap(proc, 30 if shutdown else 0.1):
+            if not (processes.reap(proc, 30 if shutdown else 0.1)
+                    if processes is not None else _reap_legacy(proc,
+                        30 if shutdown else 0.1)):
                 clean = False
         if self.output is not None and self.output.stdout:
             self.output.stdout.close()
@@ -649,7 +649,8 @@ class Coordinator:
             return {"session_id": self._conversation.id, "model": self._session.model,
                     "engine_session_id": self._session.id,
                     "title": self._conversation.data["title"],
-                    "managed": self._session.managed}
+                    "managed": self._session.managed,
+                    "processes": self._session.processes.snapshot()}
 
     def set_title(self, session_id, title):
         if not isinstance(title, str):
