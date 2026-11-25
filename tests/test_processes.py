@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from moirai.processes import ProcessRegistry
 
@@ -30,6 +31,18 @@ class ProcessRegistryTests(unittest.TestCase):
         self.assertFalse(stuck.poll() is None)
         self.assertEqual([record["clean"] for record in registry.snapshot()],
                          [False, False])
+
+    def test_snapshot_adds_resource_data_only_for_running_children(self):
+        registry = ProcessRegistry()
+        process = mock.Mock(pid=123)
+        process.poll.return_value = None
+        registry.register("backend", process)
+        sample = {"pid": 123, "cpu_percent": 1.0, "rss_kib": 10}
+        with mock.patch("moirai.processes.resources.process_resources",
+                        return_value=sample):
+            self.assertEqual(registry.snapshot()[0]["resource"], sample)
+        process.poll.return_value = 0
+        self.assertIsNone(registry.snapshot()[0]["resource"])
 
 
 if __name__ == "__main__":

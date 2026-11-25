@@ -15,6 +15,7 @@ from .chat_templates import CATALOG, render as render_chat_template, render_chat
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 from .processes import ProcessRegistry
+from . import resources
 
 
 class EngineError(RuntimeError):
@@ -258,6 +259,9 @@ class Coordinator:
             if "compaction" in config:
                 from .compaction import validate_config
                 validate_config(config["compaction"], config.get("chat_template", model))
+            if "pressure_suspend" in config:
+                from .pressure import validate_config
+                validate_config(config["pressure_suspend"])
         self.models = models
         self.session_root = session_root
         self.ready_timeout = ready_timeout
@@ -646,11 +650,16 @@ class Coordinator:
         with self._lock:
             if self._session is None:
                 return None
-            return {"session_id": self._conversation.id, "model": self._session.model,
-                    "engine_session_id": self._session.id,
-                    "title": self._conversation.data["title"],
-                    "managed": self._session.managed,
-                    "processes": self._session.processes.snapshot()}
+            result = {"session_id": self._conversation.id, "model": self._session.model,
+                      "engine_session_id": self._session.id,
+                      "title": self._conversation.data["title"],
+                      "managed": self._session.managed,
+                      "processes": self._session.processes.snapshot()}
+            try:
+                result["memory"] = resources.system_memory()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                result["memory_error"] = str(exc)
+            return result
 
     def set_title(self, session_id, title):
         if not isinstance(title, str):

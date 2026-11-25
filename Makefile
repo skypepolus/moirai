@@ -18,6 +18,8 @@ test: build/moirai
 	python3 tests/test_terminal.py
 	python3 tests/test_ownership.py
 	python3 -m unittest discover -s tests -p test_processes.py
+	python3 -m unittest discover -s tests -p test_resources.py
+	python3 -m unittest discover -s tests -p test_pressure.py
 	python3 -m unittest discover -s tests -p test_maintenance.py
 	python3 -m unittest discover -s tests -p test_history.py
 	python3 -m unittest discover -s tests -p test_history_vectors.py

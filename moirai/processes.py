@@ -6,6 +6,8 @@ import subprocess
 import threading
 import time
 
+from . import resources
+
 
 class ProcessRegistry:
     def __init__(self):
@@ -58,6 +60,12 @@ class ProcessRegistry:
                 process = record["process"]
                 running = (process.poll() is None if hasattr(process, "poll")
                            else getattr(process, "returncode", None) is None)
+                resource = None
+                if running:
+                    try:
+                        resource = resources.process_resources(record["pid"])
+                    except (OSError, RuntimeError, ValueError):
+                        resource = None
                 records.append({
                     "role": record["role"],
                     "pid": record["pid"],
@@ -66,6 +74,7 @@ class ProcessRegistry:
                     "status": record.get("status"),
                     "clean": record.get("clean"),
                     "running": running,
+                    "resource": resource,
                 })
             return records
 

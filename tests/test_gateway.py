@@ -467,6 +467,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual({process["role"] for process in processes},
                              {"backend", "output_frontend"})
             self.assertTrue(all(process["running"] for process in processes))
+            self.assertIn("free_percent", self.coordinator.current()["memory"])
             self.assertEqual((directory / "input_modes").read_text(), "raw\nraw\n")
             conversation = json.loads((Path(self.ownership.name) / session /
                                        "conversation.json").read_text())

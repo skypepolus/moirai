@@ -290,8 +290,17 @@ The coordinator reports active child state in its current-session snapshot and
 uses the registry's bounded terminate/kill reaper. Index workers, native MiniLM,
 native TinyRoBERTa, and MCP stdio children are also registered; MCP command
 results include a post-shutdown child snapshot. Clean, nonzero, and forced
-termination behavior has focused tests. Per-process CPU/RSS, shared global
-reporting, and memory-pressure policy remain future work.
+termination behavior has focused tests. Shared global reporting and
+memory-pressure policy remain future work.
+- On macOS, current-session diagnostics sample system free-memory percentage
+  with `memory_pressure -Q` and running-child CPU/RSS with `ps`. The sampler is
+  read-only and never changes model behavior; unavailable process samples are
+  reported as missing rather than failing the session.
+- A conservative pressure-suspension policy can now be configured and tested,
+  but no automatic suspension is wired into tool execution. It requires a
+  resumable session, warning/critical memory state, and a minimum estimated
+  tool duration. Shutdown/resume orchestration remains pending until tool
+  duration metadata and no-retry semantics are explicit.
 
 **Exit condition:** process ownership and cleanup are observable and tested;
 resource measurements do not alter model behavior by default.
