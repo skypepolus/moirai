@@ -372,6 +372,15 @@ with moirai managing the loop.
 conversation-scoped semantic history tool in managed Python sessions. General
 configured MCP tools and IDE tool calls are not supported.
 
+General local stdio tools are now supported for opt-in managed Granite-H
+sessions through `mcp_orchestration`. Selected `server/tool` identities are
+validated against the MCP registry, discovered schemas are placed in the
+initial prompt, tool calls are size-bounded and strictly parsed, and tool
+results are returned as untrusted data. Internal events remain separate from
+canonical user-visible messages, rounds are bounded, and real fake-MCP stdio
+round trips verify execution and cleanup. This first checkpoint supports
+allowlisted local tools only and intentionally excludes IDE/client-owned tools.
+
 - Define an internal, versioned tool-request envelope for the text-only
   Moirae output. It must be unambiguous, size-bounded, and parsed strictly.
 - Include only the selected/available tool descriptions in the model prompt.
@@ -387,6 +396,12 @@ configured MCP tools and IDE tool calls are not supported.
 **Exit condition:** an end-to-end fake-model/fake-MCP test verifies
 model → tool → result → final answer, session reuse, bounds, and failure
 handling.
+
+**Checkpoint:** the initial fake-model plus real-stdio MCP round trip passes,
+including strict namespacing, one-time execution, result framing, round-limit
+failure, and child cleanup. Same-engine continuation remains covered by the
+existing coordinator tests; full client-owned tool compatibility remains
+Phase 7.
 
 ## 7. Coding-agent tool-call compatibility
 

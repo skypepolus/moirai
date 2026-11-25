@@ -187,7 +187,8 @@ def main(argv=None):
             config = json.load(f)
         coordinator = Coordinator(config["models"], config.get("session_root", "~/.moirae/session"),
                                   config.get("ready_timeout", 900), config.get("reply_timeout", 600),
-                                  config.get("ownership_root", "~/.moirai/session"))
+                                  config.get("ownership_root", "~/.moirai/session"),
+                                  config.get("mcp_servers", {}))
         model = args.model or config.get("default_model") or next(iter(coordinator.models))
         if model not in coordinator.models:
             raise EngineError("unknown model: " + model)

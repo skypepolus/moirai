@@ -1,0 +1,119 @@
+import unittest
+from unittest import mock
+import json
+import os
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+
+from moirai.coordinator import Coordinator, EngineError
+from moirai import mcp_orchestration
+
+
+class MCPOrchestrationTests(unittest.TestCase):
+    def events(self, replies):
+        session = mock.Mock(model="model")
+        session.events.side_effect = [iter(reply) for reply in replies]
+        return session
+
+    def config(self):
+        return {
+            "mcp_servers": {},
+            "mcp_orchestration": {"tools": ["local/echo"], "max_rounds": 2},
+        }
+
+    def test_parse_call_requires_framing_and_namespaced_allowlist(self):
+        call = [
+            ("control", "<tool_call>"),
+            ("text", '{"name":"local/echo","arguments":{"text":"hello"}}'),
+            ("control", "</tool_call>"),
+            ("end", "ETX"),
+        ][:-1]
+        self.assertEqual(mcp_orchestration.parse_call(call, {"local/echo"}),
+                         ("local/echo", {"text": "hello"}))
+        with self.assertRaises(ValueError):
+            mcp_orchestration.parse_call(
+                call, {"other/echo"})
+
+    def test_tool_loop_executes_once_and_sends_untrusted_result(self):
+        coordinator = Coordinator({})
+        coordinator.mcp_servers = {}
+        session = self.events([
+            [
+                ("control", "<tool_call>"),
+                ("text", '{"name":"local/echo","arguments":{"text":"hello"}}'),
+                ("control", "</tool_call>"), ("end", "ETX"),
+            ],
+            [("text", "done"), ("end", "ETX")],
+        ])
+        registry = mock.Mock()
+        tool_events = []
+        with mock.patch.object(mcp_orchestration, "discover",
+                               return_value=(registry, [{"name": "local/echo"}])), \
+                mock.patch.object(mcp_orchestration, "call",
+                                  return_value={"result": {
+                                      "content": [{"type": "text", "text": "echo: hello"}]}}) as call:
+            events = list(coordinator._mcp_events(
+                session, {"max_rounds": 2}, tool_events))
+        call.assert_called_once_with(
+            registry, "local/echo", {"text": "hello"})
+        self.assertEqual(events, [("text", "done"), ("end", "ETX")])
+        self.assertEqual(tool_events[0]["name"], "local/echo")
+        self.assertTrue(session.send.called)
+
+    def test_round_limit_never_executes_extra_call(self):
+        coordinator = Coordinator({})
+        request = [
+            ("control", "<tool_call>"),
+            ("text", '{"name":"local/echo","arguments":{"text":"hello"}}'),
+            ("control", "</tool_call>"), ("end", "ETX"),
+        ]
+        session = self.events([request, request])
+        with mock.patch.object(mcp_orchestration, "discover",
+                               return_value=(mock.Mock(), [{"name": "local/echo"}])), \
+                mock.patch.object(mcp_orchestration, "call",
+                                  return_value={"result": {}}) as call:
+            with self.assertRaisesRegex(EngineError, "request limit"):
+                list(coordinator._mcp_events(
+                    session, {"max_rounds": 1}, []))
+        self.assertEqual(call.call_count, 1)
+
+    def test_turn_catalog_is_injected_only_on_new_session(self):
+        coordinator = Coordinator({})
+        with mock.patch.object(mcp_orchestration, "initial_prompt",
+                               return_value=[("text", "prompt")]) as prompt:
+            message, raw = coordinator._turn_prompt(
+                "granite-4.0-h-small", [], "hello", False, None, None,
+                [{"name": "local/echo"}])
+        self.assertTrue(raw)
+        self.assertTrue(message)
+        prompt.assert_called_once_with("hello", [{"name": "local/echo"}])
+
+    @unittest.skipUnless(
+        __import__("importlib").util.find_spec("mcp"),
+        "MCP dependencies required")
+    def test_real_stdio_tool_round_trip_uses_namespaced_call(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name)
+            server = {
+                "command": sys.executable,
+                "args": [str(root / "tests/fake_mcp.py")],
+                "cwd": str(root),
+                "env": {"MCP_TEST_STATE": str(state)},
+                "allowed_tools": ["echo"],
+                "timeout": 5,
+            }
+            config = {"tools": ["local/echo"]}
+            registry, tools = mcp_orchestration.discover(
+                config, {"local": server})
+            self.assertEqual([tool["name"] for tool in tools], ["local/echo"])
+            result = mcp_orchestration.call(
+                registry, "local/echo", {"text": "hello"})
+            self.assertIn("echo: hello", json.dumps(result))
+            self.assertTrue((state / "stopped").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

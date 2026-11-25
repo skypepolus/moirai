@@ -307,6 +307,30 @@ confirmation. Output is JSON on stdout; diagnostics and prompts go to stderr.
 Arguments can be visible in process listings and diagnostics: do not pass
 secrets this way. Tool-reported errors produce a nonzero exit status.
 
+### Managed MCP orchestration
+
+Granite-H managed sessions can opt in to registered, allowlisted local MCP
+tools:
+
+```json
+{
+  "chat_template": "granite-4.0-h-small",
+  "mcp_orchestration": {
+    "tools": ["local/read_file", "history/history_search"],
+    "max_rounds": 3
+  }
+}
+```
+
+The referenced `mcp_servers` remain at the top level of the Moirai config.
+Tool names are namespaced as `server/tool`; model output must use Granite's
+native `<tool_call>` control tokens. Moirai buffers the turn, validates the
+tool against the registry, executes it once, records the internal event, and
+returns the result as untrusted `<tool_response>` text. Only managed
+Granite-H sessions are currently supported. General chat templates, remote
+MCP transports, client-owned IDE tools, and side-effecting tool policy remain
+out of scope.
+
 **Trust the server before configuring it:** starting a stdio server runs its
 executable with your user permissions. The allowlist restricts which tools
 Moirai calls, but is not a sandbox and does not prove a tool is read-only;

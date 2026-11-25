@@ -249,7 +249,7 @@ class Coordinator:
     """
 
     def __init__(self, models, session_root="~/.moirae/session", ready_timeout=900,
-                 reply_timeout=600, ownership_root="~/.moirai/session"):
+                 reply_timeout=600, ownership_root="~/.moirai/session", mcp_servers=None):
         for model, config in models.items():
             if "chat_template" in config:
                 template = config["chat_template"]
@@ -264,15 +264,23 @@ class Coordinator:
             if "pressure_suspend" in config:
                 from .pressure import validate_config
                 validate_config(config["pressure_suspend"])
+            if "mcp_orchestration" in config:
+                from .mcp_orchestration import validate_config
+                validate_config(config["mcp_orchestration"],
+                                config.get("chat_template", model), mcp_servers or {})
+                if "history_memory" in config:
+                    raise ValueError("history_memory and mcp_orchestration cannot be combined yet")
         self.models = models
         self.session_root = session_root
         self.ready_timeout = ready_timeout
         self.reply_timeout = reply_timeout
         self.ownership_root = ownership_root
+        self.mcp_servers = mcp_servers or {}
         self._lock = threading.Lock()
         self._closing = threading.Event()
         self._session = None
         self._conversation = None
+        self._orchestration_tools = set()
 
     def generate(self, model, messages, session_id=None):
         """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
@@ -281,8 +289,11 @@ class Coordinator:
         if not messages or messages[-1][0] != "user":
             raise EngineError("no user message")
         memory = self.models[model].get("history_memory")
+        orchestration = self.models[model].get("mcp_orchestration")
         if memory is not None and session_id is None:
             raise EngineError("history memory requires a managed conversation")
+        if orchestration is not None and session_id is None:
+            raise EngineError("MCP orchestration requires a managed conversation")
         compaction = self.models[model].get("compaction")
         if compaction is not None and session_id is None:
             raise EngineError("compaction requires a managed conversation")
@@ -302,11 +313,18 @@ class Coordinator:
                 session = self._session
                 yield ("warning", "conversation context compacted; canonical history "
                                  "remains unchanged")
+            tool_catalog = None
+            if orchestration is not None and not reuse:
+                from . import mcp_orchestration
+                _, tool_catalog = mcp_orchestration.discover(
+                    orchestration, self.mcp_servers)
+                self._orchestration_tools = {tool["name"] for tool in tool_catalog}
             message, raw_template = self._turn_prompt(
-                template, prompt_messages, messages[-1][1], reuse, memory, summary)
+                template, prompt_messages, messages[-1][1], reuse, memory, summary,
+                tool_catalog)
             yield from self._run_turn(session, conversation, template, messages,
                                       canonical_messages, message, raw_template, reuse,
-                                      session_id is not None, memory)
+                                      session_id is not None, memory, orchestration)
 
     def _maybe_compact(self, model, template, prompt_messages, reuse, config):
         if config is None:
@@ -320,7 +338,12 @@ class Coordinator:
         summary = self._compact(model, old, config)
         return compaction.compacted_messages(summary, recent), False, summary, True
 
-    def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary):
+    def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary,
+                     tools=None):
+        if tools is not None:
+            from . import mcp_orchestration
+            return wire.encode_segments(
+                mcp_orchestration.initial_prompt(user, tools)), True
         if memory is None:
             return _frame_prompt(template, prompt_messages, reuse)
         from . import history_memory
@@ -393,15 +416,18 @@ class Coordinator:
         return canonical
 
     def _run_turn(self, session, conversation, template, messages, canonical,
-                  message, raw_template, reuse, managed, memory):
+                  message, raw_template, reuse, managed, memory, orchestration=None):
         assistant, controls, segments, tool_events = [], [], [], []
         reason = None
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") == "chatml")
             session.send(message, raw=raw_template)
-            events = (self._memory_events(session, conversation, memory, tool_events)
-                      if memory is not None
-                      else session.events(self.reply_timeout))
+            if memory is not None:
+                events = self._memory_events(session, conversation, memory, tool_events)
+            elif orchestration is not None:
+                events = self._mcp_events(session, orchestration, tool_events)
+            else:
+                events = session.events(self.reply_timeout)
             for event in events:
                 if event[0] == "end":
                     reason = event[1]
@@ -500,6 +526,50 @@ class Coordinator:
             if suspended:
                 session = self._resume_after_memory_pressure(session)
             session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
+
+    def _mcp_events(self, session, config, tool_events):
+        from . import mcp_orchestration
+
+        registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
+        allowed = self._orchestration_tools or {tool["name"] for tool in tools}
+        for round_number in range(config.get("max_rounds", mcp_orchestration.MAX_ROUNDS) + 1):
+            events, reason = self._bounded_reply_events(
+                session, "MCP model output")
+            has_call = any(event == ("control", "<tool_call>") or
+                           event == ("control", "</tool_call>") for event in events)
+            if not has_call:
+                yield from events
+                yield ("end", reason)
+                return
+            if reason != "ETX":
+                raise EngineError("MCP tool request did not complete")
+            if round_number == config.get("max_rounds", mcp_orchestration.MAX_ROUNDS):
+                raise EngineError("MCP tool request limit exceeded")
+            try:
+                name, arguments = mcp_orchestration.parse_call(events, allowed)
+                result = mcp_orchestration.call(registry, name, arguments)
+                framed = mcp_orchestration.response({
+                    "tool": name, "result": result["result"],
+                })
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+            tool_events.append({"name": name, "arguments": arguments,
+                                "result": result["result"]})
+            session.send(wire.encode_segments(framed), raw=True)
+
+    def _bounded_reply_events(self, session, description):
+        events, size, reason = [], 0, None
+        for event in session.events(self.reply_timeout):
+            if event[0] == "end":
+                reason = event[1]
+                break
+            size += len(event[1].encode("utf-8"))
+            if size > 256 * 1024:
+                raise EngineError(description + " exceeds size limit")
+            events.append(event)
+        if reason is None:
+            raise EngineError(description + " reply did not end")
+        return events, reason
 
     def _suspend_for_memory_pressure(self, session):
         config = self.models.get(session.model, {}).get("pressure_suspend")

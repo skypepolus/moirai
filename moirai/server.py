@@ -272,7 +272,8 @@ def main(argv=None):
     coordinator = Coordinator(
         config["models"], config.get("session_root", "~/.moirae/session"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),
-        config.get("ownership_root", "~/.moirai/session"))
+        config.get("ownership_root", "~/.moirai/session"),
+        config.get("mcp_servers", {}))
     Handler.coordinator = coordinator
     Handler.default_model = config.get("default_model") or next(iter(config["models"]))
     host = args.host or config.get("host", "127.0.0.1")
