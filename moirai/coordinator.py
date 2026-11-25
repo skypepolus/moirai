@@ -255,6 +255,9 @@ class Coordinator:
             if "history_memory" in config:
                 from .history_memory import validate_config
                 validate_config(config["history_memory"], config.get("chat_template", model))
+            if "compaction" in config:
+                from .compaction import validate_config
+                validate_config(config["compaction"], config.get("chat_template", model))
         self.models = models
         self.session_root = session_root
         self.ready_timeout = ready_timeout
@@ -274,6 +277,9 @@ class Coordinator:
         memory = self.models[model].get("history_memory")
         if memory is not None and session_id is None:
             raise EngineError("history memory requires a managed conversation")
+        compaction = self.models[model].get("compaction")
+        if compaction is not None and session_id is None:
+            raise EngineError("compaction requires a managed conversation")
         with self._lock:
             if self._closing.is_set():
                 raise EngineError("coordinator is shutting down")
@@ -284,16 +290,84 @@ class Coordinator:
             template = self.models[model].get("chat_template", model)
             canonical_messages = self._canonical_messages(template, messages, reuse, session_id)
             prompt_messages = canonical_messages if session_id is not None else messages
-            if memory is not None:
-                from . import history_memory
-                prompt = (history_memory.user_prompt(messages[-1][1]) if reuse else
-                          history_memory.initial_prompt(messages[-1][1]))
-                message, raw_template = wire.encode_segments(prompt), True
-            else:
-                message, raw_template = _frame_prompt(template, prompt_messages, reuse)
+            prompt_messages, reuse, summary, compacted = self._maybe_compact(
+                model, template, prompt_messages, reuse, compaction)
+            if compacted:
+                session = self._session
+                yield ("warning", "conversation context compacted; canonical history "
+                                 "remains unchanged")
+            message, raw_template = self._turn_prompt(
+                template, prompt_messages, messages[-1][1], reuse, memory, summary)
             yield from self._run_turn(session, conversation, template, messages,
                                       canonical_messages, message, raw_template, reuse,
                                       session_id is not None, memory)
+
+    def _maybe_compact(self, model, template, prompt_messages, reuse, config):
+        if config is None:
+            return prompt_messages, reuse, None, False
+        from . import compaction
+        if not compaction.needed(config, template, prompt_messages):
+            return prompt_messages, reuse, None, False
+        old, recent = compaction.split(config, prompt_messages)
+        if not old:
+            raise EngineError("conversation cannot be compacted while preserving recent messages")
+        summary = self._compact(model, old, config)
+        return compaction.compacted_messages(summary, recent), False, summary, True
+
+    def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary):
+        if memory is None:
+            return _frame_prompt(template, prompt_messages, reuse)
+        from . import history_memory
+        recent = prompt_messages[1:-1] if summary else ()
+        prompt = (history_memory.user_prompt(user) if reuse else
+                  history_memory.initial_prompt(user, summary, recent))
+        return wire.encode_segments(prompt), True
+
+    def _compact(self, model, old_messages, config):
+        from . import compaction
+
+        session, self._session = self._session, None
+        try:
+            if not session.close():
+                raise OwnershipError("session did not shut down cleanly before compaction")
+            summary_session = Session(
+                model, self.models[model], self.session_root, self.ready_timeout,
+                ownership_root=self.ownership_root)
+            try:
+                summary_prompt = compaction.summary_messages(
+                    old_messages, config["summary_max_chars"])
+                message, raw = _frame_prompt(
+                    self.models[model].get("chat_template", model),
+                    summary_prompt, False)
+                summary_session.send(message, raw=raw)
+                text, reason = [], None
+                for event in summary_session.events(self.reply_timeout):
+                    if event[0] == "end":
+                        reason = event[1]
+                    elif event[0] == "text":
+                        text.append(event[1])
+                if reason != "ETX":
+                    raise EngineError("compaction summary did not complete normally")
+                summary = "".join(text).strip()
+                if not summary or len(summary) > config["summary_max_chars"]:
+                    raise EngineError("compaction summary is empty or too large")
+            finally:
+                if not summary_session.close():
+                    raise OwnershipError("summary session did not shut down cleanly")
+            replacement = Session(
+                model, self.models[model], self.session_root, self.ready_timeout,
+                ownership_root=self.ownership_root,
+                conversation_id=self._conversation.id)
+            replacement.managed = True
+            self._conversation.add_link(replacement, self.session_root, None)
+            self._session = replacement
+            return summary
+        except Exception:
+            try:
+                self._start_link(model)
+            except Exception:
+                self._drop()
+            raise
 
     def _canonical_messages(self, template, messages, reuse, session_id):
         conversation = self._conversation

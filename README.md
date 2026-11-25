@@ -430,6 +430,33 @@ Indexing and model loading add latency. This is disabled by default, does not
 support Mamba-Codestral, and does not provide context budgeting or compaction.
 General MCP orchestration and IDE-owned tools remain unsupported.
 
+### Conversation compaction
+
+Managed Python conversations can opt in to bounded compaction. Configure the
+generation model's tokenizer and a conservative context budget:
+
+```json
+"compaction": {
+  "tokenizer": "/absolute/path/to/tokenizer.json",
+  "context_tokens": 32768,
+  "reserve_tokens": 2048,
+  "recent_messages": 6,
+  "summary_max_chars": 12000
+}
+```
+
+When the rendered active transcript exceeds `context_tokens - reserve_tokens`,
+Moirai closes the active engine session, asks a temporary same-model session to
+summarize only the older prefix, then starts a fresh session with that system
+summary and the recent messages. The canonical conversation and vector history
+are not rewritten. A compaction warning is visible to the client.
+
+If summarization or replacement fails, Moirai attempts to resume the original
+clean engine session and reports the error; it does not silently discard the
+pending turn or delete canonical messages. Compaction currently supports the
+catalog's `chatml` and `granite_h` templates. The tokenizer and configured
+limits are preflighted at startup.
+
 ## How it works
 
 - One live session at a time (moirae loads one model's weights). The coordinator creates a session, starts its output frontend and backend, and sends each user turn through the input frontend (ACK, NAK retry, CAN error).

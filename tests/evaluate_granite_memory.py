@@ -59,6 +59,9 @@ def main():
     parser.add_argument("--evidence-weights", type=Path, required=True)
     parser.add_argument("--project", type=Path,
                         default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--compaction-tokenizer", type=Path)
+    parser.add_argument("--compaction-context-tokens", type=int)
+    parser.add_argument("--case", action="append", choices=[case[0] for case in CASES])
     args = parser.parse_args()
     project = args.project.resolve()
     real_home = Path.home()
@@ -74,6 +77,16 @@ def main():
         "evidence_native_weights": str(args.evidence_weights.expanduser().resolve()),
         "evidence_null_margin": 1.0,
     }
+    if args.compaction_tokenizer:
+        if args.compaction_context_tokens is None:
+            parser.error("--compaction-context-tokens is required with compaction")
+        models["granite"]["compaction"] = {
+            "tokenizer": str(args.compaction_tokenizer.expanduser().resolve()),
+            "context_tokens": args.compaction_context_tokens,
+            "reserve_tokens": 128,
+            "recent_messages": 2,
+            "summary_max_chars": 12000,
+        }
     report = []
     with tempfile.TemporaryDirectory(prefix="moirai-granite-eval-", dir="/tmp") as name:
         os.environ["HOME"] = name
@@ -85,7 +98,12 @@ def main():
             real_home / ".moirae/bin/granite-4.0-h-small")
         root = home / ".moirai/session"
         root.mkdir(parents=True, mode=0o700)
+        selected = set(args.case or [case[0] for case in CASES])
         for label, fact, question, expected in CASES:
+            if label not in selected:
+                continue
+            if models["granite"].get("compaction"):
+                fact += " " + ("This statement describes the database migration decision. " * 40)
             coordinator = Coordinator(models, session_root=str(home / ".moirae/session"),
                                       ready_timeout=300, reply_timeout=300,
                                       ownership_root=str(root))
@@ -106,7 +124,11 @@ def main():
                                            "conversation history.")
                 report.append({"case": label, "answer": answer, "expected": expected,
                                "passed": expected_pass, "warnings": warnings,
-                               "tool_events": tool_events})
+                               "tool_events": tool_events,
+                               "canonical_message_count": len(conversation["messages"]),
+                               "canonical_contains_summary": any(
+                                   "Earlier conversation summary" in message["content"]
+                                   for message in conversation["messages"])})
             finally:
                 coordinator.close()
     result = {"passed": sum(item["passed"] for item in report),

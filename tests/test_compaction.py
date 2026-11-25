@@ -1,0 +1,249 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+
+from moirai import compaction
+from moirai.coordinator import Coordinator, EngineError
+from moirai.ownership import OwnershipError
+
+
+class CompactionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.tokenizer = Path(self.directory.name) / "tokenizer.json"
+        real = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1, "rendered": 2},
+                                  unk_token="[UNK]"))
+        real.pre_tokenizer = Whitespace()
+        real.save(str(self.tokenizer))
+        self.config = {
+            "tokenizer": str(self.tokenizer), "context_tokens": 1000,
+            "reserve_tokens": 200, "recent_messages": 4,
+            "summary_max_chars": 20000,
+        }
+
+    def test_validation_and_budget_trigger_are_explicit(self):
+        with mock.patch.dict(compaction.CATALOG, {
+                    "test-template": {"style": "chatml"}}):
+            compaction.validate_config(
+                self.config, "test-template")
+        with self.assertRaisesRegex(ValueError, "context_tokens"):
+            compaction.validate_config(
+                dict(self.config, context_tokens=100), "granite-4.0-h-small")
+        tokenizer = mock.Mock()
+        tokenizer.encode.return_value.ids = list(range(801))
+        with mock.patch.object(compaction, "tokenizer_instance", return_value=tokenizer), \
+                mock.patch.object(compaction, "render_chat_template",
+                                  return_value="rendered"):
+            self.assertTrue(compaction.needed(
+                self.config, "granite-4.0-h-small", [("user", "hello")]))
+            tokenizer.encode.return_value.ids = list(range(800))
+            self.assertFalse(compaction.needed(
+                self.config, "granite-4.0-h-small", [("user", "hello")]))
+
+    def test_split_preserves_recent_turns_and_summary_is_bounded(self):
+        messages = [("user", "u%d" % i) for i in range(10)]
+        old, recent = compaction.split(self.config, messages)
+        self.assertEqual(old, messages[:6])
+        self.assertEqual(recent, messages[-4:])
+        request = compaction.summary_messages(old, 20000)
+        self.assertEqual(request[0][0], "user")
+        self.assertIn("u0", request[0][1])
+        with self.assertRaisesRegex(OwnershipError, "too large"):
+            compaction.summary_messages(old, 10)
+        paired = [(role, str(i)) for i, role in enumerate(
+            ["user", "assistant", "user", "assistant", "user"])]
+        old, recent = compaction.split(dict(self.config, recent_messages=2), paired)
+        self.assertEqual(recent[0][0], "user")
+        self.assertEqual(old + recent, paired)
+
+    def test_compacted_messages_keep_canonical_summary_separate(self):
+        recent = [("user", "latest"), ("assistant", "reply")]
+        result = compaction.compacted_messages("  verified summary  ", recent)
+        self.assertEqual(result[0][0], "system")
+        self.assertIn("verified summary", result[0][1])
+        self.assertEqual(result[1:], recent)
+        with self.assertRaisesRegex(OwnershipError, "empty"):
+            compaction.compacted_messages(" ", recent)
+
+    def test_coordinator_rebuilds_session_after_successful_summary(self):
+        models = {
+            "model": {
+                "chat_template": "granite-4.0-h-small",
+                "session_create": "create", "backend": "backend",
+                "input_frontend": "input", "output_frontend": "output",
+                "shutdown": "shutdown",
+                "compaction": self.config,
+            },
+        }
+        with mock.patch.object(compaction, "validate_config"):
+            coordinator = Coordinator(models)
+        old = mock.Mock()
+        old.close.return_value = True
+        summary = mock.Mock()
+        summary.events.return_value = iter([
+            ("text", "Preserve project X."), ("end", "ETX")])
+        summary.close.return_value = True
+        replacement = mock.Mock(id="ABCDEF1234567890")
+        coordinator._session = old
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        with mock.patch("moirai.coordinator.Session",
+                        side_effect=[summary, replacement]), \
+                mock.patch("moirai.coordinator._frame_prompt",
+                           return_value=(b"summary", True)):
+            result = coordinator._compact(
+                "model", [("user", "old fact")], self.config)
+        self.assertEqual(result, "Preserve project X.")
+        old.close.assert_called_once()
+        self.assertIs(coordinator._session, replacement)
+        self.assertTrue(replacement.managed)
+        coordinator._conversation.add_link.assert_called_once_with(
+            replacement, coordinator.session_root, None)
+
+    def test_turn_preparation_updates_reuse_and_preserves_recent_memory_context(self):
+        coordinator = Coordinator({})
+        compacted = [("system", "Earlier summary"), ("user", "recent"),
+                     ("user", "current")]
+        with mock.patch.object(compaction, "needed", return_value=True), \
+                mock.patch.object(compaction, "split",
+                                  return_value=([("user", "old")], compacted[1:])), \
+                mock.patch.object(compaction, "compacted_messages",
+                                  return_value=compacted), \
+                mock.patch.object(coordinator, "_compact",
+                                  return_value="Earlier summary"):
+            result = coordinator._maybe_compact(
+                "model", "granite-4.0-h-small", [("user", "old")], True, self.config)
+        self.assertEqual(result, (compacted, False, "Earlier summary", True))
+        with mock.patch("moirai.history_memory.initial_prompt",
+                        return_value=[("text", "prompt")]) as initial:
+            coordinator._turn_prompt(
+                "granite-4.0-h-small", compacted, "current", False, {}, "Earlier summary")
+        initial.assert_called_once_with(
+            "current", "Earlier summary", [("user", "recent")])
+
+    def test_generate_switches_to_replacement_session_and_warns(self):
+        coordinator = Coordinator({})
+        config = dict(self.config)
+        coordinator.models["model"] = {
+            "chat_template": "granite-4.0-h-small", "compaction": config,
+        }
+        original = mock.Mock()
+        replacement = mock.Mock()
+        conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator._conversation = conversation
+        prompt = [("user", "old"), ("assistant", "reply"), ("user", "current")]
+        with mock.patch.object(coordinator, "_select_session",
+                               return_value=(original, True)), \
+                mock.patch.object(coordinator, "_canonical_messages",
+                                  return_value=prompt), \
+                mock.patch.object(compaction, "needed", return_value=True), \
+                mock.patch.object(compaction, "split",
+                                  return_value=(prompt[:2], prompt[2:])), \
+                mock.patch.object(compaction, "compacted_messages",
+                                  return_value=[("system", "summary"), *prompt[2:]]), \
+                mock.patch.object(coordinator, "_compact") as compact, \
+                mock.patch.object(coordinator, "_turn_prompt",
+                                  return_value=(b"prompt", True)), \
+                mock.patch.object(coordinator, "_run_turn",
+                                  return_value=iter([("text", "answer"),
+                                                     ("end", "ETX")])) as run_turn:
+            def replace(*_args):
+                coordinator._session = replacement
+                return "summary"
+            compact.side_effect = replace
+            events = list(coordinator.generate(
+                "model", [("user", "current")], "1234567890ABCDEF"))
+        self.assertEqual(events[0], ("session", conversation.id))
+        self.assertIn("context compacted", events[1][1])
+        self.assertIs(run_turn.call_args.args[0], replacement)
+
+    def test_failed_summary_resumes_original_link_and_does_not_mask_error(self):
+        models = {"model": {
+            "session_create": "create", "backend": "backend",
+            "input_frontend": "input", "output_frontend": "output",
+            "shutdown": "shutdown",
+        }}
+        coordinator = Coordinator(models)
+        old = mock.Mock()
+        old.close.return_value = True
+        summary = mock.Mock()
+        summary.events.return_value = iter([("end", "ETB")])
+        summary.close.return_value = True
+        coordinator._session = old
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        with mock.patch("moirai.coordinator.Session", return_value=summary), \
+                mock.patch("moirai.coordinator._frame_prompt",
+                           return_value=(b"summary", True)), \
+                mock.patch.object(coordinator, "_start_link") as start:
+            with self.assertRaisesRegex(EngineError, "did not complete normally"):
+                coordinator._compact(
+                    "model", [("user", "old fact")], self.config)
+        start.assert_called_once_with("model")
+
+    def test_repeated_compaction_keeps_prompt_bounded_and_recent_constraints(self):
+        messages = [("user", "Keep the release branch and unresolved migration task.")]
+        summary = ""
+        max_context = 0
+        for index in range(12):
+            messages.append(("assistant", "reply %d " % index + "x " * 30))
+            messages.append(("user", "turn %d " % index + "x " * 30))
+            old, recent = compaction.split(
+                dict(self.config, recent_messages=4), messages)
+            summary = json.dumps({
+                "round": index,
+                "constraint": "release branch",
+                "unresolved": "migration task",
+            })
+            compacted = compaction.compacted_messages(summary, recent)
+            size = sum(len(content) for _, content in compacted)
+            max_context = max(max_context, size)
+            self.assertLess(size, 10000)
+            self.assertIn("release branch", compacted[0][1])
+            self.assertIn("migration task", compacted[0][1])
+            messages = compacted[1:]
+        self.assertLessEqual(max_context, 10000)
+
+    def test_replacement_failure_resumes_original_and_preserves_canonical_state(self):
+        models = {"model": {
+            "session_create": "create", "backend": "backend",
+            "input_frontend": "input", "output_frontend": "output",
+            "shutdown": "shutdown",
+        }}
+        coordinator = Coordinator(models)
+        old = mock.Mock()
+        old.close.return_value = True
+        summary = mock.Mock()
+        summary.events.return_value = iter([
+            ("text", "Preserve the active migration constraint."), ("end", "ETX")])
+        summary.close.return_value = True
+        conversation = mock.Mock(id="1234567890ABCDEF")
+        conversation.data = {"messages": [{"role": "user", "content": "canonical"}]}
+        coordinator._session = old
+        coordinator._conversation = conversation
+        with mock.patch("moirai.coordinator.Session",
+                        side_effect=[summary, RuntimeError("replacement failed")]), \
+                mock.patch("moirai.coordinator._frame_prompt",
+                           return_value=(b"summary", True)), \
+                mock.patch.object(coordinator, "_start_link") as start:
+            with self.assertRaisesRegex(RuntimeError, "replacement failed"):
+                coordinator._compact(
+                    "model", [("user", "older")], self.config)
+        start.assert_called_once_with("model")
+        conversation.add_link.assert_not_called()
+        self.assertEqual(conversation.data["messages"],
+                         [{"role": "user", "content": "canonical"}])
+
+    def test_canonical_history_never_contains_compaction_summary(self):
+        canonical = [("user", "fact"), ("assistant", "answer")]
+        compacted = compaction.compacted_messages("summary", canonical[-1:])
+        self.assertNotIn(compacted[0], canonical)
+        self.assertEqual(canonical, [("user", "fact"), ("assistant", "answer")])
+
+
+if __name__ == "__main__":
+    unittest.main()

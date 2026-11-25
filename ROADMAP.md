@@ -233,8 +233,22 @@ future work.
   installs and converts both MiniLM and TinyRoBERTa. Managed memory requires
   both Moirae Metal processes; Moirai performs tokenization and span selection
   but no model inference.
-- Track a per-model context budget and use tokenizer-based estimates where
-  available; otherwise use a conservative documented estimate.
+- Opt-in managed conversations now have tokenizer-based context budgets.
+  `compaction` validates a local tokenizer, context/reserve limits, recent-turn
+  retention, and a bounded summary size. At the threshold, a temporary
+  same-model session summarizes the older prefix, then a fresh session is
+  seeded with the summary and recent turns. The canonical conversation remains
+  unchanged, and failures attempt to resume the original clean engine link.
+  ChatML and Granite-H templates are supported; the client receives a visible
+  compaction warning. A real Granite Q4_K_M smoke compacted a 394-token
+  transcript at a 512-token configured context, resumed verified semantic
+  retrieval, answered with the exact source fact, and left canonical messages
+  unchanged.
+- Summarization preserves older-turn goals, constraints, decisions, unresolved
+  relevant context, and user preferences through the model prompt; focused
+  failure/restart tests cover repeated bounded compaction, preserved recent
+  constraints, canonical-history separation, summary failure, and replacement
+  session failure. Real-model summary-quality evaluation remains needed.
 - When nearing the budget, summarize older turns while preserving current
   goals, constraints, decisions, relevant code context, and unresolved work.
   Keep recent turns verbatim.

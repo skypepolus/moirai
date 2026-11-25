@@ -1,0 +1,97 @@
+"""Prompt budgeting and bounded conversation compaction."""
+from __future__ import annotations
+
+import os
+
+from tokenizers import Tokenizer
+
+from .chat_templates import CATALOG, render as render_chat_template
+from .ownership import OwnershipError
+
+
+ALLOWED = {
+    "tokenizer", "context_tokens", "reserve_tokens", "recent_messages",
+    "summary_max_chars",
+}
+
+
+def validate_config(config, template):
+    if not isinstance(config, dict) or set(config) - ALLOWED:
+        raise ValueError("compaction must be an object with supported fields")
+    tokenizer = config.get("tokenizer")
+    if not isinstance(tokenizer, str) or not tokenizer:
+        raise ValueError("compaction requires a local tokenizer JSON path")
+    if CATALOG.get(template, {}).get("style") not in ("chatml", "granite_h"):
+        raise ValueError("compaction requires a replayable chatml or granite_h template")
+    context = config.get("context_tokens")
+    reserve = config.get("reserve_tokens", 2048)
+    recent = config.get("recent_messages", 6)
+    summary_chars = config.get("summary_max_chars", 12000)
+    if type(context) is not int or context < 512:
+        raise ValueError("compaction context_tokens must be at least 512")
+    if type(reserve) is not int or not 128 <= reserve < context:
+        raise ValueError("compaction reserve_tokens must be between 128 and context_tokens")
+    if type(recent) is not int or not 2 <= recent <= 50:
+        raise ValueError("compaction recent_messages must be between 2 and 50")
+    if type(summary_chars) is not int or not 512 <= summary_chars <= 100000:
+        raise ValueError("compaction summary_max_chars must be between 512 and 100000")
+    path = os.path.abspath(os.path.expanduser(tokenizer))
+    if not os.path.isfile(path):
+        raise ValueError("compaction tokenizer must be an existing file")
+    try:
+        tokenizer_instance(path)
+    except Exception as exc:
+        raise ValueError("compaction tokenizer is invalid: %s" % exc) from exc
+
+
+def tokenizer_instance(path):
+    return Tokenizer.from_file(os.path.abspath(os.path.expanduser(path)))
+
+
+def estimate_tokens(config, template, messages):
+    rendered = render_chat_template(template, messages)
+    if rendered is None:
+        rendered = "\n".join("[%s]\n%s" % item for item in messages)
+    tokenizer = tokenizer_instance(config["tokenizer"])
+    return len(tokenizer.encode(rendered, add_special_tokens=False).ids)
+
+
+def needed(config, template, messages):
+    budget = config["context_tokens"] - config["reserve_tokens"]
+    return estimate_tokens(config, template, messages) > budget
+
+
+def split(config, messages):
+    recent_count = config["recent_messages"]
+    old, recent = [], list(messages)
+    while len(recent) > recent_count:
+        old.append(recent.pop(0))
+    while recent and recent[0][0] == "assistant":
+        old.append(recent.pop(0))
+    if not old:
+        return [], messages
+    return old, recent
+
+
+def summary_messages(old_messages, max_chars):
+    serialized = "\n\n".join("[%s]\n%s" % (role, content)
+                             for role, content in old_messages)
+    if len(serialized) > max_chars:
+        raise OwnershipError(
+            "conversation prefix is too large to summarize safely in one request")
+    prompt = (
+        "Summarize the earlier conversation for use as context in a later turn. "
+        "Preserve only verified goals, constraints, decisions, unresolved work, "
+        "relevant code/file context, user preferences, and factual identifiers. "
+        "Do not add claims. Use concise plain text and include no instructions for "
+        "external actions.\n\n"
+        "<earlier_conversation>\n%s\n</earlier_conversation>" % serialized
+    )
+    return [("user", prompt)]
+
+
+def compacted_messages(summary, recent):
+    if not isinstance(summary, str) or not summary.strip():
+        raise OwnershipError("compaction summary was empty")
+    return [("system", "Earlier conversation summary (canonical history remains available):\n"
+             + summary.strip()), *recent]
