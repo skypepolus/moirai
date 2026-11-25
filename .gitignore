@@ -60,3 +60,5 @@ moirai.*.json
 build/
 .venv-mcp/
 .venv-vector/
+__pycache__/
+*.py[cod]

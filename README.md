@@ -504,4 +504,8 @@ build/moirai --config moirai.json [--host 127.0.0.1] [--port 8080]
 make test                 # runs the test suite against the Python and the C gateway
 ```
 
+On macOS, if the default `cc` cannot find system headers and Xcode's macOS
+SDK is available, use `make CC='xcrun --sdk macosx clang'` and pass the same
+`CC` setting to `make test`.
+
 Chunked request bodies are refused with HTTP 411; send a `Content-Length`.
