@@ -216,7 +216,7 @@ future work.
   deterministic gate therefore correctly rejected every result. Keep Codestral memory disabled;
   only enable a model path after it reliably supplies source-bound evidence,
   with semantic answer-relevance still measured separately.
-- A local `deepset/tinyroberta-squad2` extractive-QA verifier adds that
+- A local Moirae-native `deepset/tinyroberta-squad2` extractive-QA verifier adds that
   semantic layer without consulting the chat model. It runs only on returned
   excerpts and selects an exact span above a calibrated null-answer margin.
   A 22-case synthetic benchmark covered ten answerable and twelve unsupported
@@ -228,7 +228,11 @@ future work.
   `tests/evaluate_granite_memory.py` reproduces the real Granite integration.
   This verifier is opt-in, model-specific quality must still be evaluated for
   representative conversations, and it does not make the returned excerpt's
-  content authoritative instructions.
+  content authoritative instructions. Moirae owns the pinned local model
+  installation under `~/.moirae/models`; `make -C ../moirae auxiliary_weights`
+  installs and converts both MiniLM and TinyRoBERTa. Managed memory requires
+  both Moirae Metal processes; Moirai performs tokenization and span selection
+  but no model inference.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current

@@ -44,9 +44,9 @@ class HistoryEvidenceTests(unittest.TestCase):
                 verifier.verify(question, results)
 
     def test_null_margin_is_validated_before_model_loading(self):
-        with mock.patch("moirai.history_evidence._load_model") as load:
+        with mock.patch("moirai.history_evidence._load_tokenizer") as load:
             with self.assertRaisesRegex(OwnershipError, "null margin"):
-                ExtractiveEvidence("model", 21)
+                ExtractiveEvidence("model", "bin", "weights", 21)
             load.assert_not_called()
 
 

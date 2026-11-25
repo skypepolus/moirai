@@ -207,6 +207,8 @@ class VectorTests(unittest.TestCase):
             self.assertEqual(history_vectors.search(
                 str(self.owners), SESSION, "cat", str(self.model))["results"][0]
                 ["message_index"], 0)
+            with self.assertRaisesRegex(OwnershipError, "requires --native-bin"):
+                history_vectors.rebuild(str(self.owners), SESSION, str(self.model), "native")
 
     def test_incremental_update_rejects_concurrent_history_change(self):
         with mock.patch.object(history_vectors, "LocalEmbedder", FakeEmbedder):
@@ -275,9 +277,21 @@ class VectorTests(unittest.TestCase):
             self.assertEqual(history_vectors.search(
                 str(self.owners), SESSION, "cat", str(self.model))["results"][0]
                 ["message_index"], 0)
-            with self.assertRaisesRegex(OwnershipError, "requires --native-bin"):
-                history_vectors.rebuild(str(self.owners), SESSION, str(self.model), "native")
 
+    def test_native_embedder_sends_tokenized_texts_as_batches(self):
+        from moirai.history_native import NativeEmbedder
+
+        embedder = NativeEmbedder.__new__(NativeEmbedder)
+        embedder.tokenizer = mock.Mock(
+            side_effect=lambda text, **_: {"input_ids": [101, len(text), 102]})
+        embedder.dimensions = 384
+        embedder._exchange = mock.Mock(
+            side_effect=lambda sequences: [[0.0] * 384 for _ in sequences])
+        texts = ["x" * index for index in range(20)]
+        self.assertEqual(len(embedder.encode(texts)), 20)
+        self.assertEqual(embedder._exchange.call_count, 2)
+        self.assertEqual([len(call.args[0]) for call in embedder._exchange.call_args_list],
+                         [16, 4])
     @unittest.skipUnless(LIVE_MODEL, "set MOIRAI_TEST_EMBEDDING_MODEL for local model test")
     def test_real_model_incremental_update(self):
         history_vectors.update(str(self.owners), SESSION, LIVE_MODEL)

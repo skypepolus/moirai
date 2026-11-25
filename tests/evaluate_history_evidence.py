@@ -61,18 +61,21 @@ CASES = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument("--native-bin", type=Path, required=True)
+    parser.add_argument("--native-weights", type=Path, required=True)
     args = parser.parse_args()
-    verifier = ExtractiveEvidence(str(args.model_dir), null_margin=0)
     cases = []
-    for question, context, expected in CASES:
-        prediction = verifier.verify(
-            question, {"results": [{"message_index": 0, "excerpt": context}]})
-        supported = prediction["status"] == "supported"
-        passed = (expected is not None and supported
-                  and (prediction["answer"] in expected or expected in prediction["answer"])
-                  if expected is not None else not supported)
-        cases.append({"question": question, "context": context, "expected": expected,
-                      "prediction": prediction, "passed": passed})
+    with ExtractiveEvidence(str(args.model_dir), str(args.native_bin),
+                            str(args.native_weights), null_margin=0) as verifier:
+        for question, context, expected in CASES:
+            prediction = verifier.verify(
+                question, {"results": [{"message_index": 0, "excerpt": context}]})
+            supported = prediction["status"] == "supported"
+            passed = (expected is not None and supported
+                      and (prediction["answer"] in expected or expected in prediction["answer"])
+                      if expected is not None else not supported)
+            cases.append({"question": question, "context": context, "expected": expected,
+                          "prediction": prediction, "passed": passed})
     positives = [case["prediction"].get("margin") for case in cases
                  if case["expected"] is not None]
     negatives = [case["prediction"].get("margin") for case in cases

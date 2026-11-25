@@ -176,25 +176,14 @@ directory also removes its index, but is not secure erasure.
 #### Semantic search
 
 Semantic search is optional and uses a trusted local Sentence Transformers
-model. For example, with Python 3.12, set up the dependencies and download
-the English `all-MiniLM-L6-v2` model once:
+model. Moirae owns the local auxiliary model layout. With Python 3.12, set up
+the dependencies and install the pinned English `all-MiniLM-L6-v2` model:
 
 ```sh
 python3.12 -m venv .venv-vector
 .venv-vector/bin/python -m pip install -r requirements-vector.txt
-HF_HUB_DISABLE_TELEMETRY=1 .venv-vector/bin/python - <<'PY'
-import os
-from huggingface_hub import snapshot_download
-
-snapshot_download(
-    "sentence-transformers/all-MiniLM-L6-v2",
-    local_dir=os.path.expanduser("~/.moirai/models/all-MiniLM-L6-v2"),
-    allow_patterns=["config.json", "config_sentence_transformers.json",
-                    "sentence_bert_config.json", "modules.json",
-                    "1_Pooling/config.json", "model.safetensors", "tokenizer.json",
-                    "tokenizer_config.json", "special_tokens_map.json", "vocab.txt"],
-)
-PY
+make -C ../moirae auxiliary_models \
+  PYTHON="$(pwd)/.venv-vector/bin/python"
 ```
 
 Only the model download uses the network; history indexing and queries load
@@ -204,10 +193,10 @@ substantial disk space. Then, for an existing conversation:
 
 ```sh
 .venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
-  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2"
+  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2"
 .venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
   vector-search 0000000000000001 "Where did we discuss the lantern?" \
-  --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" --limit 5
+  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" --limit 5
 ```
 
 For the optional Moirae Metal provider on Apple Silicon, build the backend and
@@ -217,15 +206,15 @@ convert the same model into FP32 weights outside the model directory:
 make -C ../moirae minilm
 mkdir -p "$HOME/.moirai/weights"
 .venv-vector/bin/python ../ananke/tools/minilm_export/convert_safetensors_aot.py \
-  --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" \
+  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" \
   --output "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot"
 .venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
-  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" \
+  vector-rebuild 0000000000000001 --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" \
   --provider native --native-bin ../moirae/build/minilm/minilm \
   --native-weights "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot"
 .venv-vector/bin/python -m moirai.history --config moirai.qwen.json \
   vector-search 0000000000000001 "Where did we discuss the lantern?" \
-  --model-dir "$HOME/.moirai/models/all-MiniLM-L6-v2" \
+  --model-dir "$HOME/.moirae/models/all-MiniLM-L6-v2" \
   --provider native --native-bin ../moirae/build/minilm/minilm \
   --native-weights "$HOME/.moirai/weights/all-MiniLM-L6-v2.aot" --limit 5
 ```
@@ -401,7 +390,10 @@ and add the following fields to that model's existing command configuration:
 {
   "chat_template": "granite-4.0-h-small",
   "history_memory": {
-    "model_dir": "/absolute/path/to/all-MiniLM-L6-v2",
+    "model_dir": "~/.moirae/models/all-MiniLM-L6-v2",
+    "provider": "native",
+    "native_bin": "/absolute/path/to/moirae/build/minilm/minilm",
+    "native_weights": "~/.moirae/weights/all-MiniLM-L6-v2.aot",
     "timeout": 120
   }
 }
@@ -412,10 +404,9 @@ managed session API (`moirai_session_id`); ordinary transcript-based requests
 are rejected for this configuration. Start a new conversation after changing
 the configuration: existing engine links include the old configuration, and
 Granite history cannot be losslessly replayed into a new engine session.
-To use the Metal MiniLM provider instead of the default CPU provider, add
-`"provider": "native"`, `"native_bin": "/absolute/path/to/minilm"`, and
-`"native_weights": "/absolute/path/to/weights.aot"` inside `history_memory`;
-the Metal library must be next to the executable as described above.
+Managed history inference requires the Moirae Metal MiniLM provider. The Metal
+library must be next to the executable as described above; Python embedding
+inference is not used by managed memory.
 
 Completed messages are incrementally indexed after each turn and checked again
 before a model-requested search. The model may request only the scoped semantic
@@ -429,11 +420,14 @@ Indexing and search failures produce visible warnings and the model receives
 an error instead of fabricated tool data. The model can still make mistakes.
 
 To replace model-written memory answers with an independently extracted span,
-prepare a local SQuAD2 question-answering model and add:
+prepare a local SQuAD2 question-answering model and its Moirae AOT weights with
+`make -C ../moirae auxiliary_weights`, then add:
 
 ```json
 {
-  "evidence_model_dir": "/absolute/path/to/extractive-qa-model",
+  "evidence_model_dir": "~/.moirae/models/deepset-tinyroberta-squad2",
+  "evidence_native_bin": "/absolute/path/to/moirae/build/tinyroberta/tinyroberta",
+  "evidence_native_weights": "~/.moirae/weights/deepset-tinyroberta-squad2.aot",
   "evidence_null_margin": 1.0
 }
 ```

@@ -445,7 +445,9 @@ class GatewayTests(unittest.TestCase):
         model = "granite"
         self.coordinator.models[model] = dict(
             self.coordinator.models["fake"], chat_template="granite-4.0-h-small",
-            history_memory={"model_dir": "local-model"})
+            history_memory={"model_dir": "local-model", "provider": "native",
+                            "native_bin": "minilm-bin",
+                            "native_weights": "minilm-weights"})
         with mock.patch.dict(os.environ, {"FAKE_MOIRAE_HISTORY_TOOL": "1"}), \
                 mock.patch("moirai.history_memory.update_index") as update, \
                 mock.patch("moirai.history_memory.search", return_value={
@@ -487,7 +489,9 @@ class GatewayTests(unittest.TestCase):
         model = "granite"
         self.coordinator.models[model] = dict(
             self.coordinator.models["fake"], chat_template="granite-4.0-h-small",
-            history_memory={"model_dir": "local-model"})
+            history_memory={"model_dir": "local-model", "provider": "native",
+                            "native_bin": "minilm-bin",
+                            "native_weights": "minilm-weights"})
         with mock.patch.dict(os.environ, {"FAKE_MOIRAE_HISTORY_TOOL": "1"}), \
                 mock.patch("moirai.history_memory.update_index",
                            side_effect=RuntimeError("index unavailable")), \

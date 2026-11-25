@@ -400,9 +400,12 @@ class Coordinator:
                 if memory.get("evidence_model_dir"):
                     try:
                         from .history_evidence import ExtractiveEvidence
-                        evidence = ExtractiveEvidence(
-                            memory["evidence_model_dir"],
-                            memory.get("evidence_null_margin", 1.0)).verify(
+                        with ExtractiveEvidence(
+                                memory["evidence_model_dir"],
+                                memory["evidence_native_bin"],
+                                memory["evidence_native_weights"],
+                                memory.get("evidence_null_margin", 1.0)) as verifier:
+                            evidence = verifier.verify(
                                 conversation.data["pending_user"], result)
                         result["evidence"] = evidence
                         if (evidence["status"] == "supported" and

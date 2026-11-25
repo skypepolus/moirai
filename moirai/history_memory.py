@@ -66,29 +66,30 @@ UNSUPPORTED_ANSWER = "I could not find that information in the conversation hist
 def validate_config(config, template):
     if not isinstance(config, dict) or set(config) - {
             "model_dir", "provider", "native_bin", "native_weights", "timeout",
-            "evidence_model_dir", "evidence_null_margin"}:
+            "evidence_model_dir", "evidence_native_bin", "evidence_native_weights",
+            "evidence_null_margin"}:
         raise ValueError("history_memory must be an object with supported fields")
     if template != "granite-4.0-h-small":
         raise ValueError("history_memory requires the granite-4.0-h-small chat template")
     model_dir = config.get("model_dir")
     if not isinstance(model_dir, str) or not model_dir:
         raise ValueError("history_memory requires a local model_dir")
-    provider = config.get("provider", "python")
-    if provider not in ("python", "native"):
-        raise ValueError("history_memory provider must be python or native")
+    provider = config.get("provider", "native")
+    if provider != "native":
+        raise ValueError("managed history_memory requires the native Moirae provider")
     native_bin, native_weights = config.get("native_bin"), config.get("native_weights")
-    if provider == "native":
-        if not all(isinstance(value, str) and value for value in (native_bin, native_weights)):
-            raise ValueError("native history_memory requires native_bin and native_weights")
-    elif native_bin is not None or native_weights is not None:
-        raise ValueError("native history_memory paths require the native provider")
+    if not all(isinstance(value, str) and value for value in (native_bin, native_weights)):
+        raise ValueError("native history_memory requires native_bin and native_weights")
     timeout = config.get("timeout", 120)
     if type(timeout) not in (int, float) or not 1 <= timeout <= 600:
         raise ValueError("history_memory timeout must be between 1 and 600 seconds")
     evidence_model_dir = config.get("evidence_model_dir")
-    if evidence_model_dir is not None and (
-            not isinstance(evidence_model_dir, str) or not evidence_model_dir):
-        raise ValueError("history_memory evidence_model_dir must be a non-empty path")
+    evidence_paths = (evidence_model_dir, config.get("evidence_native_bin"),
+                      config.get("evidence_native_weights"))
+    if any(path is not None for path in evidence_paths):
+        if not all(isinstance(path, str) and path for path in evidence_paths):
+            raise ValueError("history memory evidence verification requires model, executable, "
+                             "and weights paths")
     evidence_null_margin = config.get("evidence_null_margin", 1.0)
     if type(evidence_null_margin) not in (int, float) or not 0 <= evidence_null_margin <= 20:
         raise ValueError("history_memory evidence_null_margin must be between 0 and 20")
@@ -258,7 +259,7 @@ def _update_index_in_process(root, conversation_id, config):
     from . import history_vectors
 
     return history_vectors.update(
-        root, conversation_id, config["model_dir"], config.get("provider", "python"),
+        root, conversation_id, config["model_dir"], config.get("provider", "native"),
         config.get("native_bin"), config.get("native_weights"))
 
 
@@ -275,7 +276,7 @@ def search(root, conversation_id, config, query):
 
     args = ["-m", "moirai.history_mcp", "--conversation-id", conversation_id,
             "--model-dir", os.path.expanduser(config["model_dir"])]
-    if config.get("provider", "python") == "native":
+    if config.get("provider", "native") == "native":
         args += ["--provider", "native", "--native-bin", os.path.expanduser(config["native_bin"]),
                  "--native-weights", os.path.expanduser(config["native_weights"])]
     with tempfile.TemporaryDirectory(prefix="moirai-history-") as directory:

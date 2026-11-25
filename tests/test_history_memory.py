@@ -24,7 +24,8 @@ class HistoryMemoryTests(unittest.TestCase):
     def setUp(self):
         self.coordinator = Coordinator({})
         self.conversation = mock.Mock(id="1234567890ABCDEF")
-        self.config = {"model_dir": "model"}
+        self.config = {"model_dir": "model", "provider": "native",
+                       "native_bin": "minilm-bin", "native_weights": "minilm-weights"}
 
     def events(self, replies):
         session = mock.Mock()
@@ -131,7 +132,9 @@ class HistoryMemoryTests(unittest.TestCase):
             search.assert_not_called()
 
     def test_independent_evidence_replaces_model_answer_or_reports_fallback(self):
-        memory = dict(self.config, evidence_model_dir="evidence-model")
+        memory = dict(self.config, evidence_model_dir="evidence-model",
+                      evidence_native_bin="evidence-bin",
+                      evidence_native_weights="evidence-weights")
         self.conversation.data = {"pending_user": "What was the codename?"}
         for evidence, expected in (
                 ({"status": "supported", "answer": "Juniper Lantern",
@@ -145,11 +148,13 @@ class HistoryMemoryTests(unittest.TestCase):
                 ])
                 verifier = mock.Mock()
                 verifier.verify.return_value = evidence
+                native_verifier = mock.MagicMock()
+                native_verifier.__enter__.return_value = verifier
                 with mock.patch.object(history_memory, "update_index"), \
                         mock.patch.object(history_memory, "search",
                                           return_value={"results": [{"excerpt": "source"}]}), \
                         mock.patch("moirai.history_evidence.ExtractiveEvidence",
-                                   return_value=verifier):
+                                   return_value=native_verifier):
                     events = list(self.coordinator._memory_events(
                         session, self.conversation, memory, []))
                 self.assertEqual(events, [("text", expected), ("end", "ETX")])
@@ -164,19 +169,19 @@ class HistoryMemoryTests(unittest.TestCase):
         self.assertEqual(frame.count(b"\x1d<tool_call>\x1a"), 0)
 
     def test_configuration_rejects_unsupported_or_unmanaged_models(self):
-        for config, template in (({"model_dir": "model"}, "mamba-codestral-7b"),
-                                 ({"model_dir": "model", "timeout": 0}, "granite-4.0-h-small"),
+        for config, template in ((self.config, "mamba-codestral-7b"),
+                                 (dict(self.config, timeout=0), "granite-4.0-h-small"),
                                  ({"model_dir": "model", "provider": "native"},
                                   "granite-4.0-h-small")):
             with self.assertRaises(ValueError):
                 history_memory.validate_config(config, template)
-        with self.assertRaisesRegex(ValueError, "evidence_model_dir"):
+        with self.assertRaisesRegex(ValueError, "model, executable, and weights"):
             history_memory.validate_config(
-                {"model_dir": "model", "evidence_model_dir": ""},
+                dict(self.config, evidence_model_dir=""),
                 "granite-4.0-h-small")
         with self.assertRaisesRegex(ValueError, "evidence_null_margin"):
             history_memory.validate_config(
-                {"model_dir": "model", "evidence_null_margin": 30},
+                dict(self.config, evidence_null_margin=30),
                 "granite-4.0-h-small")
         coordinator = Coordinator({"granite": {"chat_template": "granite-4.0-h-small",
                                                 "history_memory": self.config}})
@@ -190,12 +195,15 @@ class HistoryMemoryTests(unittest.TestCase):
         with mock.patch.object(history_memory.subprocess, "Popen", return_value=process):
             with self.assertRaisesRegex(RuntimeError, "indexing timed out"):
                 history_memory.update_index("root", "1234567890ABCDEF",
-                                            {"model_dir": "model", "timeout": 1})
+                                            dict(self.config, timeout=1))
         process.terminate.assert_called_once()
 
     @unittest.skipUnless(
-        os.environ.get("MOIRAI_TEST_EMBEDDING_MODEL") and sys.version_info >= (3, 11)
-        and importlib.util.find_spec("mcp"), "set local model and install MCP dependencies")
+        os.environ.get("MOIRAI_TEST_EMBEDDING_MODEL")
+        and os.environ.get("MOIRAI_TEST_MINILM_BIN")
+        and os.environ.get("MOIRAI_TEST_MINILM_WEIGHTS")
+        and sys.version_info >= (3, 11) and importlib.util.find_spec("mcp"),
+        "set native MiniLM assets and install MCP dependencies")
     def test_real_worker_and_scoped_mcp_search(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -206,12 +214,12 @@ class HistoryMemoryTests(unittest.TestCase):
                 {"role": "user", "content": "The feline sleeps on a couch."}]
             conversation.save()
             conversation.close()
-            configs = [{"model_dir": os.environ["MOIRAI_TEST_EMBEDDING_MODEL"]}]
-            if os.environ.get("MOIRAI_TEST_MINILM_BIN") and os.environ.get(
-                    "MOIRAI_TEST_MINILM_WEIGHTS"):
-                configs.append(dict(configs[0], provider="native",
-                                    native_bin=os.environ["MOIRAI_TEST_MINILM_BIN"],
-                                    native_weights=os.environ["MOIRAI_TEST_MINILM_WEIGHTS"]))
+            configs = [{
+                "model_dir": os.environ["MOIRAI_TEST_EMBEDDING_MODEL"],
+                "provider": "native",
+                "native_bin": os.environ["MOIRAI_TEST_MINILM_BIN"],
+                "native_weights": os.environ["MOIRAI_TEST_MINILM_WEIGHTS"],
+            }]
             for config in configs:
                 with self.subTest(provider=config.get("provider", "python")):
                     history_memory.update_index(str(root), session, config)

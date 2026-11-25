@@ -85,7 +85,10 @@ class TerminalTests(unittest.TestCase):
     def test_managed_history_failure_continues_with_warning(self):
         config = json.loads(self.config.read_text())
         config["models"]["fake"]["chat_template"] = "granite-4.0-h-small"
-        config["models"]["fake"]["history_memory"] = {"model_dir": str(self.root / "missing")}
+        config["models"]["fake"]["history_memory"] = {
+            "model_dir": str(self.root / "missing"), "provider": "native",
+            "native_bin": "missing-minilm", "native_weights": "missing-minilm-weights",
+        }
         self.config.write_text(json.dumps(config))
         self.env["FAKE_MOIRAE_HISTORY_TOOL"] = "1"
         result = self.run_terminal("request history\n/quit\n")

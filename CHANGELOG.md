@@ -22,9 +22,13 @@
   snapshot-checked message retrieval.
 - Experimental opt-in Granite history memory for managed Python conversations,
   with incremental indexing and model-requested semantic MCP search.
-- Optional independent extractive-QA verification for history memory. When
-  configured, managed Python sessions emit an exact source span or an explicit
-  not-found response instead of the chat model's final memory claim.
+- Optional independent Moirae-native extractive-QA verification for history
+  memory. When configured, managed Python sessions emit an exact source span
+  or an explicit not-found response instead of the chat model's final memory
+  claim. Managed MiniLM embedding and QA inference both run in Moirae Metal
+  processes.
+- Native MiniLM supports 1–16 item padded batches; managed history indexing
+  submits complete embedding batches over one protocol request.
 
 ### Changed
 

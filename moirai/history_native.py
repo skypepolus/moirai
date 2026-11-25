@@ -131,11 +131,16 @@ class NativeEmbedder(LocalEmbedder):
         detail = self.stderr.read(8192).decode("utf-8", errors="replace").strip()
         return OwnershipError("native MiniLM %s%s" % (message, ": " + detail if detail else ""))
 
-    def _exchange(self, ids):
-        payload = struct.pack("<%dI" % (len(ids) + 1), len(ids), *ids)
+    def _exchange(self, sequences):
+        if not sequences or len(sequences) > 16:
+            raise OwnershipError("native MiniLM batch must contain 1-16 sequences")
+        payload = bytearray(struct.pack("<II", 0, len(sequences)))
+        for ids in sequences:
+            payload.extend(struct.pack("<%dI" % (len(ids) + 1), len(ids), *ids))
         result = bytearray()
         deadline = time.monotonic() + 60
-        while payload or len(result) < self.dimensions * 4:
+        expected = len(sequences) * self.dimensions * 4
+        while payload or len(result) < expected:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise self._error("timed out")
@@ -149,16 +154,19 @@ class NativeEmbedder(LocalEmbedder):
                         raise self._error("input closed unexpectedly")
                     payload = payload[count:]
                 if readable:
-                    block = os.read(self.process.stdout.fileno(), self.dimensions * 4 - len(result))
+                    block = os.read(self.process.stdout.fileno(), expected - len(result))
                     if not block:
                         raise self._error("exited without a complete embedding")
                     result.extend(block)
             except OSError as exc:
                 raise self._error("communication failed (%s)" % exc) from exc
-        return _normalize(struct.unpack("<384f", result), self.dimensions)
+        values = struct.unpack("<%df" % (len(sequences) * self.dimensions), result)
+        return [_normalize(values[index * self.dimensions:(index + 1) * self.dimensions],
+                           self.dimensions)
+                for index in range(len(sequences))]
 
     def encode(self, texts):
-        vectors = []
+        batches = []
         for text in texts:
             ids = self.tokenizer(text, add_special_tokens=True)["input_ids"]
             if len(ids) > 256:
@@ -166,7 +174,10 @@ class NativeEmbedder(LocalEmbedder):
             if (len(ids) < 2 or ids[0] != 101 or ids[-1] != 102 or
                     any(type(token) is not int or not 0 <= token < 30522 for token in ids)):
                 raise OwnershipError("native MiniLM tokenizer returned invalid token IDs")
-            vectors.append(self._exchange(ids))
+            batches.append(ids)
+        vectors = []
+        for start in range(0, len(batches), 16):
+            vectors.extend(self._exchange(batches[start:start + 16]))
         return vectors
 
     def close(self):

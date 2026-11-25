@@ -6,7 +6,7 @@ from the moirai directory with the model assets and vector dependencies:
 
     python tests/evaluate_codestral_memory.py \
       --precision q4_k_m \
-      --model-dir ~/.moirai/models/all-MiniLM-L6-v2
+      --model-dir ~/.moirae/models/all-MiniLM-L6-v2
 """
 
 import argparse
@@ -240,6 +240,8 @@ def main():
     parser.add_argument("--precision", choices=("q4_k_m", "fp16"), default="q4_k_m")
     parser.add_argument("--model-dir", type=Path, required=True,
                         help="local MiniLM model directory")
+    parser.add_argument("--native-bin", type=Path, required=True)
+    parser.add_argument("--native-weights", type=Path, required=True)
     parser.add_argument("--project", type=Path,
                         default=Path(__file__).resolve().parents[2])
     parser.add_argument("--output", type=Path, help="write JSON results to this file")
@@ -247,7 +249,12 @@ def main():
     project = args.project.resolve()
     real_home = Path.home()
     os.chdir(project / "moirae")
-    memory = {"model_dir": str(args.model_dir.expanduser().resolve())}
+    memory = {
+        "model_dir": str(args.model_dir.expanduser().resolve()),
+        "provider": "native",
+        "native_bin": str(args.native_bin.expanduser().resolve()),
+        "native_weights": str(args.native_weights.expanduser().resolve()),
+    }
     results = {"precision": args.precision, "policies": {}}
     with tempfile.TemporaryDirectory(prefix="moirai-codestral-", dir="/tmp") as name:
         os.environ["HOME"] = name

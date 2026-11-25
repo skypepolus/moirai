@@ -52,7 +52,11 @@ def output(events):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--embedding-model", type=Path, required=True)
+    parser.add_argument("--embedding-bin", type=Path, required=True)
+    parser.add_argument("--embedding-weights", type=Path, required=True)
     parser.add_argument("--evidence-model", type=Path, required=True)
+    parser.add_argument("--evidence-bin", type=Path, required=True)
+    parser.add_argument("--evidence-weights", type=Path, required=True)
     parser.add_argument("--project", type=Path,
                         default=Path(__file__).resolve().parents[2])
     args = parser.parse_args()
@@ -62,7 +66,12 @@ def main():
     models = config(project)
     models["granite"]["history_memory"] = {
         "model_dir": str(args.embedding_model.expanduser().resolve()),
+        "provider": "native",
+        "native_bin": str(args.embedding_bin.expanduser().resolve()),
+        "native_weights": str(args.embedding_weights.expanduser().resolve()),
         "evidence_model_dir": str(args.evidence_model.expanduser().resolve()),
+        "evidence_native_bin": str(args.evidence_bin.expanduser().resolve()),
+        "evidence_native_weights": str(args.evidence_weights.expanduser().resolve()),
         "evidence_null_margin": 1.0,
     }
     report = []
