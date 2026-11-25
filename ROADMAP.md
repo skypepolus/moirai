@@ -188,6 +188,19 @@ future work.
   Extend the evaluation with representative data and investigate answer
   verification or explicit uncertainty, rather than relying on cosine scores
   alone.
+- A second opt-in evaluation exercises two recall questions, implicit recall,
+  three unsupported-answer questions, and untrusted history content through
+  real Mistral tool calls. Q4_K_M answered 3/7 cases correctly and FP16 2/7.
+  Both precisions answered the two explicitly requested recall questions after
+  real searches, but hallucinated answers when asked for missing attributes or
+  unrelated memories; both also skipped the tool on implicit recall. Adding an
+  evidence-only contract to the tool description was worse: it suppressed
+  several requests and reduced the result to 1/7 for each precision. Do not
+  enable Codestral memory on the strength of valid tool framing alone.
+  Run `python tests/evaluate_codestral_memory.py --precision q4_k_m
+  --model-dir /path/to/local/model --output /tmp/codestral-eval.json`; repeat
+  with `--precision fp16`. The evaluator requires the Codestral and MiniLM
+  assets but is not part of the default test suite.
 - Track a per-model context budget and use tokenizer-based estimates where
   available; otherwise use a conservative documented estimate.
 - When nearing the budget, summarize older turns while preserving current

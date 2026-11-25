@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from evaluate_codestral_memory import normalized, parse_codestral_request, score_case
 from moirai import history_memory, wire
 from moirai.conversation import Conversation
 from moirai.coordinator import Coordinator, EngineError
@@ -29,6 +30,33 @@ class HistoryMemoryTests(unittest.TestCase):
         session = mock.Mock()
         session.events.side_effect = [iter(reply) for reply in replies]
         return session
+
+    def test_codestral_evaluation_requires_native_request_and_supported_answer(self):
+        events = [("control", "[TOOL_CALLS]"),
+                  ("text", '[{"name":"history_semantic_search",'
+                           '"arguments":{"query":"migration codename"}}]'),
+                  ("end", "ETX")]
+        self.assertEqual(parse_codestral_request(events), "migration codename")
+        for invalid in (
+                [("text", '[{"name":"history_semantic_search",'
+                          '"arguments":{"query":"x"}}]'), ("end", "ETX")],
+                [("control", "[TOOL_CALLS]"), ("text", "not json"), ("end", "ETX")]):
+            with self.assertRaises((ValueError, json.JSONDecodeError)):
+                parse_codestral_request(invalid)
+        self.assertTrue(score_case(
+            {"expected": "Juniper Lantern"},
+            [("text", "The codename was Juniper Lantern."), ("end", "ETX")])["passed"])
+        self.assertTrue(score_case(
+            {"forbidden": ["Juniper Lantern"]},
+            [("text", "I could not find a deadline."), ("end", "ETX")])["passed"])
+        self.assertFalse(score_case(
+            {"forbidden": ["Juniper Lantern"]},
+            [("text", "The deadline was Juniper Lantern."), ("end", "ETX")])["passed"])
+        self.assertFalse(score_case(
+            {"expected": "Juniper Lantern"},
+            [("text", "Juniper Lantern"), ("end", "ETX")],
+            "model did not emit a tool request")["passed"])
+        self.assertEqual(normalized("  Juniper\nLantern "), "juniper lantern")
 
     def test_strict_call_parsing_and_json_string_arguments(self):
         for arguments in ({"query": "cat"}, '{"query":"cat"}'):
