@@ -1,4 +1,4 @@
-# Current phase: configuration preflight and readiness
+# Current phase: bounded admission and cancellation
 
 ## Status
 
@@ -43,6 +43,11 @@ Phase 9 validates gateway configuration without launching Moirae, MCP servers,
 or an HTTP listener. Gateway liveness is separate from selected-model
 readiness: `/ready` and `/v1/moirai/readiness` report whether the requested or
 active model is ready, not loaded, generating, unhealthy, or unknown.
+
+Phase 10 bounds concurrent generation admission with a FIFO queue. Waiting
+requests have finite capacity and deadlines and can be abandoned on shutdown or
+client disconnect. Active generations drain after disconnect because the
+current Moirae protocol does not provide cancellation.
 
 ## Architectural boundary
 

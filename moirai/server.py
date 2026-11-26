@@ -4,14 +4,18 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import select
 import signal
+import socket
 import sys
 import time
 import uuid
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .coordinator import BusyError, Coordinator, EngineError
+from .coordinator import (
+    BusyError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
+)
 from .config import load as load_config
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
@@ -247,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
     def _generate_response(self, body, model, messages, session_id, tools=()):
         started = time.monotonic()
         try:
-            with self.coordinator.admission():
+            with self.coordinator.admission(self._client_cancelled):
                 generation = self.coordinator.generate(
                     model, messages, session_id, tools or None, _admitted=True)
                 try:
@@ -265,7 +269,11 @@ class Handler(BaseHTTPRequestHandler):
                         self._complete(model, events, session_id)
                 finally:
                     generation.close()
-        except BusyError:
+        except QueueFullError:
+            self._headers(429, extra=[
+                ("Content-Length", "0"), ("Retry-After", "1")])
+            self.end_headers()
+        except (BusyError, QueueTimeoutError):
             self._headers(503, extra=[
                 ("Content-Length", "0"), ("Retry-After", "1")])
             self.end_headers()
@@ -279,6 +287,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.coordinator.note_first_event(started)
                 first = False
             yield event
+
+    def _client_cancelled(self):
+        if not select.select([self.connection], [], [], 0)[0]:
+            return False
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
 
     def _chunk(self, cid, model, delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
@@ -375,7 +393,8 @@ def main(argv=None):
         config["models"], config.get("session_root", "~/.moirae/session"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),
         config.get("ownership_root", "~/.moirai/session"),
-        config.get("mcp_servers", {}))
+        config.get("mcp_servers", {}), config.get("queue_limit", 2),
+        config.get("queue_wait", 30))
     Handler.coordinator = coordinator
     Handler.default_model = config.get("default_model") or next(iter(config["models"]))
     host = args.host or config.get("host", "127.0.0.1")

@@ -19,12 +19,22 @@ from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 from .processes import ProcessRegistry, global_snapshot
 from . import resources
 
+SHUTTING_DOWN = "coordinator is shutting down"
+
 
 class EngineError(RuntimeError):
     pass
 
 
 class BusyError(EngineError):
+    pass
+
+
+class QueueFullError(BusyError):
+    pass
+
+
+class QueueTimeoutError(BusyError):
     pass
 
 
@@ -255,7 +265,8 @@ class Coordinator:
     """
 
     def __init__(self, models, session_root="~/.moirae/session", ready_timeout=900,
-                 reply_timeout=600, ownership_root="~/.moirai/session", mcp_servers=None):
+                 reply_timeout=600, ownership_root="~/.moirai/session", mcp_servers=None,
+                 queue_limit=2, queue_wait=30):
         for model, config in models.items():
             if "chat_template" in config:
                 template = config["chat_template"]
@@ -283,12 +294,20 @@ class Coordinator:
         self.ownership_root = ownership_root
         self.mcp_servers = mcp_servers or {}
         self._lock = threading.Lock()
+        self._admission = threading.Condition()
+        self._queue_limit = queue_limit
+        self._queue_wait = queue_wait
+        self._queue = []
         self._closing = threading.Event()
         self._metrics_lock = threading.Lock()
         self._metrics = {
             "generations_started": 0,
             "active_generations": 0,
             "busy_rejections": 0,
+            "queue_rejections": 0,
+            "queue_timeouts": 0,
+            "queue_cancelled": 0,
+            "queued_requests": 0,
             "disconnects_drained": 0,
             "generation_seconds_total": 0.0,
             "generation_seconds_max": 0.0,
@@ -307,16 +326,25 @@ class Coordinator:
         self._orchestration_tools = set()
 
     @contextlib.contextmanager
-    def admission(self):
-        if not self._lock.acquire(blocking=False):
-            with self._metrics_lock:
-                self._metrics["busy_rejections"] += 1
-            raise BusyError("coordinator is busy")
+    def admission(self, cancelled=None):
+        token = object()
+        deadline = time.monotonic() + self._queue_wait
+        with self._admission:
+            if not self._lock.acquire(blocking=False):
+                if self._queue_limit == 0 or len(self._queue) >= self._queue_limit:
+                    self._note_cancel("queue_rejections")
+                    with self._metrics_lock:
+                        self._metrics["busy_rejections"] += 1
+                    raise QueueFullError("generation queue is full")
+                self._queue.append(token)
+                with self._metrics_lock:
+                    self._metrics["queued_requests"] = len(self._queue)
+                self._wait_for_admission(token, deadline, cancelled)
         started = time.monotonic()
         accepted = False
         try:
             if self._closing.is_set():
-                raise EngineError("coordinator is shutting down")
+                raise EngineError(SHUTTING_DOWN)
             with self._metrics_lock:
                 self._metrics["generations_started"] += 1
                 self._metrics["active_generations"] = 1
@@ -324,6 +352,8 @@ class Coordinator:
             yield
         finally:
             self._lock.release()
+            with self._admission:
+                self._admission.notify_all()
             if accepted:
                 elapsed = time.monotonic() - started
                 with self._metrics_lock:
@@ -331,6 +361,32 @@ class Coordinator:
                     self._metrics["generation_seconds_total"] += elapsed
                     self._metrics["generation_seconds_max"] = max(
                         self._metrics["generation_seconds_max"], elapsed)
+
+    def _wait_for_admission(self, token, deadline, cancelled):
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._note_cancel("queue_timeouts")
+                    raise QueueTimeoutError("generation queue wait expired")
+                if self._closing.is_set():
+                    self._note_cancel("queue_cancelled")
+                    raise BusyError(SHUTTING_DOWN)
+                if cancelled is not None and cancelled():
+                    self._note_cancel("queue_cancelled")
+                    raise BusyError("request was cancelled while queued")
+                if self._queue[0] is token and self._lock.acquire(blocking=False):
+                    return
+                self._admission.wait(min(remaining, 0.1))
+        finally:
+            self._queue.remove(token)
+            with self._metrics_lock:
+                self._metrics["queued_requests"] = len(self._queue)
+            self._admission.notify_all()
+
+    def _note_cancel(self, name):
+        with self._metrics_lock:
+            self._metrics[name] += 1
 
     def note_disconnect_drained(self):
         with self._metrics_lock:
@@ -763,7 +819,7 @@ class Coordinator:
     def open_managed(self, model, session_id="new"):
         with self._lock:
             if self._closing.is_set():
-                raise EngineError("coordinator is shutting down")
+                raise EngineError(SHUTTING_DOWN)
             if model not in self.models:
                 raise EngineError("unknown model: " + model)
             if not self.models[model].get("shutdown"):

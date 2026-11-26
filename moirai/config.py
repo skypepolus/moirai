@@ -35,7 +35,8 @@ def validate(config):
         models, config.get("session_root", "~/.moirae/session"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),
         config.get("ownership_root", "~/.moirai/session"),
-        config.get("mcp_servers", {}))
+        config.get("mcp_servers", {}), config.get("queue_limit", 2),
+        config.get("queue_wait", 30))
     return config
 
 
@@ -55,6 +56,12 @@ def _validate_top_level(config):
         value = config.get(key, 1)
         if type(value) not in (int, float) or value <= 0:
             raise ValueError("%s must be positive" % key)
+    queue_limit = config.get("queue_limit", 2)
+    queue_wait = config.get("queue_wait", 30)
+    if type(queue_limit) is not int or not 0 <= queue_limit <= 100:
+        raise ValueError("queue_limit must be between 0 and 100")
+    if type(queue_wait) not in (int, float) or queue_wait <= 0:
+        raise ValueError("queue_wait must be positive")
     default = config.get("default_model")
     if default is not None and default not in models:
         raise ValueError("default_model is not configured")

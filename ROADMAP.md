@@ -522,6 +522,15 @@ around the single serialized model session.
 - Track active and queued request counts and test overload, cancellation,
   timeouts, and recovery without orphaning child processes.
 
+**Status:** complete for the Python gateway. `queue_limit` defaults to 2 and
+`queue_wait` defaults to 30 seconds. Waiting requests use FIFO admission; a full
+queue returns `429`, while deadline, shutdown, or client-disconnection
+cancellation of a waiting request returns `503`. All overload responses include
+`Retry-After: 1`. The active model generation cannot be cancelled by the
+current Moirae protocol, so an active streaming disconnect continues to drain
+the reply and preserves a known reusable session state. Aggregate metrics
+report queued, full, timeout, cancelled, and active request counts.
+
 **Exit condition:** load tests show bounded memory/thread growth and predictable
 responses under contention; cancelled or timed-out work leaves a known,
 tested session state.

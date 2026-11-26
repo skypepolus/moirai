@@ -27,6 +27,14 @@ from moirai.server import Handler  # noqa: E402
 FAKE = str(ROOT / "tests" / "fake_moirae.py")
 
 
+def _capture_engine_error(coordinator, cancelled=None):
+    try:
+        with coordinator.admission(cancelled):
+            return None
+    except EngineError as exc:
+        return str(exc)
+
+
 @unittest.skipIf(os.environ.get("MOIRAI_BIN"), "Python gateway lifecycle tests")
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -163,7 +171,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue((sessions[0] / "stop").exists())
 
     def test_busy_generation_is_not_queued_during_closing(self):
-        coordinator = Coordinator({"fake": {}})
+        coordinator = Coordinator({"fake": {}}, queue_limit=0)
         coordinator._lock.acquire()
         started = threading.Event()
         errors = []
@@ -186,7 +194,7 @@ class LifecycleTests(unittest.TestCase):
             coordinator._lock.release()
             thread.join(timeout=2)
             request.join(timeout=2)
-        self.assertEqual(errors, ["coordinator is busy"])
+        self.assertEqual(errors, ["generation queue is full"])
 
     def test_shutdown_timeout_still_terminates_and_reaps_children(self):
         session = object.__new__(Session)
@@ -329,7 +337,7 @@ class GatewayTests(unittest.TestCase):
             models[model]["input_frontend"] = cmd("input")
             models[model]["output_frontend"] = cmd("output")
         self.coordinator = Coordinator(models, self.tmp.name, ready_timeout=20, reply_timeout=20,
-                                       ownership_root=self.ownership.name)
+                                       ownership_root=self.ownership.name, queue_limit=0)
         Handler.coordinator, Handler.default_model = self.coordinator, "fake"
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.server.server_port
@@ -447,6 +455,26 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MCP server local executable"):
             validate_config(config)
 
+    def test_config_preflight_rejects_invalid_queue_limits(self):
+        config = {
+            "models": {
+                "fake": {
+                    role: [sys.executable, FAKE, role]
+                    for role in (
+                        "session_create", "backend", "input_frontend",
+                        "output_frontend", "shutdown",
+                    )
+                },
+            },
+        }
+        config["queue_limit"] = -1
+        with self.assertRaisesRegex(ValueError, "queue_limit"):
+            validate_config(config)
+        config["queue_limit"] = 1
+        config["queue_wait"] = 0
+        with self.assertRaisesRegex(ValueError, "queue_wait"):
+            validate_config(config)
+
     def test_config_check_cli_does_not_launch_model(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as config:
             cmd = lambda role: [sys.executable, FAKE, role]
@@ -502,7 +530,7 @@ class GatewayTests(unittest.TestCase):
                 (sessions[0] / "release").touch()
             thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
-        self.assertEqual(errors, [(503, "1")])
+        self.assertEqual(errors, [(429, "1")])
         self.assertEqual(len(replies), 1)
         self.assertIn("echo: first", replies[0])
         metrics = json.load(urllib.request.urlopen(
@@ -516,6 +544,76 @@ class GatewayTests(unittest.TestCase):
         self.assertGreater(metrics["generation_seconds_total"], 0)
         self.assertGreaterEqual(metrics["generation_seconds_max"], 0)
         self.assertGreaterEqual(metrics["first_event_seconds_total"], 0)
+
+    def test_generation_queue_waits_and_reports_queue_metrics(self):
+        if self.proc:
+            self.skipTest("queue policy is Python-only")
+        self.coordinator._queue_limit = 1
+        replies = []
+        with mock.patch.dict(os.environ, {"FAKE_MOIRAE_HOLD_REPLY": "1"}):
+            first = threading.Thread(target=lambda: replies.append(
+                self.post([{"role": "user", "content": "first"}])))
+            first.start()
+            deadline = time.monotonic() + 10
+            sessions = []
+            while time.monotonic() < deadline:
+                sessions = list(Path(self.tmp.name).iterdir())
+                if sessions and (sessions[0] / "waiting").exists():
+                    break
+                time.sleep(0.05)
+            second = threading.Thread(target=lambda: replies.append(
+                self.post([{"role": "user", "content": "second"}])))
+            second.start()
+            time.sleep(0.2)
+            self.assertTrue(second.is_alive())
+            queued = json.load(urllib.request.urlopen(
+                self.url + "/v1/moirai/metrics"))["metrics"]
+            self.assertEqual(queued["queued_requests"], 1)
+            (sessions[0] / "release").touch()
+            first.join(timeout=10)
+            deadline = time.monotonic() + 10
+            while second.is_alive() and time.monotonic() < deadline:
+                for directory in Path(self.tmp.name).iterdir():
+                    if (directory / "waiting").exists():
+                        (directory / "release").touch()
+                time.sleep(0.05)
+            second.join(timeout=2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(len(replies), 2)
+        final = json.load(urllib.request.urlopen(
+            self.url + "/v1/moirai/metrics"))["metrics"]
+        self.assertEqual(final["queued_requests"], 0)
+        self.assertEqual(final["generations_started"], 2)
+
+    def test_generation_queue_timeout_and_cancellation_are_bounded(self):
+        coordinator = Coordinator(
+            {"fake": {}}, queue_limit=1, queue_wait=0.05)
+        coordinator._lock.acquire()
+        errors = []
+        try:
+            thread = threading.Thread(target=lambda: errors.append(
+                _capture_engine_error(coordinator)))
+            thread.start()
+            thread.join(timeout=1)
+        finally:
+            coordinator._lock.release()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, ["generation queue wait expired"])
+        self.assertEqual(coordinator.metrics()["queue_timeouts"], 1)
+
+        cancelled = []
+        coordinator._queue_wait = 1
+        coordinator._lock.acquire()
+        try:
+            thread = threading.Thread(target=lambda: cancelled.append(
+                _capture_engine_error(coordinator, lambda: True)))
+            thread.start()
+            thread.join(timeout=1)
+        finally:
+            coordinator._lock.release()
+        self.assertEqual(cancelled, ["request was cancelled while queued"])
+        self.assertEqual(coordinator.metrics()["queue_cancelled"], 1)
 
     def test_oversized_client_tool_result_is_rejected_without_session_change(self):
         if self.proc:

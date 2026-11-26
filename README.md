@@ -549,8 +549,11 @@ limits are preflighted at startup.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
 - Chat-completions bodies are limited to 1 MiB before JSON parsing, including
   conversation, tool schemas, and tool-result text.
-- One generation runs at a time. Additional chat-completions requests receive
-  `503` with `Retry-After: 1`; they are not queued indefinitely.
+- One generation runs at a time. `queue_limit` (default 2) bounds waiting
+  requests and `queue_wait` (default 30 seconds) bounds their wait. A full queue
+  receives `429`; a timed-out or disconnected queued request receives `503`.
+  Both responses include `Retry-After: 1`. Requests already generating continue
+  to completion if the client disconnects so the model session can be reused.
 - Client-owned tool results are limited to 256 KiB and encoded as text data;
   control-looking content cannot create protocol control segments.
 - `GET /v1/moirai/metrics` exposes aggregate-only admission, first-visible-event,
