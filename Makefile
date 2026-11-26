@@ -44,6 +44,7 @@ release-check:
 	$(C_BUILD_CC) $(CFLAGS) $(SRC) -o build/moirai -lpthread
 	./build/moirai --config moirai.qwen.json --check-config
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
+	python3 -m unittest tests.test_parity
 
 clean:
 	rm -rf build

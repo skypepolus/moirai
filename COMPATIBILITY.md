@@ -17,6 +17,8 @@ The C gateway now provides the Phase 8–11 core controls: 1 MiB request limit,
 bounded queued admission, overload responses, readiness, aggregate metrics,
 configuration checks, executable validation, and authenticated/CORS gating.
 Its restricted C release scope accepts exactly one configured origin.
+ChatML and Granite-H first-turn frames and exact transcript-extension reuse
+now have Python/C byte parity.
 It intentionally does not claim Python-only managed ownership, compaction,
 memory, MCP execution, role-aware templates, or client-tool continuations.
 See Roadmap Phases 13 and 14 for the feature-gated parity and measurement plan.

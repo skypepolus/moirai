@@ -73,10 +73,26 @@ static int command_executable(const Cmd* cmd) {
             strcpy(candidate + n + 1, cmd->v[0]);
             if (access(candidate, X_OK) == 0) return 1;
         }
+
         if (!end) break;
         path = end + 1;
     }
     return 0;
+}
+
+static JVal* load_catalog(void) {
+    const char* path = getenv("ANANKE_CHAT_TEMPLATES");
+    const char* fallback = "../ananke/chat_templates.json";
+    FILE* f = fopen(path ? path : fallback, "rb");
+    if (!f) return NULL;
+    Buf text = {0};
+    char tmp[4096];
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) buf_put(&text, tmp, n);
+    fclose(f);
+    JVal* catalog = json_parse(text.p ? text.p : "", text.n);
+    buf_free(&text);
+    return catalog;
 }
 
 static int load_config(const char* path, char** host, int* port) {
@@ -97,12 +113,28 @@ static int load_config(const char* path, char** host, int* port) {
         fprintf(stderr, "moirai: %s: expected an object with a non-empty \"models\"\n", path);
         return -1;
     }
+    JVal* catalog = load_catalog();
     coord.nmodels = models->count;
     coord.models = calloc(models->count, sizeof *coord.models);
     for (size_t i = 0; i < models->count; i++) {
         const JVal* m = models->items[i];
         Model* out = &coord.models[i];
         out->name = strdup(models->keys[i]);
+        const char* template = json_str(json_get(m, "chat_template"));
+        if (template) {
+            const JVal* spec = json_get(catalog, template);
+            if (!spec) {
+                fprintf(stderr, "moirai: invalid chat_template %s for model %s\n",
+                        template, out->name);
+                json_free(catalog);
+                return -1;
+            }
+            out->chat_template = strdup(template);
+            const char* style = json_str(json_get(spec, "style"));
+            const char* system = json_str(json_get(spec, "default_system"));
+            out->template_style = style ? strdup(style) : NULL;
+            out->default_system = system ? strdup(system) : NULL;
+        }
         if (!load_cmd(json_get(m, "session_create"), &out->create) ||
             !load_cmd(json_get(m, "backend"), &out->backend) ||
             !load_cmd(json_get(m, "input_frontend"), &out->input) ||
@@ -120,6 +152,7 @@ static int load_config(const char* path, char** host, int* port) {
             return -1;
         }
     }
+    json_free(catalog);
     const char* def = json_str(json_get(root, "default_model"));
     default_model = &coord.models[0];
     if (def) {
@@ -303,8 +336,27 @@ static char* message_text(const JVal* content) {
             if (type && strcmp(type, "text") == 0 && text && text->type == J_STR)
                 buf_put(&b, text->str, text->len);
         }
+
     }
     return b.p ? b.p : strdup("");
+}
+
+static int load_messages(const JVal* messages, ChatMessage* out) {
+    for (size_t i = 0; i < messages->count; i++) {
+        const char* role = json_str(json_get(messages->items[i], "role"));
+        char* content = message_text(json_get(messages->items[i], "content"));
+        if (!role || !content) {
+            for (size_t j = 0; j < i; j++) {
+                free(out[j].role);
+                free(out[j].content);
+            }
+            free(content);
+            return 0;
+        }
+        out[i].role = strdup(role);
+        out[i].content = content;
+    }
+    return 1;
 }
 
 static int valid_tools(const JVal* req) {
@@ -366,12 +418,12 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         json_free(req);
         return;
     }
-    char** users = calloc(messages->count, sizeof *users);
-    size_t nusers = 0;
-    for (size_t i = 0; i < messages->count; i++) {
-        const char* role = json_str(json_get(messages->items[i], "role"));
-        if (role && strcmp(role, "user") == 0)
-            users[nusers++] = message_text(json_get(messages->items[i], "content"));
+    ChatMessage* conversation = calloc(messages->count, sizeof *conversation);
+    if (!load_messages(messages, conversation)) {
+        free(conversation);
+        respond_error(c, 400, "Bad Request", "bad request: invalid message");
+        json_free(req);
+        return;
     }
     const Model* model = default_model;
     const JVal* requested_model = json_get(req, "model");
@@ -379,8 +431,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         const char* want = json_str(requested_model);
         if (!want) {
             respond_error(c, 400, "Bad Request", "model must be a string");
-            for (size_t i = 0; i < nusers; i++) free(users[i]);
-            free(users);
+            for (size_t i = 0; i < messages->count; i++) {
+                free(conversation[i].role);
+                free(conversation[i].content);
+            }
+            free(conversation);
             json_free(req);
             return;
         }
@@ -397,8 +452,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_puts(&message, want);
             respond_error(c, 404, "Not Found", message.p);
             buf_free(&message);
-            for (size_t i = 0; i < nusers; i++) free(users[i]);
-            free(users);
+            for (size_t i = 0; i < messages->count; i++) {
+                free(conversation[i].role);
+                free(conversation[i].content);
+            }
+            free(conversation);
             json_free(req);
             return;
         }
@@ -414,8 +472,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         respond_error(c, admitted == 2 ? 429 : 503,
                       admitted == 2 ? "Too Many Requests" : "Service Unavailable", err);
         buf_free(&r.text);
-        for (size_t i = 0; i < nusers; i++) free(users[i]);
-        free(users);
+        for (size_t i = 0; i < messages->count; i++) {
+            free(conversation[i].role);
+            free(conversation[i].content);
+        }
+        free(conversation);
         json_free(req);
         return;
     }
@@ -433,7 +494,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         sse_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
     }
     int rc = coord_generate_admitted(
-        &coord, model, users, nusers, on_piece, &r, &end, err, sizeof err);
+        &coord, model, conversation, messages->count, on_piece, &r, &end, err,
+        sizeof err);
     if (r.stream) {
         if (rc != 0 || end == 0x18) {
             Buf b = {0};
@@ -466,8 +528,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_free(&b);
     }
     buf_free(&r.text);
-    for (size_t i = 0; i < nusers; i++) free(users[i]);
-    free(users);
+    for (size_t i = 0; i < messages->count; i++) {
+        free(conversation[i].role);
+        free(conversation[i].content);
+    }
+    free(conversation);
     json_free(req);
 }
 

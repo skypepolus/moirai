@@ -630,6 +630,12 @@ and live session state remain comparison fields.
 **Exit:** Python and C produce byte-identical Moirae prompt frames for the
 supported catalog templates and identical reuse/rebuild decisions.
 
+**Checkpoint:** C loads ChatML and Granite-H style/default-system data from the
+shared Ananke catalog, renders raw protocol segments, and stores the generated
+assistant message alongside the request transcript. Parity fixtures compare the
+complete encoded input frames and input modes for first-turn rendering and
+exact-extension reuse (`raw`, then `normal`) for Qwen ChatML and Granite-H.
+
 ### 13.3. Managed conversation ownership
 
 - Port the private canonical conversation schema, engine links, locks, pending

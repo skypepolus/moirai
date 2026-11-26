@@ -20,8 +20,8 @@ struct Session {
     char id[64];
     pid_t backend, output;
     int out_fd;
-    char** users;
-    size_t nusers;
+    ChatMessage* messages;
+    size_t nmessages;
 };
 
 static void sleep_ms(int ms) {
@@ -113,10 +113,11 @@ static pid_t spawn(const Cmd* c, const char* sid, const char* const* extra, int 
 }
 
 /* Runs a command to completion, feeding it `in` and collecting out and err. */
-static int run(const Cmd* c, const char* sid, const char* in, size_t in_n, Buf* out, Buf* err) {
+static int run_extra(const Cmd* c, const char* sid, const char* const* extra,
+                     const char* in, size_t in_n, Buf* out, Buf* err) {
     int pin[2], pout[2], perr[2];
     if (pipe(pin) || pipe(pout) || pipe(perr)) return -1;
-    pid_t pid = spawn(c, sid, NULL, pin[0], pout[1], perr[1]);
+    pid_t pid = spawn(c, sid, extra, pin[0], pout[1], perr[1]);
     close(pin[0]);
     close(pout[1]);
     close(perr[1]);
@@ -152,6 +153,11 @@ static int run(const Cmd* c, const char* sid, const char* in, size_t in_n, Buf* 
     int status = 0;
     waitpid(pid, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int run(const Cmd* c, const char* sid, const char* in, size_t in_n,
+               Buf* out, Buf* err) {
+    return run_extra(c, sid, NULL, in, in_n, out, err);
 }
 
 static void trim(Buf* b) {
@@ -193,8 +199,11 @@ static void session_close(Session* s) {
     reap(&s->backend, wait_ms);
     reap(&s->output, wait_ms);
     if (s->out_fd >= 0) close(s->out_fd);
-    for (size_t i = 0; i < s->nusers; i++) free(s->users[i]);
-    free(s->users);
+    for (size_t i = 0; i < s->nmessages; i++) {
+        free(s->messages[i].role);
+        free(s->messages[i].content);
+    }
+    free(s->messages);
     free(s);
 }
 
@@ -276,13 +285,14 @@ fail:
     return NULL;
 }
 
-static int session_send(Session* s, const char* text, char* err, size_t errlen) {
-    Buf msg = {0};
+static int session_send(Session* s, const Buf* msg, int raw,
+                        char* err, size_t errlen) {
     int result = -1;
-    wire_encode(&msg, text, strlen(text));
+    const char* raw_arg[] = {"--raw", NULL};
     for (int attempt = 0; attempt < 200; attempt++) {
         Buf out = {0}, e = {0};
-        int rc = run(&s->model->input, s->id, msg.p, msg.n, &out, &e);
+        int rc = run_extra(&s->model->input, s->id, raw ? raw_arg : NULL,
+                           msg->p, msg->n, &out, &e);
         char reply = out.n ? out.p[0] : 0;
         trim(&e);
         if (reply == 0x06) {
@@ -296,7 +306,6 @@ static int session_send(Session* s, const char* text, char* err, size_t errlen) 
         if (result != -1) break;
         sleep_ms(50);
     }
-    buf_free(&msg);
     if (result == -1) snprintf(err, errlen, "session stayed busy");
     return result == 0 ? 0 : -1;
 }
@@ -337,26 +346,135 @@ static int session_reply(Coord* c, Session* s, CoordEmit emit, void* ctx, int* e
     return 0;
 }
 
-static int same_users(const Session* s, char** users, size_t n) {
-    if (s->nusers != n) return 0;
+static int same_messages(const Session* s, ChatMessage* messages, size_t n) {
+    if (!s || s->nmessages != n) return 0;
     for (size_t i = 0; i < n; i++)
-        if (strcmp(s->users[i], users[i]) != 0) return 0;
+        if (strcmp(s->messages[i].role, messages[i].role) != 0 ||
+            strcmp(s->messages[i].content, messages[i].content) != 0) return 0;
     return 1;
 }
 
-static void remember(Session* s, char** users, size_t n) {
-    for (size_t i = 0; i < s->nusers; i++) free(s->users[i]);
-    free(s->users);
-    s->users = calloc(n, sizeof *s->users);
-    s->nusers = n;
-    for (size_t i = 0; i < n; i++) s->users[i] = strdup(users[i]);
+static void remember(Session* s, ChatMessage* messages, size_t n,
+                     const char* assistant) {
+    for (size_t i = 0; i < s->nmessages; i++) {
+        free(s->messages[i].role);
+        free(s->messages[i].content);
+    }
+    free(s->messages);
+    s->messages = calloc(n + 1, sizeof *s->messages);
+    s->nmessages = n + 1;
+    for (size_t i = 0; i < n; i++) {
+        s->messages[i].role = strdup(messages[i].role);
+        s->messages[i].content = strdup(messages[i].content);
+    }
+    s->messages[n].role = strdup("assistant");
+    s->messages[n].content = strdup(assistant ? assistant : "");
+}
+
+typedef struct {
+    CoordEmit emit;
+    void* ctx;
+    Buf text;
+} TextCollector;
+
+static void collect_reply(void* ctx, int control, const char* text, size_t n) {
+    TextCollector* collector = ctx;
+    if (!control) buf_put(&collector->text, text, n);
+    collector->emit(collector->ctx, control, text, n);
+}
+
+static void text_segment(Buf* out, int* started, int control,
+                         const char* text, size_t n) {
+    wire_encode_segment(out, *started, control, text, n);
+    *started = 1;
+}
+
+static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
+                         int rebuild, Buf* out) {
+    if (!rebuild) {
+        wire_encode(out, messages[n - 1].content,
+                    strlen(messages[n - 1].content));
+        return 0;
+    }
+    if (!model->template_style) {
+        if (n == 1) {
+            wire_encode(out, messages[0].content, strlen(messages[0].content));
+            return 0;
+        }
+        Buf prompt = {0};
+        buf_puts(&prompt,
+                 "Conversation transcript. Interpret the role labels and respond "
+                 "to the final user message.\n\n");
+        for (size_t i = 0; i < n; i++) {
+            if (i) buf_puts(&prompt, "\n\n");
+            buf_printf(&prompt, "[%s]\n", messages[i].role);
+            buf_puts(&prompt, messages[i].content);
+        }
+        wire_encode(out, prompt.p, prompt.n);
+        buf_free(&prompt);
+        return 0;
+    }
+    if (!strcmp(model->template_style, "chatml")) {
+        int started = 0, has_system = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!strcmp(messages[i].role, "system")) has_system = 1;
+        if (!has_system && model->default_system) {
+            const char* parts[] = {"<|im_start|>", "system\n", "<|im_end|>", "\n"};
+            text_segment(out, &started, 1, parts[0], strlen(parts[0]));
+            Buf system = {0};
+            buf_puts(&system, parts[1]);
+            buf_puts(&system, model->default_system);
+            text_segment(out, &started, 0, system.p, system.n);
+            buf_free(&system);
+            text_segment(out, &started, 1, parts[2], strlen(parts[2]));
+            text_segment(out, &started, 0, parts[3], strlen(parts[3]));
+        }
+        for (size_t i = 0; i < n; i++) {
+            text_segment(out, &started, 1, "<|im_start|>",
+                         strlen("<|im_start|>"));
+            Buf text = {0};
+            buf_printf(&text, "%s\n", messages[i].role);
+            buf_puts(&text, messages[i].content);
+            text_segment(out, &started, 0, text.p, text.n);
+            buf_free(&text);
+            text_segment(out, &started, 1, "<|im_end|>", strlen("<|im_end|>"));
+            text_segment(out, &started, 0, "\n", 1);
+        }
+        text_segment(out, &started, 1, "<|im_start|>",
+                     strlen("<|im_start|>"));
+        text_segment(out, &started, 0, "assistant\n", 10);
+        wire_finish(out);
+        return 1;
+    }
+    if (!strcmp(model->template_style, "granite_h")) {
+        Buf prompt = {0};
+        if (model->default_system) {
+            buf_puts(&prompt, "<|start_of_role|>system<|end_of_role|>");
+            buf_puts(&prompt, model->default_system);
+            buf_puts(&prompt, "<|end_of_text|>\n");
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!strcmp(messages[i].role, "system") ||
+                !strcmp(messages[i].role, "developer")) continue;
+            buf_printf(&prompt, "<|start_of_role|>%s<|end_of_role|>",
+                       messages[i].role);
+            buf_puts(&prompt, messages[i].content);
+            buf_puts(&prompt, "<|end_of_text|>\n");
+        }
+        buf_puts(&prompt, "<|start_of_role|>assistant<|end_of_role|>");
+        wire_encode(out, prompt.p, prompt.n);
+        buf_free(&prompt);
+        return 1;
+    }
+    wire_encode(out, messages[n - 1].content, strlen(messages[n - 1].content));
+    return 0;
 }
 
 int coord_admit(Coord* c, char* err, size_t errlen) {
     return acquire_generation(c, err, errlen);
 }
 
-int coord_generate_admitted(Coord* c, const Model* model, char** users, size_t n,
+int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             CoordEmit emit, void* ctx, int* end, char* err,
                             size_t errlen) {
     int rc = -1;
@@ -366,20 +484,28 @@ int coord_generate_admitted(Coord* c, const Model* model, char** users, size_t n
     }
     c->generations++;
     c->active = 1;
-    if (!c->cur || c->cur->model != model || !same_users(c->cur, users, n - 1)) {
+    int reuse = c->cur && c->cur->model == model &&
+                same_messages(c->cur, messages, n - 1);
+    if (!reuse) {
         session_close(c->cur);
         c->cur = session_open(c, model, err, errlen);
     }
     Session* s = c->cur;
-    if (s && session_send(s, users[n - 1], err, errlen) == 0 &&
-        session_reply(c, s, emit, ctx, end, err, errlen) == 0)
+    Buf prompt = {0};
+    int raw = render_prompt(model, messages, n, !reuse, &prompt);
+    TextCollector collector = {emit, ctx, {0}};
+    if (s && session_send(s, &prompt, raw, err, errlen) == 0 &&
+        session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
         rc = 0;
+    buf_free(&prompt);
     if (rc == 0 && *end != 0x18) {
-        remember(s, users, n);
+        remember(s, messages, n,
+                 collector.text.p ? collector.text.p : "");
     } else {
         session_close(c->cur);
         c->cur = NULL;
     }
+    buf_free(&collector.text);
     pthread_mutex_unlock(&c->lock);
     c->active = 0;
     pthread_mutex_lock(&c->admission);
@@ -388,11 +514,11 @@ int coord_generate_admitted(Coord* c, const Model* model, char** users, size_t n
     return rc;
 }
 
-int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEmit emit,
+int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen) {
     int admission = coord_admit(c, err, errlen);
     if (admission) return admission;
-    return coord_generate_admitted(c, model, users, n, emit, ctx, end, err, errlen);
+    return coord_generate_admitted(c, model, messages, n, emit, ctx, end, err, errlen);
 }
 
 int coord_readiness(Coord* c, const char* model) {

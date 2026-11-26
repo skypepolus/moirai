@@ -38,6 +38,16 @@ void wire_encode(Buf* out, const char* text, size_t n) {
     buf_putc(out, ETX);
 }
 
+void wire_encode_segment(Buf* out, int started, int control,
+                         const char* text, size_t n) {
+    if (!started) buf_putc(out, STX);
+    buf_putc(out, control ? WIRE_GS : MOIRAE_WIRE_RS);
+    buf_put(out, text, n);
+    buf_putc(out, MOIRAE_WIRE_SUB);
+}
+
+void wire_finish(Buf* out) { buf_putc(out, ETX); }
+
 void wire_parser_init(WireParser* p) { memset(p, 0, sizeof *p); }
 
 void wire_parser_free(WireParser* p) { buf_free(&p->seg); }

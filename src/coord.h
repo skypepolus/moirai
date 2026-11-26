@@ -13,8 +13,16 @@ typedef struct {
 
 typedef struct {
     char* name;
+    char* chat_template;
+    char* template_style;
+    char* default_system;
     Cmd create, backend, input, output, shutdown;
 } Model;
+
+typedef struct {
+    char* role;
+    char* content;
+} ChatMessage;
 
 typedef struct Session Session;
 
@@ -39,10 +47,10 @@ typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
  * when the earlier turns match) and streams the reply to emit.
  * Returns 0 and sets *end to 0x03 ETX, 0x17 ETB or 0x18 CAN; or -1 with a
  * message in err. */
-int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEmit emit,
+int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
 int coord_admit(Coord* c, char* err, size_t errlen);
-int coord_generate_admitted(Coord* c, const Model* model, char** users, size_t n,
+int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             CoordEmit emit, void* ctx, int* end, char* err,
                             size_t errlen);
 

@@ -9,6 +9,9 @@
 
 /* Frames one user turn for the input frontend: STX segments ETX. */
 void wire_encode(Buf* out, const char* text, size_t n);
+void wire_encode_segment(Buf* out, int started, int control,
+                         const char* text, size_t n);
+void wire_finish(Buf* out);
 
 typedef enum {
     WIRE_READY,    /* SOH */

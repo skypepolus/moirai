@@ -44,7 +44,7 @@ SCENARIOS = [
 
 
 class GatewayFixture:
-    def __init__(self, implementation, env=None):
+    def __init__(self, implementation, env=None, chat_template=None):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -62,6 +62,8 @@ class GatewayFixture:
         )}
         model["input_frontend"] = command("input")
         model["output_frontend"] = command("output")
+        if chat_template:
+            model["chat_template"] = chat_template
         config = {
             "models": {"fake": model},
             "session_root": str(sessions),
@@ -139,6 +141,8 @@ class GatewayFixture:
             result.append({
                 "input_modes": (directory / "input_modes").read_text().splitlines()
                 if (directory / "input_modes").exists() else [],
+                "input_frames": (directory / "input_frames").read_bytes().hex()
+                if (directory / "input_frames").exists() else "",
             })
         return result
 
@@ -157,10 +161,10 @@ def _normalize_chunk(value):
 
 
 class ParityTests(unittest.TestCase):
-    def _results(self, payload, env=None):
+    def _results(self, payload, env=None, chat_template=None):
         results = []
         for implementation in ("python", "c"):
-            fixture = GatewayFixture(implementation, env)
+            fixture = GatewayFixture(implementation, env, chat_template)
             try:
                 result = fixture.run(payload)
                 result["state"] = fixture.state()
@@ -186,6 +190,39 @@ class ParityTests(unittest.TestCase):
             SCENARIOS[0]["payload"], {"FAKE_MOIRAE_REPLY_FAIL": "1"})
         self.assertEqual(c, python)
         self.assertEqual(c["status"], 502)
+
+    def test_catalog_frames_and_exact_reuse_match(self):
+        for template in ("qwen2.5-32b", "granite-4.0-h-small"):
+            fixtures = []
+            try:
+                for implementation in ("python", "c"):
+                    fixture = GatewayFixture(
+                        implementation, chat_template=template)
+                    fixtures.append(fixture)
+                    first = fixture.run({
+                        "messages": [{"role": "user", "content": "first"}],
+                    })
+                    second = fixture.run({
+                        "messages": [
+                            {"role": "user", "content": "first"},
+                            {"role": "assistant", "content":
+                             first["body"]["choices"][0]["message"]["content"]},
+                            {"role": "user", "content": "second"},
+                        ],
+                    })
+                    normalized = {"first": first, "second": second,
+                                  "state": fixture.state()}
+                    if implementation == "python":
+                        expected = normalized
+                    else:
+                        actual = normalized
+                with self.subTest(template=template):
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(actual["state"][0]["input_modes"],
+                                     ["raw", "normal"])
+            finally:
+                for fixture in fixtures:
+                    fixture.close()
 
 
 if __name__ == "__main__":
