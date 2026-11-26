@@ -1,6 +1,21 @@
-# Current phase: measured C/Python performance
+# Current phase: live verification and quality (Phases 15-16)
 
 ## Status
+
+Phase 15 is complete: the C gateway runs with no Python process. It has its own
+MCP stdio client with schema validation, native history search (MiniLM, a
+WordPiece tokenizer and a SQLite vector index), native model discovery, and a C
+reflection-scratchpad MCP server (`build/moirai-reflection`).
+
+Phase 16 is in progress. The C paths had only been tested against fake engines,
+so they were run against real models. With Granite 4.0 H Small Q4_K_M through
+`build/moirai`, `tests/e2e_granite.py` passed 28 of 28 history-search and
+reflection cases after one fix. With RWKV-7 1.5B through the Python gateway, the
+Continue CLI `Read` round trip passed 6 of 6 (`tests/e2e_continue.py`); the model
+answers simple arithmetic wrongly, which is a model limit. The live runs found a
+real bug: "new" managed session IDs repeated and silently adopted an older
+conversation's transcript (fixed, with a regression test). Open defects and the
+quality plan are in [ROADMAP.md](ROADMAP.md) Phase 16.
 
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real
@@ -12,7 +27,8 @@ subsequent tool result, and never executes the client-owned action. The Python
 gateway supports catalog-backed chat templates and a role-labeled transcript
 fallback. Continue CLI 1.5.47 completed a live read-only Granite-H
 workspace-tool round trip, and Aider completed an earlier two-turn live edit
-smoke test. The C99 gateway retains its prior user-text-only behavior.
+smoke test. The C99 gateway serves the Phase 13 feature set (Granite-H client tools,
+configured MCP, history search) without Python.
 
 The Python implementation also provides a standalone local terminal chat with
 explicit code-file attachments and same-ID Moirae session restart. Its current
@@ -149,3 +165,20 @@ flow.
 - Unrestricted shell, filesystem, network, or other write-capable tools.
 - Claiming full Continue/Cline/Roo agent compatibility before tool-call
   request/response behavior is tested with those clients.
+
+## Next steps (Phase 16)
+
+1. Fix the open gateway defects found live: a failed first turn orphans its
+   managed session, shutdown waits on session start-up, and a wrong
+   `session_root` hangs silently.
+2. Resolve the runaway replies past end tokens (Granite 4.2, Mamba-Codestral)
+   in Moirae.
+3. Add continuous integration with a fast tier (unit, parity, ASan/UBSan) and a
+   slow tier (live evaluations where weights exist).
+4. Add fuzz targets and a ThreadSanitizer run.
+5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the
+   Continue IDE extension.
+6. Reduce maintenance cost and start-up time: one source for the Python and C
+   registries and templates, split `main.c`, persist the hash cache, keep MiniLM
+   warm.
+

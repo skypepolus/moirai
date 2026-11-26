@@ -585,12 +585,11 @@ The implementation retains the repository's bounded C JSON parser rather than
 adding libjq, avoiding a new runtime dependency while preserving the existing
 allocator and failure model.
 
-The C gateway's Python dependency is intentionally minimized: macOS memory
-pressure decisions, suspend eligibility, canonical ownership SHA-256,
-identity/link persistence, and exact-link matching are native. Python remains
-required for native auxiliary-model history index/search, tokenizer
-compaction planning, and MCP stdio transport. Ordinary C requests do not start
-a Python helper unless one of those optional model features is configured.
+The C gateway has no Python dependency (see Phase 15): macOS memory pressure
+decisions, suspend eligibility, canonical ownership SHA-256, identity/link
+persistence, exact-link matching, MCP stdio transport, and history index/search
+are native. Only tokenizer compaction planning remains Python-only, and C never
+called it.
 
 ## 13. Deep C state-machine parity
 
@@ -710,12 +709,11 @@ session input modes after normalizing nondeterministic call IDs.
 execution, round limits, timeout, crash cleanup, and redaction behavior.
 
 **Checkpoint:** C now loads selected `mcp_orchestration` tools, discovers
-allowlisted schemas through the trusted `moirai.mcp_cli` subprocess, renders
-the namespaced Granite-H MCP catalog, validates emitted calls, executes each
-selected tool once, frames the result as untrusted data, and bounds follow-up
-rounds. The C transport intentionally delegates stdio session lifecycle to the
-already-tested Python helper rather than adding a second MCP implementation.
-Parity covers a real local MCP round trip and verifies that the configured
+allowlisted schemas, renders the namespaced Granite-H MCP catalog, validates
+emitted calls, executes each selected tool once, frames the result as untrusted
+data, and bounds follow-up rounds. This first checkpoint delegated stdio
+transport to the Python `moirai.mcp_cli`; Phase 15 replaced that with a native
+client. Parity covers a real local MCP round trip and verifies that the configured
 round limit prevents a third execution.
 
 ### 13.6. Memory, compaction, and pressure recovery
@@ -732,14 +730,11 @@ round limit prevents a third execution.
 **Exit:** supported managed-memory and compaction fixtures produce the same
 canonical history, warnings, and engine-session lifecycle as Python.
 
-**Checkpoint:** C now delegates pressure decisions, scoped history indexing
-and search, and tokenizer/compaction planning through a narrow
-`moirai.lifecycle_helper` worker (since replaced by native C code). C owns the same-session suspend/resume and
-bounds the read-only history tool loop while the helper owns macOS pressure
-sampling, native embedding/search operations, and tokenizer logic. Pressure
-and history fixtures pass with the same engine session and raw follow-up
-framing. Full compaction replacement is not yet advertised: the helper plan
-exists, but swapping the active prompt and preserving canonical history in C
+**Checkpoint:** C first delegated history indexing and search through a narrow
+`moirai.lifecycle_helper` worker, which Phase 15 replaced with native code. C
+owns the same-session suspend/resume and bounds the read-only history tool loop.
+Pressure and history fixtures pass with the same engine session and raw
+follow-up framing. Full compaction replacement is not yet advertised: swapping the active prompt and preserving canonical history in C
 still requires the Phase 13.3 engine-link/fork work to reach a safe exit.
 
 Phase 13's supported scope is now complete: C has exact clean engine-link
@@ -816,6 +811,117 @@ about 25 MiB for Python and was materially faster on health/readiness. Python
 was faster for the sampled complete fake-engine workflows. Raw data and the
 report are retained under `benchmarks/results/`; the benchmark target does not
 claim model-token throughput from these synthetic results.
+
+## 15. C gateway without Python — complete
+
+**Goal:** the C gateway runs with no Python process, while the Python gateway
+and tools remain the reference implementation.
+
+**Checkpoint:** native code now covers every feature the C gateway used Python
+for. `src/mcp.c` and `src/schema.c` are a stdio MCP client with JSON Schema
+argument validation that fails closed on unsupported keywords. `src/history.c`
+and `src/wordpiece.c` implement semantic history search: a BERT WordPiece
+tokenizer (radix tries, checked against the Hugging Face tokenizer), Moirae's
+MiniLM process, and an incremental private SQLite vector index. File hashes are
+cached against stat keys (device, inode, size, mtime, ctime) with a racy-timestamp
+guard, and the vocabulary is built once per process. `src/registry.c` provides
+`--list-models` and `--discover`. `build/moirai-reflection` is a C MCP
+scratchpad server for draft, check, and revise loops. Tool results reach the model
+in the same canonical form from both gateways, so prompts are byte-identical.
+`moirai.lifecycle_helper` was removed; the C gateway links only libc and the
+system `libsqlite3`.
+
+**Exit:** `make test` passes with the parity, tokenizer, history, registry and
+reflection suites; Python is used only by tests and the Python gateway.
+
+## 16. Live verification and quality plan — in progress
+
+**Goal:** show the C paths working with real models, fix what that exposes, and
+keep the evidence repeatable. Everything before this phase was verified against
+fake engines and unit fixtures.
+
+### 16.1. Live evaluations — done, to be repeated per release
+
+- `tests/e2e_granite.py` starts `build/moirai` with Granite 4.0 H Small Q4_K_M
+  and runs fixed history-search and reflection-scratchpad cases through the
+  HTTP API. History cases require the vector index the search creates, so a
+  correct-sounding answer without a tool call fails. Result with the fixes
+  below: 28 of 28 cases passed (four runs each of four history and three
+  reflection cases); see `benchmarks/results/e2e-granite.jsonl`.
+- `tests/e2e_continue.py` drives the pinned Continue CLI 1.5.47 against a model
+  through the Python gateway. RWKV-7 1.5B FP16 passed 6 of 6 file-reading
+  cases with a real `Read` call. The control prompt "what is 2 plus 2" made no
+  tool call, as intended, but the model answered "2" in 3 of 3 runs, a model
+  quality limit and not a gateway fault (`benchmarks/results/e2e-continue-rwkv.jsonl`).
+- Not yet covered: Q8_0 and the Continue IDE extension, other client tools than
+  `Read`, multi-step tool use, and models other than Granite 4.0 H Small and RWKV.
+
+### 16.2. Defects found by the live runs
+
+- **Fixed: session ID collisions leaked conversations.** A "new" managed session's
+  ID was `(time << 8 | pid)`, so IDs repeated (12 sessions produced 7 directories),
+  and creating a session over an existing conversation directory silently adopted
+  its transcript. A later "new" session therefore saw earlier sessions' text,
+  which made the model call tools wrongly and failed about 40% of repeated runs.
+  IDs are now random 64-bit values and creating over an existing conversation is
+  refused, as in the Python gateway. Regression test:
+  `test_c_new_managed_sessions_never_share_a_conversation`.
+- **Open: a failed first turn orphans the session.** When the first request of a
+  "new" managed session fails (for example an unparseable tool call), the client
+  never receives the session ID, so it cannot release it and every later request
+  gets 409 until the gateway restarts. Return the ID in error responses or
+  release a session whose first turn failed.
+- **Open: shutdown waits on session start-up.** `SIGTERM` is ignored while a
+  worker thread is in `wait_ready`, which can last until `ready_timeout`
+  (default 900 s). Make start-up interruptible.
+- **Open: a wrong `session_root` fails slowly and silently.** The gateway polls
+  `<session_root>/<id>/backend.sock`, but Moirae's session tools always create
+  sessions under `~/.moirae/session`. A mismatched `session_root` hangs until
+  `ready_timeout`. Check the directory early, and make `--discover` the only
+  documented way to produce it.
+- **Open: unterminated tool calls (watch).** One malformed Granite reply (valid
+  JSON then `[]}`, no `</tool_call>`) was seen, but only while the leak above was
+  active. It has not recurred; keep the evaluation running before treating it
+  as an engine fault.
+- **Open: runaway replies.** Granite 4.2 and Mamba-Codestral generate past their
+  end tokens into invented turns. Tracked in `moirae/PHASE.md`.
+- **Open: capability gap.** The Python gateway reports and supports features the C
+  gateway does not (`/v1/models` capabilities, client tools beyond Granite-H,
+  compaction). Port them or state the gap in the C `/v1/models` output.
+
+### 16.3. Quality and safety
+
+- **Continuous integration.** Fast tier: C unit tests, parity tests, ASan/UBSan
+  builds. Slow tier: the live evaluations, run only where weights exist.
+- **Fuzzing.** libFuzzer or AFL targets for the JSON parser, schema validator,
+  MCP client, WordPiece tokenizer and the reflection server's state parser.
+  Only small random-mutation runs have been done.
+- **Thread safety.** Run `history.c` (shared hash cache and vocabulary) and the
+  coordinator under ThreadSanitizer; the gateway is multithreaded and this has
+  not been done.
+- **Tokenizer drift.** Regenerate `src/wordpiece_tables.h` in CI and fail if it
+  differs. One known mismatch with the Hugging Face tokenizer exists for a
+  character whose Unicode category changed between versions (U+166D).
+- **Test hygiene.** Interrupted fixture runs left `fake_moirae.py` backends and
+  frontends running for many hours. Reap children on abnormal exit.
+
+### 16.4. Maintenance
+
+- Generate the Python and C model registries and chat templates from one data
+  file instead of keeping them equal by parity tests.
+- Split `src/main.c` (configuration, request handling, history and MCP loops).
+- Split `README.md` by gateway and add a new-machine setup guide.
+
+### 16.5. Performance
+
+- Persist the stat-keyed hash cache to disk so a restart does not re-read about
+  90 MB of model files.
+- Keep the MiniLM process alive between searches; it starts on every search.
+- Record the benchmark numbers in CI so regressions are visible.
+
+**Exit:** the live evaluations pass repeatably (28 of 28 now), the open defects
+above are fixed or explicitly scoped, and a CI definition separates the fast and
+slow tiers.
 
 ## Dependencies and non-goals
 

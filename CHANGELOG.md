@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- C gateway: "new" managed sessions could receive a repeated ID (the ID mixed
+  the clock with the process ID) and then silently adopt an older session's
+  conversation, leaking its transcript into the prompt. IDs are now random
+  64-bit values and creating a session over an existing conversation is refused.
+- C gateway: `MOIRAI_DEBUG_TOOL_CALLS=1` logs the text of a rejected tool call to
+  stderr (off by default, because it can contain conversation text).
+
 ### Changed
 
 - The C99 gateway no longer needs Python at runtime: it has a native MCP stdio
@@ -17,6 +26,10 @@
 
 ### Added
 
+- `tests/e2e_granite.py` and `tests/e2e_continue.py`: live evaluations that run
+  the C gateway with Granite (history search and reflection scratchpad) and the
+  Continue CLI with RWKV, recording pass/fail per case as JSON lines under
+  `benchmarks/results/`. They need real model weights and are run by hand.
 - `build/moirai-reflection`, a C99 MCP stdio server for a temporary
   candidate-answer scratchpad (`put`, `get`, `list`, `delete`, `clear`), with a
   private lock-protected state file, size and expiry limits, and previews in

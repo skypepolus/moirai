@@ -21,12 +21,12 @@ configuration checks, executable validation, and authenticated/CORS gating.
 Its restricted C release scope accepts exactly one configured origin.
 ChatML and Granite-H first-turn frames and exact transcript-extension reuse
 now have Python/C byte parity.
-Configured MCP orchestration uses the existing Python stdio helper as the
-trusted transport while C owns discovery selection, model-loop policy, strict
-parsing, one-time calls, and round bounds. It intentionally does not claim
-managed compaction replacement or write-capable agent policy. Pressure-gated
-same-engine suspend/resume and bounded helper-backed history search are covered;
-compaction remains planning-only until C has safe engine-link replacement.
+Configured MCP orchestration in C owns discovery selection, model-loop policy,
+strict parsing, one-time calls, and round bounds, over its own stdio client. It
+intentionally does not claim managed compaction replacement or write-capable
+agent policy. Pressure-gated same-engine suspend/resume and bounded history
+search are covered; compaction remains planning-only until C has safe
+engine-link replacement.
 The C gateway no longer launches Python at all. MCP discovery and calls use a
 native stdio client with JSON Schema argument validation, history search uses a
 native MiniLM client, WordPiece tokenizer, and SQLite vector index, and model
