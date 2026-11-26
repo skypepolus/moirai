@@ -15,6 +15,8 @@ PREFIX = os.path.expanduser(os.environ.get("MOIRAE_PREFIX", "~/.moirae"))
 MODEL_DIR = os.path.join(PREFIX, "models", "all-MiniLM-L6-v2")
 NATIVE_BIN = os.path.join(PREFIX, "bin", "minilm", "minilm")
 NATIVE_WEIGHTS = os.path.join(PREFIX, "weights", "all-MiniLM-L6-v2.aot")
+SANITIZER = {"asan": ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"],
+             "tsan": ["-fsanitize=thread", "-g"]}.get(os.environ.get("MOIRAI_SANITIZE", ""), [])
 CONVERSATION_ID = "0123456789ABCDEF"
 
 MESSAGES = [
@@ -33,7 +35,7 @@ def build_driver(directory):
         os.path.join(ROOT, "src", name)
         for name in ("history.c", "wordpiece.c", "json.c", "buf.c")]
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
-                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *sources, "-o", binary,
+                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary,
                     "-lsqlite3"], check=True, capture_output=True)
     return binary
 
@@ -44,7 +46,7 @@ def build_session_driver(directory):
         os.path.join(ROOT, "src", name)
         for name in ("history.c", "wordpiece.c", "json.c", "buf.c")]
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
-                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *sources, "-o", binary,
+                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary,
                     "-lsqlite3", "-lpthread"], check=True, capture_output=True)
     return binary
 
@@ -69,10 +71,11 @@ class Session:
         self.process.stdout.close()
 
 
-def write_conversation(root, count):
+def write_conversation(root, count, conversation_id=CONVERSATION_ID):
     from moirai.conversation import Conversation
-    conversation = Conversation(root, CONVERSATION_ID, create=not os.path.exists(
-        os.path.join(root, CONVERSATION_ID, "conversation.json")), allow_unclean=True)
+    os.makedirs(os.path.join(root, conversation_id), mode=0o700, exist_ok=True)
+    conversation = Conversation(root, conversation_id, create=not os.path.exists(
+        os.path.join(root, conversation_id, "conversation.json")), allow_unclean=True)
     try:
         conversation.data["messages"] = [{"role": role, "content": text}
                                          for role, text in MESSAGES[:count]]
@@ -161,6 +164,33 @@ class NativeHistoryTests(unittest.TestCase):
         for broken in ({"model_dir": MODEL_DIR}, dict(self.config, timeout=0), dict(self.config, extra=1),
                        dict(self.config, provider="python")):
             self.assertNotEqual(self.search("fruit", broken).returncode, 0, broken)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.path.exists(NATIVE_BIN) and
+                     os.path.exists(NATIVE_WEIGHTS) and os.path.isdir(MODEL_DIR),
+                     "native MiniLM is not installed")
+class ConcurrentSearchTests(unittest.TestCase):
+    """The gateway serves requests on several threads that share one hash cache and vocabulary."""
+
+    def test_parallel_searches_agree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = os.path.join(directory, "session")
+            os.makedirs(root, mode=0o700)
+            ids = ["%016X" % (0xA0 + number) for number in range(6)]
+            for conversation_id in ids:
+                write_conversation(root, 6, conversation_id)
+            sources = [os.path.join(ROOT, "tests", "history_threads.c")] + [
+                os.path.join(ROOT, "src", name) for name in ("history.c", "wordpiece.c", "json.c", "buf.c")]
+            binary = os.path.join(directory, "history_threads")
+            subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
+                            "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o",
+                            binary, "-lsqlite3", "-lpthread"], check=True, capture_output=True)
+            config = {"model_dir": MODEL_DIR, "provider": "native", "native_bin": NATIVE_BIN,
+                      "native_weights": NATIVE_WEIGHTS, "timeout": 120}
+            run = subprocess.run([binary, root, json.dumps(config), "3", *ids], capture_output=True,
+                                 text=True, timeout=600)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.split(), ["RESULT", str(3 * len(ids)), "0"])
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.path.exists(NATIVE_BIN) and

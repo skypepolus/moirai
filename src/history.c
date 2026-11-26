@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sqlite3.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -1030,29 +1031,49 @@ static int embedder_error(Hx* h, Embedder* e, const char* message) {
     return fail(h, "native MiniLM %s%s%s", message, detail[0] ? ": " : "", detail);
 }
 
+extern char** environ;
+
+/*
+ * The gateway is multithreaded, so the embedder is started with posix_spawn:
+ * fork() would run non-async-signal-safe code (environment edits) in the child
+ * and takes locks that other threads may hold.
+ */
 static int embedder_start(Hx* h, Embedder* e) {
     if (e->pid > 0) return 0;
     int in[2], out[2];
     if (pipe(in) || pipe(out)) return fail(h, "native MiniLM could not start");
     if (!e->log) e->log = tmpfile();
     int log_fd = e->log ? fileno(e->log) : -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
-        return fail(h, "native MiniLM could not start");
-    }
-    if (pid == 0) {
-        dup2(in[0], STDIN_FILENO);
-        dup2(out[1], STDOUT_FILENO);
-        if (log_fd >= 0) dup2(log_fd, STDERR_FILENO);
-        for (int fd = 3; fd < 256; fd++) close(fd);
-        unsetenv("DYLD_INSERT_LIBRARIES");
-        unsetenv("LD_PRELOAD");
-        execl(e->executable, e->executable, "--weights", e->weights, "--library", e->library, (char*)NULL);
-        _exit(127);
-    }
+
+    size_t count = 0;
+    while (environ[count]) count++;
+    char** env = calloc(count + 1, sizeof *env);
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++)
+        if (strncmp(environ[i], "DYLD_INSERT_LIBRARIES=", 22) && strncmp(environ[i], "LD_PRELOAD=", 11))
+            env[kept++] = environ[i];
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawnattr_init(&attributes);
+    posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+    if (log_fd >= 0) posix_spawn_file_actions_adddup2(&actions, log_fd, STDERR_FILENO);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT); /* only 0, 1 and 2 are inherited */
+    char* const arguments[] = {e->executable, "--weights", e->weights, "--library", e->library, NULL};
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, e->executable, &actions, &attributes, arguments, env);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    free(env);
     close(in[0]);
     close(out[1]);
+    if (rc) {
+        close(in[1]);
+        close(out[0]);
+        return fail(h, "native MiniLM could not start: %s", strerror(rc));
+    }
     e->pid = pid;
     e->in_fd = in[1];
     e->out_fd = out[0];
