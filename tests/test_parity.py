@@ -90,6 +90,14 @@ class GatewayFixture:
             config["models"]["granite"]["mcp_orchestration"] = {
                 "tools": ["local/echo"], "max_rounds": 2,
             }
+            config["models"]["granite"]["pressure_suspend"] = {
+                "min_tool_seconds": 10, "estimated_tool_seconds": 10,
+            }
+        if self.env.get("MOIRAI_LIFECYCLE_FAKE_HISTORY"):
+            config["models"]["granite"]["history_memory"] = {
+                "model_dir": "fake-model", "provider": "native",
+                "native_bin": "fake-bin", "native_weights": "fake-weights",
+            }
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
         if implementation == "python":
@@ -377,6 +385,45 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(
                 (fixture.root / "mcp-state" / "calls").read_text(),
                 "hello\nhello\n")
+        finally:
+            fixture.close()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("mcp"),
+        "MCP dependencies required")
+    def test_c_pressure_suspend_resumes_same_engine(self):
+        fixture = GatewayFixture(
+            "c", {
+                "FAKE_MOIRAE_MCP_TOOL": "1",
+                "MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1",
+            }, mcp=True)
+        try:
+            result = fixture.run({
+                "model": "granite", "moirai_session_id": "new",
+                "messages": [{"role": "user", "content": "use echo"}],
+            })
+            self.assertIn("MCP remembered answer",
+                          result["body"]["choices"][0]["message"]["content"])
+            state = fixture.state()
+            self.assertEqual(state[0]["input_modes"], ["raw", "raw"])
+            self.assertEqual(len(list((fixture.root / "sessions").iterdir())), 1)
+        finally:
+            fixture.close()
+
+    def test_c_history_memory_uses_bounded_helper_loop(self):
+        fixture = GatewayFixture(
+            "c", {
+                "FAKE_MOIRAE_HISTORY_TOOL": "1",
+                "MOIRAI_LIFECYCLE_FAKE_HISTORY": "1",
+            })
+        try:
+            result = fixture.run({
+                "model": "granite", "moirai_session_id": "new",
+                "messages": [{"role": "user", "content": "request history"}],
+            })
+            self.assertIn("remembered answer",
+                          result["body"]["choices"][0]["message"]["content"])
+            self.assertEqual(fixture.state()[0]["input_modes"], ["raw", "raw"])
         finally:
             fixture.close()
 

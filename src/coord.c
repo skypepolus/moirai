@@ -763,6 +763,73 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
     return rc;
 }
 
+int coord_suspend(Coord* c, char* id, size_t id_len,
+                  char* err, size_t errlen) {
+    pthread_mutex_lock(&c->lock);
+    if (!c->cur || !c->cur->id[0]) {
+        pthread_mutex_unlock(&c->lock);
+        snprintf(err, errlen, "no active model session to suspend");
+        return -1;
+    }
+    snprintf(id, id_len, "%s", c->cur->id);
+    session_close(c->cur);
+    c->cur = NULL;
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+static Session* session_resume(Coord* c, const Model* model, const char* id,
+                               char* err, size_t errlen) {
+    static const char* const output_args[] = {"--stream", "--no-color", NULL};
+    Session* session = calloc(1, sizeof *session);
+    session->model = model;
+    session->out_fd = -1;
+    snprintf(session->id, sizeof session->id, "%s", id);
+    int pipefd[2];
+    int devnull = open("/dev/null", O_RDONLY);
+    if (pipe(pipefd)) {
+        close(devnull);
+        session_close(session);
+        snprintf(err, errlen, "pipe failed");
+        return NULL;
+    }
+    session->output = spawn(&model->output, session->id, output_args,
+                            devnull, pipefd[1], -1);
+    close(pipefd[1]);
+    session->out_fd = pipefd[0];
+    session->backend = spawn(&model->backend, session->id, NULL, devnull, -1, -1);
+    close(devnull);
+    if (wait_ready(c, session, err, errlen) != 0) {
+        session_close(session);
+        return NULL;
+    }
+    return session;
+}
+
+int coord_resume(Coord* c, const char* id, char* err, size_t errlen) {
+    pthread_mutex_lock(&c->lock);
+    if (c->cur) {
+        pthread_mutex_unlock(&c->lock);
+        snprintf(err, errlen, "model session is already active");
+        return -1;
+    }
+    const Model* model = NULL;
+    for (size_t i = 0; i < c->nmodels; i++) {
+        if (c->models[i].template_style &&
+            !strcmp(c->models[i].template_style, "granite_h")) {
+            model = &c->models[i];
+            break;
+        }
+    }
+    if (!model) {
+        pthread_mutex_unlock(&c->lock);
+        return -1;
+    }
+    c->cur = session_resume(c, model, id, err, errlen);
+    pthread_mutex_unlock(&c->lock);
+    return c->cur ? 0 : -1;
+}
+
 int coord_readiness(Coord* c, const char* model) {
     if (pthread_mutex_trylock(&c->lock) != 0) return -1;
     int rc = (c->cur && (!model || strcmp(c->cur->model->name, model) == 0)

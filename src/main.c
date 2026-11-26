@@ -177,6 +177,28 @@ static int load_config(const char* path, char** host, int* port) {
             if (out->mcp.max_rounds < 1 || out->mcp.max_rounds > 8)
                 return -1;
         }
+        const JVal* pressure = json_get(m, "pressure_suspend");
+        if (pressure) {
+            Buf serialized = {0};
+            json_put_value(&serialized, pressure);
+            out->pressure_enabled = 1;
+            out->pressure_json = serialized.p;
+            const JVal* estimated = json_get(pressure, "estimated_tool_seconds");
+            out->pressure_estimated_seconds =
+                estimated && estimated->type == J_NUM ? estimated->num : 10;
+        }
+        const JVal* history = json_get(m, "history_memory");
+        if (history) {
+            Buf serialized = {0};
+            json_put_value(&serialized, history);
+            out->history_json = serialized.p;
+        }
+        const JVal* compaction = json_get(m, "compaction");
+        if (compaction) {
+            Buf serialized = {0};
+            json_put_value(&serialized, compaction);
+            out->compaction_json = serialized.p;
+        }
         if (!command_executable(&out->create) || !command_executable(&out->backend) ||
             !command_executable(&out->input) || !command_executable(&out->output) ||
             (out->shutdown.n && !command_executable(&out->shutdown))) {
@@ -378,7 +400,7 @@ static int run_command(const char* const argv[], Buf* out, Buf* error) {
             close(perr[0]); close(perr[1]);
             execvp(argv[0], (char* const*)argv);
             _exit(127);
-}
+        }
         close(pout[1]); close(perr[1]);
         if (pid < 0) return -1;
         char tmp[4096];
@@ -391,7 +413,56 @@ static int run_command(const char* const argv[], Buf* out, Buf* error) {
         int status;
         waitpid(pid, &status, 0);
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int run_lifecycle_helper(const char* action, const char* payload,
+                                Buf* result) {
+    int pin[2], pout[2];
+    if (pipe(pin) || pipe(pout)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pin[0], STDIN_FILENO);
+        dup2(pout[1], STDOUT_FILENO);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+        execlp(mcp_python ? mcp_python : "python3",
+               mcp_python ? mcp_python : "python3",
+               "-m", "moirai.lifecycle_helper", action, NULL);
+        _exit(127);
     }
+    close(pin[0]); close(pout[1]);
+    size_t sent = 0, length = strlen(payload);
+    while (sent < length) {
+        ssize_t n = write(pin[1], payload + sent, length - sent);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    close(pin[1]);
+    char tmp[4096];
+    ssize_t n;
+    while ((n = read(pout[0], tmp, sizeof tmp)) > 0)
+        buf_put(result, tmp, (size_t)n);
+    close(pout[0]);
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int should_suspend_model(const Model* model) {
+    if (!model->pressure_enabled) return 0;
+    Buf payload = {0}, result = {0};
+    buf_printf(&payload,
+               "{\"config\":%s,\"estimated_seconds\":%.6g,\"resumable\":true}",
+               model->pressure_json, model->pressure_estimated_seconds);
+    if (run_lifecycle_helper("pressure", payload.p, &result) != 0) {
+        buf_free(&payload); buf_free(&result);
+        return 0;
+    }
+    JVal* parsed = json_parse(result.p, result.n);
+    const JVal* suspend = json_get(parsed, "suspend");
+    int yes = suspend && suspend->type == J_BOOL && suspend->boolean;
+    json_free(parsed); buf_free(&payload); buf_free(&result);
+    return yes;
+}
 
 static int discover_mcp_tools(const Model* model, ClientTool* tools) {
         size_t found = 0;
@@ -780,6 +851,16 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             json_free(req);
             return;
         }
+    } else if (model->history_json) {
+        client_tools = calloc(1, sizeof *client_tools);
+        client_tools[0].name = strdup("history_semantic_search");
+        client_tools[0].schema_json = strdup(
+            "{\"type\":\"function\",\"function\":{\"name\":"
+            "\"history_semantic_search\",\"description\":\"Search scoped conversation history\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},"
+            "\"required\":[\"query\"]}}}");
+        client_tools[0].client_owned = 0;
+        n_client_tools = 1;
     }
     const JVal* stream = json_get(req, "stream");
     const char* requested = json_str(json_get(req, "moirai_session_id"));
@@ -865,15 +946,78 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         sizeof err);
     int has_tool_call = rc == 0 && parse_tool_call(&r);
     int mcp_loop = model->mcp.nselected && !tools_value;
-    for (int round = 0; has_tool_call && mcp_loop && round < model->mcp.max_rounds; round++) {
+    int history_loop = model->history_json != NULL && !tools_value;
+    int max_internal_rounds = history_loop ? 3 : model->mcp.max_rounds;
+    for (int round = 0; has_tool_call && (mcp_loop || history_loop) &&
+         round < max_internal_rounds; round++) {
         Buf helper_result = {0}, followup = {0};
-        if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result,
-                             err, sizeof err) != 0) {
+        char suspended_id[64] = "";
+        int suspended = should_suspend_model(model) &&
+                        coord_suspend(&coord, suspended_id, sizeof suspended_id,
+                                      err, sizeof err) == 0;
+        if (history_loop) {
+            Buf payload = {0};
+            buf_puts(&payload, "{\"root\":");
+            json_put_string(&payload, coord.ownership_root,
+                            strlen(coord.ownership_root));
+            buf_puts(&payload, ",\"conversation_id\":");
+            json_put_string(&payload, managed ? managed : "",
+                            managed ? strlen(managed) : 0);
+            buf_puts(&payload, ",\"config\":");
+            buf_puts(&payload, model->history_json);
+            JVal* args = json_parse(r.call_arguments,
+                                    strlen(r.call_arguments));
+            const char* query = json_str(json_get(args, "query"));
+            buf_puts(&payload, ",\"query\":");
+            json_put_string(&payload, query ? query : "", query ? strlen(query) : 0);
+            buf_putc(&payload, '}');
+            if (run_lifecycle_helper("history", payload.p, &helper_result) != 0) {
+                rc = -1;
+                buf_free(&payload); json_free(args); buf_free(&helper_result);
+                snprintf(err, sizeof err, "history retrieval failed");
+                break;
+            }
+            buf_free(&payload); json_free(args);
+        } else if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result,
+                                    err, sizeof err) != 0) {
             rc = -1;
             buf_free(&helper_result);
             break;
         }
-        mcp_response_prompt(r.call_name, helper_result.p, &followup);
+        if (suspended &&
+            coord_resume(&coord, suspended_id, err, sizeof err) != 0) {
+            rc = -1;
+            buf_free(&helper_result);
+            break;
+        }
+        if (history_loop) {
+            Buf direct = {0};
+            int started = 0;
+            wire_encode_segment(&direct, started, 1, "<|start_of_role|>",
+                                strlen("<|start_of_role|>"));
+            started = 1;
+            wire_encode_segment(&direct, started, 0, "user", 4);
+            wire_encode_segment(&direct, started, 1, "<|end_of_role|>",
+                                strlen("<|end_of_role|>"));
+            wire_encode_segment(&direct, started, 0, "\n", 1);
+            wire_encode_segment(&direct, started, 1, "<tool_response>", 15);
+            wire_encode_segment(&direct, started, 0, helper_result.p,
+                                helper_result.n);
+            wire_encode_segment(&direct, started, 1, "</tool_response>", 16);
+            wire_encode_segment(&direct, started, 1, "<|end_of_text|>",
+                                strlen("<|end_of_text|>"));
+            wire_encode_segment(&direct, started, 0, "\n", 1);
+            wire_encode_segment(&direct, started, 1, "<|start_of_role|>",
+                                strlen("<|start_of_role|>"));
+            wire_encode_segment(&direct, started, 0, "assistant", 9);
+            wire_encode_segment(&direct, started, 1, "<|end_of_role|>",
+                                strlen("<|end_of_role|>"));
+            wire_finish(&direct);
+            buf_put(&followup, direct.p, direct.n);
+            buf_free(&direct);
+        } else {
+            mcp_response_prompt(r.call_name, helper_result.p, &followup);
+        }
         buf_free(&helper_result);
         r.tool_state = 0;
         r.tool_text.n = 0;
@@ -883,7 +1027,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (rc != 0) break;
         has_tool_call = parse_tool_call(&r);
     }
-    if (has_tool_call && mcp_loop) {
+    if (has_tool_call && (mcp_loop || history_loop)) {
         rc = -1;
         snprintf(err, sizeof err, "MCP tool request limit exceeded");
     }

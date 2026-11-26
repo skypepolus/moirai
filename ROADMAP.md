@@ -720,6 +720,16 @@ round limit prevents a third execution.
 **Exit:** supported managed-memory and compaction fixtures produce the same
 canonical history, warnings, and engine-session lifecycle as Python.
 
+**Checkpoint:** C now delegates pressure decisions, scoped history indexing
+and search, and tokenizer/compaction planning through a narrow
+`moirai.lifecycle_helper` worker. C owns the same-session suspend/resume and
+bounds the read-only history tool loop while the helper owns macOS pressure
+sampling, native embedding/search operations, and tokenizer logic. Pressure
+and history fixtures pass with the same engine session and raw follow-up
+framing. Full compaction replacement is not yet advertised: the helper plan
+exists, but swapping the active prompt and preserving canonical history in C
+still requires the Phase 13.3 engine-link/fork work to reach a safe exit.
+
 ## 14. Measured C/Python performance and reliability
 
 **Goal:** decide per-workload whether the C gateway is materially better,

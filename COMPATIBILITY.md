@@ -22,7 +22,9 @@ now have Python/C byte parity.
 Configured MCP orchestration uses the existing Python stdio helper as the
 trusted transport while C owns discovery selection, model-loop policy, strict
 parsing, one-time calls, and round bounds. It intentionally does not claim
-Python-only compaction, memory, or write-capable agent policy.
+managed compaction replacement or write-capable agent policy. Pressure-gated
+same-engine suspend/resume and bounded helper-backed history search are covered;
+compaction remains planning-only until C has safe engine-link replacement.
 Basic managed create/resume/release/title and clean Python-compatible
 conversation replay are now covered; exact engine-link, fork, and crash
 recovery parity remain unclaimed.

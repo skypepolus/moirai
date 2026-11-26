@@ -24,6 +24,11 @@ typedef struct {
     char* default_system;
     Cmd create, backend, input, output, shutdown;
     MCPConfig mcp;
+    int pressure_enabled;
+    double pressure_estimated_seconds;
+    char* pressure_json;
+    char* history_json;
+    char* compaction_json;
 } Model;
 
 typedef struct {
@@ -76,6 +81,9 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                             size_t errlen);
 int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
                         int* end, char* err, size_t errlen);
+int coord_suspend(Coord* c, char* id, size_t id_len,
+                  char* err, size_t errlen);
+int coord_resume(Coord* c, const char* id, char* err, size_t errlen);
 
 /* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */
 int coord_readiness(Coord* c, const char* model);
