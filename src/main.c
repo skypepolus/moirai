@@ -11,7 +11,10 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -132,6 +135,9 @@ static int load_config(const char* path, char** host, int* port) {
         const JVal* m = models->items[i];
         Model* out = &coord.models[i];
         out->name = strdup(models->keys[i]);
+        Buf canonical = {0};
+        json_put_canonical(&canonical, m);
+        out->canonical_config = canonical.p;
         const char* template = json_str(json_get(m, "chat_template"));
         if (template) {
             const JVal* spec = json_get(catalog, template);
@@ -198,6 +204,8 @@ static int load_config(const char* path, char** host, int* port) {
             Buf serialized = {0};
             json_put_value(&serialized, compaction);
             out->compaction_json = serialized.p;
+            const char* vocabulary = json_str(json_get(compaction, "aot_vocabulary"));
+            if (vocabulary) out->tokenizer_vocabulary = expand(vocabulary);
         }
         if (!command_executable(&out->create) || !command_executable(&out->backend) ||
             !command_executable(&out->input) || !command_executable(&out->output) ||
@@ -457,52 +465,171 @@ static int run_lifecycle_helper(const char* action, const char* payload,
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+static void sha256_hex(const char* data, size_t size, char out[65]) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data, (CC_LONG)size, digest);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof digest; i++) {
+        out[2 * i] = hex[digest[i] >> 4];
+        out[2 * i + 1] = hex[digest[i] & 15];
+    }
+    out[64] = '\0';
+}
+
+static void identity_json(const Model* model, Buf* out) {
+    char config_hash[65], engine_root[PATH_MAX];
+    if (!realpath(coord.root, engine_root))
+        snprintf(engine_root, sizeof engine_root, "%s", coord.root);
+    sha256_hex(model->canonical_config, strlen(model->canonical_config),
+               config_hash);
+    buf_puts(out, "{\"model\":");
+    json_put_string(out, model->name, strlen(model->name));
+    buf_puts(out, ",\"config_hash\":");
+    json_put_string(out, config_hash, 64);
+    buf_puts(out, ",\"engine_root\":");
+    json_put_string(out, engine_root, strlen(engine_root));
+    buf_putc(out, '}');
+}
+
 static int persist_engine_link(const Model* model, const char* engine_id,
                                int turns, int active) {
-    Buf payload = {0}, result = {0};
-    buf_puts(&payload, "{\"config_path\":");
-    json_put_string(&payload, config_path, strlen(config_path));
-    buf_puts(&payload, ",\"model\":");
-    json_put_string(&payload, model->name, strlen(model->name));
-    buf_puts(&payload, ",\"session_root\":");
-    json_put_string(&payload, coord.root, strlen(coord.root));
-    buf_puts(&payload, ",\"ownership_root\":");
-    json_put_string(&payload, coord.ownership_root, strlen(coord.ownership_root));
-    buf_puts(&payload, ",\"conversation_id\":");
-    json_put_string(&payload, coord.managed_id, strlen(coord.managed_id));
-    buf_puts(&payload, ",\"engine_id\":");
-    json_put_string(&payload, engine_id, strlen(engine_id));
-    buf_printf(&payload, ",\"turns\":%d,\"active\":%s}", turns,
-               active ? "true" : "false");
-    int rc = run_lifecycle_helper("ownership-write", payload.p, &result);
-    buf_free(&payload); buf_free(&result);
-    return rc;
+    char path[1024], temp[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json",
+             coord.ownership_root, coord.managed_id);
+    FILE* source = fopen(path, "r");
+    if (!source) return -1;
+    Buf text = {0};
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, source)) > 0)
+        buf_put(&text, chunk, n);
+    fclose(source);
+    JVal* conversation = json_parse(text.p, text.n);
+    buf_free(&text);
+    if (!conversation) return -1;
+    const JVal* messages = json_get(conversation, "messages");
+    Buf canonical = {0};
+    json_put_canonical(&canonical, messages);
+    char digest[65];
+    sha256_hex(canonical.p, canonical.n, digest);
+    buf_free(&canonical);
+    Buf identity = {0};
+    identity_json(model, &identity);
+    Buf updated = {0};
+    buf_puts(&updated, "{\"version\":1,\"id\":");
+    json_put_string(&updated, coord.managed_id, strlen(coord.managed_id));
+    buf_puts(&updated, ",\"title\":");
+    const JVal* title = json_get(conversation, "title");
+    json_put_value(&updated, title);
+    buf_puts(&updated, ",\"complete\":true,\"pending\":false,"
+                      "\"pending_user\":null,\"replayable\":true,\"status\":");
+    json_put_string(&updated, active ? "active" : "clean",
+                    active ? 6 : 5);
+    buf_puts(&updated, ",\"messages\":");
+    json_put_value(&updated, messages);
+    buf_puts(&updated, ",\"links\":[{\"id\":");
+    json_put_string(&updated, engine_id, strlen(engine_id));
+    buf_puts(&updated, ",\"identity\":");
+    buf_put(&updated, identity.p, identity.n);
+    buf_puts(&updated, ",\"revision\":");
+    buf_printf(&updated, "%zu", messages->count);
+    buf_puts(&updated, ",\"digest\":");
+    json_put_string(&updated, digest, 64);
+    buf_puts(&updated, "}]}");
+    snprintf(temp, sizeof temp, "%s.tmp", path);
+    FILE* target = fopen(temp, "w");
+    if (!target) {
+        json_free(conversation); buf_free(&identity); buf_free(&updated);
+        return -1;
+    }
+    fwrite(updated.p, 1, updated.n, target);
+    fflush(target); fsync(fileno(target)); fclose(target);
+    chmod(temp, 0600); rename(temp, path);
+    char engine_dir[1024], engine_path[1024];
+    snprintf(engine_dir, sizeof engine_dir, "%s/%s",
+             coord.ownership_root, engine_id);
+    mkdir(engine_dir, 0700);
+    snprintf(engine_path, sizeof engine_path, "%s/session.json", engine_dir);
+    Buf record = {0};
+    buf_puts(&record, "{\"version\":1,\"session_id\":");
+    json_put_string(&record, engine_id, strlen(engine_id));
+    buf_puts(&record, ",\"conversation_id\":");
+    json_put_string(&record, coord.managed_id, strlen(coord.managed_id));
+    buf_puts(&record, ",\"status\":");
+    json_put_string(&record, active ? "active" : "clean",
+                    active ? 6 : 5);
+    buf_printf(&record, ",\"turns\":%d,", turns);
+    buf_put(&record, identity.p + 1, identity.n - 2);
+    buf_putc(&record, '}');
+    FILE* session = fopen(engine_path, "w");
+    if (session) {
+        fwrite(record.p, 1, record.n, session);
+        fflush(session); fsync(fileno(session)); fclose(session);
+        chmod(engine_path, 0600);
+    }
+    json_free(conversation);
+    buf_free(&identity); buf_free(&updated); buf_free(&record);
+    return session ? 0 : -1;
 }
 
 static int matching_engine(const Model* model, const char* conversation_id,
                            char* engine_id, size_t id_len) {
-    Buf payload = {0}, result = {0};
-    buf_puts(&payload, "{\"config_path\":");
-    json_put_string(&payload, config_path, strlen(config_path));
-    buf_puts(&payload, ",\"model\":");
-    json_put_string(&payload, model->name, strlen(model->name));
-    buf_puts(&payload, ",\"session_root\":");
-    json_put_string(&payload, coord.root, strlen(coord.root));
-    buf_puts(&payload, ",\"ownership_root\":");
-    json_put_string(&payload, coord.ownership_root, strlen(coord.ownership_root));
-    buf_puts(&payload, ",\"conversation_id\":");
-    json_put_string(&payload, conversation_id, strlen(conversation_id));
-    buf_putc(&payload, '}');
-    if (run_lifecycle_helper("ownership-match", payload.p, &result) != 0) {
-        buf_free(&payload); buf_free(&result);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json",
+             coord.ownership_root, conversation_id);
+    FILE* file = fopen(path, "r");
+    if (!file) return 0;
+    Buf text = {0};
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, file)) > 0)
+        buf_put(&text, chunk, n);
+    fclose(file);
+    JVal* conversation = json_parse(text.p, text.n);
+    buf_free(&text);
+    if (!conversation) return 0;
+    const JVal* pending = json_get(conversation, "pending");
+    const JVal* status = json_get(conversation, "status");
+    const JVal* messages = json_get(conversation, "messages");
+    const JVal* links = json_get(conversation, "links");
+    if ((pending && pending->boolean) ||
+        !status || strcmp(status->str, "clean") ||
+        !messages || messages->type != J_ARR ||
+        !links || links->type != J_ARR) {
+        json_free(conversation);
         return 0;
     }
-    JVal* parsed = json_parse(result.p, result.n);
-    const JVal* pending = json_get(parsed, "pending");
-    const char* id = json_str(json_get(parsed, "engine_id"));
-    int found = pending && !pending->boolean && id;
-    if (found) snprintf(engine_id, id_len, "%s", id);
-    json_free(parsed); buf_free(&payload); buf_free(&result);
+    Buf canonical_messages = {0}, expected_identity = {0};
+    json_put_canonical(&canonical_messages, messages);
+    identity_json(model, &expected_identity);
+    char digest[65];
+    sha256_hex(canonical_messages.p, canonical_messages.n, digest);
+    int found = 0;
+    for (size_t i = links->count; i > 0; i--) {
+        const JVal* link = links->items[i - 1];
+        const JVal* identity = json_get(link, "identity");
+        const char* link_id = json_str(json_get(link, "id"));
+        const char* link_digest = json_str(json_get(link, "digest"));
+        const JVal* revision = json_get(link, "revision");
+        Buf actual_identity = {0};
+        json_put_canonical(&actual_identity, identity);
+        if (link_id && link_digest && revision &&
+            revision->type == J_NUM &&
+            revision->num == messages->count &&
+            actual_identity.n == expected_identity.n &&
+            !memcmp(actual_identity.p, expected_identity.p,
+                    expected_identity.n) &&
+            strlen(link_digest) == 64 &&
+            !memcmp(link_digest, digest, 64)) {
+            snprintf(engine_id, id_len, "%s", link_id);
+            found = 1;
+        }
+        buf_free(&actual_identity);
+        if (found) break;
+    }
+    buf_free(&canonical_messages);
+    buf_free(&expected_identity);
+    json_free(conversation);
     return found;
 }
 

@@ -323,3 +323,39 @@ void json_put_value_spaced(Buf* out, const JVal* value) {
     }
     buf_putc(out, '}');
 }
+
+static int key_compare(const void* left, const void* right) {
+    const char* const* a = left;
+    const char* const* b = right;
+    return strcmp(*a, *b);
+}
+
+void json_put_canonical(Buf* out, const JVal* value) {
+    if (!value || value->type != J_OBJ) {
+        json_put_value(out, value);
+        return;
+    }
+    size_t* order = malloc(value->count * sizeof *order);
+    char** keys = malloc(value->count * sizeof *keys);
+    if (!order || !keys) abort();
+    for (size_t i = 0; i < value->count; i++) {
+        order[i] = i;
+        keys[i] = value->keys[i];
+    }
+    qsort(keys, value->count, sizeof *keys, key_compare);
+    buf_putc(out, '{');
+    for (size_t i = 0; i < value->count; i++) {
+        size_t index = 0;
+        while (index < value->count &&
+               strcmp(value->keys[order[index]], keys[i]) != 0) index++;
+        if (i) buf_putc(out, ',');
+        json_put_string(out, keys[i], strlen(keys[i]));
+        buf_putc(out, ':');
+        const JVal* child = value->items[order[index]];
+        if (child && child->type == J_OBJ) json_put_canonical(out, child);
+        else json_put_canonical(out, child);
+    }
+    buf_putc(out, '}');
+    free(keys);
+    free(order);
+}

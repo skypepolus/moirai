@@ -1,9 +1,8 @@
-"""Worker operations used by the C lifecycle state machine."""
+"""Python-only model/ML operations retained by the C gateway."""
 from __future__ import annotations
 
 import json
 import os
-import hashlib
 import sys
 
 
@@ -38,80 +37,6 @@ def main(argv=None):
             "summary_messages": summary,
             "recent": recent,
         }, sys.stdout)
-        return 0
-    if action == "ownership-write":
-        from pathlib import Path
-
-        with open(payload["config_path"], encoding="utf-8") as source:
-            config = json.load(source)
-        cfg = config["models"][payload["model"]]
-        identity = json.dumps(cfg, sort_keys=True, separators=(",", ":"),
-                              ensure_ascii=True).encode()
-        root = os.path.realpath(os.path.expanduser(payload["session_root"]))
-        identity = {
-            "model": payload["model"],
-            "config_hash": hashlib.sha256(identity).hexdigest(),
-            "engine_root": root,
-        }
-        directory = Path(payload["ownership_root"]).expanduser() / payload["conversation_id"]
-        conversation_path = directory / "conversation.json"
-        conversation = json.loads(conversation_path.read_text())
-        encoded_messages = json.dumps(
-            conversation["messages"], sort_keys=True, ensure_ascii=True,
-            separators=(",", ":")).encode()
-        digest = hashlib.sha256(encoded_messages).hexdigest()
-        links = conversation.setdefault("links", [])
-        conversation["status"] = "active" if payload.get("active", True) else "clean"
-        link = next((item for item in links
-                     if item["id"] == payload["engine_id"]), None)
-        if link is None:
-            link = {"id": payload["engine_id"], "identity": identity}
-            links.append(link)
-        link.update(revision=len(conversation["messages"]), digest=digest)
-        temporary = conversation_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(
-            conversation, ensure_ascii=True, sort_keys=True))
-        os.replace(temporary, conversation_path)
-        engine_dir = Path(payload["ownership_root"]).expanduser() / payload["engine_id"]
-        engine_dir.mkdir(mode=0o700, exist_ok=True)
-        record = dict(identity, version=1, session_id=payload["engine_id"],
-                      conversation_id=payload["conversation_id"],
-                      status="active" if payload.get("active", True) else "clean",
-                      turns=payload["turns"])
-        (engine_dir / "session.json").write_text(json.dumps(
-            record, ensure_ascii=True, sort_keys=True))
-        os.chmod(conversation_path, 0o600)
-        os.chmod(engine_dir / "session.json", 0o600)
-        json.dump({"digest": digest}, sys.stdout)
-        return 0
-    if action == "ownership-match":
-        from pathlib import Path
-
-        with open(payload["config_path"], encoding="utf-8") as source:
-            config = json.load(source)
-        cfg = config["models"][payload["model"]]
-        identity = json.dumps(cfg, sort_keys=True, separators=(",", ":"),
-                              ensure_ascii=True).encode()
-        expected = {
-            "model": payload["model"],
-            "config_hash": hashlib.sha256(identity).hexdigest(),
-            "engine_root": os.path.realpath(
-                os.path.expanduser(payload["session_root"])),
-        }
-        path = (Path(payload["ownership_root"]).expanduser() /
-                payload["conversation_id"] / "conversation.json")
-        conversation = json.loads(path.read_text())
-        digest = hashlib.sha256(json.dumps(
-            conversation["messages"], sort_keys=True, ensure_ascii=True,
-            separators=(",", ":")).encode()).hexdigest()
-        revision = len(conversation["messages"])
-        match = next((link for link in reversed(conversation["links"])
-                      if link["identity"] == expected
-                      and link.get("revision") == revision
-                      and link.get("digest") == digest), None)
-        json.dump({"engine_id": match["id"] if match else None,
-                   "status": conversation["status"],
-                   "pending": conversation["pending"]}, sys.stdout)
         return 0
     raise ValueError("unknown lifecycle helper action")
 

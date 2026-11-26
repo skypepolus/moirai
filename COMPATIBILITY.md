@@ -32,4 +32,6 @@ use the tested Python MCP transport helper.
 Basic managed create/resume/release/title and clean Python-compatible
 conversation replay are now covered; exact engine-link, fork, and crash
 recovery parity remain unclaimed.
+Ownership digest/link write and match now run natively in C. The lifecycle
+helper is limited to history/ML operations and optional tokenizer planning.
 See Roadmap Phases 13 and 14 for the feature-gated parity and measurement plan.

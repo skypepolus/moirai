@@ -29,6 +29,8 @@ typedef struct {
     char* pressure_json;
     char* history_json;
     char* compaction_json;
+    char* tokenizer_vocabulary;
+    char* canonical_config;
 } Model;
 
 typedef struct {

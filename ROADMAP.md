@@ -586,11 +586,11 @@ adding libjq, avoiding a new runtime dependency while preserving the existing
 allocator and failure model.
 
 The C gateway's Python dependency is intentionally minimized: macOS memory
-pressure decisions and suspend eligibility are native; C owns ownership state
-and only delegates canonical identity digest/link compatibility to the narrow
-lifecycle worker. Python remains required for native auxiliary-model history
-index/search, tokenizer compaction planning, and MCP stdio transport. The
-general C request path does not start a Python helper.
+pressure decisions, suspend eligibility, canonical ownership SHA-256,
+identity/link persistence, and exact-link matching are native. Python remains
+required for native auxiliary-model history index/search, tokenizer
+compaction planning, and MCP stdio transport. Ordinary C requests do not start
+a Python helper unless one of those optional model features is configured.
 
 ## 13. Deep C state-machine parity
 
