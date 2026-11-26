@@ -329,7 +329,9 @@ static void new_id(char* out, size_t n) {
 
 /* Text pieces of the reply; <think> markers pass so UIs can fold reasoning. */
 static int is_think(const char* s, size_t n) {
-    return (n == 7 && memcmp(s, "<think>", 7) == 0) || (n == 8 && memcmp(s, "</think>", 8) == 0);
+    Str open = STR("<think>"), close = STR("</think>");
+    return (n == open.n && memcmp(s, open.p, n) == 0) ||
+           (n == close.n && memcmp(s, close.p, n) == 0);
 }
 
 typedef struct {
@@ -343,8 +345,11 @@ typedef struct {
     ClientTool* tools;
     size_t ntools;
     char call_id[48];
+    size_t call_id_n;
     char call_name[256];
+    size_t call_name_n;
     char call_arguments[16384];
+    size_t call_arguments_n;
 } Reply;
 
 static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
@@ -574,6 +579,9 @@ static int discover_mcp_tools(const Model* model, ClientTool* tools) {
                 buf_puts(&schema, "}}");
                 tools[found].name = strdup(model->mcp.selected_tools[i]);
                 tools[found].schema_json = schema.p;
+                tools[found].name_n =
+                    strlen(model->mcp.selected_tools[i]);
+                tools[found].schema_n = schema.n;
                 found++;
             }
             json_free(listing); buf_free(&output); buf_free(&error);
@@ -686,8 +694,11 @@ static int parse_tool_call(Reply* reply) {
     }
     snprintf(reply->call_name, sizeof reply->call_name, "%s", name);
     memcpy(reply->call_arguments, encoded.p, encoded.n + 1);
+    reply->call_name_n = strlen(name);
+    reply->call_arguments_n = encoded.n;
     snprintf(reply->call_id, sizeof reply->call_id, "call_%016llx%04x",
              (unsigned long long)time(NULL), (unsigned)getpid() & 0xffff);
+    reply->call_id_n = strlen(reply->call_id);
     buf_free(&encoded);
     json_free(call);
     return 1;
@@ -695,11 +706,11 @@ static int parse_tool_call(Reply* reply) {
 
 static void tool_call_json(Buf* out, Reply* reply) {
     buf_puts(out, "{\"id\":");
-    json_put_string(out, reply->call_id, strlen(reply->call_id));
+    json_put_string(out, reply->call_id, reply->call_id_n);
     buf_puts(out, ",\"type\":\"function\",\"function\":{\"name\":");
-    json_put_string(out, reply->call_name, strlen(reply->call_name));
+    json_put_string(out, reply->call_name, reply->call_name_n);
     buf_puts(out, ",\"arguments\":");
-    json_put_string(out, reply->call_arguments, strlen(reply->call_arguments));
+    json_put_string(out, reply->call_arguments, reply->call_arguments_n);
     buf_puts(out, "}}");
 }
 
@@ -763,6 +774,8 @@ static int load_messages(const JVal* messages, ChatMessage* out) {
         }
         out[i].role = strdup(role);
         out[i].content = content;
+        out[i].role_n = strlen(role);
+        out[i].content_n = strlen(content);
     }
     return 1;
 }
@@ -882,7 +895,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             const JVal* parameters = json_get(function, "parameters");
             Buf schema = {0};
             buf_puts(&schema, "{\"type\": \"function\", \"function\": {\"name\": ");
-            json_put_string(&schema, name, strlen(name));
+            const size_t name_n = strlen(name);
+            json_put_string(&schema, name, name_n);
             buf_puts(&schema, ", \"description\": ");
             json_put_string(&schema, description ? description : "",
                             description ? strlen(description) : 0);
@@ -898,6 +912,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_puts(&schema, "}}");
             client_tools[i].name = strdup(name);
             client_tools[i].schema_json = schema.p;
+            client_tools[i].name_n = name_n;
+            client_tools[i].schema_n = schema.n;
             client_tools[i].client_owned = 1;
             n_client_tools++;
         }
@@ -980,9 +996,12 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         return;
     }
 
-    Reply r = {c, stream && stream->type == J_BOOL && stream->boolean,
-               model->name, {0}, {0}, {0}, 0, client_tools, n_client_tools,
-               {0}, {0}, {0}};
+    Reply r = {0};
+    r.conn = c;
+    r.stream = stream && stream->type == J_BOOL && stream->boolean;
+    r.model = model->name;
+    r.tools = client_tools;
+    r.ntools = n_client_tools;
     new_id(r.id, sizeof r.id);
     int end = 0;
     char err[256] = "";
@@ -1279,9 +1298,9 @@ static void* serve(void* arg) {
         goto done;
     }
     if (auth_token) {
-        const char prefix[] = "Bearer ";
-        if (!authorization || strncmp(authorization, prefix, sizeof prefix - 1) ||
-            !token_equal(authorization + sizeof prefix - 1, auth_token)) {
+        Str prefix = STR("Bearer ");
+        if (!authorization || strncmp(authorization, prefix.p, prefix.n) ||
+            !token_equal(authorization + prefix.n, auth_token)) {
             respond_error(&c, authorization ? 403 : 401,
                           authorization ? "Forbidden" : "Unauthorized",
                           authorization ? "invalid bearer token"

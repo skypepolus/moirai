@@ -34,11 +34,15 @@ typedef struct {
 typedef struct {
     char* role;
     char* content;
+    size_t role_n;
+    size_t content_n;
 } ChatMessage;
 
 typedef struct {
     char* name;
     char* schema_json;
+    size_t name_n;
+    size_t schema_n;
     int client_owned;
 } ClientTool;
 

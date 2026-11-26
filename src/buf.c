@@ -26,6 +26,7 @@ void buf_put(Buf* b, const void* data, size_t n) {
 }
 
 void buf_puts(Buf* b, const char* s) { buf_put(b, s, strlen(s)); }
+void buf_put_str(Buf* b, Str value) { buf_put(b, value.p, value.n); }
 
 void buf_putc(Buf* b, int c) {
     char ch = (char)c;

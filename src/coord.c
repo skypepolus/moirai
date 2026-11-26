@@ -353,8 +353,11 @@ static int session_reply(Coord* c, Session* s, CoordEmit emit, void* ctx, int* e
 static int same_messages(const Session* s, ChatMessage* messages, size_t n) {
     if (!s || s->nmessages != n) return 0;
     for (size_t i = 0; i < n; i++)
-        if (strcmp(s->messages[i].role, messages[i].role) != 0 ||
-            strcmp(s->messages[i].content, messages[i].content) != 0) return 0;
+        if (s->messages[i].role_n != messages[i].role_n ||
+            memcmp(s->messages[i].role, messages[i].role, messages[i].role_n) != 0 ||
+            s->messages[i].content_n != messages[i].content_n ||
+            memcmp(s->messages[i].content, messages[i].content,
+                   messages[i].content_n) != 0) return 0;
     return 1;
 }
 
@@ -371,9 +374,13 @@ static void remember(Session* s, ChatMessage* messages, size_t n,
     for (size_t i = 0; i < n; i++) {
         s->messages[i].role = strdup(messages[i].role);
         s->messages[i].content = strdup(messages[i].content);
+        s->messages[i].role_n = messages[i].role_n;
+        s->messages[i].content_n = messages[i].content_n;
     }
     s->messages[n].role = strdup("assistant");
     s->messages[n].content = strdup(assistant ? assistant : "");
+    s->messages[n].role_n = 9;
+    s->messages[n].content_n = strlen(s->messages[n].content);
 }
 
 static void write_managed_conversation(Coord* c, ChatMessage* messages,
@@ -399,9 +406,9 @@ static void write_managed_conversation(Coord* c, ChatMessage* messages,
     for (size_t i = 0; i < n; i++) {
         if (i) buf_putc(&out, ',');
         buf_puts(&out, "{\"role\":");
-        json_put_string(&out, messages[i].role, strlen(messages[i].role));
+        json_put_string(&out, messages[i].role, messages[i].role_n);
         buf_puts(&out, ",\"content\":");
-        json_put_string(&out, messages[i].content, strlen(messages[i].content));
+        json_put_string(&out, messages[i].content, messages[i].content_n);
         buf_putc(&out, '}');
     }
     buf_puts(&out, "],\"links\":[]}");
@@ -422,12 +429,16 @@ static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
         for (size_t i = 0; i < c->cur->nmessages; i++) {
             combined[i].role = strdup(c->cur->messages[i].role);
             combined[i].content = strdup(c->cur->messages[i].content);
+            combined[i].role_n = c->cur->messages[i].role_n;
+            combined[i].content_n = c->cur->messages[i].content_n;
         }
         for (size_t i = 0; i < n; i++) {
             combined[c->cur->nmessages + i].role =
                 strdup(incoming[i].role);
             combined[c->cur->nmessages + i].content =
                 strdup(incoming[i].content);
+            combined[c->cur->nmessages + i].role_n = incoming[i].role_n;
+            combined[c->cur->nmessages + i].content_n = incoming[i].content_n;
         }
         *total = c->cur->nmessages + n;
         return combined;
@@ -478,10 +489,14 @@ static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
         }
         combined[i].role = strdup(role);
         combined[i].content = strdup(content);
+        combined[i].role_n = strlen(role);
+        combined[i].content_n = strlen(content);
     }
     for (size_t i = 0; i < n; i++) {
         combined[messages->count + i].role = strdup(incoming[i].role);
         combined[messages->count + i].content = strdup(incoming[i].content);
+        combined[messages->count + i].role_n = incoming[i].role_n;
+        combined[messages->count + i].content_n = incoming[i].content_n;
     }
     *total = messages->count + n;
     json_free(root);
@@ -521,11 +536,15 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
     if (!rebuild) {
         if (ntools && n && messages[n - 1].content[0] == '{') {
             int started = 0;
-            text_segment(out, &started, 1, "<|start_of_role|>",
-                         strlen("<|start_of_role|>"));
+            {
+                Str token = STR("<|start_of_role|>");
+                text_segment(out, &started, 1, token.p, token.n);
+            }
             text_segment(out, &started, 0, "user", 4);
-            text_segment(out, &started, 1, "<|end_of_role|>",
-                         strlen("<|end_of_role|>"));
+            {
+                Str token = STR("<|end_of_role|>");
+                text_segment(out, &started, 1, token.p, token.n);
+            }
             text_segment(out, &started, 0, "\n", 1);
             text_segment(out, &started, 1, "<tool_response>", 15);
             Buf response = {0};
@@ -547,12 +566,12 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             return 1;
         }
         wire_encode(out, messages[n - 1].content,
-                    strlen(messages[n - 1].content));
+                    messages[n - 1].content_n);
         return 0;
     }
     if (!model->template_style) {
         if (n == 1) {
-            wire_encode(out, messages[0].content, strlen(messages[0].content));
+            wire_encode(out, messages[0].content, messages[0].content_n);
             return 0;
         }
         Buf prompt = {0};
@@ -637,7 +656,7 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             Buf example = {0};
             if (tools[0].client_owned) {
                 buf_puts(&example, "{\"name\":");
-                json_put_string(&example, tools[0].name, strlen(tools[0].name));
+                json_put_string(&example, tools[0].name, tools[0].name_n);
                 buf_puts(&example, ",\"arguments\":{}}");
             } else {
                 buf_puts(&example, "{\"name\":\"server/tool\",\"arguments\":{}}");
@@ -655,11 +674,11 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
                 text_segment(out, &started, 1, "<|start_of_role|>",
                              strlen("<|start_of_role|>"));
                 text_segment(out, &started, 0, messages[i].role,
-                             strlen(messages[i].role));
+                             messages[i].role_n);
                 text_segment(out, &started, 1, "<|end_of_role|>",
                              strlen("<|end_of_role|>"));
                 text_segment(out, &started, 0, messages[i].content,
-                             strlen(messages[i].content));
+                             messages[i].content_n);
                 text_segment(out, &started, 1, "<|end_of_text|>",
                              strlen("<|end_of_text|>"));
                 text_segment(out, &started, 0, "\n", 1);
@@ -691,7 +710,7 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
         buf_free(&prompt);
         return 1;
     }
-    wire_encode(out, messages[n - 1].content, strlen(messages[n - 1].content));
+    wire_encode(out, messages[n - 1].content, messages[n - 1].content_n);
     return 0;
 }
 
@@ -858,6 +877,8 @@ static void seed_session_messages(Coord* c) {
             if (role && content) {
                 c->cur->messages[i].role = strdup(role);
                 c->cur->messages[i].content = strdup(content);
+                c->cur->messages[i].role_n = strlen(role);
+                c->cur->messages[i].content_n = strlen(content);
             }
         }
     }
