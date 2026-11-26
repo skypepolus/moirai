@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 from moirai import wire  # noqa: E402
 from moirai.chat_templates import render as render_chat_template  # noqa: E402
 from moirai.coordinator import Coordinator, EngineError, Session  # noqa: E402
+from moirai.config import validate as validate_config  # noqa: E402
 from moirai.server import Handler  # noqa: E402
 
 FAKE = str(ROOT / "tests" / "fake_moirae.py")
@@ -389,6 +390,90 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
 
+    def test_readiness_distinguishes_liveness_and_model_loading(self):
+        if self.proc:
+            self.skipTest("readiness endpoint is Python-only")
+        health = json.load(urllib.request.urlopen(self.url + "/health"))
+        self.assertEqual(health, {"status": "ok"})
+        req = self.url + "/ready"
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req)
+        self.assertEqual(ctx.exception.code, 503)
+        self.assertEqual(json.load(ctx.exception)["status"], "not_loaded")
+
+        self.post([{"role": "user", "content": "hello"}])
+        ready = json.load(urllib.request.urlopen(req))
+        self.assertTrue(ready["ready"])
+        self.assertEqual(ready["status"], "ready")
+        self.assertEqual(ready["model"], "fake")
+
+    def test_config_preflight_rejects_missing_executable_without_starting(self):
+        config = {
+            "models": {
+                "broken": {
+                    "session_create": ["/missing/session-create"],
+                    "backend": ["/missing/backend"],
+                    "input_frontend": ["/missing/input"],
+                    "output_frontend": ["/missing/output"],
+                    "shutdown": ["/missing/shutdown"],
+                },
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "broken session_create"):
+            validate_config(config)
+
+    def test_config_preflight_rejects_invalid_timeout_and_mcp_executable(self):
+        config = {
+            "ready_timeout": 0,
+            "models": {
+                "fake": {
+                    role: [sys.executable, FAKE, role]
+                    for role in (
+                        "session_create", "backend", "input_frontend",
+                        "output_frontend", "shutdown",
+                    )
+                },
+            },
+            "mcp_servers": {
+                "local": {
+                    "command": "/missing/mcp-server",
+                    "allowed_tools": ["read"],
+                },
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "ready_timeout"):
+            validate_config(config)
+        config["ready_timeout"] = 1
+        with self.assertRaisesRegex(ValueError, "MCP server local executable"):
+            validate_config(config)
+
+    def test_config_check_cli_does_not_launch_model(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as config:
+            cmd = lambda role: [sys.executable, FAKE, role]
+            model = {role: cmd(role) for role in (
+                "session_create", "backend", "input_frontend",
+                "output_frontend", "shutdown",
+            )}
+            json.dump({
+                "models": {"fake": model},
+                "session_root": self.tmp.name,
+                "ownership_root": self.ownership.name,
+            }, config)
+            config.flush()
+            result = subprocess.run(
+                [sys.executable, "-m", "moirai", "--config", config.name,
+                 "--check-config"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("configuration is valid", result.stdout)
+        self.assertEqual(self.active(), [])
+
+    def test_qwen_configuration_passes_preflight(self):
+        from moirai.config import load
+
+        config = load(ROOT / "moirai.qwen.json")
+        self.assertIn("granite-4.0-h-small-q4", config["models"])
+        self.assertEqual(self.active(), [])
+
     def test_busy_coordinator_rejects_concurrent_gateway_request(self):
         if self.proc:
             self.skipTest("concurrency policy is Python-only")
@@ -409,6 +494,10 @@ class GatewayTests(unittest.TestCase):
                 self.post([{"role": "user", "content": "second"}])
             except urllib.error.HTTPError as exc:
                 errors.append((exc.code, exc.headers.get("Retry-After")))
+                readiness = json.load(urllib.request.urlopen(
+                    self.url + "/ready?model=fake"))
+                self.assertTrue(readiness["ready"])
+                self.assertEqual(readiness["status"], "generating")
             finally:
                 (sessions[0] / "release").touch()
             thread.join(timeout=10)
@@ -464,6 +553,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.active(), [])
 
     def test_stream_disconnect_drains_all_generation_events(self):
+        if self.proc:
+            self.skipTest("disconnect metrics are Python-only")
         consumed = []
 
         def events():

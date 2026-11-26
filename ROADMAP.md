@@ -493,6 +493,14 @@ requests and whether a selected model session is ready.
 - Keep health responses useful but avoid returning secrets or sensitive local
   paths.
 
+**Status:** complete for the Python gateway. `python -m moirai --config ...`
+`--check-config` validates JSON shape, model IDs, command executables, MCP
+server executables, timeout and port values, model-specific options, and
+writable root parents without launching a model or server. `/health` remains
+liveness-only; `/ready` and `/v1/moirai/readiness` distinguish not-loaded,
+ready, generating, unhealthy, and unknown configured-model states. Readiness
+accepts `?model=MODEL_ID` and does not expose command paths or arguments.
+
 **Exit condition:** valid configuration passes preflight; invalid commands,
 paths, or settings fail with actionable diagnostics; health/readiness checks
 accurately describe gateway and model state.

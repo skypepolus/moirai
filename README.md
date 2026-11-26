@@ -17,6 +17,17 @@ In the chat UI add an OpenAI-compatible connection with base URL `http://127.0.0
 
 Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `GET /health`.
 
+Validate configuration without launching a model or HTTP listener:
+
+```bash
+python3 -m moirai --config moirai.qwen.json --check-config
+```
+
+`/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
+active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
+unhealthy models return HTTP 503. Readiness responses do not expose configured
+command arguments or paths.
+
 ## Native terminal chat
 
 The Python terminal UI runs a dedicated local Moirae session directly, without

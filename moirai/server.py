@@ -8,9 +8,11 @@ import signal
 import sys
 import time
 import uuid
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .coordinator import BusyError, Coordinator, EngineError
+from .config import load as load_config
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
 
@@ -153,6 +155,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"session": self.coordinator.current()})
         elif path == "/v1/moirai/metrics":
             self._json(200, {"metrics": self.coordinator.metrics()})
+        elif path in ("/ready", "/v1/moirai/readiness"):
+            self._readiness()
         else:
             self._error(404, "not found")
 
@@ -177,6 +181,14 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             return self._error(500, str(exc))
         return self._json(200, {"status": "released"})
+
+    def _readiness(self):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        requested = query.get("model", [None])[0]
+        if requested is not None and requested not in self.coordinator.models:
+            return self._error(404, "unknown model: " + requested)
+        state = self.coordinator.readiness(requested)
+        return self._json(200 if state["ready"] else 503, state)
 
     def _set_title(self, session_id):
         try:
@@ -349,9 +361,16 @@ def main(argv=None):
     parser.add_argument("--config", required=True, help="JSON file; see moirai.example.json")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--check-config", action="store_true",
+                        help="validate configuration without starting a model or server")
     args = parser.parse_args(argv)
-    with open(args.config) as f:
-        config = json.load(f)
+    try:
+        config = load_config(args.config)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        parser.error("invalid configuration: %s" % exc)
+    if args.check_config:
+        print("configuration is valid: %s" % args.config)
+        return 0
     coordinator = Coordinator(
         config["models"], config.get("session_root", "~/.moirae/session"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),

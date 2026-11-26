@@ -1,4 +1,4 @@
-# Current phase: Python hardening
+# Current phase: configuration preflight and readiness
 
 ## Status
 
@@ -31,13 +31,18 @@ operator checks for non-cooperating users and have isolated fake-engine tests,
 not live crash tests. A live Qwen 32B/72B/32B replay was exercised. The C99
 gateway does not participate.
 
-Phase 8 hardens the Python implementation without moving agent or MCP logic
+Phase 8 hardened the Python implementation without moving agent or MCP logic
 into Moirae. It adds explicit evidence for malformed model output, disconnect
 and cancellation behavior, concurrent access, prompt-injection framing,
 redaction, aggregate performance measurements, and session recovery. The
 hardening checkpoint is complete; the next phase adds configuration readiness,
 followed by stricter queue and cancellation policy. C99 support is
 deferred until the Python feature set is complete.
+
+Phase 9 validates gateway configuration without launching Moirae, MCP servers,
+or an HTTP listener. Gateway liveness is separate from selected-model
+readiness: `/ready` and `/v1/moirai/readiness` report whether the requested or
+active model is ready, not loaded, generating, unhealthy, or unknown.
 
 ## Architectural boundary
 

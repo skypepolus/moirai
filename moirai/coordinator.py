@@ -904,6 +904,43 @@ class Coordinator:
         with self._lock:
             return global_snapshot()
 
+    def readiness(self, model=None):
+        selected = model or (self._session.model if self._session is not None else None)
+        active = self._lock.acquire(blocking=False)
+        if not active:
+            return self._busy_readiness(model)
+        try:
+            session = self._session
+            loaded = session is not None and (selected is None or session.model == selected)
+            healthy = loaded and self._session_processes_ready(session)
+            status = "not_loaded"
+            if loaded:
+                status = "ready" if healthy else "unhealthy"
+            result = {
+                "ready": healthy,
+                "status": status,
+                "model": session.model if loaded else selected,
+                "configured": selected in self.models if selected is not None else True,
+            }
+            return result
+        finally:
+            self._lock.release()
+
+    def _busy_readiness(self, model):
+        with self._metrics_lock:
+            generating = self._metrics["active_generations"] == 1
+        busy_model = self._session.model if self._session is not None else model
+        return {
+            "ready": generating,
+            "status": "generating" if generating else "busy",
+            "model": busy_model,
+            "configured": busy_model in self.models if busy_model else False,
+        }
+
+    @staticmethod
+    def _session_processes_ready(session):
+        return session.backend.poll() is None and session.output.poll() is None
+
     def set_title(self, session_id, title):
         if not isinstance(title, str):
             raise ValueError("title must be a string")

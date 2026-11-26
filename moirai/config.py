@@ -1,0 +1,114 @@
+"""Strict, side-effect-free gateway configuration validation."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+
+from .coordinator import Coordinator
+from .mcp_cli import MCPCommandError
+from .mcp_registry import MCPRegistry
+
+
+MODEL_COMMANDS = (
+    "session_create", "backend", "input_frontend", "output_frontend", "shutdown",
+)
+
+
+def load(path):
+    with open(path, encoding="utf-8") as source:
+        config = json.load(source)
+    validate(config)
+    return config
+
+
+def validate(config):
+    _validate_top_level(config)
+    models = config["models"]
+    for model, model_config in models.items():
+        _validate_model(model, model_config)
+    for key in ("session_root", "ownership_root"):
+        _validate_root(key, os.path.expanduser(
+            config.get(key, "~/.moirae/session")))
+    _validate_mcp_servers(config)
+    Coordinator(
+        models, config.get("session_root", "~/.moirae/session"),
+        config.get("ready_timeout", 900), config.get("reply_timeout", 600),
+        config.get("ownership_root", "~/.moirai/session"),
+        config.get("mcp_servers", {}))
+    return config
+
+
+def _validate_top_level(config):
+    if not isinstance(config, dict):
+        raise ValueError("configuration must be a JSON object")
+    models = config.get("models")
+    if not isinstance(models, dict) or not models:
+        raise ValueError("models must be a non-empty object")
+    for key in ("host", "session_root", "ownership_root", "default_model"):
+        if key in config and not isinstance(config[key], str):
+            raise ValueError("%s must be a string" % key)
+    port = config.get("port", 8080)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("port must be between 1 and 65535")
+    for key in ("ready_timeout", "reply_timeout"):
+        value = config.get(key, 1)
+        if type(value) not in (int, float) or value <= 0:
+            raise ValueError("%s must be positive" % key)
+    default = config.get("default_model")
+    if default is not None and default not in models:
+        raise ValueError("default_model is not configured")
+
+
+def _validate_mcp_servers(config):
+    try:
+        registry = MCPRegistry(config)
+    except MCPCommandError as exc:
+        raise ValueError("mcp_servers configuration is invalid: %s" % exc) from exc
+    for name, server in registry.servers.items():
+        if server["cwd"] is not None and not os.path.isdir(server["cwd"]):
+            raise ValueError("MCP server %s cwd is not an existing directory" % name)
+        executable = server["command"]
+        if os.path.sep in executable:
+            if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+                raise ValueError("MCP server %s executable is missing or not executable" % name)
+        elif shutil.which(executable) is None:
+            raise ValueError("MCP server %s executable is not on PATH" % name)
+
+
+def _validate_model(model, config):
+    if not isinstance(model, str) or not model:
+        raise ValueError("model IDs must be non-empty strings")
+    if not isinstance(config, dict):
+        raise ValueError("model %s must be an object" % model)
+    for role in MODEL_COMMANDS[:-1]:
+        _validate_executable(config.get(role), "model %s %s" % (model, role))
+    shutdown = config.get("shutdown")
+    if shutdown is not None:
+        _validate_executable(shutdown, "model %s shutdown" % model)
+
+
+def _validate_executable(command, label):
+    if isinstance(command, str):
+        command = [command]
+    if not isinstance(command, list) or not command or not all(
+            isinstance(arg, str) and arg for arg in command):
+        raise ValueError("%s must be an executable string or argv array" % label)
+    executable = os.path.expanduser(command[0])
+    if os.path.sep in executable:
+        valid = os.path.isfile(executable) and os.access(executable, os.X_OK)
+    else:
+        valid = shutil.which(executable) is not None
+    if not valid:
+        raise ValueError("%s executable is missing or not executable" % label)
+
+
+def _validate_root(name, path):
+    current = path
+    while not os.path.exists(current):
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    if not os.path.isdir(current) or not os.access(current, os.W_OK | os.X_OK):
+        raise ValueError("%s has no writable, searchable parent" % name)
