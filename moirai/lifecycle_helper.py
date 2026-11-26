@@ -10,18 +10,6 @@ import sys
 def main(argv=None):
     action = (argv or sys.argv[1:])[0]
     payload = json.load(sys.stdin)
-    if action == "pressure":
-        if os.environ.get("MOIRAI_LIFECYCLE_FORCE_PRESSURE"):
-            json.dump({"suspend": True}, sys.stdout)
-            return 0
-        from .pressure import should_suspend
-        from .resources import system_memory
-
-        result = should_suspend(
-            system_memory(), payload.get("estimated_seconds"),
-            payload.get("resumable", True), payload["config"])
-        json.dump({"suspend": result}, sys.stdout)
-        return 0
     if action == "history":
         if os.environ.get("MOIRAI_LIFECYCLE_FAKE_HISTORY"):
             json.dump({"results": [{"excerpt": "old fact"}],

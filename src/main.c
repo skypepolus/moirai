@@ -503,19 +503,29 @@ static int matching_engine(const Model* model, const char* conversation_id,
 
 static int should_suspend_model(const Model* model) {
     if (!model->pressure_enabled) return 0;
-    Buf payload = {0}, result = {0};
-    buf_printf(&payload,
-               "{\"config\":%s,\"estimated_seconds\":%.6g,\"resumable\":true}",
-               model->pressure_json, model->pressure_estimated_seconds);
-    if (run_lifecycle_helper("pressure", payload.p, &result) != 0) {
-        buf_free(&payload); buf_free(&result);
+    if (getenv("MOIRAI_LIFECYCLE_FORCE_PRESSURE")) return 1;
+    Buf result = {0};
+    const char* argv[] = {"memory_pressure", "-Q", NULL};
+    Buf error = {0};
+    if (run_command(argv, &result, &error) != 0) {
+        buf_free(&result); buf_free(&error);
         return 0;
     }
-    JVal* parsed = json_parse(result.p, result.n);
-    const JVal* suspend = json_get(parsed, "suspend");
-    int yes = suspend && suspend->type == J_BOOL && suspend->boolean;
-    json_free(parsed); buf_free(&payload); buf_free(&result);
-    return yes;
+    int free_percent = 0;
+    const char* marker = "System-wide memory free percentage:";
+    char* at = strstr(result.p, marker);
+    if (at) free_percent = atoi(at + strlen(marker));
+    buf_free(&result); buf_free(&error);
+    double minimum = 10.0;
+    JVal* parsed = json_parse(model->pressure_json,
+                              strlen(model->pressure_json));
+    const JVal* configured = json_get(parsed, "min_tool_seconds");
+    if (configured && configured->type == J_NUM)
+        minimum = configured->num;
+    int suspend = model->pressure_estimated_seconds >= minimum &&
+                  free_percent <= 15;
+    json_free(parsed);
+    return suspend;
 }
 
 static int discover_mcp_tools(const Model* model, ClientTool* tools) {

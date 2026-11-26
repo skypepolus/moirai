@@ -25,6 +25,10 @@ parsing, one-time calls, and round bounds. It intentionally does not claim
 managed compaction replacement or write-capable agent policy. Pressure-gated
 same-engine suspend/resume and bounded helper-backed history search are covered;
 compaction remains planning-only until C has safe engine-link replacement.
+Ordinary C chat, tools, pressure policy, and release/metrics paths do not
+launch Python. A Python lifecycle worker remains only for canonical ownership
+digest compatibility and history operations; configured MCP also continues to
+use the tested Python MCP transport helper.
 Basic managed create/resume/release/title and clean Python-compatible
 conversation replay are now covered; exact engine-link, fork, and crash
 recovery parity remain unclaimed.
