@@ -475,6 +475,62 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "queue_wait"):
             validate_config(config)
 
+    def test_non_loopback_config_requires_authentication_and_origins(self):
+        from moirai.config import validate
+
+        config = {
+            "host": "0.0.0.0",
+            "models": {
+                "fake": {
+                    role: [sys.executable, FAKE, role]
+                    for role in (
+                        "session_create", "backend", "input_frontend",
+                        "output_frontend", "shutdown",
+                    )
+                },
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "non-loopback host"):
+            validate(config)
+        config.update(auth_token_env="MOIRAI_TEST_TOKEN",
+                      allowed_origins=["https://moirai.example"])
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                self.assertRaisesRegex(ValueError, "non-empty environment value"):
+            validate(config)
+        with mock.patch.dict(os.environ, {"MOIRAI_TEST_TOKEN": "secret"}):
+            validate(config)
+
+    def test_authentication_and_origin_allowlist_are_enforced(self):
+        if self.proc:
+            self.skipTest("security boundary is Python-only")
+        previous = (Handler.auth_token_env, Handler.allowed_origins)
+        Handler.auth_token_env = "MOIRAI_TEST_TOKEN"
+        Handler.allowed_origins = ["https://moirai.example"]
+        try:
+            with mock.patch.dict(os.environ, {"MOIRAI_TEST_TOKEN": "secret"}):
+                req = urllib.request.Request(
+                    self.url + "/health",
+                    headers={"Origin": "https://evil.example"})
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(req)
+                self.assertEqual(denied.exception.code, 403)
+
+                req = urllib.request.Request(
+                    self.url + "/health",
+                    headers={"Origin": "https://moirai.example"})
+                with self.assertRaises(urllib.error.HTTPError) as unauthenticated:
+                    urllib.request.urlopen(req)
+                self.assertEqual(unauthenticated.exception.code, 401)
+
+                req.add_header("Authorization", "Bearer secret")
+                with urllib.request.urlopen(req) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(
+                        response.headers["Access-Control-Allow-Origin"],
+                        "https://moirai.example")
+        finally:
+            Handler.auth_token_env, Handler.allowed_origins = previous
+
     def test_config_check_cli_does_not_launch_model(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as config:
             cmd = lambda role: [sys.executable, FAKE, role]

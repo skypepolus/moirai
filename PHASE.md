@@ -1,4 +1,4 @@
-# Current phase: bounded admission and cancellation
+# Current phase: compatibility and security release gate
 
 ## Status
 
@@ -48,6 +48,12 @@ Phase 10 bounds concurrent generation admission with a FIFO queue. Waiting
 requests have finite capacity and deadlines and can be abandoned on shutdown or
 client disconnect. Active generations drain after disconnect because the
 current Moirae protocol does not provide cancellation.
+
+Phase 11 documents the supported compatibility matrix and prevents unsafe
+non-loopback exposure. The Python release gate covers configuration,
+authentication, CORS, Continue client-owned tools, disconnect draining, and
+configured MCP orchestration without claiming write-agent, Cline/Roo, or C99
+tool parity.
 
 ## Architectural boundary
 

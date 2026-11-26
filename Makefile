@@ -6,7 +6,7 @@ LDLIBS = -lpthread
 SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 
-.PHONY: all test clean
+.PHONY: all test release-check clean
 all: build/moirai
 
 build/moirai: $(SRC) $(HDR)
@@ -30,6 +30,14 @@ test: build/moirai
 	python3 -m unittest discover -s tests -p test_history_memory.py
 	python3 -m unittest discover -s tests -p test_mcp.py
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
+
+release-check:
+	python3 -m moirai --config moirai.qwen.json --check-config
+	python3 -m unittest tests.test_gateway.GatewayTests.test_non_loopback_config_requires_authentication_and_origins
+	python3 -m unittest tests.test_gateway.GatewayTests.test_authentication_and_origin_allowlist_are_enforced
+	python3 -m unittest tests.test_gateway.GatewayTests.test_non_managed_continue_tool_round_trip_reuses_session
+	python3 -m unittest tests.test_gateway.GatewayTests.test_stream_disconnect_drains_all_generation_events
+	python3 -m unittest discover -s tests -p 'test_mcp_orchestration.py'
 
 clean:
 	rm -rf build

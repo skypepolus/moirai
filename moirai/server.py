@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import hmac
+import os
 import re
 import select
 import signal
@@ -16,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .coordinator import (
     BusyError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
-from .config import load as load_config
+from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
 
@@ -120,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     coordinator: Coordinator = None
     default_model = None
+    allowed_origins = None
+    auth_token_env = None
 
     def log_message(self, fmt, *args):
         sys.stderr.write("moirai: " + fmt % args + "\n")
@@ -127,8 +131,13 @@ class Handler(BaseHTTPRequestHandler):
     def _headers(self, status, ctype="application/json", extra=()):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
+        origin = self.headers.get("Origin")
+        if self.allowed_origins is None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        elif origin in self.allowed_origins:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         for key, value in extra:
             self.send_header(key, value)
@@ -143,10 +152,14 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, {"error": {"message": message, "type": "moirai_error"}})
 
     def do_OPTIONS(self):
+        if not self._security_allowed():
+            return
         self._headers(204, extra=[("Content-Length", "0")])
         self.end_headers()
 
     def do_GET(self):
+        if not self._security_allowed():
+            return
         path = self.path.split("?")[0].rstrip("/")
         if path in ("/health", ""):
             self._json(200, {"status": "ok"})
@@ -165,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "not found")
 
     def do_POST(self):
+        if not self._security_allowed():
+            return
         path = self.path.split("?")[0].rstrip("/")
         release = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/release", path)
         if release:
@@ -175,6 +190,27 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/v1/chat/completions", "/chat/completions"):
             return self._error(404, "not found")
         return self._chat_completion()
+
+    def _security_allowed(self):
+        origin = self.headers.get("Origin")
+        if self.allowed_origins is not None and origin is not None:
+            if origin not in self.allowed_origins:
+                self._error(403, "origin is not allowed")
+                return False
+        if self.auth_token_env is not None:
+            token = os.environ.get(self.auth_token_env)
+            if not token:
+                self._error(503, "authentication is unavailable")
+                return False
+            expected = token.encode()
+            supplied = self.headers.get("Authorization", "")
+            if not supplied.startswith("Bearer "):
+                self._error(401, "bearer authentication required")
+                return False
+            if not hmac.compare_digest(supplied[7:].encode(), expected):
+                self._error(403, "invalid bearer token")
+                return False
+        return True
 
     def _release(self, session_id):
         self.close_connection = True
@@ -397,7 +433,13 @@ def main(argv=None):
         config.get("queue_wait", 30))
     Handler.coordinator = coordinator
     Handler.default_model = config.get("default_model") or next(iter(config["models"]))
+    Handler.allowed_origins = config.get("allowed_origins")
+    Handler.auth_token_env = config.get("auth_token_env")
     host = args.host or config.get("host", "127.0.0.1")
+    try:
+        validate_host(host, config)
+    except ValueError as exc:
+        parser.error("invalid host configuration: %s" % exc)
     port = args.port or config.get("port", 8080)
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True

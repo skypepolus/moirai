@@ -550,6 +550,16 @@ security controls before calling a coding assistant supported.
 - Verify that secrets are not logged, MCP tool permissions are enforced, and
   side-effecting tools require the configured approval policy.
 
+**Status:** complete for the Python loopback/read-only release scope.
+[COMPATIBILITY.md](COMPATIBILITY.md) records supported Chatbox, OpenAI,
+Continue CLI, Cline/Roo, and C99 paths without inferring parity. `make
+release-check` preflights the real configuration and reruns the security,
+Continue tool-round-trip, disconnect, and configured-MCP regressions.
+Loopback retains backward-compatible local CORS; a non-loopback host requires
+`auth_token_env` containing a non-empty bearer token and a non-empty explicit
+`allowed_origins` list. Requests and preflight checks enforce origin and
+constant-time bearer-token validation, including `--host` overrides.
+
 **Exit condition:** each supported client passes repeatable integration
 tests, and non-local deployment cannot be enabled without its required
 security controls.

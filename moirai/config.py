@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
 import shutil
 
@@ -49,6 +50,16 @@ def _validate_top_level(config):
     for key in ("host", "session_root", "ownership_root", "default_model"):
         if key in config and not isinstance(config[key], str):
             raise ValueError("%s must be a string" % key)
+    auth_env = config.get("auth_token_env")
+    allowed_origins = config.get("allowed_origins")
+    if auth_env is not None and (not isinstance(auth_env, str) or not auth_env
+                                 or not auth_env.replace("_", "").isalnum()):
+        raise ValueError("auth_token_env must be a valid environment variable name")
+    if allowed_origins is not None and (not isinstance(allowed_origins, list) or not all(
+            isinstance(origin, str) and origin.startswith(("http://", "https://"))
+            for origin in allowed_origins)):
+        raise ValueError("allowed_origins must be an array of HTTP(S) origins")
+    _validate_exposure(config.get("host", "127.0.0.1"), auth_env, allowed_origins)
     port = config.get("port", 8080)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
@@ -65,6 +76,25 @@ def _validate_top_level(config):
     default = config.get("default_model")
     if default is not None and default not in models:
         raise ValueError("default_model is not configured")
+
+
+def _validate_exposure(host, auth_env, allowed_origins):
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    if loopback:
+        return
+    if auth_env is None or not os.environ.get(auth_env):
+        raise ValueError(
+            "non-loopback host requires auth_token_env with a non-empty environment value")
+    if not allowed_origins:
+        raise ValueError("non-loopback host requires non-empty allowed_origins")
+
+
+def validate_host(host, config):
+    _validate_exposure(
+        host, config.get("auth_token_env"), config.get("allowed_origins"))
 
 
 def _validate_mcp_servers(config):

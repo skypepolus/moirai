@@ -28,6 +28,31 @@ active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
 unhealthy models return HTTP 503. Readiness responses do not expose configured
 command arguments or paths.
 
+Run the Python compatibility/security release gate with:
+
+```bash
+make release-check
+```
+
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-client matrix.
+
+The default loopback configuration does not require authentication. To bind
+outside localhost, set a secret environment variable and explicit origins:
+
+```json
+{
+  "host": "0.0.0.0",
+  "auth_token_env": "MOIRAI_BEARER_TOKEN",
+  "allowed_origins": ["https://client.example"]
+}
+```
+
+Start with `MOIRAI_BEARER_TOKEN` already present in the gateway environment and
+send `Authorization: Bearer ...`. Configuration preflight refuses a non-loopback
+host when the token or origin allowlist is missing. This is an HTTP trust
+boundary only; place the service behind appropriate transport encryption when
+crossing untrusted networks.
+
 ## Native terminal chat
 
 The Python terminal UI runs a dedicated local Moirae session directly, without
