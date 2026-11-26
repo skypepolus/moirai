@@ -1,4 +1,4 @@
-# Current phase: C99 core parity
+# Current phase: deep C parity planning
 
 ## Status
 
@@ -58,6 +58,13 @@ tool parity.
 Phase 12 ports the gateway's bounded-request, readiness, preflight, metrics,
 and security core to C99. Python remains the behavioral reference for managed
 conversation ownership, memory, MCP orchestration, and client-owned tool loops.
+
+The follow-on roadmap begins with byte-for-byte Python/C prompt and transcript
+fixtures, then ports catalog rendering, managed ownership, client tool calls,
+configured MCP, and optional memory/compaction state machines in that order.
+Each milestone has its own parity exit before advertised support expands.
+Phase 14 then benchmarks equivalent Python/C workloads and decides per feature
+whether C materially improves latency, RSS, throughput, or reliability.
 
 ## Architectural boundary
 

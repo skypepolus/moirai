@@ -19,3 +19,4 @@ configuration checks, executable validation, and authenticated/CORS gating.
 Its restricted C release scope accepts exactly one configured origin.
 It intentionally does not claim Python-only managed ownership, compaction,
 memory, MCP execution, role-aware templates, or client-tool continuations.
+See Roadmap Phases 13 and 14 for the feature-gated parity and measurement plan.

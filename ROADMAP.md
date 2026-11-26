@@ -585,6 +585,160 @@ The implementation retains the repository's bounded C JSON parser rather than
 adding libjq, avoiding a new runtime dependency while preserving the existing
 allocator and failure model.
 
+## 13. Deep C state-machine parity
+
+**Goal:** port the Python orchestration state machines to C without weakening
+the architecture boundary: Moirae remains inference-only, while moirai owns
+conversation state, tool policy, and client-visible results.
+
+Use Python as the behavioral oracle. Every C milestone must pass the same
+scenario tests, including crash and malformed-output cases, before the next
+subsystem begins.
+
+### 13.1. Shared fixture and transcript parity
+
+- Export deterministic fake-model transcripts covering ordinary chat,
+  streaming errors, model switches, native controls, malformed JSON, and
+  disconnects.
+- Run identical OpenAI payloads through Python and C and normalize only
+  nondeterministic fields (`id`, timestamps, PIDs, paths).
+- Compare canonical model input, finish reason, chunk ordering, and persisted
+  session outcome.
+- Keep C support claims in the compatibility matrix tied to these fixtures.
+
+**Exit:** the release gate rejects any normalized response or session-state
+divergence for the supported core chat matrix.
+
+### 13.2. Catalog prompts and transcript reuse
+
+- Port the ChatML and Granite-H renderers from the shared catalog rather than
+  duplicating template strings in C.
+- Represent role, content, control segments, and raw/normal input mode in one
+  typed prompt structure.
+- Match Python session-reuse rules and distinguish exact extension from replay
+  or rebuild.
+- Verify transcript equality with control-token segmentation, including
+  `<think>` and Granite-H role markers.
+
+**Exit:** Python and C produce byte-identical Moirae prompt frames for the
+supported catalog templates and identical reuse/rebuild decisions.
+
+### 13.3. Managed conversation ownership
+
+- Port the private canonical conversation schema, engine links, locks, pending
+  turns, clean-state metadata, and guarded recovery semantics.
+- Implement managed-session create/resume/release, title updates, forks, model
+  switching, and crash inspection using the existing file formats.
+- Keep Python-readable JSON and ownership roots compatible; do not introduce a
+  C-only conversation format.
+- Test contention, stale links, incomplete transcripts, and unclean sessions
+  against the Python fixtures.
+
+**Exit:** Python can release a completed session and C can resume it, and the
+reverse handoff passes for a supported template without history loss.
+
+### 13.4. Client-owned tool calls
+
+- Parse and validate OpenAI `tools`, assistant `tool_calls`, and role `tool`
+  messages using the bounded parser.
+- Port Granite-H tool catalog framing, strict tool-call parsing, generated
+  call IDs, and synthetic `tool_calls` finish reasons.
+- Preserve the ownership boundary: C advertises and emits calls but never
+  executes client-owned tools.
+- Validate duplicate names, oversized arguments/results, unsupported names,
+  malformed JSON, and streaming chunk/finish ordering.
+
+**Exit:** the same Continue CLI read-only round trip passes through C and
+Python with the same visible response semantics and no execution inside
+moirai.
+
+### 13.5. Configured MCP orchestration
+
+- Port registry/config validation, namespaced tool identities, allowlists,
+  bounded discovery, strict arguments, and untrusted result framing.
+- Use a small process/session abstraction with explicit timeout, terminate,
+  and kill behavior; serialize lifecycle patching where the chosen MCP library
+  requires it.
+- Keep MCP disabled by default and permit only configured local stdio servers.
+- Add a dependency decision gate: retain the existing C implementation if it
+  is sufficient; otherwise evaluate one narrowly-scoped C MCP transport
+  library rather than introducing a general networking framework.
+
+**Exit:** fake-model plus real-stdio C MCP tests match Python one-time
+execution, round limits, timeout, crash cleanup, and redaction behavior.
+
+### 13.6. Memory, compaction, and pressure recovery
+
+- Port incremental history indexing references and scoped search framing;
+  keep embeddings and extractive-QA inference owned by Moirae.
+- Port tokenizer-based compaction state, canonical-history separation, and
+  same-session recovery after summarization failure.
+- Port pressure-gated suspend/resume only after process ownership and
+  read-only tool boundaries are proven equivalent.
+- Treat these as optional, isolated milestones; do not block core C parity on
+  experimental retrieval quality.
+
+**Exit:** supported managed-memory and compaction fixtures produce the same
+canonical history, warnings, and engine-session lifecycle as Python.
+
+## 14. Measured C/Python performance and reliability
+
+**Goal:** decide per-workload whether the C gateway is materially better,
+without turning implementation language into an unsupported performance claim.
+
+### Measurement harness
+
+- Benchmark both gateways on the same host, model, compiled Moirae binary,
+  precision, config, prompt corpus, warm-up count, and seed/temperature.
+- Separate synthetic fake-model HTTP overhead from real-model inference.
+- Record gateway RSS, active threads, child processes, queued requests,
+  request bytes, response bytes, model-session starts, model input size,
+  TTFT, token throughput, total latency, and p50/p95/p99.
+- Exclude model startup for steady-state inference benchmarks, and report it
+  separately for cold-start scenarios.
+- Retain raw machine-readable output, tool versions, git commit IDs, macOS
+  and hardware details, model precision, and workload description.
+- Pin and report gateway dependency versions; for C, include compiler, SDK,
+  libc, and linker details as applicable.
+
+### Required workloads
+
+1. Health, model-list, and readiness microbenchmarks.
+2. Small/large text request parsing and streaming.
+3. Chat transcript replay versus exact session reuse.
+4. One, two, and queue-limit concurrent clients under overload.
+5. Continue-shaped client tool request and result continuation.
+6. Configured read-only MCP request/result loop.
+7. History retrieval, compaction, suspend/resume, and recovery where supported.
+8. Long-duration soak with forced client disconnects and model switches.
+
+### Reproducibility and thresholds
+
+- Run a fixed warm-up followed by repeated timed trials; discard no trials
+  without recording the reason.
+- Publish medians plus a distribution summary, not only best-case values.
+- Define a benchmark-specific noise threshold before comparing Python and C.
+  A result below that threshold is reported as “no material difference.”
+- Fail the performance gate for correctness divergence, process/resource
+  leaks, timeout instability, or non-repeatable crashes regardless of speed.
+
+### Decision rules
+
+- Report measured improvement only for equivalent normalized behavior.
+- Treat throughput, latency, RSS, reliability, and implementation complexity
+  as separate outcomes; no single score decides replacement.
+- Require repeated runs and uncertainty/confidence reporting for claims
+  outside normal run-to-run variation.
+- Prefer C for a feature only when its parity gate passes and measured results
+  improve at least one operational constraint without regressing correctness,
+  cleanup, or diagnosability.
+- Keep Python as the reference implementation when C does not provide a clear
+  operational benefit or requires disproportionate maintenance.
+
+**Exit:** a reproducible report identifies recommended Python/C surfaces by
+workload, with command lines and raw results checked into the repository or a
+documented artifact location.
+
 ## Dependencies and non-goals
 
 - No Moirae or Ananke changes are planned for the initial phases. If the
@@ -596,3 +750,9 @@ allocator and failure model.
 - This roadmap does not promise that every OpenAI-compatible coding client
   works. Compatibility is established per client through request/response
   tests.
+- Phase 13 does not move model inference, embeddings, QA verification, MCP
+  tool policy, or client workspace action execution into Moirae.
+- Do not add libjq or another parser/network dependency unless a measured
+  correctness, safety, or maintainability gap justifies it.
+- C parity is feature-gated: managed ownership, tool calls, memory, and MCP
+  become advertised only after their own Python/C equivalence exits pass.
