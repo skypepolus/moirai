@@ -112,6 +112,9 @@ class GatewayFixture:
             launch + ["--config", str(config_path), "--port", str(port)],
             cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE)
+        self.launch = launch
+        self.config_path = config_path
+        self.port = port
         self.url = "http://127.0.0.1:%d" % port
         self._wait_ready()
 

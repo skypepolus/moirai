@@ -394,6 +394,8 @@ static int run_command(const char* const argv[], Buf* out, Buf* error) {
         if (pipe(pout) || pipe(perr)) return -1;
         pid_t pid = fork();
         if (pid == 0) {
+            unsetenv("DYLD_INSERT_LIBRARIES");
+            unsetenv("LD_PRELOAD");
             dup2(pout[1], STDOUT_FILENO);
             dup2(perr[1], STDERR_FILENO);
             close(pout[0]); close(pout[1]);
@@ -421,6 +423,8 @@ static int run_lifecycle_helper(const char* action, const char* payload,
     if (pipe(pin) || pipe(pout)) return -1;
     pid_t pid = fork();
     if (pid == 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+        unsetenv("LD_PRELOAD");
         dup2(pin[0], STDIN_FILENO);
         dup2(pout[1], STDOUT_FILENO);
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);

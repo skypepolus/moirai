@@ -101,6 +101,8 @@ static pid_t spawn(const Cmd* c, const char* sid, const char* const* extra, int 
     for (int i = 0; i < nextra; i++) argv[k++] = (char*)extra[i];
     pid_t pid = fork();
     if (pid == 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+        unsetenv("LD_PRELOAD");
         if (in_fd >= 0) dup2(in_fd, 0);
         if (out_fd >= 0) dup2(out_fd, 1);
         if (err_fd >= 0) dup2(err_fd, 2);

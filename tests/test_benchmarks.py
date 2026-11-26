@@ -31,6 +31,11 @@ class BenchmarkAnalysisTests(unittest.TestCase):
             self.assertEqual(comparison["python"]["runs"], 10)
             self.assertEqual(comparison["c"]["runs"], 10)
 
+    def test_proteus_experiment_remains_optional(self):
+        report = (ROOT / "benchmarks/results/proteus-experiment.md").read_text()
+        self.assertIn("not justified as a default dependency", report)
+        self.assertIn("Apple arm64", report)
+
 
 if __name__ == "__main__":
     unittest.main()

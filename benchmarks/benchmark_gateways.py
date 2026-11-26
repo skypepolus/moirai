@@ -206,6 +206,19 @@ def main():
                 env["MOIRAI_LIFECYCLE_FAKE_HISTORY"] = "1"
             fixture = GatewayFixture(
                 implementation, env, mcp=workload_name == "mcp")
+            if implementation == "c" and os.environ.get("MOIRAI_C_ALLOCATOR"):
+                fixture.process.terminate()
+                fixture.process.wait(timeout=30)
+                allocator_env = dict(fixture.env)
+                allocator_env["DYLD_INSERT_LIBRARIES"] = os.environ[
+                    "MOIRAI_C_ALLOCATOR"]
+                fixture.process = subprocess.Popen(
+                    fixture.launch + [
+                        "--config", str(fixture.config_path),
+                        "--port", str(fixture.port)],
+                    cwd=ROOT, env=allocator_env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                fixture._wait_ready()
             try:
                 for index in range(args.warmup):
                     workload(fixture, workload_name, index)
@@ -215,6 +228,9 @@ def main():
                     timing.pop("response", None)
                     sample = dict(
                         base, implementation=implementation, workload=workload_name,
+                        allocator=("proteus" if implementation == "c"
+                                   and os.environ.get("MOIRAI_C_ALLOCATOR")
+                                   else "system"),
                         iteration=index, **timing,
                         **process_sample(fixture.process.pid))
                     records.append(sample)
