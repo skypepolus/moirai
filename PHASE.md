@@ -71,6 +71,12 @@ release gate. The next parity milestone is catalog prompt-frame equality and
 exact-transcript reuse; unsupported multi-role/tool state remains explicitly
 outside the current C matrix.
 
+Phase 13's supported C scope is complete: prompt/reuse, managed replay and
+clean exact-link handoff, client-owned tools, configured MCP, and bounded
+pressure/history lifecycle are covered. Fork/crash maintenance tooling and
+active compaction replacement remain unadvertised deferred gates. The next
+phase is benchmark measurement over these equivalent supported surfaces.
+
 ## Architectural boundary
 
 - **Moirai owns:** chat API compatibility, conversation adaptation, MCP

@@ -53,6 +53,7 @@ typedef struct {
     const char* ownership_root;
     int managed;
     char managed_id[17];
+    char engine_id[64];
     char* managed_title;
     int conversation_fd;
     int owner_fd;
@@ -83,11 +84,14 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
                         int* end, char* err, size_t errlen);
 int coord_suspend(Coord* c, char* id, size_t id_len,
                   char* err, size_t errlen);
-int coord_resume(Coord* c, const char* id, char* err, size_t errlen);
+int coord_resume(Coord* c, const Model* model, const char* id,
+                 char* err, size_t errlen);
+void coord_note_engine(Coord* c);
 
 /* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */
 int coord_readiness(Coord* c, const char* model);
 const char* coord_current_model(Coord* c);
+const char* coord_current_engine(Coord* c);
 const char* coord_managed_id(Coord* c);
 int coord_set_managed(Coord* c, const char* session_id, int create);
 int coord_release(Coord* c, const char* session_id);

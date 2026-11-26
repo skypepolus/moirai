@@ -429,6 +429,7 @@ static int run_lifecycle_helper(const char* action, const char* payload,
                "-m", "moirai.lifecycle_helper", action, NULL);
         _exit(127);
     }
+
     close(pin[0]); close(pout[1]);
     size_t sent = 0, length = strlen(payload);
     while (sent < length) {
@@ -445,6 +446,55 @@ static int run_lifecycle_helper(const char* action, const char* payload,
     int status;
     waitpid(pid, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int persist_engine_link(const Model* model, const char* engine_id,
+                               int turns, int active) {
+    Buf payload = {0}, result = {0};
+    buf_puts(&payload, "{\"config_path\":");
+    json_put_string(&payload, config_path, strlen(config_path));
+    buf_puts(&payload, ",\"model\":");
+    json_put_string(&payload, model->name, strlen(model->name));
+    buf_puts(&payload, ",\"session_root\":");
+    json_put_string(&payload, coord.root, strlen(coord.root));
+    buf_puts(&payload, ",\"ownership_root\":");
+    json_put_string(&payload, coord.ownership_root, strlen(coord.ownership_root));
+    buf_puts(&payload, ",\"conversation_id\":");
+    json_put_string(&payload, coord.managed_id, strlen(coord.managed_id));
+    buf_puts(&payload, ",\"engine_id\":");
+    json_put_string(&payload, engine_id, strlen(engine_id));
+    buf_printf(&payload, ",\"turns\":%d,\"active\":%s}", turns,
+               active ? "true" : "false");
+    int rc = run_lifecycle_helper("ownership-write", payload.p, &result);
+    buf_free(&payload); buf_free(&result);
+    return rc;
+}
+
+static int matching_engine(const Model* model, const char* conversation_id,
+                           char* engine_id, size_t id_len) {
+    Buf payload = {0}, result = {0};
+    buf_puts(&payload, "{\"config_path\":");
+    json_put_string(&payload, config_path, strlen(config_path));
+    buf_puts(&payload, ",\"model\":");
+    json_put_string(&payload, model->name, strlen(model->name));
+    buf_puts(&payload, ",\"session_root\":");
+    json_put_string(&payload, coord.root, strlen(coord.root));
+    buf_puts(&payload, ",\"ownership_root\":");
+    json_put_string(&payload, coord.ownership_root, strlen(coord.ownership_root));
+    buf_puts(&payload, ",\"conversation_id\":");
+    json_put_string(&payload, conversation_id, strlen(conversation_id));
+    buf_putc(&payload, '}');
+    if (run_lifecycle_helper("ownership-match", payload.p, &result) != 0) {
+        buf_free(&payload); buf_free(&result);
+        return 0;
+    }
+    JVal* parsed = json_parse(result.p, result.n);
+    const JVal* pending = json_get(parsed, "pending");
+    const char* id = json_str(json_get(parsed, "engine_id"));
+    int found = pending && !pending->boolean && id;
+    if (found) snprintf(engine_id, id_len, "%s", id);
+    json_free(parsed); buf_free(&payload); buf_free(&result);
+    return found;
 }
 
 static int should_suspend_model(const Model* model) {
@@ -896,6 +946,16 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                 return;
             }
             managed = managed_sid;
+            char matching[64] = "";
+            if (strcmp(requested, "new") &&
+                matching_engine(model, managed, matching, sizeof matching)) {
+                char resume_error[256] = "";
+                if (coord_resume(&coord, model, matching, resume_error,
+                                 sizeof resume_error) != 0) {
+                    respond_error(c, 502, "Bad Gateway", resume_error);
+                    return;
+                }
+            }
         } else {
             respond_error(c, 400, "Bad Request",
                           "managed sessions require one user message");
@@ -985,7 +1045,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             break;
         }
         if (suspended &&
-            coord_resume(&coord, suspended_id, err, sizeof err) != 0) {
+            coord_resume(&coord, model, suspended_id, err, sizeof err) != 0) {
             rc = -1;
             buf_free(&helper_result);
             break;
@@ -1030,6 +1090,14 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     if (has_tool_call && (mcp_loop || history_loop)) {
         rc = -1;
         snprintf(err, sizeof err, "MCP tool request limit exceeded");
+    }
+    if (managed && rc == 0) {
+        const char* engine_id = coord_current_engine(&coord);
+        if (engine_id && persist_engine_link(model, engine_id, 1, 1) != 0) {
+            rc = -1;
+            snprintf(err, sizeof err, "failed to persist engine ownership link");
+        }
+        coord_note_engine(&coord);
     }
     if (r.tool_state && !has_tool_call) {
         rc = -1;
@@ -1230,6 +1298,15 @@ static void* serve(void* arg) {
                 respond_error(&c, 404, "Not Found", "not found");
             } else {
                 memcpy(sid, path + strlen(release_prefix), 16);
+                coord_note_engine(&coord);
+                const Model* active_model = NULL;
+                const char* active_name = coord_current_model(&coord);
+                for (size_t i = 0; i < coord.nmodels; i++)
+                    if (active_name &&
+                        !strcmp(coord.models[i].name, active_name))
+                        active_model = &coord.models[i];
+                if (coord.engine_id[0] && active_model)
+                    persist_engine_link(active_model, coord.engine_id, 1, 0);
                 if (coord_release(&coord, sid) != 0)
                     respond_error(&c, 409, "Conflict",
                                   "session is not active in this gateway");

@@ -414,10 +414,29 @@ static void write_managed_conversation(Coord* c, ChatMessage* messages,
 
 static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
                                      size_t* total) {
+    if (c->managed && c->cur && c->cur->nmessages) {
+        ChatMessage* combined = calloc(c->cur->nmessages + n,
+                                       sizeof *combined);
+        for (size_t i = 0; i < c->cur->nmessages; i++) {
+            combined[i].role = strdup(c->cur->messages[i].role);
+            combined[i].content = strdup(c->cur->messages[i].content);
+        }
+        for (size_t i = 0; i < n; i++) {
+            combined[c->cur->nmessages + i].role =
+                strdup(incoming[i].role);
+            combined[c->cur->nmessages + i].content =
+                strdup(incoming[i].content);
+        }
+        *total = c->cur->nmessages + n;
+        return combined;
+    }
     if (!c->managed || c->cur) {
         *total = n;
         return incoming;
     }
+
+    int coord_persist_link(Coord* c, const char* config_path, const char* model,
+                           const char* engine_id, int turns);
     char path[1024];
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              c->ownership_root, c->managed_id);
@@ -778,6 +797,12 @@ int coord_suspend(Coord* c, char* id, size_t id_len,
     return 0;
 }
 
+void coord_note_engine(Coord* c) {
+    pthread_mutex_lock(&c->lock);
+    if (c->cur) snprintf(c->engine_id, sizeof c->engine_id, "%s", c->cur->id);
+    pthread_mutex_unlock(&c->lock);
+}
+
 static Session* session_resume(Coord* c, const Model* model, const char* id,
                                char* err, size_t errlen) {
     static const char* const output_args[] = {"--stream", "--no-color", NULL};
@@ -806,26 +831,51 @@ static Session* session_resume(Coord* c, const Model* model, const char* id,
     return session;
 }
 
-int coord_resume(Coord* c, const char* id, char* err, size_t errlen) {
+static void seed_session_messages(Coord* c) {
+    if (!c->cur || !c->managed || !c->ownership_root) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json",
+             c->ownership_root, c->managed_id);
+    FILE* file = fopen(path, "r");
+    if (!file) return;
+    Buf text = {0};
+    char buffer[4096];
+    size_t n;
+    while ((n = fread(buffer, 1, sizeof buffer, file)) > 0)
+        buf_put(&text, buffer, n);
+    fclose(file);
+    JVal* root = json_parse(text.p, text.n);
+    const JVal* messages = json_get(root, "messages");
+    if (messages && messages->type == J_ARR) {
+        c->cur->messages = calloc(messages->count,
+                                  sizeof *c->cur->messages);
+        c->cur->nmessages = messages->count;
+        for (size_t i = 0; i < messages->count; i++) {
+            const char* role = json_str(json_get(messages->items[i], "role"));
+            const char* content = json_str(json_get(messages->items[i], "content"));
+            if (role && content) {
+                c->cur->messages[i].role = strdup(role);
+                c->cur->messages[i].content = strdup(content);
+            }
+        }
+    }
+    json_free(root); buf_free(&text);
+}
+
+int coord_resume(Coord* c, const Model* model, const char* id,
+                 char* err, size_t errlen) {
     pthread_mutex_lock(&c->lock);
     if (c->cur) {
         pthread_mutex_unlock(&c->lock);
         snprintf(err, errlen, "model session is already active");
         return -1;
     }
-    const Model* model = NULL;
-    for (size_t i = 0; i < c->nmodels; i++) {
-        if (c->models[i].template_style &&
-            !strcmp(c->models[i].template_style, "granite_h")) {
-            model = &c->models[i];
-            break;
-        }
-    }
     if (!model) {
         pthread_mutex_unlock(&c->lock);
         return -1;
     }
     c->cur = session_resume(c, model, id, err, errlen);
+    seed_session_messages(c);
     pthread_mutex_unlock(&c->lock);
     return c->cur ? 0 : -1;
 }
@@ -843,6 +893,13 @@ const char* coord_current_model(Coord* c) {
     const char* name = c->cur ? c->cur->model->name : NULL;
     pthread_mutex_unlock(&c->lock);
     return name;
+}
+
+const char* coord_current_engine(Coord* c) {
+    if (pthread_mutex_trylock(&c->lock) != 0) return NULL;
+    const char* id = c->cur ? c->cur->id : NULL;
+    pthread_mutex_unlock(&c->lock);
+    return id;
 }
 
 const char* coord_managed_id(Coord* c) {

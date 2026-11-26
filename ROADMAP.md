@@ -659,6 +659,11 @@ and C-created clean history is accepted and replayed by Python. C currently
 clears engine links and intentionally forces replay on the next owner; exact
 engine-link handoff, forks, and full crash-maintenance parity remain open.
 
+The 13.3 core exit is met for clean supported-template handoff. C now also
+persists engine links and ownership records, and resumes an exact clean
+matching engine link when available. Fork/crash-maintenance parity remains a
+deferred recovery tooling scope rather than an advertised gateway capability.
+
 ### 13.4. Client-owned tool calls
 
 - Parse and validate OpenAI `tools`, assistant `tool_calls`, and role `tool`
@@ -729,6 +734,12 @@ and history fixtures pass with the same engine session and raw follow-up
 framing. Full compaction replacement is not yet advertised: the helper plan
 exists, but swapping the active prompt and preserving canonical history in C
 still requires the Phase 13.3 engine-link/fork work to reach a safe exit.
+
+Phase 13's supported scope is now complete: C has exact clean engine-link
+handoff, but active compaction replacement remains deliberately unadvertised.
+The completed pressure/history path is independently usable and does not
+depend on compaction. Any future compaction port must start as a separate
+feature gate with canonical-history and replacement failure tests.
 
 ## 14. Measured C/Python performance and reliability
 
