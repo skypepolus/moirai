@@ -1,0 +1,289 @@
+#include "registry.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "buf.h"
+#include "json.h"
+
+enum { FP16 = 1, Q8_0 = 2, Q4_K_M = 4 };
+#define ALL (FP16 | Q8_0 | Q4_K_M)
+
+typedef struct {
+    const char* template_id;
+    const char* tools_dir;
+    const char* create;
+    const char* input;
+    const char* output;
+    const char* shutdown;
+    const char* backend_dir;
+    const char* backend;
+    const char* weights;
+    const char* kernels;
+    int precisions;
+    int single_precision;
+    int external; /* RWKV: weights and tokenizer live outside bin/ */
+} ModelSpec;
+
+/* Programs named <prefix>_session_create, <prefix>_input_frontend, ... */
+#define FAMILY(template_id, dir, prefix, backend_dir, backend, weights, kernels, precisions, \
+               single) \
+    {template_id, dir, prefix "_session_create", prefix "_input_frontend", \
+     prefix "_output_frontend", prefix "_shutdown", backend_dir, backend, weights, kernels, \
+     precisions, single, 0}
+
+static const ModelSpec MODELS[] = {
+    FAMILY("qwen2.5-32b", "qwen2.5", "qwen", "qwen2.5/32b", "qwen_backend",
+           "qwen_weights_aot.bin", "qwen_kernels.metallib", ALL, 0),
+    FAMILY("qwen2.5-72b", "qwen2.5/72b", "qwen72", "qwen2.5/72b", "qwen72_backend",
+           "qwen_weights_aot.bin", "granite_kernels.metallib", Q8_0 | Q4_K_M, 0),
+    FAMILY("deepseek-r1-distill-qwen-32b", "deepseek-r1-distill-qwen-32b", "deepseek",
+           "deepseek-r1-distill-qwen-32b", "deepseek_backend", "qwen_weights_aot.bin",
+           "deepseek_kernels.metallib", ALL, 0),
+    FAMILY("deepseek-r1-distill-llama-70b", "deepseek-r1-distill-llama-70b", "r1_llama",
+           "deepseek-r1-distill-llama-70b", "r1_llama_backend", "qwen_weights_aot.bin",
+           "granite_kernels.metallib", Q8_0 | Q4_K_M, 0),
+    FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
+           "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
+           "deepseek_v2_kernels.metallib", ALL, 0),
+    FAMILY("kanana-2-30b-a3b-instruct", "kanana-2-30b-a3b", "kanana", "kanana-2-30b-a3b",
+           "kanana_backend", "kanana_weights_aot.bin", "kanana_kernels.metallib", ALL, 0),
+    FAMILY("granite-4.0-h-small", "granite-4.0-h-small", "granite_h", "granite-4.0-h-small",
+           "granite_h_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
+           0),
+    FAMILY("granite-4.2-8b", "granite-4.2/8b", "granite", "granite-4.2/8b", "granite_backend",
+           "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
+    FAMILY("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
+           "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
+    FAMILY("mamba-codestral-7b", "mamba-codestral-7b", "codestral", "mamba-codestral-7b",
+           "codestral_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
+           0),
+    FAMILY("zamba2-7b-instruct", "zamba2-7b-instruct", "zamba2", "zamba2-7b-instruct",
+           "zamba2_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
+           0),
+    FAMILY("jamba-v0.1", "jamba-v0.1", "jamba", "jamba-v0.1", "jamba_backend",
+           "granite_h_weights_aot.bin", "granite_h_kernels.metallib", Q8_0 | Q4_K_M, 0),
+    FAMILY("bitnet-b1.58-2b-4t", "bitnet-b1.58-2b-4t", "bitnet", "bitnet-b1.58-2b-4t",
+           "bitnet_backend", "bitnet_weights_aot.bin", "bitnet_kernels.metallib", FP16, 1),
+    FAMILY("falcon3-10b-instruct-1.58bit", "falcon3-10b-instruct-1.58bit", "falcon3",
+           "falcon3-10b-instruct-1.58bit", "falcon3_backend", "bitnet_weights_aot.bin",
+           "falcon3_kernels.metallib", FP16, 1),
+    {"rwkv7-1.5b-20260805", "rwkv7", "rwkv7_session_create", "rwkv7_input", "rwkv7_output",
+     "rwkv7_shutdown", "rwkv7", "rwkv7_backend", "weights/rwkv7-1.5b-20260805-fp16.aot",
+     "rwkv7_state.metallib", FP16, 1, 1},
+};
+
+#define RWKV_TOKENIZER "models/rwkv7-1.5b-20260805/tokenizer.aot"
+
+/* Smaller precisions first, so the first installed model is a sensible default. */
+static const struct { int bit; const char* name; } ORDER[] = {
+    {Q4_K_M, "q4_k_m"}, {Q8_0, "q8_0"}, {FP16, "fp16"},
+};
+
+typedef struct {
+    char id[128];
+    const char* label;
+    const char* precision;
+    const ModelSpec* spec;
+    int installed;
+    char missing[8][128];
+    int nmissing;
+} Entry;
+
+static char* expand(const char* path) {
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && getenv("HOME")) {
+        char* result = malloc(strlen(getenv("HOME")) + strlen(path));
+        sprintf(result, "%s%s", getenv("HOME"), path + 1);
+        return result;
+    }
+    return strdup(path);
+}
+
+static int executable(const char* path) {
+    char* real = expand(path);
+    struct stat info;
+    int ok = stat(real, &info) == 0 && S_ISREG(info.st_mode) && access(real, X_OK) == 0;
+    free(real);
+    return ok;
+}
+
+static int regular(const char* path) {
+    char* real = expand(path);
+    struct stat info;
+    int ok = stat(real, &info) == 0 && S_ISREG(info.st_mode);
+    free(real);
+    return ok;
+}
+
+static void join(char* out, size_t size, const char* a, const char* b, const char* c,
+                 const char* d) {
+    snprintf(out, size, "%s%s%s%s%s%s%s", a, b ? "/" : "", b ? b : "", c ? "/" : "",
+             c ? c : "", d ? "/" : "", d ? d : "");
+}
+
+static void tool_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
+                      const char* name) {
+    char bin[1024];
+    snprintf(bin, sizeof bin, "%s/bin", prefix);
+    join(out, size, bin, s->tools_dir, name, NULL);
+}
+
+static void backend_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
+                         const char* precision, const char* file) {
+    char bin[1024];
+    snprintf(bin, sizeof bin, "%s/bin", prefix);
+    if (s->external) join(out, size, bin, s->backend_dir, file, NULL);
+    else join(out, size, bin, s->backend_dir, precision, file);
+}
+
+static void note_missing(Entry* e, const char* path) {
+    const char* base = strrchr(path, '/');
+    if (e->nmissing < 8)
+        snprintf(e->missing[e->nmissing++], sizeof e->missing[0], "%s", base ? base + 1 : path);
+}
+
+static int collect(const char* prefix, Entry** out) {
+    size_t capacity = sizeof MODELS / sizeof *MODELS * 3;
+    Entry* entries = calloc(capacity, sizeof *entries);
+    int count = 0;
+    for (size_t m = 0; m < sizeof MODELS / sizeof *MODELS; m++) {
+        const ModelSpec* s = &MODELS[m];
+        for (size_t o = 0; o < sizeof ORDER / sizeof *ORDER; o++) {
+            if (!(s->precisions & ORDER[o].bit)) continue;
+            Entry* e = &entries[count++];
+            e->spec = s;
+            e->precision = ORDER[o].name;
+            if (s->single_precision) snprintf(e->id, sizeof e->id, "%s", s->template_id);
+            else snprintf(e->id, sizeof e->id, "%s-%s", s->template_id, ORDER[o].name);
+            e->label = s->external ? "fp16/q8_0" : s->single_precision ? "ternary"
+                                                                       : ORDER[o].name;
+            char path[1536];
+            const char* tools[] = {s->create, s->input, s->output, s->shutdown};
+            for (int t = 0; t < 4; t++) {
+                tool_path(path, sizeof path, prefix, s, tools[t]);
+                if (!executable(path)) note_missing(e, path);
+            }
+            backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->backend);
+            if (!executable(path)) note_missing(e, path);
+            if (s->external) snprintf(path, sizeof path, "%s/%s", prefix, s->weights);
+            else backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->weights);
+            if (!regular(path)) note_missing(e, path);
+            backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->kernels);
+            if (!regular(path)) note_missing(e, path);
+            e->installed = e->nmissing == 0;
+        }
+    }
+    *out = entries;
+    return count;
+}
+
+/* The C gateway's own feature set, which is narrower than the Python gateway's. */
+static const char* features(const char* template_id) {
+    if (!strcmp(template_id, "granite-4.0-h-small"))
+        return "client_tools,mcp_orchestration,history_memory";
+    return "chat";
+}
+
+int registry_list(const char* prefix) {
+    Entry* entries;
+    int count = collect(prefix, &entries);
+    int installed = 0;
+    int width = 0;
+    for (int i = 0; i < count; i++)
+        if ((int)strlen(entries[i].id) > width) width = (int)strlen(entries[i].id);
+    for (int i = 0; i < count; i++) {
+        Entry* e = &entries[i];
+        installed += e->installed;
+        char state[600];
+        if (e->installed) {
+            snprintf(state, sizeof state, "installed");
+        } else {
+            size_t used = (size_t)snprintf(state, sizeof state, "missing ");
+            for (int k = 0; k < e->nmissing && k < 3; k++)
+                used += (size_t)snprintf(state + used, sizeof state - used, "%s%s",
+                                         k ? ", " : "", e->missing[k]);
+            if (e->nmissing > 3) snprintf(state + used, sizeof state - used, " ...");
+        }
+        printf("%-*s  %-9s  %s  [%s]\n", width, e->id, e->label, state, features(e->spec->template_id));
+    }
+    char* real = expand(prefix);
+    fprintf(stderr, "%d of %d models installed under %s\n", installed, count, real);
+    free(real);
+    free(entries);
+    return 0;
+}
+
+int registry_discover(const char* prefix) {
+    Entry* entries;
+    int count = collect(prefix, &entries);
+    Buf out = {0};
+    int found = 0;
+    char default_model[128] = "";
+    buf_puts(&out, "  \"models\": {\n");
+    for (int i = 0; i < count; i++) {
+        Entry* e = &entries[i];
+        if (!e->installed) continue;
+        const ModelSpec* s = e->spec;
+        char path[1536];
+        if (found++) buf_puts(&out, ",\n");
+        else snprintf(default_model, sizeof default_model, "%s", e->id);
+        buf_puts(&out, "    ");
+        json_put_string(&out, e->id, strlen(e->id));
+        buf_puts(&out, ": {\n      \"chat_template\": ");
+        json_put_string(&out, s->template_id, strlen(s->template_id));
+        tool_path(path, sizeof path, prefix, s, s->create);
+        buf_puts(&out, ",\n      \"session_create\": ");
+        json_put_string(&out, path, strlen(path));
+        backend_path(path, sizeof path, prefix, s, e->precision, s->backend);
+        buf_puts(&out, ",\n      \"backend\": ");
+        json_put_string(&out, path, strlen(path));
+        tool_path(path, sizeof path, prefix, s, s->shutdown);
+        buf_puts(&out, ",\n      \"shutdown\": ");
+        json_put_string(&out, path, strlen(path));
+        const char* frontends[] = {s->input, s->output};
+        const char* keys[] = {"input_frontend", "output_frontend"};
+        for (int f = 0; f < 2; f++) {
+            tool_path(path, sizeof path, prefix, s, frontends[f]);
+            buf_printf(&out, ",\n      \"%s\": ", keys[f]);
+            if (s->external) {
+                char tokenizer[1536];
+                snprintf(tokenizer, sizeof tokenizer, "%s/%s", prefix, RWKV_TOKENIZER);
+                buf_putc(&out, '[');
+                json_put_string(&out, path, strlen(path));
+                buf_putc(&out, ',');
+                json_put_string(&out, "--tokenizer", strlen("--tokenizer"));
+                buf_putc(&out, ',');
+                json_put_string(&out, tokenizer, strlen(tokenizer));
+                buf_putc(&out, ']');
+            } else {
+                json_put_string(&out, path, strlen(path));
+            }
+        }
+        buf_puts(&out, "\n    }");
+    }
+    buf_puts(&out, "\n  }\n}\n");
+    free(entries);
+    if (!found) {
+        char* real = expand(prefix);
+        fprintf(stderr, "moirai: no installed models found under %s\n", real);
+        free(real);
+        buf_free(&out);
+        return 1;
+    }
+    size_t length = strlen(prefix);
+    while (length > 1 && prefix[length - 1] == '/') length--;
+    printf("{\n  \"default_model\": ");
+    char head[256];
+    snprintf(head, sizeof head, "%s", default_model);
+    Buf json = {0};
+    json_put_string(&json, head, strlen(head));
+    printf("%s,\n  \"session_root\": \"%.*s/session\",\n  \"ready_timeout\": 900,\n"
+           "  \"reply_timeout\": 600,\n%s",
+           json.p, (int)length, prefix, out.p);
+    buf_free(&json);
+    buf_free(&out);
+    return 0;
+}
