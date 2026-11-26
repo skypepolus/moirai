@@ -20,7 +20,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = ROOT / "tests" / "fake_moirae.py"
-C_GATEWAY = ROOT / "build" / "moirai"
+C_GATEWAY = Path(os.environ.get("MOIRAI_BIN") or ROOT / "build" / "moirai")
 
 
 SCENARIOS = [
@@ -491,8 +491,13 @@ class ParityTests(unittest.TestCase):
     def test_c_shutdown_does_not_wait_for_session_startup(self):
         fixture = GatewayFixture("c", {"FAKE_MOIRAE_START_DELAY": "25"})
         try:
-            request = threading.Thread(target=fixture.run, args=({
-                "model": "granite", "messages": [{"role": "user", "content": "hello"}]},), daemon=True)
+            def ask():
+                try:
+                    fixture.run({"model": "granite", "messages": [{"role": "user", "content": "hello"}]})
+                except OSError:
+                    pass  # the gateway exits while this request is still starting a session
+
+            request = threading.Thread(target=ask, daemon=True)
             request.start()
             time.sleep(1.5)  # the session is now starting
             started = time.monotonic()

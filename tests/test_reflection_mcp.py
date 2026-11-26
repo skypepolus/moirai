@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SDK_AVAILABLE = sys.version_info >= (3, 11) and importlib.util.find_spec("mcp") is not None
 PREVIEW_CHARS = 120
 CLANG = ["xcrun", "--sdk", "macosx", "clang"] if sys.platform == "darwin" else ["cc"]
-FLAGS = ["-std=c99", "-D_POSIX_C_SOURCE=200809L", "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1"]
+SANITIZER = {"asan": ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"],
+             "tsan": ["-fsanitize=thread", "-g"]}.get(os.environ.get("MOIRAI_SANITIZE", ""), [])
+FLAGS = ["-std=c99", "-D_POSIX_C_SOURCE=200809L", "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1"] + SANITIZER
 INITIALIZE = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
     "protocolVersion": "2025-06-18", "capabilities": {},
     "clientInfo": {"name": "test", "version": "1"}}}

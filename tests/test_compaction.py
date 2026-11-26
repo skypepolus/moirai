@@ -3,9 +3,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.pre_tokenizers import Whitespace
+try:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+except ImportError:  # optional: see requirements-test.txt
+    raise unittest.SkipTest("the tokenizers package is not installed")
 
 from moirai import compaction
 from moirai.coordinator import Coordinator, EngineError

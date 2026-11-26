@@ -10,6 +10,9 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_DIR = os.path.expanduser(os.environ.get("MOIRAI_MINILM_DIR", "~/.moirae/models/all-MiniLM-L6-v2"))
 
+SANITIZER = {"asan": ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"],
+             "tsan": ["-fsanitize=thread", "-g"]}.get(os.environ.get("MOIRAI_SANITIZE", ""), [])
+
 SAMPLES = [
     "", " ", "Hello, world!", "The quick brown fox jumps over the lazy dog.",
     "naïve café Ünïcödé ŞİŁ İstanbul ǅ ß ﬁ", "Ångström ångström", "한국어 문장입니다 각 힣",
@@ -50,7 +53,7 @@ def build_driver(directory):
                os.path.join(ROOT, "src", "wordpiece.c"), os.path.join(ROOT, "src", "buf.c")]
     command = ["xcrun", "--sdk", "macosx", "clang"] if sys.platform == "darwin" else ["cc"]
     subprocess.run(command + ["-std=c99", "-D_POSIX_C_SOURCE=200809L", "-D_DARWIN_C_SOURCE",
-                              "-D_DEFAULT_SOURCE", "-O1", *sources, "-o", binary],
+                              "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary],
                    check=True, capture_output=True)
     return binary
 

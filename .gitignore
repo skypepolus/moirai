@@ -63,3 +63,6 @@ build/
 .venv_*
 __pycache__/
 *.py[cod]
+
+# Per-run live evaluation output (CI uploads these as artifacts)
+benchmarks/results/live-*.jsonl
