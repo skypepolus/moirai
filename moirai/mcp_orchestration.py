@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from . import mcp_cli
-from .chat_templates import CATALOG
+from .chat_templates import CATALOG, capabilities
 from .mcp_registry import MCPRegistry
 
 
@@ -17,7 +17,7 @@ def validate_config(config, template, mcp_servers):
     if (not isinstance(config, dict)
             or set(config) - {"servers", "tools", "max_rounds"}):
         raise ValueError("mcp_orchestration must contain supported fields")
-    if CATALOG.get(template, {}).get("style") not in ("granite_h", "rwkv"):
+    if not capabilities(template)["mcp_orchestration"]:
         raise ValueError(
             "mcp_orchestration requires the granite_h or rwkv template"
         )
@@ -164,10 +164,18 @@ def parse_call(events, allowed_names, allow_string_arguments=False):
     return call["name"], call["arguments"]
 
 
-def response(result):
+def response(result, style="granite_h"):
     data = json.dumps(result, ensure_ascii=True, allow_nan=False)
     if len(data.encode("utf-8")) > MAX_RESULT_BYTES:
         raise ValueError("MCP tool result exceeds size limit")
+    if style == "rwkv":
+        # The previous reply's end-of-text token is not kept in history. The
+        # base model repeats the call unless told to answer from the output.
+        content = result.get("content") if isinstance(result, dict) else None
+        output = content if isinstance(content, str) else data
+        return [("text", "\n\nUser: The tool returned this output:\n" + output +
+                 "\n\nNow answer my original request in plain text. "
+                 "Do not call a tool.\n\nAssistant: <think></think")]
     return [
         ("control", "<|start_of_role|>"), ("text", "user"),
         ("control", "<|end_of_role|>"), ("text", "\n"),

@@ -13,7 +13,8 @@ import threading
 import time
 
 from . import wire
-from .chat_templates import CATALOG, render as render_chat_template, render_chatml_segments
+from .chat_templates import (CATALOG, capabilities, render as render_chat_template,
+                             render_chatml_segments)
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 from .processes import ProcessRegistry, global_snapshot
@@ -437,8 +438,8 @@ class Coordinator:
         compaction = self.models[model].get("compaction")
         if compaction is not None and session_id is None:
             raise EngineError("compaction requires a managed conversation")
-        if client_tools and self.models[model].get("chat_template", model) not in (
-                "granite-4.0-h-small", "rwkv7-1.5b-20260805"):
+        if client_tools and not capabilities(
+                self.models[model].get("chat_template", model))["client_tools"]:
             raise EngineError("client-owned tools require Granite-H or RWKV-7")
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
@@ -491,7 +492,8 @@ class Coordinator:
             from . import mcp_orchestration
             if reuse:
                 return wire.encode_segments(
-                    mcp_orchestration.response(json.loads(user))), True
+                    mcp_orchestration.response(
+                        json.loads(user), CATALOG.get(template, {}).get("style"))), True
             normalized = []
             for tool in client_tools:
                 copied = dict(tool["function"])
@@ -721,7 +723,8 @@ class Coordinator:
                     self.note_mcp_tool_call(tool_started)
                 framed = mcp_orchestration.response({
                     "tool": name, "result": result["result"],
-                })
+                }, CATALOG.get(self.models.get(session.model, {}).get(
+                    "chat_template", session.model), {}).get("style"))
             except (ValueError, OSError, RuntimeError) as exc:
                 raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
             tool_events.append({"name": name, "arguments": arguments,

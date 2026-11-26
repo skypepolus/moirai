@@ -75,13 +75,29 @@ class MCPOrchestrationTests(unittest.TestCase):
         )
         response = mcp_orchestration.response({
             "role": "tool", "content": "# myth-of-er"
-        })
-        self.assertIn(
-            ("text", "\n" + json.dumps({
-                "role": "tool", "content": "# myth-of-er"
-            }) + "\n"),
-            response,
-        )
+        }, "rwkv")
+        self.assertEqual(response, [(
+            "text",
+            "\n\nUser: The tool returned this output:\n# myth-of-er"
+            "\n\nNow answer my original request in plain text. "
+            "Do not call a tool.\n\nAssistant: <think></think",
+        )])
+        orchestrated = mcp_orchestration.response(
+            {"tool": "local/echo", "result": {"text": "hi"}}, "rwkv")
+        self.assertIn('"result": {"text": "hi"}', orchestrated[0][1])
+        self.assertNotIn("<|start_of_role|>", "".join(
+            value for _, value in response))
+    def test_rwkv_client_tool_result_prompt_has_no_granite_markers(self):
+        coordinator = Coordinator({})
+        payload = json.dumps({"tool_call_id": "call_1", "content": "file text"})
+        message, raw = coordinator._turn_prompt(
+            "rwkv7-1.5b-20260805", [("user", payload)], payload, True, None,
+            None, None, [{"function": {"name": "Read", "parameters": {}}}])
+        self.assertTrue(raw)
+        self.assertIn(b"file text", message)
+        self.assertIn(b"Assistant: <think></think", message)
+        self.assertNotIn(b"start_of_role", message)
+
     def events(self, replies):
         session = mock.Mock(model="model")
         session.events.side_effect = [iter(reply) for reply in replies]

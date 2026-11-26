@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from . import history
+from .chat_templates import capabilities
 from .ownership import OwnershipError
 from .processes import ProcessRegistry
 
@@ -70,7 +71,7 @@ def validate_config(config, template):
             "evidence_model_dir", "evidence_native_bin", "evidence_native_weights",
             "evidence_null_margin"}:
         raise ValueError("history_memory must be an object with supported fields")
-    if template != "granite-4.0-h-small":
+    if not capabilities(template)["history_memory"]:
         raise ValueError("history_memory requires the granite-4.0-h-small chat template")
     model_dir = config.get("model_dir")
     if not isinstance(model_dir, str) or not model_dir:

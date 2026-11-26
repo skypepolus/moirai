@@ -5,7 +5,7 @@ import os
 
 from tokenizers import Tokenizer
 
-from .chat_templates import CATALOG, render as render_chat_template
+from .chat_templates import CATALOG, capabilities, render as render_chat_template
 from .ownership import OwnershipError
 
 
@@ -21,7 +21,7 @@ def validate_config(config, template):
     tokenizer = config.get("tokenizer")
     if not isinstance(tokenizer, str) or not tokenizer:
         raise ValueError("compaction requires a local tokenizer JSON path")
-    if CATALOG.get(template, {}).get("style") not in ("chatml", "granite_h"):
+    if not capabilities(template)["compaction"]:
         raise ValueError("compaction requires a replayable chatml or granite_h template")
     context = config.get("context_tokens")
     reserve = config.get("reserve_tokens", 2048)
