@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include "coord.h"
+#include "proc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -87,7 +88,8 @@ static int acquire_generation(Coord* c, char* err, size_t errlen) {
 }
 
 /* Starts c with "--session-id sid" and the NULL-terminated extra arguments.
- * A descriptor argument of -1 is inherited. The child closes every other one. */
+ * A descriptor argument of -1 is inherited. The child inherits no other one.
+ * Returns -1 with errno set when the command could not be started. */
 static pid_t spawn(const Cmd* c, const char* sid, const char* const* extra, int in_fd, int out_fd,
                    int err_fd) {
     int nextra = 0;
@@ -100,20 +102,14 @@ static pid_t spawn(const Cmd* c, const char* sid, const char* const* extra, int 
         argv[k++] = (char*)sid;
     }
     for (int i = 0; i < nextra; i++) argv[k++] = (char*)extra[i];
-    pid_t pid = fork();
-    if (pid == 0) {
-        unsetenv("DYLD_INSERT_LIBRARIES");
-        unsetenv("LD_PRELOAD");
-        if (in_fd >= 0) dup2(in_fd, 0);
-        if (out_fd >= 0) dup2(out_fd, 1);
-        if (err_fd >= 0) dup2(err_fd, 2);
-        long max = sysconf(_SC_OPEN_MAX);
-        for (int fd = 3; fd < (max > 4096 ? 4096 : max); fd++) close(fd);
-        execvp(argv[0], argv);
-        perror(argv[0]);
-        _exit(127);
-    }
+    ProcOptions options = {in_fd, out_fd, err_fd, NULL, NULL, 0};
+    pid_t pid = 0;
+    int rc = proc_spawn(argv, &options, &pid);
     free(argv);
+    if (rc) {
+        errno = rc;
+        return -1;
+    }
     return pid;
 }
 
@@ -123,10 +119,17 @@ static int run_extra(const Cmd* c, const char* sid, const char* const* extra,
     int pin[2], pout[2], perr[2];
     if (pipe(pin) || pipe(pout) || pipe(perr)) return -1;
     pid_t pid = spawn(c, sid, extra, pin[0], pout[1], perr[1]);
+    int start_errno = errno;
     close(pin[0]);
     close(pout[1]);
     close(perr[1]);
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        close(pin[1]);
+        close(pout[0]);
+        close(perr[0]);
+        buf_printf(err, "%s: %s\n", c->v[0], strerror(start_errno));
+        return 127; /* what a failed exec used to report */
+    }
     struct pollfd fds[3] = {{pin[1], POLLOUT, 0}, {pout[0], POLLIN, 0}, {perr[0], POLLIN, 0}};
     size_t sent = 0;
     if (in_n == 0) {

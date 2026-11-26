@@ -268,8 +268,8 @@ class Scratchpad(unittest.TestCase):
         anyio.run(run)
 
     def test_native_mcp_client_validates_and_calls(self):
-        driver = build(self.build_dir, "mcp_tool", ["tests/mcp_tool.c", "src/mcp.c", "src/schema.c",
-                                                    "src/json.c", "src/buf.c"])
+        driver = build(self.build_dir, "mcp_tool", ["tests/mcp_tool.c", "src/mcp.c", "src/proc.c",
+                                                    "src/schema.c", "src/json.c", "src/buf.c"])
         config = json.dumps({"mcp_servers": {"reflection": {
             "command": self.binary, "args": ["--state-file", str(self.state)], "env": {},
             "allowed_tools": ["reflection_scratchpad"], "timeout": 20}}})

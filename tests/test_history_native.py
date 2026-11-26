@@ -33,7 +33,7 @@ def build_driver(directory):
     binary = os.path.join(directory, "history_search")
     sources = [os.path.join(ROOT, "tests", "history_search.c")] + [
         os.path.join(ROOT, "src", name)
-        for name in ("history.c", "wordpiece.c", "json.c", "buf.c")]
+        for name in ("history.c", "wordpiece.c", "proc.c", "json.c", "buf.c")]
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
                     "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary,
                     "-lsqlite3"], check=True, capture_output=True)
@@ -44,7 +44,7 @@ def build_session_driver(directory):
     binary = os.path.join(directory, "history_session")
     sources = [os.path.join(ROOT, "tests", "history_session.c")] + [
         os.path.join(ROOT, "src", name)
-        for name in ("history.c", "wordpiece.c", "json.c", "buf.c")]
+        for name in ("history.c", "wordpiece.c", "proc.c", "json.c", "buf.c")]
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
                     "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary,
                     "-lsqlite3", "-lpthread"], check=True, capture_output=True)
@@ -180,7 +180,7 @@ class ConcurrentSearchTests(unittest.TestCase):
             for conversation_id in ids:
                 write_conversation(root, 6, conversation_id)
             sources = [os.path.join(ROOT, "tests", "history_threads.c")] + [
-                os.path.join(ROOT, "src", name) for name in ("history.c", "wordpiece.c", "json.c", "buf.c")]
+                os.path.join(ROOT, "src", name) for name in ("history.c", "wordpiece.c", "proc.c", "json.c", "buf.c")]
             binary = os.path.join(directory, "history_threads")
             subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
                             "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o",

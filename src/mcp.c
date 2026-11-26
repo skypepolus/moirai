@@ -1,4 +1,5 @@
 #include "mcp.h"
+#include "proc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -233,48 +234,51 @@ static int timed_out(Client* c, const char* what) {
 static const char* const DEFAULT_ENVIRONMENT[] = {"HOME", "LOGNAME", "PATH", "SHELL", "TERM",
                                                   "USER"};
 
+/* "KEY=VALUE" for a child's environment. */
+static char* env_entry(const char* key, const char* value) {
+    size_t key_n = strlen(key), value_n = strlen(value);
+    char* entry = malloc(key_n + value_n + 2);
+    memcpy(entry, key, key_n);
+    entry[key_n] = '=';
+    memcpy(entry + key_n + 1, value, value_n + 1);
+    return entry;
+}
+
+/* The server runs in its own process group with a whitelisted environment and stderr discarded. */
 static int spawn_server(const McpServer* s, Client* c) {
     int to_child[2], from_child[2];
     if (pipe(to_child) || pipe(from_child)) return set_err(c->err, c->errlen, "pipe failed");
-    pid_t pid = fork();
-    if (pid < 0) return set_err(c->err, c->errlen, "fork failed: %s", strerror(errno));
-    if (pid == 0) {
-        setpgid(0, 0);
-        dup2(to_child[0], STDIN_FILENO);
-        dup2(from_child[1], STDOUT_FILENO);
-        int null = open("/dev/null", O_WRONLY);
-        if (null >= 0) dup2(null, STDERR_FILENO);
-        for (int fd = 3; fd < 256; fd++) close(fd);
-        size_t capacity = sizeof DEFAULT_ENVIRONMENT / sizeof *DEFAULT_ENVIRONMENT + s->nenv + 1;
-        char** envp = calloc(capacity, sizeof *envp);
-        size_t n = 0;
-        for (size_t i = 0; i < sizeof DEFAULT_ENVIRONMENT / sizeof *DEFAULT_ENVIRONMENT; i++) {
-            const char* name = DEFAULT_ENVIRONMENT[i];
-            const char* value = getenv(name);
-            int overridden = 0;
-            for (size_t k = 0; k < s->nenv; k++)
-                if (!strcmp(s->env_keys[k], name)) overridden = 1;
-            if (!value || overridden) continue;
-            char* entry = malloc(strlen(name) + strlen(value) + 2);
-            sprintf(entry, "%s=%s", name, value);
-            envp[n++] = entry;
-        }
-        for (size_t k = 0; k < s->nenv; k++) {
-            char* entry = malloc(strlen(s->env_keys[k]) + strlen(s->env_values[k]) + 2);
-            sprintf(entry, "%s=%s", s->env_keys[k], s->env_values[k]);
-            envp[n++] = entry;
-        }
-        environ = envp;
-        if (s->cwd && chdir(s->cwd) != 0) _exit(126);
-        char** argv = calloc(s->nargs + 2, sizeof *argv);
-        argv[0] = s->command;
-        for (size_t i = 0; i < s->nargs; i++) argv[i + 1] = s->args[i];
-        execvp(s->command, argv);
-        _exit(127);
+    const size_t defaults = sizeof DEFAULT_ENVIRONMENT / sizeof *DEFAULT_ENVIRONMENT;
+    char** envp = calloc(defaults + s->nenv + 1, sizeof *envp);
+    size_t env_n = 0;
+    for (size_t i = 0; i < defaults; i++) {
+        const char* name = DEFAULT_ENVIRONMENT[i];
+        const char* value = getenv(name);
+        int overridden = 0;
+        for (size_t k = 0; k < s->nenv; k++)
+            if (!strcmp(s->env_keys[k], name)) overridden = 1;
+        if (value && !overridden) envp[env_n++] = env_entry(name, value);
     }
-    setpgid(pid, pid);
+    for (size_t k = 0; k < s->nenv; k++) envp[env_n++] = env_entry(s->env_keys[k], s->env_values[k]);
+    char** argv = calloc(s->nargs + 2, sizeof *argv);
+    argv[0] = s->command;
+    for (size_t i = 0; i < s->nargs; i++) argv[i + 1] = s->args[i];
+
+    int null = open("/dev/null", O_WRONLY);
+    ProcOptions options = {to_child[0], from_child[1], null >= 0 ? null : PROC_INHERIT, s->cwd, envp, 1};
+    pid_t pid = 0;
+    int rc = proc_spawn(argv, &options, &pid);
+    if (null >= 0) close(null);
+    for (size_t i = 0; i < env_n; i++) free(envp[i]);
+    free(envp);
+    free(argv);
     close(to_child[0]);
     close(from_child[1]);
+    if (rc) {
+        close(to_child[1]);
+        close(from_child[0]);
+        return set_err(c->err, c->errlen, "cannot start the MCP server: %s", strerror(rc));
+    }
     c->pid = pid;
     c->in_fd = to_child[1];
     c->out_fd = from_child[0];

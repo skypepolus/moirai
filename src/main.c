@@ -21,6 +21,7 @@
 #include "buf.h"
 #include "coord.h"
 #include "mcp.h"
+#include "proc.h"
 #include "history.h"
 #include "registry.h"
 #include "json.h"
@@ -437,19 +438,14 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
 static int run_command(const char* const argv[], Buf* out, Buf* error) {
         int pout[2], perr[2];
         if (pipe(pout) || pipe(perr)) return -1;
-        pid_t pid = fork();
-        if (pid == 0) {
-            unsetenv("DYLD_INSERT_LIBRARIES");
-            unsetenv("LD_PRELOAD");
-            dup2(pout[1], STDOUT_FILENO);
-            dup2(perr[1], STDERR_FILENO);
-            close(pout[0]); close(pout[1]);
-            close(perr[0]); close(perr[1]);
-            execvp(argv[0], (char* const*)argv);
-            _exit(127);
-        }
+        ProcOptions options = {PROC_INHERIT, pout[1], perr[1], NULL, NULL, 0};
+        pid_t pid = 0;
+        int started = proc_spawn((char* const*)argv, &options, &pid);
         close(pout[1]); close(perr[1]);
-        if (pid < 0) return -1;
+        if (started) {
+            close(pout[0]); close(perr[0]);
+            return 127;
+        }
         char tmp[4096];
         ssize_t n;
         while ((n = read(pout[0], tmp, sizeof tmp)) > 0)
