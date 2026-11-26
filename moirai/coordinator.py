@@ -499,11 +499,15 @@ class Coordinator:
                 copied["inputSchema"] = tool["function"]["parameters"]
                 normalized.append(copied)
             return wire.encode_segments(
-                mcp_orchestration.client_initial_prompt(user, normalized)), True
+                mcp_orchestration.client_initial_prompt(
+                    user, normalized, CATALOG.get(template, {}).get("style")
+                )), True
         if tools is not None:
             from . import mcp_orchestration
             return wire.encode_segments(
-                mcp_orchestration.initial_prompt(user, tools)), True
+                mcp_orchestration.initial_prompt(
+                    user, tools, CATALOG.get(template, {}).get("style")
+                )), True
         if memory is None:
             return _frame_prompt(template, prompt_messages, reuse)
         from . import history_memory

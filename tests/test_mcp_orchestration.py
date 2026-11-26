@@ -12,6 +12,76 @@ from moirai import mcp_orchestration
 
 
 class MCPOrchestrationTests(unittest.TestCase):
+    def test_rwkv_template_is_valid_for_orchestration(self):
+        mcp_orchestration.validate_config(
+            {"servers": ["local"]},
+            "rwkv7-1.5b-20260805",
+            {"local": {
+                "command": "python3",
+                "allowed_tools": ["Read"],
+            }},
+        )
+        prompt = mcp_orchestration.client_initial_prompt(
+            "Read README.md", [{"name": "Read", "inputSchema": {
+                "type": "object", "properties": {
+                    "filepath": {"type": "string"},
+                },
+            }}], "rwkv"
+        )
+        text = "".join(value for _, value in prompt)
+        self.assertIn("<tool_call>", text)
+        self.assertIn('"name":"Read"', text)
+        self.assertTrue(text.startswith("System: "))
+        self.assertNotIn("<|start_of_role|>", text)
+
+    def test_rwkv_client_read_tool_round_trip(self):
+        coordinator = Coordinator({})
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filepath": {"type": "string"},
+                    },
+                    "required": ["filepath"],
+                },
+            },
+        }
+        session = self.events([
+            [
+                ("control", "<tool_call>"),
+                ("text", '{"name":"Read","arguments":'
+                         '{"filepath":"README.md"}}'),
+                ("control", "</tool_call>"),
+                ("end", "ETX"),
+            ],
+            [("text", "README.md starts with the project title."),
+             ("end", "ETX")],
+        ])
+        events = list(coordinator._client_tool_events(
+            session, [tool], []
+        ))
+        self.assertEqual(events[-1], ("end", "TOOL"))
+        self.assertEqual(events[0][0], "client_tool_call")
+        self.assertEqual(
+            events[0][1]["function"]["name"], "Read"
+        )
+        self.assertEqual(
+            json.loads(events[0][1]["function"]["arguments"]),
+            {"filepath": "README.md"},
+        )
+        response = mcp_orchestration.response({
+            "role": "tool", "content": "# myth-of-er"
+        })
+        self.assertIn(
+            ("text", "\n" + json.dumps({
+                "role": "tool", "content": "# myth-of-er"
+            }) + "\n"),
+            response,
+        )
     def events(self, replies):
         session = mock.Mock(model="model")
         session.events.side_effect = [iter(reply) for reply in replies]
@@ -134,13 +204,15 @@ class MCPOrchestrationTests(unittest.TestCase):
                 [{"name": "local/echo"}])
         self.assertTrue(raw)
         self.assertTrue(message)
-        prompt.assert_called_once_with("hello", [{"name": "local/echo"}])
+        prompt.assert_called_once_with(
+            "hello", [{"name": "local/echo"}], "granite_h"
+        )
 
     def test_client_turn_catalog_uses_exact_tool_name(self):
         prompt = mcp_orchestration.client_initial_prompt(
             "hello", [{"name": "Read", "inputSchema": {
                 "type": "object", "properties": {"filepath": {"type": "string"}},
-            }}])
+            }}], "rwkv")
         rendered = "".join(value for _, value in prompt)
         self.assertIn("exact listed tool name", rendered)
         self.assertIn('{"name":"Read","arguments":{}}', rendered)
