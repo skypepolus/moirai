@@ -1,0 +1,232 @@
+"""Model registry: layout, discovery, capabilities and the discovery CLI."""
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from moirai import config as moirai_config, model_registry  # noqa: E402
+from moirai.chat_templates import CATALOG, capabilities  # noqa: E402
+from moirai.server import main  # noqa: E402
+
+MOIRAE = ROOT.parent / "moirae"
+
+
+def install(prefix, spec, precision, kernels=True, weights=True):
+    """Create stub files for one model so discovery sees it as installed."""
+    files, data = model_registry._paths(spec, precision, str(prefix))
+    for path in files.values():
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("#!/bin/sh\n")
+        os.chmod(path, 0o755)
+    for path in data:
+        is_kernels = path.endswith(".metallib")
+        if (is_kernels and not kernels) or (not is_kernels and not weights):
+            continue
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(b"x")
+
+
+def spec_for(template):
+    return next(spec for spec in model_registry.MODELS if spec["template"] == template)
+
+
+class RegistryTests(unittest.TestCase):
+    def test_every_served_catalog_template_is_registered(self):
+        self.assertEqual(model_registry.unregistered_templates(), [])
+        for spec in model_registry.MODELS:
+            self.assertIn(spec["template"], CATALOG)
+        self.assertLessEqual(model_registry.NOT_SERVED, set(CATALOG))
+
+    def test_model_ids_are_unique_and_precisions_are_known(self):
+        ids = []
+        for entry in model_registry.status("/nonexistent"):
+            ids.append(entry["id"])
+            self.assertIn(entry["_precision"], model_registry.ALL_PRECISIONS)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_layout_matches_the_makefile_rules(self):
+        makefile = MOIRAE / "Makefile"
+        if not makefile.is_file():
+            self.skipTest("moirae checkout not available")
+        text = makefile.read_text()
+        by_template = {spec["template"]: spec for spec in model_registry.MODELS}
+        expected = {  # Makefile rule prefix -> (template, build directory)
+            "granite_8b": ("granite-4.2-8b", "granite-4.2/8b"),
+            "granite_30b": ("granite-4.2-30b", "granite-4.2/30b"),
+            "r1_llama_70b": ("deepseek-r1-distill-llama-70b",
+                             "deepseek-r1-distill-llama-70b"),
+            "qwen_72b": ("qwen2.5-72b", "qwen2.5/72b"),
+            "granite_h": ("granite-4.0-h-small", "granite-4.0-h-small"),
+            "codestral": ("mamba-codestral-7b", "mamba-codestral-7b"),
+            "zamba2": ("zamba2-7b-instruct", "zamba2-7b-instruct"),
+            "jamba": ("jamba-v0.1", "jamba-v0.1"),
+            "bitnet": ("bitnet-b1.58-2b-4t", "bitnet-b1.58-2b-4t"),
+            "falcon3": ("falcon3-10b-instruct-1.58bit", "falcon3-10b-instruct-1.58bit"),
+        }
+        rules = {}  # rule prefix -> (build directory, program prefix)
+        for name, build_dir, prefix in re.findall(
+                r"DENSE_RULES,(\w+),\w+,build/([^,]+),(\w+),", text):
+            rules[name] = (build_dir, prefix)
+        for name, build_dir in re.findall(r"MAMBA_RULES,(\w+),build/([^,]+),", text):
+            rules[name] = (build_dir, name)
+        for name, build_dir in re.findall(r"BITNET_RULES,(\w+),([^,]+),", text):
+            rules[name] = (build_dir, name)
+        for rule, (template, directory) in expected.items():
+            with self.subTest(rule=rule):
+                self.assertIn(rule, rules)
+                build_dir, prefix = rules[rule]
+                spec = by_template[template]
+                self.assertEqual(spec["tools_dir"], build_dir)
+                self.assertEqual(spec["backend_dir"], build_dir)
+                self.assertEqual(spec["tools"]["session_create"], prefix + "_session_create")
+                self.assertEqual(spec["tools"]["input_frontend"], prefix + "_input_frontend")
+                self.assertEqual(spec["backend"], prefix + "_backend")
+        # Families with hand-written rules name their programs literally.
+        for template in ("qwen2.5-32b", "deepseek-r1-distill-qwen-32b",
+                         "deepseek-v2-lite-chat", "kanana-2-30b-a3b-instruct"):
+            spec = by_template[template]
+            for name in list(spec["tools"].values()) + [spec["backend"]]:
+                with self.subTest(template=template, program=name):
+                    self.assertIn(name, text)
+
+    def test_built_programs_match_the_registry(self):
+        build = MOIRAE / "build"
+        if not build.is_dir():
+            self.skipTest("moirae build tree not available")
+        checked = 0
+        for spec in model_registry.MODELS:
+            tools_dir = build / spec["tools_dir"]
+            # Only families that were actually built are checked.
+            if not any((tools_dir / name).is_file() for name in spec["tools"].values()):
+                continue
+            for name in spec["tools"].values():
+                with self.subTest(template=spec["template"], program=name):
+                    self.assertTrue((tools_dir / name).is_file())
+                    checked += 1
+        self.assertGreater(checked, 0)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="moirai-reg-")
+        self.addCleanup(self.directory.cleanup)
+        self.prefix = self.directory.name
+
+    def test_nothing_is_discovered_without_an_install(self):
+        self.assertEqual(model_registry.discover(self.prefix), {})
+
+    def test_installed_models_are_discovered_with_exact_paths(self):
+        install(self.prefix, spec_for("granite-4.2-8b"), "q4_k_m")
+        install(self.prefix, spec_for("falcon3-10b-instruct-1.58bit"), "fp16")
+        models = model_registry.discover(self.prefix)
+        self.assertEqual(set(models), {"granite-4.2-8b-q4_k_m",
+                                       "falcon3-10b-instruct-1.58bit"})
+        granite = models["granite-4.2-8b-q4_k_m"]
+        self.assertEqual(granite["chat_template"], "granite-4.2-8b")
+        self.assertEqual(granite["backend"],
+                         "%s/bin/granite-4.2/8b/q4_k_m/granite_backend" % self.prefix)
+        self.assertEqual(granite["input_frontend"],
+                         "%s/bin/granite-4.2/8b/granite_input_frontend" % self.prefix)
+
+    def test_a_backend_without_its_kernels_or_weights_is_not_installed(self):
+        spec = spec_for("mamba-codestral-7b")
+        install(self.prefix, spec, "q4_k_m", kernels=False)
+        install(self.prefix, spec, "q8_0", weights=False)
+        install(self.prefix, spec, "fp16")
+        status = {entry["id"]: entry for entry in model_registry.status(self.prefix)}
+        self.assertIn("granite_h_kernels.metallib",
+                      status["mamba-codestral-7b-q4_k_m"]["missing"])
+        self.assertIn("granite_h_weights_aot.bin",
+                      status["mamba-codestral-7b-q8_0"]["missing"])
+        self.assertTrue(status["mamba-codestral-7b-fp16"]["installed"])
+        self.assertEqual(list(model_registry.discover(self.prefix)),
+                         ["mamba-codestral-7b-fp16"])
+
+    def test_rwkv_uses_external_weights_and_tokenizer(self):
+        spec = spec_for("rwkv7-1.5b-20260805")
+        install(self.prefix, spec, "fp16")
+        config = model_registry.discover(self.prefix)["rwkv7-1.5b-20260805"]
+        self.assertEqual(config["input_frontend"][1:], [
+            "--tokenizer", "%s/models/rwkv7-1.5b-20260805/tokenizer.aot" % self.prefix])
+        self.assertTrue(Path(self.prefix, "weights",
+                             "rwkv7-1.5b-20260805-fp16.aot").is_file())
+
+    def test_discovered_models_pass_the_gateway_validation(self):
+        for template in ("qwen2.5-32b", "kanana-2-30b-a3b-instruct",
+                         "rwkv7-1.5b-20260805", "jamba-v0.1"):
+            spec = spec_for(template)
+            install(self.prefix, spec, spec["precisions"][-1])
+        models = model_registry.discover(self.prefix)
+        self.assertEqual(len(models), 4)
+        moirai_config.validate({
+            "models": models,
+            "session_root": self.prefix + "/session",
+            "ownership_root": self.prefix + "/ownership",
+        })
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_discover_prints_a_usable_configuration(self):
+        with tempfile.TemporaryDirectory(prefix="moirai-cli-") as prefix:
+            install(prefix, spec_for("granite-4.0-h-small"), "q4_k_m")
+            code, out, _ = self.run_main("--discover", "--prefix", prefix)
+            self.assertEqual(code, 0)
+            config = json.loads(out)
+            self.assertEqual(config["default_model"], "granite-4.0-h-small-q4_k_m")
+            self.assertEqual(config["session_root"], prefix + "/session")
+            moirai_config.validate(config)
+
+    def test_discover_fails_when_nothing_is_installed(self):
+        with tempfile.TemporaryDirectory(prefix="moirai-cli-") as prefix:
+            code, out, err = self.run_main("--discover", "--prefix", prefix)
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn("no installed models", err)
+
+    def test_list_models_reports_every_model_and_its_gaps(self):
+        with tempfile.TemporaryDirectory(prefix="moirai-cli-") as prefix:
+            install(prefix, spec_for("zamba2-7b-instruct"), "fp16")
+            code, out, err = self.run_main("--list-models", "--prefix", prefix)
+            self.assertEqual(code, 0)
+            self.assertIn("1 of 36 models installed", err)
+            lines = {line.split()[0]: line for line in out.splitlines()}
+            self.assertIn("installed", lines["zamba2-7b-instruct-fp16"])
+            self.assertIn("missing", lines["zamba2-7b-instruct-q8_0"])
+            self.assertIn("client_tools", lines["granite-4.0-h-small-q4_k_m"])
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_capabilities_match_the_supported_features(self):
+        self.assertEqual(capabilities("granite-4.0-h-small"), {
+            "client_tools": True, "mcp_orchestration": True,
+            "history_memory": True, "compaction": True})
+        self.assertEqual(capabilities("rwkv7-1.5b-20260805"), {
+            "client_tools": True, "mcp_orchestration": True,
+            "history_memory": False, "compaction": False})
+        self.assertEqual(capabilities("qwen2.5-32b"), {
+            "client_tools": False, "mcp_orchestration": False,
+            "history_memory": False, "compaction": True})
+        self.assertFalse(any(capabilities("not-a-template").values()))
+
+    def test_only_two_templates_offer_client_tools(self):
+        enabled = sorted(template for template in CATALOG
+                         if capabilities(template)["client_tools"])
+        self.assertEqual(enabled, ["granite-4.0-h-small", "rwkv7-1.5b-20260805"])
+
+
+if __name__ == "__main__":
+    unittest.main()

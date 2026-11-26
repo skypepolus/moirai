@@ -4,6 +4,8 @@
 
 ### Added
 
+- `--list-models` and `--discover` report the supported Moirae models that are
+  installed and generate a gateway configuration for them.
 - Python and C99 local OpenAI-compatible chat gateways.
 - Python terminal chat, canonical conversation history, session ownership,
   clean handoff, model switching, and supported ChatML replay.
@@ -31,6 +33,16 @@
   submits complete embedding batches over one protocol request.
 
 ### Changed
+
+- Chat templates now render the system prompt and earlier turns for every
+  model, matching each official template (DeepSeek R1 and V2, Falcon3, BitNet,
+  Granite 4.0 H and 4.2, Kanana, Zamba2, Mistral). Previously several styles
+  kept only the last user message or ignored system prompts when a conversation
+  was replayed. The C99 gateway implements the same styles with byte parity.
+- Client tools, orchestration, history memory and compaction are gated through
+  one capability table, reported by `GET /v1/models` on the Python gateway.
+- RWKV-7 tool results use RWKV framing and an explicit instruction to answer
+  from the output.
 
 - Python gateway supports catalog-backed chat templates and text role history;
   unknown model IDs are rejected.

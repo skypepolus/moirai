@@ -1,0 +1,193 @@
+"""Install layout of every model Moirae serves, and discovery of what is installed.
+
+Moirae builds one set of executables per model family under
+``<prefix>/bin/<family>/``. The table below records those names so Moirai can
+list the supported models, report what is missing, and generate a gateway
+configuration for exactly the models present on this machine.
+"""
+from __future__ import annotations
+
+import os
+
+from .chat_templates import CATALOG, capabilities
+
+DEFAULT_PREFIX = "~/.moirae"
+PRECISION_ORDER = ("q4_k_m", "q8_0", "fp16")
+ALL_PRECISIONS = ("fp16", "q8_0", "q4_k_m")
+
+
+def _spec(template, tools_dir, tool_prefix, backend_dir, backend, weights,
+          kernels, precisions=ALL_PRECISIONS, **extra):
+    spec = {
+        "template": template,
+        "tools_dir": tools_dir,
+        "tools": {
+            "session_create": tool_prefix + "_session_create",
+            "input_frontend": tool_prefix + "_input_frontend",
+            "output_frontend": tool_prefix + "_output_frontend",
+            "shutdown": tool_prefix + "_shutdown",
+        },
+        "backend_dir": backend_dir,
+        "backend": backend,
+        "weights": weights,
+        "kernels": kernels,
+        "precisions": tuple(precisions),
+    }
+    spec.update(extra)
+    return spec
+
+
+MODELS = (
+    _spec("qwen2.5-32b", "qwen2.5", "qwen", "qwen2.5/32b", "qwen_backend",
+          "qwen_weights_aot.bin", "qwen_kernels.metallib"),
+    _spec("qwen2.5-72b", "qwen2.5/72b", "qwen72", "qwen2.5/72b", "qwen72_backend",
+          "qwen_weights_aot.bin", "granite_kernels.metallib", ("q8_0", "q4_k_m")),
+    _spec("deepseek-r1-distill-qwen-32b", "deepseek-r1-distill-qwen-32b",
+          "deepseek", "deepseek-r1-distill-qwen-32b", "deepseek_backend",
+          "qwen_weights_aot.bin", "deepseek_kernels.metallib"),
+    _spec("deepseek-r1-distill-llama-70b", "deepseek-r1-distill-llama-70b",
+          "r1_llama", "deepseek-r1-distill-llama-70b", "r1_llama_backend",
+          "qwen_weights_aot.bin", "granite_kernels.metallib", ("q8_0", "q4_k_m")),
+    _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
+          "deepseek-v2-lite-chat", "deepseek_v2_backend",
+          "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),
+    _spec("kanana-2-30b-a3b-instruct", "kanana-2-30b-a3b", "kanana",
+          "kanana-2-30b-a3b", "kanana_backend", "kanana_weights_aot.bin", "kanana_kernels.metallib"),
+    _spec("granite-4.0-h-small", "granite-4.0-h-small", "granite_h",
+          "granite-4.0-h-small", "granite_h_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib"),
+    _spec("granite-4.2-8b", "granite-4.2/8b", "granite", "granite-4.2/8b",
+          "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib"),
+    _spec("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
+          "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib"),
+    _spec("mamba-codestral-7b", "mamba-codestral-7b", "codestral",
+          "mamba-codestral-7b", "codestral_backend", "granite_h_weights_aot.bin",
+          "granite_h_kernels.metallib"),
+    _spec("zamba2-7b-instruct", "zamba2-7b-instruct", "zamba2",
+          "zamba2-7b-instruct", "zamba2_backend", "granite_h_weights_aot.bin",
+          "granite_h_kernels.metallib"),
+    _spec("jamba-v0.1", "jamba-v0.1", "jamba", "jamba-v0.1", "jamba_backend",
+          "granite_h_weights_aot.bin", "granite_h_kernels.metallib",
+          ("q8_0", "q4_k_m")),
+    # Ternary models ship a single weight format, built into fp16/.
+    _spec("bitnet-b1.58-2b-4t", "bitnet-b1.58-2b-4t", "bitnet",
+          "bitnet-b1.58-2b-4t", "bitnet_backend", "bitnet_weights_aot.bin",
+          "bitnet_kernels.metallib", ("fp16",), single_precision=True),
+    _spec("falcon3-10b-instruct-1.58bit", "falcon3-10b-instruct-1.58bit",
+          "falcon3", "falcon3-10b-instruct-1.58bit", "falcon3_backend",
+          "bitnet_weights_aot.bin", "falcon3_kernels.metallib", ("fp16",),
+          single_precision=True),
+    # RWKV reads its weights and tokenizer from outside the bin directory and
+    # picks FP16 or Q8_0 from the weights file, so one entry covers both.
+    {
+        "template": "rwkv7-1.5b-20260805",
+        "tools_dir": "rwkv7",
+        "tools": {
+            "session_create": "rwkv7_session_create",
+            "input_frontend": "rwkv7_input",
+            "output_frontend": "rwkv7_output",
+            "shutdown": "rwkv7_shutdown",
+        },
+        "backend_dir": "rwkv7",
+        "backend": "rwkv7_backend",
+        "kernels": "rwkv7_state.metallib",
+        "backend_in_precision_dir": False,
+        "weights_path": "weights/rwkv7-1.5b-20260805-fp16.aot",
+        "tokenizer_path": "models/rwkv7-1.5b-20260805/tokenizer.aot",
+        "precisions": ("fp16",),
+        "single_precision": True,
+    },
+)
+
+# Catalog entries that Moirae has no engine for: a generic alias, and the
+# full-precision masters of the ternary models, which are converted rather
+# than served.
+NOT_SERVED = {"deepseek-r1", "bitnet-b1.58-2b-4t-bf16", "falcon3-10b-instruct"}
+
+
+def model_id(spec, precision):
+    if spec.get("single_precision"):
+        return spec["template"]
+    return "%s-%s" % (spec["template"], precision)
+
+
+def _paths(spec, precision, prefix):
+    """The model's commands and files, with *prefix* left as given."""
+    bin_root = os.path.join(prefix, "bin")
+    tools = {role: os.path.join(bin_root, spec["tools_dir"], name)
+             for role, name in spec["tools"].items()}
+    if spec.get("backend_in_precision_dir", True):
+        backend = os.path.join(bin_root, spec["backend_dir"], precision,
+                               spec["backend"])
+        weights = os.path.join(bin_root, spec["backend_dir"], precision,
+                               spec["weights"])
+    else:
+        backend = os.path.join(bin_root, spec["backend_dir"], spec["backend"])
+        weights = os.path.join(prefix, spec["weights_path"])
+    kernels = os.path.join(os.path.dirname(backend), spec["kernels"])
+    files = dict(tools, backend=backend)
+    return files, [weights, kernels]
+
+
+def model_config(spec, precision, prefix=DEFAULT_PREFIX):
+    """Gateway configuration for one model at one precision."""
+    files, _ = _paths(spec, precision, prefix)
+    config = {"chat_template": spec["template"]}
+    for role in ("session_create", "backend", "shutdown"):
+        config[role] = files[role]
+    for role in ("input_frontend", "output_frontend"):
+        command = [files[role]]
+        if "tokenizer_path" in spec:
+            command += ["--tokenizer", os.path.join(prefix, spec["tokenizer_path"])]
+        config[role] = command if len(command) > 1 else command[0]
+    return config
+
+
+def _executable(path):
+    path = os.path.expanduser(path)
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _precision_label(spec, precision):
+    if spec["template"].startswith("rwkv7"):
+        return "fp16/q8_0"
+    return "ternary" if spec.get("single_precision") else precision
+
+
+def status(prefix=DEFAULT_PREFIX):
+    """Every supported model and precision with the files it still needs."""
+    entries = []
+    for spec in MODELS:
+        precisions = sorted(spec["precisions"], key=PRECISION_ORDER.index)
+        for precision in precisions:
+            files, data = _paths(spec, precision, prefix)
+            missing = [os.path.basename(path) for path in files.values()
+                       if not _executable(path)]
+            missing += [os.path.basename(path) for path in data
+                        if not os.path.isfile(os.path.expanduser(path))]
+            entries.append({
+                "id": model_id(spec, precision),
+                "template": spec["template"],
+                "precision": _precision_label(spec, precision),
+                "installed": not missing,
+                "missing": missing,
+                "capabilities": capabilities(spec["template"]),
+                "_spec": spec,
+                "_precision": precision,
+            })
+    return entries
+
+
+def discover(prefix=DEFAULT_PREFIX):
+    """Configurations for the models whose files are all installed.
+
+    Models keep the registry order, and each model's smaller precisions come
+    first, so the first entry is a sensible default.
+    """
+    return {entry["id"]: model_config(entry["_spec"], entry["_precision"], prefix)
+            for entry in status(prefix) if entry["installed"]}
+
+
+def unregistered_templates():
+    """Catalog templates that are neither registered nor deliberately skipped."""
+    registered = {spec["template"] for spec in MODELS}
+    return sorted(set(CATALOG) - registered - NOT_SERVED)

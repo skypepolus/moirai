@@ -396,6 +396,10 @@ class GatewayTests(unittest.TestCase):
     def test_models_and_completion(self):
         models = json.load(urllib.request.urlopen(self.url + "/v1/models"))
         self.assertEqual(models["data"][0]["id"], "fake")
+        if not self.proc:  # the C gateway does not report capabilities yet
+            self.assertEqual(
+                set(models["data"][0]["moirai"]["capabilities"]),
+                {"client_tools", "mcp_orchestration", "history_memory", "compaction"})
         reply = json.loads(self.post([{"role": "user", "content": "hello"}]))
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")

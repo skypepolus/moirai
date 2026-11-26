@@ -5,7 +5,8 @@
 | OpenAI-compatible request shape | Yes | Yes | Yes, Granite-H | `test_gateway.py` | Supported |
 | Chatbox/Qwen | Yes | Yes | N/A | Live Qwen 2.5 32B smoke test | Chat only |
 | Continue CLI 1.5.47 / Granite-H Q4 | Yes | Yes | Read-only `Read` round trip | Live 2026-11-25 validation plus gateway regression | Supported, read-only |
-| RWKV-7 1.5B / Continue Chat | Yes, native smoke | Yes | Read-only round-trip path | Installed-layout coordinator chat, state handoff, strict tool tests | Supported infrastructure; live model-emitted calls pending |
+| RWKV-7 1.5B / Continue Chat | Yes, native smoke | Yes | Read-only round-trip path | Installed-layout coordinator chat, state handoff, strict tool tests | One real model-emitted `Read` round trip through the gateway (FP16 and Q8_0); reliability across prompts unmeasured; Continue application not tested |
+| Every Moirae model: Qwen 2.5 32B/72B, DeepSeek-R1 Qwen/Llama, DeepSeek-V2-Lite, Kanana-2, Granite 4.0 H and 4.2, Mamba-Codestral, Zamba2, Jamba, BitNet, Falcon3 | Yes (system prompt and history rendered per official template) | Yes | No (chat only) | Template oracle against installed models, Python/C frame parity for all 18 catalog templates, discovery tests | Supported for chat; live-checked on Granite 4.2 8B and Mamba-Codestral |
 | Continue write/terminal actions | Not claimed | Not claimed | Not tested | None | Unsupported |
 | Cline/Roo | Not claimed | Not claimed | Not tested | None | Unsupported |
 | C99 gateway | Yes | Yes | Granite-H call/return round trip | Binary suite and Python/C parity fixtures | Core + client-owned and configured read-only MCP supported; write policy unsupported |

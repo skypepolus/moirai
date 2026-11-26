@@ -23,6 +23,36 @@ Validate configuration without launching a model or HTTP listener:
 python3 -m moirai --config moirai.qwen.json --check-config
 ```
 
+### Supported models and discovery
+
+Moirai knows the install layout of every model Moirae serves (Qwen 2.5 32B and
+72B, DeepSeek-R1-Distill Qwen 32B and Llama 70B, DeepSeek-V2-Lite, Kanana-2,
+Granite 4.0 H Small, Granite 4.2 8B and 30B, Mamba-Codestral, Zamba2, Jamba,
+BitNet, Falcon3 1.58bit, and RWKV-7). Rather than hand-writing a configuration
+for each, list what is installed and generate one for exactly those models:
+
+```bash
+python3 -m moirai --list-models                      # every model, installed or missing files
+python3 -m moirai --discover > moirai.discovered.json
+python3 -m moirai --config moirai.discovered.json    # or build/moirai (C99 gateway)
+```
+
+A model counts as installed only when its session tools, frontends, backend,
+Metal kernel library and weights are all present, so a discovered
+configuration passes the strict executable preflight. IDs are
+`<template>-<precision>` (for example `granite-4.2-8b-q4_k_m`); ternary BitNet
+and Falcon3 and RWKV-7 have a single ID. `--prefix` selects a different Moirae
+install prefix (default `~/.moirae`). The BF16 master weights of BitNet and
+Falcon3 and the generic `deepseek-r1` alias have no engine and are not listed.
+RWKV-7 selects FP16 or Q8_0 from its weights file (`MOIRAE_RWKV7_WEIGHTS`), so
+discovery lists the FP16 file under `~/.moirae/weights`.
+
+`GET /v1/models` on the Python gateway also reports what each model supports
+under `moirai.capabilities`: `client_tools`, `mcp_orchestration`,
+`history_memory` and `compaction`. Today client-owned tools are available for
+Granite 4.0 H Small and RWKV-7 only; other models receive chat only, and a
+request with tools for them is rejected with an explicit error.
+
 `/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
 active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
 unhealthy models return HTTP 503. Readiness responses do not expose configured
@@ -565,7 +595,8 @@ limits are preflighted at startup.
 - Model IDs are the exact configured IDs returned by `GET /v1/models`. Requests that omit `model` use the configured default, or the first configured model if no default is set. An unknown model returns HTTP 404 rather than silently selecting another model. Switching models closes the active session before starting the selected one.
 - The Python gateway accepts `system`, `developer`, `user`, and `assistant` text messages, including text parts in content arrays. If a request exactly extends the active transcript, it sends only the new user message and reuses the session.
 - Model chat layouts are shared through `ananke/chat_templates.json` and `ananke/include/moirae_chat_templates.h`. On a new or rebuilt session the Python gateway renders matching catalog templates and sends them to the frontend in raw mode. ChatML template control tokens are sent as protocol control segments, while message contents remain text. An optional per-model `chat_template` selects a catalog ID independently of the API model ID; invalid explicit IDs fail at startup. See `moirai.qwen.json` for examples.
-- Without a matching catalog template, the Python gateway serializes multi-message history with role labels into user text and the frontend applies its fixed template. This is a compatibility adapter, not native role-aware prompting. Some catalog templates do not preserve all roles; verify their behavior before using them with coding assistants. The C99 gateway ignores `chat_template` and retains its user-text-only behavior.
+- Catalog templates follow each model's official chat template, including a leading system message and earlier assistant turns, so a replayed or restarted conversation keeps its system prompt and history for every supported model. `tests/test_chat_template_oracle.py` renders the same conversations through the installed models' Jinja templates and compares. Intentional differences: Qwen's shorter shared default system prompt, and BitNet's explicit BOS token. Mamba-Codestral and Jamba ship no template; Codestral follows the Mistral v3 layout (system text joins the last user turn) and Jamba, a base model, receives only the last user text. The C99 gateway renders the same styles and is compared byte-for-byte with the Python gateway for every catalog template in `tests/test_parity.py`.
+- Without a matching catalog template, the Python gateway serializes multi-message history with role labels into user text and the frontend applies its fixed template. This is a compatibility adapter, not native role-aware prompting.
 - `<think>` control tokens are passed through as text so UIs can fold reasoning.
 - The Python gateway handles SIGINT and SIGTERM, including SIGINT inherited as
   ignored by a detached launcher. It stops accepting connections, waits for an

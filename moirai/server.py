@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .coordinator import (
     BusyError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
+from . import model_registry
+from .chat_templates import capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
@@ -166,8 +168,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/v1/models", "/models"):
             created = int(time.time())
             self._json(200, {"object": "list", "data": [
-                {"id": name, "object": "model", "created": created, "owned_by": "moirae"}
-                for name in self.coordinator.models]})
+                {"id": name, "object": "model", "created": created, "owned_by": "moirae",
+                 "moirai": {"capabilities": capabilities(
+                     config.get("chat_template", name))}}
+                for name, config in self.coordinator.models.items()]})
         elif path == "/v1/moirai/session":
             self._json(200, {"session": self.coordinator.current()})
         elif path == "/v1/moirai/metrics":
@@ -410,14 +414,57 @@ class Handler(BaseHTTPRequestHandler):
         self._headers(200, "text/event-stream", headers)
 
 
+def _list_models(prefix):
+    entries = model_registry.status(prefix)
+    width = max(len(entry["id"]) for entry in entries)
+    for entry in entries:
+        features = ",".join(name for name, enabled in entry["capabilities"].items()
+                            if enabled) or "chat"
+        state = "installed" if entry["installed"] else "missing " + ", ".join(
+            entry["missing"][:3]) + (" ..." if len(entry["missing"]) > 3 else "")
+        print("%-*s  %-9s  %s  [%s]" % (width, entry["id"], entry["precision"],
+                                        state, features))
+    installed = sum(entry["installed"] for entry in entries)
+    print("%d of %d models installed under %s" % (
+        installed, len(entries), os.path.expanduser(prefix)), file=sys.stderr)
+    return 0
+
+
+def _discover(prefix):
+    models = model_registry.discover(prefix)
+    if not models:
+        print("moirai: no installed models found under %s" % os.path.expanduser(prefix),
+              file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "default_model": next(iter(models)),
+        "session_root": prefix.rstrip("/") + "/session",
+        "ready_timeout": 900, "reply_timeout": 600,
+        "models": models,
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="moirai", description=__doc__)
-    parser.add_argument("--config", required=True, help="JSON file; see moirai.example.json")
+    parser.add_argument("--config", help="JSON file; see moirai.example.json")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--check-config", action="store_true",
                         help="validate configuration without starting a model or server")
+    parser.add_argument("--prefix", default=model_registry.DEFAULT_PREFIX,
+                        help="Moirae install prefix used by --list-models and --discover")
+    parser.add_argument("--list-models", action="store_true",
+                        help="show every supported model and what is installed")
+    parser.add_argument("--discover", action="store_true",
+                        help="print a configuration for the installed models and exit")
     args = parser.parse_args(argv)
+    if args.list_models:
+        return _list_models(args.prefix)
+    if args.discover:
+        return _discover(args.prefix)
+    if not args.config:
+        parser.error("--config is required to run the gateway")
     try:
         config = load_config(args.config)
     except (OSError, ValueError, TypeError, KeyError) as exc:
