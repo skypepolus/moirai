@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -172,6 +173,8 @@ static int load_config(const char* path, char** host, int* port) {
     coord.ready_ms = (t && t->type == J_NUM ? (int)t->num : 900) * 1000;
     t = json_get(root, "reply_timeout");
     coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 600) * 1000;
+    v = json_str(json_get(root, "ownership_root"));
+    coord.ownership_root = v ? expand(v) : expand("~/.moirai/session");
     t = json_get(root, "queue_limit");
     coord.queue_limit = t && t->type == J_NUM ? (int)t->num : 2;
     t = json_get(root, "queue_wait");
@@ -462,6 +465,48 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         }
     }
     const JVal* stream = json_get(req, "stream");
+    const char* requested = json_str(json_get(req, "moirai_session_id"));
+    char managed_sid[17] = "";
+    const char* managed = NULL;
+    if (requested) {
+        int valid_sid = strlen(requested) == 16;
+        for (size_t i = 0; i < strlen(requested) && valid_sid; i++)
+            valid_sid = isxdigit((unsigned char)requested[i]);
+        if ((!strcmp(requested, "new") || valid_sid) &&
+            messages->count == 1 &&
+            !strcmp(json_str(json_get(messages->items[0], "role")), "user")) {
+            const char* active = coord_managed_id(&coord);
+            if (!strcmp(requested, "new")) {
+                if (active) {
+                    respond_error(c, 409, "Conflict", "release the active managed session first");
+                    return;
+                }
+                snprintf(managed_sid, sizeof managed_sid, "%016llX",
+                         ((unsigned long long)time(NULL) << 8 |
+                          (unsigned long long)getpid()) & 0xFFFFFFFFFFFFULL);
+            } else {
+                snprintf(managed_sid, sizeof managed_sid, "%s", requested);
+                for (char* p = managed_sid; *p; p++) *p = (char)toupper((unsigned char)*p);
+                if (active && strcmp(active, managed_sid)) {
+                    respond_error(c, 409, "Conflict", "session is owned by another gateway");
+                    return;
+                }
+            }
+            if (coord_set_managed(&coord, managed_sid,
+                                  !strcmp(requested, "new")) != 0) {
+                respond_error(c, 409, "Conflict", "session is owned by another gateway");
+                return;
+            }
+            managed = managed_sid;
+        } else {
+            respond_error(c, 400, "Bad Request",
+                          "managed sessions require one user message");
+            return;
+        }
+    } else if (coord_managed_id(&coord)) {
+        respond_error(c, 409, "Conflict", "release the active managed session first");
+        return;
+    }
 
     Reply r = {c, stream && stream->type == J_BOOL && stream->boolean, model->name, {0}, {0}};
     new_id(r.id, sizeof r.id);
@@ -488,6 +533,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_printf(&head, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n",
                        allowed_origin);
         if (!allowed_origin) buf_puts(&head, CORS);
+        if (managed)
+            buf_printf(&head, "X-Moirai-Session-Id: %s\r\n", managed);
         buf_puts(&head, "Connection: close\r\n\r\n");
         write_all(c, head.p, head.n);
         buf_free(&head);
@@ -524,6 +571,15 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_puts(&b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
         json_put_string(&b, r.text.p ? r.text.p : "", r.text.n);
         buf_printf(&b, "},\"finish_reason\":\"%s\"}]}", end == 0x17 ? "length" : "stop");
+        if (managed) {
+            size_t old = b.n;
+            b.p[b.n - 1] = '\0';
+            b.n--;
+            buf_puts(&b, ",\"moirai_session_id\":");
+            json_put_string(&b, managed, strlen(managed));
+            buf_putc(&b, '}');
+            (void)old;
+        }
         respond_json(c, 200, "OK", &b);
         buf_free(&b);
     }
@@ -644,8 +700,56 @@ static void* serve(void* arg) {
     else if (rc == 0) {
         size_t plen = strlen(path);
         while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
+        const char* release_prefix = "/v1/moirai/sessions/";
+        const char* release_suffix = "/release";
+        const char* title_suffix = "/title";
         if (strcmp(method, "OPTIONS") == 0) {
             respond(&c, 204, "No Content", "text/plain", "", 0);
+        } else if (strcmp(method, "POST") == 0 &&
+                   !strncmp(path, release_prefix, strlen(release_prefix)) &&
+                   strlen(path) > strlen(release_prefix) + strlen(release_suffix) &&
+                   !strcmp(path + strlen(path) - strlen(release_suffix),
+                           release_suffix)) {
+            char sid[17] = "";
+            size_t n = strlen(path) - strlen(release_prefix) - strlen(release_suffix);
+            if (n != 16) {
+                respond_error(&c, 404, "Not Found", "not found");
+            } else {
+                memcpy(sid, path + strlen(release_prefix), 16);
+                if (coord_release(&coord, sid) != 0)
+                    respond_error(&c, 409, "Conflict",
+                                  "session is not active in this gateway");
+                else {
+                    Buf b = {0};
+                    buf_puts(&b, "{\"status\":\"released\"}");
+                    respond_json(&c, 200, "OK", &b);
+                    buf_free(&b);
+                }
+            }
+        } else if (strcmp(method, "POST") == 0 &&
+                       !strncmp(path, release_prefix, strlen(release_prefix)) &&
+                       strlen(path) > strlen(release_prefix) + strlen(title_suffix) &&
+                       !strcmp(path + strlen(path) - strlen(title_suffix),
+                               title_suffix)) {
+                char sid[17] = "";
+                size_t n = strlen(path) - strlen(release_prefix) - strlen(title_suffix);
+                JVal* body = json_parse(in.p + at, len);
+                const char* title = json_str(json_get(body, "title"));
+                if (n != 16 || !title) {
+                    respond_error(&c, 400, "Bad Request", "bad request: title must be a string");
+                } else {
+                    memcpy(sid, path + strlen(release_prefix), 16);
+                    if (coord_set_title(&coord, sid, title) != 0)
+                        respond_error(&c, 409, "Conflict",
+                                      "session is not active in this gateway");
+                    else {
+                        Buf b = {0};
+                        buf_puts(&b, "{\"status\":\"updated\"}");
+                        respond_json(&c, 200, "OK", &b);
+                        buf_free(&b);
+                    }
+                }
+                json_free(body);
         } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/health") || !strcmp(path, "/"))) {
             Buf b = {0};
             buf_puts(&b, "{\"status\":\"ok\"}");
@@ -653,6 +757,19 @@ static void* serve(void* arg) {
             buf_free(&b);
         } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
             handle_models(&c);
+        } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/session")) {
+            Buf b = {0};
+            const char* sid = coord_managed_id(&coord);
+            buf_puts(&b, "{\"session\":");
+            if (sid) {
+                buf_puts(&b, "{\"session_id\":");
+                json_put_string(&b, sid, strlen(sid));
+                buf_puts(&b, ",\"managed\":true}}");
+            } else {
+                buf_puts(&b, "null}");
+            }
+            respond_json(&c, 200, "OK", &b);
+            buf_free(&b);
         } else if (strcmp(method, "GET") == 0 &&
                    (!strcmp(path, "/ready") || !strcmp(path, "/v1/moirai/readiness"))) {
             int ready = coord_readiness(&coord, NULL);
@@ -720,6 +837,8 @@ int main(int argc, char** argv) {
     pthread_mutex_init(&coord.lock, NULL);
     pthread_mutex_init(&coord.admission, NULL);
     pthread_cond_init(&coord.admission_cond, NULL);
+    coord.conversation_fd = -1;
+    coord.owner_fd = -1;
     if (load_config(config, &host, &port) != 0) return 1;
     if (check_config) {
         printf("configuration is valid: %s\n", config);

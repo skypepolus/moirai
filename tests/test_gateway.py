@@ -413,6 +413,84 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(ready["status"], "ready")
         self.assertEqual(ready["model"], "fake")
 
+    def test_c_compatible_managed_create_current_and_release(self):
+        reply = json.loads(self.post(
+            [{"role": "user", "content": "managed one"}],
+            moirai_session_id="new"))
+        session_id = reply["moirai_session_id"]
+        current = json.load(urllib.request.urlopen(
+            self.url + "/v1/moirai/session"))["session"]
+        self.assertEqual(current["session_id"], session_id)
+        self.assertTrue(current["managed"])
+        request = urllib.request.Request(
+            self.url + "/v1/moirai/sessions/" + session_id + "/release",
+            b"{}", {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request) as response:
+            self.assertEqual(json.load(response)["status"], "released")
+        record_path = Path(self.ownership.name) / session_id / "conversation.json"
+        if self.proc:
+            record = json.loads(record_path.read_text())
+            self.assertEqual(record["status"], "clean")
+            self.assertEqual([m["content"] for m in record["messages"]],
+                             ["managed one", "echo: managed one"])
+
+        resumed = json.loads(self.post(
+            [{"role": "user", "content": "managed two"}],
+            moirai_session_id=session_id))
+        self.assertEqual(resumed["moirai_session_id"], session_id)
+        if self.proc:
+            title = urllib.request.Request(
+                self.url + "/v1/moirai/sessions/" + session_id + "/title",
+                json.dumps({"title": "C managed"}).encode(),
+                {"Content-Type": "application/json"})
+            urllib.request.urlopen(title).close()
+            release = urllib.request.Request(
+                self.url + "/v1/moirai/sessions/" + session_id + "/release",
+                b"{}", {"Content-Type": "application/json"})
+            urllib.request.urlopen(release).close()
+            from moirai.conversation import Conversation
+            conversation = Conversation(
+                self.ownership.name, session_id, create=False)
+            try:
+                self.assertEqual(conversation.data["status"], "clean")
+                self.assertEqual(len(conversation.data["messages"]), 4)
+            finally:
+                conversation.close()
+            self.assertEqual(json.loads(record_path.read_text())["title"], "C managed")
+            config = json.loads(Path(self.cfg).read_text())
+            config["models"]["fake"]["chat_template"] = "qwen2.5-32b"
+            coordinator = Coordinator(
+                config["models"], self.tmp.name, ready_timeout=20,
+                reply_timeout=20, ownership_root=self.ownership.name,
+                queue_limit=0)
+            try:
+                events = list(coordinator.generate(
+                    "fake", [("user", "python continues")], session_id))
+                self.assertIn("echo:", "".join(
+                    value for kind, value in events if kind == "text"))
+                coordinator.release(session_id)
+            finally:
+                coordinator.close()
+
+    def test_python_managed_conversation_can_resume_through_c(self):
+        if not self.proc:
+            self.skipTest("C handoff test")
+        config = json.loads(Path(self.cfg).read_text())
+        coordinator = Coordinator(
+            config["models"], self.tmp.name, ready_timeout=20, reply_timeout=20,
+            ownership_root=self.ownership.name, queue_limit=0)
+        try:
+            events = list(coordinator.generate(
+                "fake", [("user", "python one")], "new"))
+            session_id = next(value for kind, value in events if kind == "session")
+            coordinator.release(session_id)
+        finally:
+            coordinator.close()
+        continued = json.loads(self.post(
+            [{"role": "user", "content": "C continues"}],
+            moirai_session_id=session_id))
+        self.assertEqual(continued["moirai_session_id"], session_id)
+
     def test_config_preflight_rejects_missing_executable_without_starting(self):
         config = {
             "models": {

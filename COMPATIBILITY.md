@@ -21,4 +21,7 @@ ChatML and Granite-H first-turn frames and exact transcript-extension reuse
 now have Python/C byte parity.
 It intentionally does not claim Python-only managed ownership, compaction,
 memory, MCP execution, role-aware templates, or client-tool continuations.
+Basic managed create/resume/release/title and clean Python-compatible
+conversation replay are now covered; exact engine-link, fork, and crash
+recovery parity remain unclaimed.
 See Roadmap Phases 13 and 14 for the feature-gated parity and measurement plan.

@@ -32,6 +32,12 @@ typedef struct {
     const char* root; /* session directory root, e.g. ~/.moirae/session */
     int ready_ms, reply_ms;
     int queue_limit, queue_wait_ms;
+    const char* ownership_root;
+    int managed;
+    char managed_id[17];
+    char* managed_title;
+    int conversation_fd;
+    int owner_fd;
     unsigned long generations, active, busy_rejections, queue_rejections, queue_timeouts;
     unsigned long queued;
     pthread_mutex_t admission;
@@ -57,6 +63,10 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
 /* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */
 int coord_readiness(Coord* c, const char* model);
 const char* coord_current_model(Coord* c);
+const char* coord_managed_id(Coord* c);
+int coord_set_managed(Coord* c, const char* session_id, int create);
+int coord_release(Coord* c, const char* session_id);
+int coord_set_title(Coord* c, const char* session_id, const char* title);
 void coord_metrics_json(Coord* c, Buf* out);
 
 void coord_close(Coord* c);

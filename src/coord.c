@@ -9,10 +9,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "buf.h"
+#include "json.h"
 #include "wire.h"
 
 struct Session {
@@ -360,6 +362,7 @@ static void remember(Session* s, ChatMessage* messages, size_t n,
         free(s->messages[i].role);
         free(s->messages[i].content);
     }
+
     free(s->messages);
     s->messages = calloc(n + 1, sizeof *s->messages);
     s->nmessages = n + 1;
@@ -369,6 +372,100 @@ static void remember(Session* s, ChatMessage* messages, size_t n,
     }
     s->messages[n].role = strdup("assistant");
     s->messages[n].content = strdup(assistant ? assistant : "");
+}
+
+static void write_managed_conversation(Coord* c, ChatMessage* messages,
+                                       size_t n) {
+    if (!c->managed || !c->ownership_root) return;
+    char path[1024], temporary[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json",
+             c->ownership_root, c->managed_id);
+    snprintf(temporary, sizeof temporary, "%s.tmp", path);
+    FILE* file = fopen(temporary, "w");
+    if (!file) return;
+    Buf out = {0};
+    buf_puts(&out, "{\"version\":1,\"id\":");
+    json_put_string(&out, c->managed_id, strlen(c->managed_id));
+    buf_puts(&out, ",\"title\":");
+    if (c->managed_title)
+        json_put_string(&out, c->managed_title, strlen(c->managed_title));
+    else
+        buf_puts(&out, "null");
+    buf_puts(&out, ",\"complete\":true,\"pending\":false,"
+                  "\"pending_user\":null,\"replayable\":true,"
+                  "\"status\":\"active\",\"messages\":[");
+    for (size_t i = 0; i < n; i++) {
+        if (i) buf_putc(&out, ',');
+        buf_puts(&out, "{\"role\":");
+        json_put_string(&out, messages[i].role, strlen(messages[i].role));
+        buf_puts(&out, ",\"content\":");
+        json_put_string(&out, messages[i].content, strlen(messages[i].content));
+        buf_putc(&out, '}');
+    }
+    buf_puts(&out, "],\"links\":[]}");
+    fwrite(out.p, 1, out.n, file);
+    fflush(file);
+    fsync(fileno(file));
+    fclose(file);
+    chmod(temporary, 0600);
+    rename(temporary, path);
+    buf_free(&out);
+}
+
+static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
+                                     size_t* total) {
+    if (!c->managed || c->cur) {
+        *total = n;
+        return incoming;
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json",
+             c->ownership_root, c->managed_id);
+    FILE* file = fopen(path, "rb");
+    if (!file) {
+        *total = n;
+        return incoming;
+    }
+    Buf text = {0};
+    char tmp[4096];
+    size_t bytes;
+    while ((bytes = fread(tmp, 1, sizeof tmp, file)) > 0)
+        buf_put(&text, tmp, bytes);
+    fclose(file);
+    JVal* root = json_parse(text.p ? text.p : "", text.n);
+    const JVal* messages = json_get(root, "messages");
+    if (!messages || messages->type != J_ARR) {
+        json_free(root);
+        buf_free(&text);
+        *total = n;
+        return incoming;
+    }
+    ChatMessage* combined = calloc(messages->count + n, sizeof *combined);
+    for (size_t i = 0; i < messages->count; i++) {
+        const char* role = json_str(json_get(messages->items[i], "role"));
+        const char* content = json_str(json_get(messages->items[i], "content"));
+        if (!role || !content) {
+            for (size_t j = 0; j < i; j++) {
+                free(combined[j].role);
+                free(combined[j].content);
+            }
+            free(combined);
+            json_free(root);
+            buf_free(&text);
+            *total = n;
+            return incoming;
+        }
+        combined[i].role = strdup(role);
+        combined[i].content = strdup(content);
+    }
+    for (size_t i = 0; i < n; i++) {
+        combined[messages->count + i].role = strdup(incoming[i].role);
+        combined[messages->count + i].content = strdup(incoming[i].content);
+    }
+    *total = messages->count + n;
+    json_free(root);
+    buf_free(&text);
+    return combined;
 }
 
 typedef struct {
@@ -484,28 +581,38 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     }
     c->generations++;
     c->active = 1;
+    size_t effective_n;
+    ChatMessage* effective = managed_messages(c, messages, n, &effective_n);
     int reuse = c->cur && c->cur->model == model &&
-                same_messages(c->cur, messages, n - 1);
+                same_messages(c->cur, effective, effective_n - 1);
     if (!reuse) {
         session_close(c->cur);
         c->cur = session_open(c, model, err, errlen);
     }
     Session* s = c->cur;
     Buf prompt = {0};
-    int raw = render_prompt(model, messages, n, !reuse, &prompt);
+    int raw = render_prompt(model, effective, effective_n, !reuse, &prompt);
     TextCollector collector = {emit, ctx, {0}};
     if (s && session_send(s, &prompt, raw, err, errlen) == 0 &&
         session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
         rc = 0;
     buf_free(&prompt);
     if (rc == 0 && *end != 0x18) {
-        remember(s, messages, n,
+        remember(s, effective, effective_n,
                  collector.text.p ? collector.text.p : "");
+        write_managed_conversation(c, s->messages, s->nmessages);
     } else {
         session_close(c->cur);
         c->cur = NULL;
     }
     buf_free(&collector.text);
+    if (effective != messages) {
+        for (size_t i = 0; i < effective_n; i++) {
+            free(effective[i].role);
+            free(effective[i].content);
+        }
+        free(effective);
+    }
     pthread_mutex_unlock(&c->lock);
     c->active = 0;
     pthread_mutex_lock(&c->admission);
@@ -536,6 +643,117 @@ const char* coord_current_model(Coord* c) {
     return name;
 }
 
+const char* coord_managed_id(Coord* c) {
+    return c->managed ? c->managed_id : NULL;
+}
+
+int coord_set_managed(Coord* c, const char* session_id, int create) {
+    pthread_mutex_lock(&c->lock);
+    if (c->managed && strcmp(c->managed_id, session_id))
+        goto conflict;
+    if (!c->managed && c->ownership_root) {
+        char directory[1024], path[1024];
+        if (mkdir(c->ownership_root, 0700) != 0 && errno != EEXIST)
+            goto conflict;
+        chmod(c->ownership_root, 0700);
+        snprintf(directory, sizeof directory, "%s/%s",
+                 c->ownership_root, session_id);
+        if (mkdir(directory, 0700) != 0 && errno != EEXIST) goto conflict;
+        chmod(directory, 0700);
+        snprintf(path, sizeof path, "%s/conversation.lock", directory);
+        c->conversation_fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+        if (c->conversation_fd < 0 ||
+            flock(c->conversation_fd, LOCK_EX | LOCK_NB) != 0)
+            goto conflict;
+        snprintf(path, sizeof path, "%s/owner.lock", directory);
+        c->owner_fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+        if (c->owner_fd < 0 || flock(c->owner_fd, LOCK_EX | LOCK_NB) != 0)
+            goto conflict;
+        if (!create) {
+            snprintf(path, sizeof path, "%s/conversation.json", directory);
+            if (access(path, R_OK) != 0) goto conflict;
+        }
+    }
+    c->managed = 1;
+    snprintf(c->managed_id, sizeof c->managed_id, "%s", session_id);
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+conflict:
+    if (c->conversation_fd >= 0) {
+        close(c->conversation_fd);
+        c->conversation_fd = -1;
+    }
+    if (c->owner_fd >= 0) {
+        close(c->owner_fd);
+        c->owner_fd = -1;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return -1;
+}
+
+int coord_release(Coord* c, const char* session_id) {
+    pthread_mutex_lock(&c->lock);
+    if (!c->managed || strcmp(c->managed_id, session_id)) {
+        pthread_mutex_unlock(&c->lock);
+        return -1;
+    }
+    session_close(c->cur);
+    c->cur = NULL;
+    char path[1024], temporary[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json",
+             c->ownership_root, session_id);
+    FILE* file = fopen(path, "r");
+    if (file) {
+        Buf text = {0};
+        char tmp[4096];
+        size_t n;
+        while ((n = fread(tmp, 1, sizeof tmp, file)) > 0)
+            buf_put(&text, tmp, n);
+        fclose(file);
+        char* status = strstr(text.p, "\"status\":\"active\"");
+        if (status) {
+            memmove(status + 16, status + 17,
+                    text.n - (size_t)(status + 17 - text.p) + 1);
+            memcpy(status, "\"status\":\"clean\"", 16);
+            text.n--;
+            snprintf(temporary, sizeof temporary, "%s.tmp", path);
+            file = fopen(temporary, "w");
+            if (file) {
+                fwrite(text.p, 1, text.n, file);
+                fflush(file);
+                fsync(fileno(file));
+                fclose(file);
+                chmod(temporary, 0600);
+                rename(temporary, path);
+            }
+        }
+        buf_free(&text);
+    }
+    c->managed = 0;
+    c->managed_id[0] = 0;
+    free(c->managed_title);
+    c->managed_title = NULL;
+    if (c->owner_fd >= 0) close(c->owner_fd);
+    if (c->conversation_fd >= 0) close(c->conversation_fd);
+    c->owner_fd = c->conversation_fd = -1;
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+int coord_set_title(Coord* c, const char* session_id, const char* title) {
+    pthread_mutex_lock(&c->lock);
+    if (!c->managed || strcmp(c->managed_id, session_id)) {
+        pthread_mutex_unlock(&c->lock);
+        return -1;
+    }
+    free(c->managed_title);
+    c->managed_title = title && title[0] ? strdup(title) : NULL;
+    if (c->cur) write_managed_conversation(
+            c, c->cur->messages, c->cur->nmessages);
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
 void coord_metrics_json(Coord* c, Buf* out) {
     pthread_mutex_lock(&c->admission);
     buf_printf(out,
@@ -551,5 +769,8 @@ void coord_close(Coord* c) {
     pthread_mutex_lock(&c->lock);
     session_close(c->cur);
     c->cur = NULL;
+    if (c->owner_fd >= 0) close(c->owner_fd);
+    if (c->conversation_fd >= 0) close(c->conversation_fd);
+    c->owner_fd = c->conversation_fd = -1;
     pthread_mutex_unlock(&c->lock);
 }

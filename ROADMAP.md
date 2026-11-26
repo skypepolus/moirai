@@ -650,6 +650,15 @@ exact-extension reuse (`raw`, then `normal`) for Qwen ChatML and Granite-H.
 **Exit:** Python can release a completed session and C can resume it, and the
 reverse handoff passes for a supported template without history loss.
 
+**Checkpoint:** C now persists a Python-readable canonical conversation schema
+under the configured ownership root, holds non-blocking `conversation.lock`
+and `owner.lock` files, supports managed create/current/release/title APIs, and
+replays persisted messages after a released managed restart. Bidirectional
+fake-engine handoff passes: Python-created clean history resumes through C,
+and C-created clean history is accepted and replayed by Python. C currently
+clears engine links and intentionally forces replay on the next owner; exact
+engine-link handoff, forks, and full crash-maintenance parity remain open.
+
 ### 13.4. Client-owned tool calls
 
 - Parse and validate OpenAI `tools`, assistant `tool_calls`, and role `tool`
