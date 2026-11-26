@@ -14,8 +14,11 @@ reflection cases after one fix. With RWKV-7 1.5B through the Python gateway, the
 Continue CLI `Read` round trip passed 6 of 6 (`tests/e2e_continue.py`); the model
 answers simple arithmetic wrongly, which is a model limit. The live runs found a
 real bug: "new" managed session IDs repeated and silently adopted an older
-conversation's transcript (fixed, with a regression test). Open defects and the
-quality plan are in [ROADMAP.md](ROADMAP.md) Phase 16.
+conversation's transcript (fixed, with a regression test). Three gateway
+lock-up defects were then fixed with tests: a failed first turn orphaned its
+session, shutdown waited on session start-up, and a wrong `session_root` hung
+silently. Open defects and the quality plan are in [ROADMAP.md](ROADMAP.md)
+Phase 16.
 
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real
@@ -168,9 +171,8 @@ flow.
 
 ## Next steps (Phase 16)
 
-1. Fix the open gateway defects found live: a failed first turn orphans its
-   managed session, shutdown waits on session start-up, and a wrong
-   `session_root` hangs silently.
+1. Decide how empty engine session directories under `~/.moirae/session` are
+   collected; the three lock-up defects found live are fixed.
 2. Resolve the runaway replies past end tokens (Granite 4.2, Mamba-Codestral)
    in Moirae.
 3. Add continuous integration with a fast tier (unit, parity, ASan/UBSan) and a

@@ -8,6 +8,14 @@
   the clock with the process ID) and then silently adopt an older session's
   conversation, leaking its transcript into the prompt. IDs are now random
   64-bit values and creating a session over an existing conversation is refused.
+- C gateway: a failed first turn of a "new" managed session now returns the
+  session ID in the error (`error.moirai_session_id`) so it can be released;
+  before, every later request got 409 until a restart.
+- C gateway: `SIGTERM` is no longer ignored while a session is starting or a
+  reply is being awaited, and engine processes that ignore shutdown are signalled
+  after 3 s instead of 30 s once the gateway is stopping.
+- C gateway: a `session_root` that does not match where Moirae creates sessions
+  fails immediately with a clear error instead of waiting out `ready_timeout`.
 - C gateway: `MOIRAI_DEBUG_TOOL_CALLS=1` logs the text of a rejected tool call to
   stderr (off by default, because it can contain conversation text).
 

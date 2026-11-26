@@ -866,19 +866,26 @@ fake engines and unit fixtures.
   IDs are now random 64-bit values and creating over an existing conversation is
   refused, as in the Python gateway. Regression test:
   `test_c_new_managed_sessions_never_share_a_conversation`.
-- **Open: a failed first turn orphans the session.** When the first request of a
-  "new" managed session fails (for example an unparseable tool call), the client
-  never receives the session ID, so it cannot release it and every later request
-  gets 409 until the gateway restarts. Return the ID in error responses or
-  release a session whose first turn failed.
-- **Open: shutdown waits on session start-up.** `SIGTERM` is ignored while a
-  worker thread is in `wait_ready`, which can last until `ready_timeout`
-  (default 900 s). Make start-up interruptible.
-- **Open: a wrong `session_root` fails slowly and silently.** The gateway polls
+- **Fixed: a failed first turn orphaned the session.** The client never received
+  the new session's ID, so it could not release it and every later request got 409
+  until the gateway restarted. Failure responses (502, 503, 429) now carry
+  `error.moirai_session_id`, and streaming responses already sent it in a header.
+  Regression test: `test_c_failed_first_turn_returns_a_releasable_session_id`.
+- **Fixed: shutdown waited on session start-up.** `SIGTERM` was ignored while a
+  worker thread was in `wait_ready` (up to `ready_timeout`, 900 s by default), and
+  generation waits and engine termination had no stop check either. Start-up and
+  reply waits now notice a stop request within 200 ms, and engine processes that
+  ignore shutdown are signalled after 3 s instead of 30 s. Checked live: `SIGTERM`
+  0.4 s into a real Granite start-up exited in 0.5 s with no leftover processes.
+  Regression test: `test_c_shutdown_does_not_wait_for_session_startup`.
+- **Fixed: a wrong `session_root` hung silently.** The gateway polled
   `<session_root>/<id>/backend.sock`, but Moirae's session tools always create
-  sessions under `~/.moirae/session`. A mismatched `session_root` hangs until
-  `ready_timeout`. Check the directory early, and make `--discover` the only
-  documented way to produce it.
+  sessions under `~/.moirae/session`. It now checks that `<session_root>/<id>`
+  exists as soon as the session tool returns the ID and fails in milliseconds with
+  an error naming `session_root`. Regression test: `test_c_wrong_session_root_fails_fast`.
+- **Open: empty engine session directories accumulate.** A released or failed
+  session leaves its directory under `~/.moirae/session` (2,447 were found).
+  Decide who collects them; the Python `maintenance gc` handles linked sessions only.
 - **Open: unterminated tool calls (watch).** One malformed Granite reply (valid
   JSON then `[]}`, no `</tool_call>`) was seen, but only while the leak above was
   active. It has not recurred; keep the evaluation running before treating it
