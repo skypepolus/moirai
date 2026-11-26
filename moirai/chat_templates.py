@@ -49,6 +49,20 @@ def render_chatml_segments(model, messages):
     return segments
 
 
+def _roles(messages):
+    """Messages with the developer role folded into system."""
+    return [("system" if role == "developer" else role, content)
+            for role, content in messages]
+
+
+def _split_system(messages):
+    """The leading system message's text (or None) and the remaining messages."""
+    messages = _roles(messages)
+    if messages and messages[0][0] == "system":
+        return messages[0][1], messages[1:]
+    return None, messages
+
+
 def render(model, messages):
     spec = CATALOG.get(model)
     if spec is None:
@@ -60,66 +74,80 @@ def render(model, messages):
         return "".join(text for _, text in render_chatml_segments(model, messages))
 
     if style == "chatml_no_system":
-        parts = []
-        for role, content in messages:
-            if role in ("system", "developer"):
-                continue
-            if role == "assistant":
-                parts.append("<|im_start|>assistant\n%s<|im_end|>\n" % content)
-            else:
-                parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
+        parts = ["<|im_start|>%s\n%s<|im_end|>\n" % (role, content)
+                 for role, content in _roles(messages)]
         parts.append("<|im_start|>assistant\n")
         return "".join(parts)
 
     if style == "chatml_empty_system":
-        parts = ["<|im_start|>system\n<|im_end|>\n"]
-        for role, content in messages:
-            if role in ("system", "developer"):
-                continue
-            if role == "assistant":
-                parts.append("<|im_start|>assistant\n%s<|im_end|>\n" % content)
-            else:
-                parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
-        if spec.get("thinking"):
-            parts.append("<|im_start|>assistant\n<think>\n")
-        else:
-            parts.append("<|im_start|>assistant\n")
+        thinking = spec.get("thinking")
+        system, rest = _split_system(messages)
+        parts = ["<|im_start|>system\n%s<|im_end|>\n" % (system or "")]
+        for role, content in rest:
+            if role == "assistant" and thinking:
+                # Earlier replies carry no reasoning; the template marks that.
+                content = "<think></think>" + content
+            parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
+        parts.append("<|im_start|>assistant\n<think>\n" if thinking
+                     else "<|im_start|>assistant\n")
         return "".join(parts)
 
     if style == "deepseek":
-        parts = ["<｜begin▁of▁sentence｜>"]
+        messages = _roles(messages)
+        system = ""
         for role, content in messages:
-            if role in ("system", "developer"):
-                continue
+            if role == "system":
+                system = content
+        parts = ["<｜begin▁of▁sentence｜>", system]
+        for role, content in messages:
             if role == "assistant":
-                parts.append("<｜Assistant｜>%s" % content)
-            else:
+                content = content.split("</think>")[-1]
+                parts.append("<｜Assistant｜>%s<｜end▁of▁sentence｜>" % content)
+            elif role == "user":
                 parts.append("<｜User｜>%s" % content)
         parts.append("<｜Assistant｜><think>\n")
         return "".join(parts)
 
     if style == "deepseek_v2":
-        user = messages[-1][1] if messages[-1][0] == "user" else ""
-        return "<｜begin▁of▁sentence｜>User: %s\n\nAssistant:" % user
+        parts = ["<｜begin▁of▁sentence｜>"]
+        for role, content in _roles(messages):
+            if role == "user":
+                parts.append("User: %s\n\n" % content)
+            elif role == "assistant":
+                parts.append("Assistant: %s<｜end▁of▁sentence｜>" % content)
+            else:
+                parts.append("%s\n\n" % content)
+        parts.append("Assistant:")
+        return "".join(parts)
 
     if style == "granite_h":
-        parts = []
-        if default_system:
-            parts.append("<|start_of_role|>system<|end_of_role|>%s<|end_of_text|>\n" % default_system)
-        for role, content in messages:
-            if role in ("system", "developer"):
+        system, rest = _split_system(messages)
+        parts = ["<|start_of_role|>system<|end_of_role|>%s<|end_of_text|>\n"
+                 % (system if system is not None else default_system)]
+        for role, content in rest:
+            if role == "system":
                 continue
-            parts.append("<|start_of_role|>%s<|end_of_role|>%s<|end_of_text|>\n" % (role, content))
+            parts.append("<|start_of_role|>%s<|end_of_role|>%s<|end_of_text|>\n"
+                         % (role, content))
         parts.append("<|start_of_role|>assistant<|end_of_role|>")
         return "".join(parts)
 
     if style == "falcon":
-        user = messages[-1][1] if messages[-1][0] == "user" else ""
-        return "<|user|>\n%s\n<|assistant|>\n" % user
+        parts = []
+        for role, content in _roles(messages):
+            if role == "assistant":
+                parts.append("<|assistant|>\n%s<|endoftext|>\n" % content)
+            else:
+                parts.append("<|%s|>\n%s\n" % (role, content))
+        parts.append("<|assistant|>\n")
+        return "".join(parts)
 
     if style == "bitnet":
-        user = messages[-1][1] if messages[-1][0] == "user" else ""
-        return "<|begin_of_text|>User: %s<|eot_id|>Assistant: " % user
+        parts = ["<|begin_of_text|>"]
+        for role, content in _roles(messages):
+            parts.append("%s: %s<|eot_id|>" % (role.capitalize(), content.strip()))
+        parts.append("Assistant: ")
+        return "".join(parts)
 
     if style == "base":
         user = messages[-1][1] if messages[-1][0] == "user" else ""
@@ -140,7 +168,35 @@ def render(model, messages):
         return "".join(parts)
 
     if style == "mistral":
-        user = messages[-1][1] if messages[-1][0] == "user" else ""
-        return "<s>[INST]%s[/INST]" % user
+        # Mistral v3: the system text joins the last user turn.
+        messages = _roles(messages)
+        system = "\n\n".join(c for r, c in messages if r == "system")
+        turns = [(r, c) for r, c in messages if r != "system"]
+        last_user = max((i for i, (r, _) in enumerate(turns) if r == "user"),
+                        default=None)
+        parts = ["<s>"]
+        for index, (role, content) in enumerate(turns):
+            if role == "assistant":
+                parts.append("%s</s>" % content)
+            else:
+                if index == last_user and system:
+                    content = system + "\n\n" + content
+                parts.append("[INST]%s[/INST]" % content)
+        return "".join(parts)
 
     return None
+
+
+# Templates whose tool-call syntax Moirai can both prompt for and parse.
+CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
+
+
+def capabilities(template):
+    """What the gateway can offer for a model with this chat template."""
+    style = CATALOG.get(template, {}).get("style")
+    return {
+        "client_tools": template in CLIENT_TOOL_TEMPLATES,
+        "mcp_orchestration": style in ("granite_h", "rwkv"),
+        "history_memory": template == "granite-4.0-h-small",
+        "compaction": style in ("chatml", "granite_h"),
+    }

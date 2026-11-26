@@ -152,6 +152,8 @@ static int load_config(const char* path, char** host, int* port) {
             const char* system = json_str(json_get(spec, "default_system"));
             out->template_style = style ? strdup(style) : NULL;
             out->default_system = system ? strdup(system) : NULL;
+            const JVal* thinking = json_get(spec, "thinking");
+            out->thinking = thinking && thinking->type == J_BOOL && thinking->boolean;
         }
         if (!load_cmd(json_get(m, "session_create"), &out->create) ||
             !load_cmd(json_get(m, "backend"), &out->backend) ||

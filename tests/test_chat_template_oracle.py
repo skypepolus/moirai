@@ -1,0 +1,194 @@
+"""Multi-turn chat-template rendering for every model Moirae serves.
+
+The expected prompts were taken from each model's official Jinja template.
+When the model directories are installed under ~/.moirae/models, the same
+conversations are also rendered through those templates and compared.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from moirai.chat_templates import CATALOG, render  # noqa: E402
+
+CONVERSATION = [("system", "Be brief."), ("user", "one"),
+                ("assistant", "ans"), ("user", "two")]
+
+CASES = {
+    "deepseek-r1-distill-qwen-32b":
+        "<｜begin▁of▁sentence｜>Be brief.<｜User｜>one<｜Assistant｜>ans"
+        "<｜end▁of▁sentence｜><｜User｜>two<｜Assistant｜><think>\n",
+    "deepseek-v2-lite-chat":
+        "<｜begin▁of▁sentence｜>Be brief.\n\nUser: one\n\nAssistant: ans"
+        "<｜end▁of▁sentence｜>User: two\n\nAssistant:",
+    "kanana-2-30b-a3b-instruct":
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
+        "<|im_start|>assistant\n",
+    "zamba2-7b-instruct":
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
+        "<|im_start|>assistant\n",
+    "falcon3-10b-instruct":
+        "<|system|>\nBe brief.\n<|user|>\none\n<|assistant|>\nans<|endoftext|>\n"
+        "<|user|>\ntwo\n<|assistant|>\n",
+    "bitnet-b1.58-2b-4t":
+        "<|begin_of_text|>System: Be brief.<|eot_id|>User: one<|eot_id|>"
+        "Assistant: ans<|eot_id|>User: two<|eot_id|>Assistant: ",
+    "granite-4.0-h-small":
+        "<|start_of_role|>system<|end_of_role|>Be brief.<|end_of_text|>\n"
+        "<|start_of_role|>user<|end_of_role|>one<|end_of_text|>\n"
+        "<|start_of_role|>assistant<|end_of_role|>ans<|end_of_text|>\n"
+        "<|start_of_role|>user<|end_of_role|>two<|end_of_text|>\n"
+        "<|start_of_role|>assistant<|end_of_role|>",
+    "granite-4.2-8b":
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>ans<|im_end|>\n"
+        "<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    # Mistral v3 convention (system text joins the last user turn); the model
+    # ships no chat template to compare against.
+    "mamba-codestral-7b":
+        "<s>[INST]one[/INST]ans</s>[INST]Be brief.\n\ntwo[/INST]",
+    "qwen2.5-32b":
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
+        "<|im_start|>assistant\n",
+}
+
+MODEL_DIRECTORIES = {
+    "qwen2.5-32b": "qwen2.5-32b-instruct",
+    "qwen2.5-72b": "qwen2.5-72b-instruct",
+    "deepseek-r1-distill-qwen-32b": "deepseek-r1-distill-qwen-32b",
+    "deepseek-r1-distill-llama-70b": "deepseek-r1-distill-llama-70b",
+    "deepseek-v2-lite-chat": "deepseek-v2-lite-chat",
+    "kanana-2-30b-a3b-instruct": "kanana-2-30b-a3b-instruct",
+    "falcon3-10b-instruct-1.58bit": "falcon3-10b-instruct-1.58bit",
+    "bitnet-b1.58-2b-4t": "bitnet-b1.58-2b-4t",
+    "zamba2-7b-instruct": "zamba2-7b-instruct",
+    "granite-4.0-h-small": "granite-4.0-h-small",
+    "granite-4.2-8b": "granite-4.2-8b",
+    "granite-4.2-30b": "granite-4.2-30b",
+}
+
+
+class MultiTurnRenderingTests(unittest.TestCase):
+    def test_system_prompt_and_history_are_rendered(self):
+        for model, expected in CASES.items():
+            with self.subTest(model=model):
+                self.assertEqual(render(model, CONVERSATION), expected)
+
+    def test_single_user_turn_is_unchanged_by_multi_turn_support(self):
+        # Byte parity with the C frontends' first-turn layouts is checked in
+        # test_gateway; these anchors catch accidental drift.
+        self.assertEqual(
+            render("deepseek-v2-lite-chat", [("user", "hi")]),
+            "<｜begin▁of▁sentence｜>User: hi\n\nAssistant:")
+        self.assertEqual(
+            render("falcon3-10b-instruct", [("user", "hi")]),
+            "<|user|>\nhi\n<|assistant|>\n")
+        self.assertEqual(
+            render("bitnet-b1.58-2b-4t", [("user", "hi")]),
+            "<|begin_of_text|>User: hi<|eot_id|>Assistant: ")
+        self.assertEqual(
+            render("mamba-codestral-7b", [("user", "hi")]), "<s>[INST]hi[/INST]")
+
+    def test_defaults_apply_only_without_a_system_message(self):
+        default = "You are a helpful assistant. Please ensure responses are professional"
+        self.assertIn(default, render("granite-4.0-h-small", [("user", "hi")]))
+        self.assertNotIn(default, render("granite-4.0-h-small", CONVERSATION))
+        self.assertTrue(render("granite-4.2-8b", [("user", "hi")]).startswith(
+            "<|im_start|>system\n<|im_end|>\n"))
+
+    def test_deepseek_drops_earlier_reasoning_and_uses_last_system_prompt(self):
+        rendered = render("deepseek-r1-distill-qwen-32b", [
+            ("system", "first"), ("system", "second"), ("user", "a"),
+            ("assistant", "<think>x</think>final"), ("user", "b")])
+        self.assertEqual(
+            rendered,
+            "<｜begin▁of▁sentence｜>second<｜User｜>a<｜Assistant｜>final"
+            "<｜end▁of▁sentence｜><｜User｜>b<｜Assistant｜><think>\n")
+
+    def test_developer_role_is_treated_as_system(self):
+        self.assertEqual(
+            render("kanana-2-30b-a3b-instruct", [("developer", "Be brief."), ("user", "x")]),
+            render("kanana-2-30b-a3b-instruct", [("system", "Be brief."), ("user", "x")]))
+
+    def test_every_catalog_template_renders_a_full_conversation(self):
+        for model in CATALOG:
+            with self.subTest(model=model):
+                rendered = render(model, CONVERSATION)
+                self.assertIsNotNone(rendered)
+                self.assertTrue(rendered.strip())
+                self.assertIn("two", rendered)
+
+
+class OfficialTemplateTests(unittest.TestCase):
+    """Compares with the Jinja templates shipped with the installed models."""
+
+    # Intentional difference from the official template, shared with the C
+    # frontends: the explicit BOS token BitNet's model card adds. (Qwen's
+    # shorter default system prompt never applies: every conversation here
+    # supplies a system message.)
+    ADJUSTMENTS = {"bitnet-b1.58-2b-4t": lambda text: "<|begin_of_text|>" + text}
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import jinja2
+        except ImportError:
+            raise unittest.SkipTest("jinja2 is required")
+        cls.jinja2 = jinja2
+        cls.root = Path.home() / ".moirae" / "models"
+        if not cls.root.is_dir():
+            raise unittest.SkipTest("no installed model directories")
+
+    def official(self, directory, conversation):
+        folder = self.root / directory
+        config_path = folder / "tokenizer_config.json"
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        template_path = folder / "chat_template.jinja"
+        template = (template_path.read_text() if template_path.is_file()
+                    else config.get("chat_template"))
+        if not isinstance(template, str):
+            self.skipTest("no chat template installed for " + directory)
+
+        def token(key):
+            value = config.get(key)
+            return value.get("content") if isinstance(value, dict) else (value or "")
+
+        environment = self.jinja2.Environment(
+            loader=self.jinja2.BaseLoader(), trim_blocks=True, lstrip_blocks=True,
+            extensions=["jinja2.ext.loopcontrols"])
+        environment.filters["tojson"] = lambda value, **_: json.dumps(
+            value, ensure_ascii=False)
+        environment.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(
+            self.jinja2.TemplateError(message))
+        return environment.from_string(template).render(
+            messages=[{"role": r, "content": c} for r, c in conversation],
+            add_generation_prompt=True, bos_token=token("bos_token"),
+            eos_token=token("eos_token"), tools=None, documents=None)
+
+    def test_installed_templates_match(self):
+        conversations = {
+            "system": [("system", "Be brief."), ("user", "one")],
+            "multi-turn": CONVERSATION,
+        }
+        checked = 0
+        for model, directory in MODEL_DIRECTORIES.items():
+            if not (self.root / directory).is_dir():
+                continue
+            for name, conversation in conversations.items():
+                with self.subTest(model=model, conversation=name):
+                    expected = self.official(directory, conversation)
+                    adjust = self.ADJUSTMENTS.get(model, lambda text: text)
+                    self.assertEqual(render(model, conversation), adjust(expected))
+                    checked += 1
+        if not checked:
+            self.skipTest("no installed model directories matched")
+
+
+if __name__ == "__main__":
+    unittest.main()

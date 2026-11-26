@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include "coord.h"
 
 #include <errno.h>
@@ -531,6 +532,201 @@ static void text_segment(Buf* out, int* started, int control,
     *started = 1;
 }
 
+
+static int role_is(const ChatMessage* m, const char* role) {
+    return strlen(role) == m->role_n && !memcmp(m->role, role, m->role_n);
+}
+
+/* The developer role is treated as system, as in the Python renderer. */
+static int is_system_role(const ChatMessage* m) {
+    return role_is(m, "system") || role_is(m, "developer");
+}
+
+static void put_content(Buf* out, const ChatMessage* m) {
+    buf_put(out, m->content, m->content_n);
+}
+
+static void put_trimmed(Buf* out, const ChatMessage* m) {
+    size_t start = 0, end = m->content_n;
+    while (start < end && isspace((unsigned char)m->content[start])) start++;
+    while (end > start && isspace((unsigned char)m->content[end - 1])) end--;
+    buf_put(out, m->content + start, end - start);
+}
+
+/* Text after the last "</think>", or the whole content without one. */
+static void put_after_reasoning(Buf* out, const ChatMessage* m) {
+    static const char marker[] = "</think>";
+    size_t marker_n = sizeof marker - 1, from = 0;
+    for (size_t i = 0; i + marker_n <= m->content_n; i++)
+        if (!memcmp(m->content + i, marker, marker_n)) from = i + marker_n;
+    buf_put(out, m->content + from, m->content_n - from);
+}
+
+/*
+ * Plain-text layouts for the remaining catalog styles. Each mirrors the
+ * Python renderer in moirai/chat_templates.py, which follows the model's
+ * official chat template; the control tokens travel as ordinary text.
+ */
+static int render_text_style(const Model* model, ChatMessage* messages,
+                             size_t n, Buf* p) {
+    const char* style = model->template_style;
+    if (!strcmp(style, "chatml_no_system")) {
+        for (size_t i = 0; i < n; i++) {
+            buf_puts(p, "<|im_start|>");
+            if (is_system_role(&messages[i])) buf_puts(p, "system");
+            else buf_put(p, messages[i].role, messages[i].role_n);
+            buf_putc(p, '\n');
+            put_content(p, &messages[i]);
+            buf_puts(p, "<|im_end|>\n");
+        }
+        buf_puts(p, "<|im_start|>assistant\n");
+        return 1;
+    }
+    if (!strcmp(style, "chatml_empty_system")) {
+        size_t first = 0;
+        buf_puts(p, "<|im_start|>system\n");
+        if (n && is_system_role(&messages[0])) {
+            put_content(p, &messages[0]);
+            first = 1;
+        }
+        buf_puts(p, "<|im_end|>\n");
+        for (size_t i = first; i < n; i++) {
+            int assistant = role_is(&messages[i], "assistant");
+            buf_puts(p, "<|im_start|>");
+            if (is_system_role(&messages[i])) buf_puts(p, "system");
+            else buf_put(p, messages[i].role, messages[i].role_n);
+            buf_putc(p, '\n');
+            if (assistant && model->thinking) buf_puts(p, "<think></think>");
+            put_content(p, &messages[i]);
+            buf_puts(p, "<|im_end|>\n");
+        }
+        buf_puts(p, model->thinking ? "<|im_start|>assistant\n<think>\n"
+                                    : "<|im_start|>assistant\n");
+        return 1;
+    }
+    if (!strcmp(style, "deepseek")) {
+        buf_puts(p, "<｜begin▁of▁sentence｜>");
+        const ChatMessage* system = NULL;
+        for (size_t i = 0; i < n; i++)
+            if (is_system_role(&messages[i])) system = &messages[i];
+        if (system) put_content(p, system);
+        for (size_t i = 0; i < n; i++) {
+            if (role_is(&messages[i], "assistant")) {
+                buf_puts(p, "<｜Assistant｜>");
+                put_after_reasoning(p, &messages[i]);
+                buf_puts(p, "<｜end▁of▁sentence｜>");
+            } else if (role_is(&messages[i], "user")) {
+                buf_puts(p, "<｜User｜>");
+                put_content(p, &messages[i]);
+            }
+        }
+        buf_puts(p, "<｜Assistant｜><think>\n");
+        return 1;
+    }
+    if (!strcmp(style, "deepseek_v2")) {
+        buf_puts(p, "<｜begin▁of▁sentence｜>");
+        for (size_t i = 0; i < n; i++) {
+            if (role_is(&messages[i], "user")) {
+                buf_puts(p, "User: ");
+                put_content(p, &messages[i]);
+                buf_puts(p, "\n\n");
+            } else if (role_is(&messages[i], "assistant")) {
+                buf_puts(p, "Assistant: ");
+                put_content(p, &messages[i]);
+                buf_puts(p, "<｜end▁of▁sentence｜>");
+            } else {
+                put_content(p, &messages[i]);
+                buf_puts(p, "\n\n");
+            }
+        }
+        buf_puts(p, "Assistant:");
+        return 1;
+    }
+    if (!strcmp(style, "falcon")) {
+        for (size_t i = 0; i < n; i++) {
+            if (role_is(&messages[i], "assistant")) {
+                buf_puts(p, "<|assistant|>\n");
+                put_content(p, &messages[i]);
+                buf_puts(p, "<|endoftext|>\n");
+            } else {
+                buf_puts(p, "<|");
+                if (is_system_role(&messages[i])) buf_puts(p, "system");
+                else buf_put(p, messages[i].role, messages[i].role_n);
+                buf_puts(p, "|>\n");
+                put_content(p, &messages[i]);
+                buf_putc(p, '\n');
+            }
+        }
+        buf_puts(p, "<|assistant|>\n");
+        return 1;
+    }
+    if (!strcmp(style, "bitnet")) {
+        buf_puts(p, "<|begin_of_text|>");
+        for (size_t i = 0; i < n; i++) {
+            const char* role = is_system_role(&messages[i]) ? "system"
+                                                            : messages[i].role;
+            size_t role_n = is_system_role(&messages[i]) ? 6 : messages[i].role_n;
+            if (role_n) buf_putc(p, toupper((unsigned char)role[0]));
+            if (role_n > 1) buf_put(p, role + 1, role_n - 1);
+            buf_puts(p, ": ");
+            put_trimmed(p, &messages[i]);
+            buf_puts(p, "<|eot_id|>");
+        }
+        buf_puts(p, "Assistant: ");
+        return 1;
+    }
+    if (!strcmp(style, "mistral")) {
+        /* Mistral v3: the system text joins the last user turn. */
+        Buf system = {0};
+        long last_user = -1;
+        for (size_t i = 0; i < n; i++) {
+            if (is_system_role(&messages[i])) {
+                if (system.n) buf_puts(&system, "\n\n");
+                put_content(&system, &messages[i]);
+            } else if (role_is(&messages[i], "user")) {
+                last_user = (long)i;
+            }
+        }
+        buf_puts(p, "<s>");
+        for (size_t i = 0; i < n; i++) {
+            if (is_system_role(&messages[i])) continue;
+            if (role_is(&messages[i], "assistant")) {
+                put_content(p, &messages[i]);
+                buf_puts(p, "</s>");
+            } else {
+                buf_puts(p, "[INST]");
+                if ((long)i == last_user && system.n) {
+                    buf_put(p, system.p, system.n);
+                    buf_puts(p, "\n\n");
+                }
+                put_content(p, &messages[i]);
+                buf_puts(p, "[/INST]");
+            }
+        }
+        buf_free(&system);
+        return 1;
+    }
+    if (!strcmp(style, "base")) {
+        buf_puts(p, "<|startoftext|>");
+        if (n && role_is(&messages[n - 1], "user")) put_content(p, &messages[n - 1]);
+        return 1;
+    }
+    if (!strcmp(style, "rwkv")) {
+        for (size_t i = 0; i < n; i++) {
+            if (is_system_role(&messages[i])) buf_puts(p, "System: ");
+            else if (role_is(&messages[i], "user")) buf_puts(p, "User: ");
+            else if (role_is(&messages[i], "assistant")) buf_puts(p, "Assistant: ");
+            else if (role_is(&messages[i], "tool")) buf_puts(p, "User: Function output:\n");
+            else continue;
+            put_content(p, &messages[i]);
+            buf_puts(p, "\n\n");
+        }
+        buf_puts(p, "Assistant: <think></think");
+        return 1;
+    }
+    return 0;
+}
+
 static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
                          ClientTool* tools, size_t ntools, int rebuild, Buf* out) {
     if (!rebuild) {
@@ -692,14 +888,19 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             return 1;
         }
         Buf prompt = {0};
-        if (model->default_system) {
+        size_t first = 0;
+        if (n && is_system_role(&messages[0])) {
+            buf_puts(&prompt, "<|start_of_role|>system<|end_of_role|>");
+            put_content(&prompt, &messages[0]);
+            buf_puts(&prompt, "<|end_of_text|>\n");
+            first = 1;
+        } else if (model->default_system) {
             buf_puts(&prompt, "<|start_of_role|>system<|end_of_role|>");
             buf_puts(&prompt, model->default_system);
             buf_puts(&prompt, "<|end_of_text|>\n");
         }
-        for (size_t i = 0; i < n; i++) {
-            if (!strcmp(messages[i].role, "system") ||
-                !strcmp(messages[i].role, "developer")) continue;
+        for (size_t i = first; i < n; i++) {
+            if (is_system_role(&messages[i])) continue;
             buf_printf(&prompt, "<|start_of_role|>%s<|end_of_role|>",
                        messages[i].role);
             buf_puts(&prompt, messages[i].content);
@@ -709,6 +910,13 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
         wire_encode(out, prompt.p, prompt.n);
         buf_free(&prompt);
         return 1;
+    }
+    {
+        Buf prompt = {0};
+        int rendered = render_text_style(model, messages, n, &prompt);
+        if (rendered) wire_encode(out, prompt.p, prompt.n);
+        buf_free(&prompt);
+        if (rendered) return 1;
     }
     wire_encode(out, messages[n - 1].content, messages[n - 1].content_n);
     return 0;

@@ -253,6 +253,34 @@ class ParityTests(unittest.TestCase):
                 for fixture in fixtures:
                     fixture.close()
 
+    def test_every_catalog_template_renders_identically(self):
+        sys.path.insert(0, str(ROOT))
+        from moirai.chat_templates import CATALOG
+
+        conversations = {
+            "system": [("system", "Be brief."), ("user", "one")],
+            "history": [("system", "Be brief."), ("user", "one"),
+                        ("assistant", "ans"), ("user", "two")],
+        }
+        for template in CATALOG:
+            for name, conversation in conversations.items():
+                payload = {"messages": [{"role": role, "content": content}
+                                        for role, content in conversation]}
+                frames = {}
+                for implementation in ("python", "c"):
+                    fixture = GatewayFixture(
+                        implementation, chat_template=template)
+                    try:
+                        result = fixture.run(payload)
+                        self.assertEqual(result["status"], 200)
+                        frames[implementation] = fixture.state()
+                    finally:
+                        fixture.close()
+                with self.subTest(template=template, conversation=name):
+                    self.assertEqual(frames["c"], frames["python"])
+                    self.assertTrue(frames["python"][0]["input_frames"])
+                    self.assertEqual(frames["python"][0]["input_modes"], ["raw"])
+
     def test_client_owned_tool_round_trip_matches(self):
         tools = [{
             "type": "function",

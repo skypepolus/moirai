@@ -22,6 +22,7 @@ typedef struct {
     char* chat_template;
     char* template_style;
     char* default_system;
+    int thinking;
     Cmd create, backend, input, output, shutdown;
     MCPConfig mcp;
     int pressure_enabled;
