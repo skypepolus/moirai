@@ -6,9 +6,14 @@ LDLIBS = -lpthread
 C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
 SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
+TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
 .PHONY: all test release-check benchmark clean
 all: build/moirai
+
+build/moirai-token-count: src/token_count.c $(TOKENIZER_SRC) $(ANANKE)/include/ananke_tokenizer.h $(ANANKE)/include/ananke_vocab.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/token_count.c $(TOKENIZER_SRC) -o $@
 
 build/moirai: $(SRC) $(HDR)
 	@mkdir -p build
@@ -45,6 +50,7 @@ release-check:
 	./build/moirai --config moirai.qwen.json --check-config
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
 	python3 -m unittest tests.test_parity
+	$(C_BUILD_CC) $(CFLAGS) src/token_count.c $(TOKENIZER_SRC) -o build/moirai-token-count
 
 benchmark:
 	$(C_BUILD_CC) $(CFLAGS) $(SRC) -o build/moirai -lpthread

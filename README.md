@@ -34,6 +34,18 @@ Run the Python compatibility/security release gate with:
 make release-check
 ```
 
+Build the native tokenizer-count utility with:
+
+```bash
+make build/moirai-token-count
+printf 'hello world' |
+  build/moirai-token-count ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin
+```
+
+It links Ananke's shared AOT BPE runtime directly. This is the tokenizer
+primitive available to future native Moirai compaction work; Python
+`tokenizers` remains the current configured compaction backend.
+
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-client matrix.
 
 The C99 gateway includes configuration preflight, readiness, metrics, bounded
