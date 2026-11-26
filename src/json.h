@@ -28,6 +28,8 @@ const char* json_str(const JVal* v); /* NULL unless v is a string */
 void json_put_string(Buf* out, const char* s, size_t n);
 void json_put_value(Buf* out, const JVal* value);
 void json_put_value_spaced(Buf* out, const JVal* value);
+/* Like json_put_value_spaced, with object keys in byte order at every level. */
+void json_put_value_sorted_spaced(Buf* out, const JVal* value);
 void json_put_canonical(Buf* out, const JVal* value);
 
 #endif

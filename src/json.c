@@ -324,6 +324,43 @@ void json_put_value_spaced(Buf* out, const JVal* value) {
     buf_putc(out, '}');
 }
 
+void json_put_value_sorted_spaced(Buf* out, const JVal* value) {
+    if (!value || value->type == J_NULL || value->type == J_BOOL ||
+        value->type == J_NUM || value->type == J_STR) {
+        json_put_value(out, value);
+        return;
+    }
+    if (value->type == J_ARR) {
+        buf_putc(out, '[');
+        for (size_t i = 0; i < value->count; i++) {
+            if (i) buf_puts(out, ", ");
+            json_put_value_sorted_spaced(out, value->items[i]);
+        }
+        buf_putc(out, ']');
+        return;
+    }
+    /* Insertion sort of indexes: schemas are small and this avoids qsort_r portability. */
+    size_t* order = malloc((value->count ? value->count : 1) * sizeof *order);
+    if (!order) abort();
+    for (size_t i = 0; i < value->count; i++) {
+        size_t j = i;
+        while (j > 0 && strcmp(value->keys[order[j - 1]], value->keys[i]) > 0) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+    buf_putc(out, '{');
+    for (size_t i = 0; i < value->count; i++) {
+        if (i) buf_puts(out, ", ");
+        json_put_string(out, value->keys[order[i]], strlen(value->keys[order[i]]));
+        buf_puts(out, ": ");
+        json_put_value_sorted_spaced(out, value->items[order[i]]);
+    }
+    buf_putc(out, '}');
+    free(order);
+}
+
 static int key_compare(const void* left, const void* right) {
     const char* const* a = left;
     const char* const* b = right;

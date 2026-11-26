@@ -43,6 +43,15 @@ def validate_config(config, template, mcp_servers):
         registry.validate_namespaced_tool(qualified)
 
 
+def _sorted(value):
+    """Key-sorted copy, so prompts do not depend on a server's key order."""
+    if isinstance(value, dict):
+        return {key: _sorted(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_sorted(item) for item in value]
+    return value
+
+
 def discover(config, mcp_servers):
     registry = MCPRegistry({"mcp_servers": mcp_servers})
     allowed = []
@@ -58,6 +67,7 @@ def discover(config, mcp_servers):
             if tool["name"] not in server["allowed_tools"] or not tool.get("allowed"):
                 continue
             copied = dict(tool)
+            copied["inputSchema"] = _sorted(tool.get("inputSchema"))
             copied["name"] = qualified
             copied.pop("allowed", None)
             allowed.append(copied)
@@ -186,7 +196,18 @@ def response(result, style="granite_h"):
     ]
 
 
+def _model_result(result):
+    """The parts of a tool result a model needs, in a fixed order."""
+    kept = {"content": result.get("content", [])}
+    if result.get("structuredContent") is not None:
+        kept["structuredContent"] = result["structuredContent"]
+    kept["isError"] = bool(result.get("isError"))
+    return kept
+
+
 def call(registry, qualified, arguments):
     server_name, tool_name = registry.validate_namespaced_tool(qualified)
     server = registry.get(server_name)
-    return mcp_cli._execute(server, "call", tool_name, arguments)
+    outcome = mcp_cli._execute(server, "call", tool_name, arguments)
+    outcome["result"] = _model_result(outcome["result"])
+    return outcome
