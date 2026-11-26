@@ -734,7 +734,7 @@ canonical history, warnings, and engine-session lifecycle as Python.
 
 **Checkpoint:** C now delegates pressure decisions, scoped history indexing
 and search, and tokenizer/compaction planning through a narrow
-`moirai.lifecycle_helper` worker. C owns the same-session suspend/resume and
+`moirai.lifecycle_helper` worker (since replaced by native C code). C owns the same-session suspend/resume and
 bounds the read-only history tool loop while the helper owns macOS pressure
 sampling, native embedding/search operations, and tokenizer logic. Pressure
 and history fixtures pass with the same engine session and raw follow-up

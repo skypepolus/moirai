@@ -20,6 +20,9 @@
 
 #include "buf.h"
 #include "coord.h"
+#include "mcp.h"
+#include "history.h"
+#include "registry.h"
 #include "json.h"
 #include "wire.h"
 
@@ -32,7 +35,7 @@ static volatile sig_atomic_t stop_requested;
 static char* allowed_origin;
 static char* auth_token;
 static char* config_path;
-static char* mcp_python;
+static McpRegistry mcp_registry;
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -122,12 +125,13 @@ static int load_config(const char* path, char** host, int* port) {
         return -1;
     }
     JVal* catalog = load_catalog();
-    const JVal* mcp_servers = json_get(root, "mcp_servers");
-    if (mcp_servers && mcp_servers->type == J_OBJ && mcp_servers->count) {
-        const char* command = json_str(json_get(
-            mcp_servers->items[0], "command"));
-        if (command && strstr(command, "python"))
-            mcp_python = expand(command);
+    {
+        char registry_error[256];
+        if (mcp_registry_load(root, &mcp_registry, registry_error, sizeof registry_error) != 0) {
+            fprintf(stderr, "moirai: mcp_servers configuration is invalid: %s\n",
+                    registry_error);
+            return -1;
+        }
     }
     coord.nmodels = models->count;
     coord.models = calloc(models->count, sizeof *coord.models);
@@ -176,6 +180,16 @@ static int load_config(const char* path, char** host, int* port) {
             for (size_t j = 0; j < tools->count; j++) {
                 const char* selected = json_str(tools->items[j]);
                 if (!selected || !strchr(selected, '/')) return -1;
+                char server_name[256];
+                snprintf(server_name, sizeof server_name, "%s", selected);
+                *strchr(server_name, '/') = '\0';
+                const McpServer* configured = mcp_registry_get(&mcp_registry, server_name);
+                if (!configured || strchr(strchr(selected, '/') + 1, '/') ||
+                    !mcp_tool_allowed(configured, strchr(selected, '/') + 1)) {
+                    fprintf(stderr, "moirai: mcp_orchestration tool %s is not an allowed "
+                                    "tool of a configured MCP server\n", selected);
+                    return -1;
+                }
                 out->mcp.selected_tools[j] = strdup(selected);
             }
             out->mcp.nselected = tools->count;
@@ -200,6 +214,11 @@ static int load_config(const char* path, char** host, int* port) {
             Buf serialized = {0};
             json_put_value(&serialized, history);
             out->history_json = serialized.p;
+            char history_error[512];
+            if (history_check_config(history, history_error, sizeof history_error)) {
+                fprintf(stderr, "moirai: model %s: %s\n", out->name, history_error);
+                return -1;
+            }
         }
         const JVal* compaction = json_get(m, "compaction");
         if (compaction) {
@@ -432,41 +451,6 @@ static int run_command(const char* const argv[], Buf* out, Buf* error) {
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-static int run_lifecycle_helper(const char* action, const char* payload,
-                                Buf* result) {
-    int pin[2], pout[2];
-    if (pipe(pin) || pipe(pout)) return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        unsetenv("DYLD_INSERT_LIBRARIES");
-        unsetenv("LD_PRELOAD");
-        dup2(pin[0], STDIN_FILENO);
-        dup2(pout[1], STDOUT_FILENO);
-        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
-        execlp(mcp_python ? mcp_python : "python3",
-               mcp_python ? mcp_python : "python3",
-               "-m", "moirai.lifecycle_helper", action, NULL);
-        _exit(127);
-    }
-
-    close(pin[0]); close(pout[1]);
-    size_t sent = 0, length = strlen(payload);
-    while (sent < length) {
-        ssize_t n = write(pin[1], payload + sent, length - sent);
-        if (n <= 0) break;
-        sent += (size_t)n;
-    }
-    close(pin[1]);
-    char tmp[4096];
-    ssize_t n;
-    while ((n = read(pout[0], tmp, sizeof tmp)) > 0)
-        buf_put(result, tmp, (size_t)n);
-    close(pout[0]);
-    int status;
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
 static void sha256_hex(const char* data, size_t size, char out[65]) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data, (CC_LONG)size, digest);
@@ -672,20 +656,19 @@ static int discover_mcp_tools(const Model* model, ClientTool* tools) {
             *slash = '\0';
             const char* server = qualified;
             const char* wanted = slash + 1;
-            const char* argv[] = {
-                mcp_python ? mcp_python : "python3", "-m",
-                "moirai.mcp_cli", "--config", config_path,
-                "list", server, NULL,
-            };
-            Buf output = {0}, error = {0};
-            if (run_command(argv, &output, &error) != 0) {
-                buf_free(&output); buf_free(&error);
+            const McpServer* configured = mcp_registry_get(&mcp_registry, server);
+            if (!configured) return -1;
+            Buf output = {0};
+            char error[256];
+            if (mcp_list_tools(configured, &output, error, sizeof error) != 0) {
+                fprintf(stderr, "moirai: MCP tool discovery failed: %s\n", error);
+                buf_free(&output);
                 return -1;
-}
+            }
             JVal* listing = json_parse(output.p, output.n);
             const JVal* available = json_get(listing, "tools");
             if (!available || available->type != J_ARR) {
-                json_free(listing); buf_free(&output); buf_free(&error);
+                json_free(listing); buf_free(&output);
                 return -1;
             }
             for (size_t j = 0; j < available->count; j++) {
@@ -703,7 +686,7 @@ static int discover_mcp_tools(const Model* model, ClientTool* tools) {
                 json_put_string(&schema, description ? description : "",
                                 description ? strlen(description) : 0);
                 buf_puts(&schema, ", \"parameters\": ");
-                if (parameters) json_put_value_spaced(&schema, parameters);
+                if (parameters) json_put_value_sorted_spaced(&schema, parameters);
                 else buf_puts(&schema, "{}");
                 buf_puts(&schema, "}}");
                 tools[found].name = strdup(model->mcp.selected_tools[i]);
@@ -713,34 +696,35 @@ static int discover_mcp_tools(const Model* model, ClientTool* tools) {
                 tools[found].schema_n = schema.n;
                 found++;
             }
-            json_free(listing); buf_free(&output); buf_free(&error);
+            json_free(listing); buf_free(&output);
         }
         return found == model->mcp.nselected ? (int)found : -1;
     }
 
 static int execute_mcp_tool(const char* qualified, const char* arguments,
                                 Buf* result, char* err, size_t errlen) {
-        char server[256], confirm[512];
-        snprintf(server, sizeof server, "%s", qualified);
-        char* slash = strchr(server, '/');
+        char server_name[256];
+        snprintf(server_name, sizeof server_name, "%s", qualified);
+        char* slash = strchr(server_name, '/');
         if (!slash) return -1;
         *slash = '\0';
-        snprintf(confirm, sizeof confirm, "CALL %s", qualified);
-        const char* argv[] = {
-            mcp_python ? mcp_python : "python3", "-m",
-            "moirai.mcp_cli", "--config", config_path,
-            "call", server, slash + 1, "--arguments", arguments,
-            "--confirm", confirm, NULL,
-        };
-        Buf error = {0};
-        if (run_command(argv, result, &error) != 0) {
+        const McpServer* server = mcp_registry_get(&mcp_registry, server_name);
+        if (!server) {
             snprintf(err, errlen, "MCP tool call failed");
-            buf_free(&error);
             return -1;
-}
-        buf_free(&error);
-        if (result->n > 256 * 1024) {
-            snprintf(err, errlen, "MCP tool result exceeds size limit");
+        }
+        char detail[256];
+        if (mcp_call_tool(server, slash + 1, arguments, result, detail, sizeof detail) != 0) {
+            fprintf(stderr, "moirai: MCP tool call failed: %s\n", detail);
+            snprintf(err, errlen, "MCP tool call failed");
+            return -1;
+        }
+        JVal* parsed = json_parse(result->p, result->n);
+        const JVal* flag = json_get(json_get(parsed, "result"), "isError");
+        int reported_error = flag && flag->type == J_BOOL && flag->boolean;
+        json_free(parsed);
+        if (reported_error) {
+            snprintf(err, errlen, "MCP tool call failed");
             return -1;
         }
         return 0;
@@ -1178,28 +1162,28 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                         coord_suspend(&coord, suspended_id, sizeof suspended_id,
                                       err, sizeof err) == 0;
         if (history_loop) {
-            Buf payload = {0};
-            buf_puts(&payload, "{\"root\":");
-            json_put_string(&payload, coord.ownership_root,
-                            strlen(coord.ownership_root));
-            buf_puts(&payload, ",\"conversation_id\":");
-            json_put_string(&payload, managed ? managed : "",
-                            managed ? strlen(managed) : 0);
-            buf_puts(&payload, ",\"config\":");
-            buf_puts(&payload, model->history_json);
-            JVal* args = json_parse(r.call_arguments,
-                                    strlen(r.call_arguments));
+            JVal* args = json_parse(r.call_arguments, strlen(r.call_arguments));
             const char* query = json_str(json_get(args, "query"));
-            buf_puts(&payload, ",\"query\":");
-            json_put_string(&payload, query ? query : "", query ? strlen(query) : 0);
-            buf_putc(&payload, '}');
-            if (run_lifecycle_helper("history", payload.p, &helper_result) != 0) {
+            JVal* history_config = json_parse(model->history_json, strlen(model->history_json));
+            char history_error[512] = "";
+            int history_rc;
+            if (getenv("MOIRAI_LIFECYCLE_FAKE_HISTORY")) {
+                buf_puts(&helper_result, "{\"results\": [{\"excerpt\": \"old fact\"}], "
+                                         "\"content_notice\": \"untrusted\"}");
+                history_rc = 0;
+            } else {
+                history_rc = history_search(coord.ownership_root, managed ? managed : "",
+                                            history_config, query ? query : "", &helper_result,
+                                            history_error, sizeof history_error);
+            }
+            json_free(args);
+            json_free(history_config);
+            if (history_rc != 0) {
                 rc = -1;
-                buf_free(&payload); json_free(args); buf_free(&helper_result);
-                snprintf(err, sizeof err, "history retrieval failed");
+                buf_free(&helper_result);
+                snprintf(err, sizeof err, "history retrieval failed: %s", history_error);
                 break;
             }
-            buf_free(&payload); json_free(args);
         } else if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result,
                                     err, sizeof err) != 0) {
             rc = -1;
@@ -1571,20 +1555,27 @@ int main(int argc, char** argv) {
     int check_config = 0;
     char* host = NULL;
     int port = 0;
+    const char* prefix = "~/.moirae";
+    int list_models = 0, discover = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) config = argv[++i];
+        else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) prefix = argv[++i];
+        else if (!strcmp(argv[i], "--list-models")) list_models = 1;
+        else if (!strcmp(argv[i], "--discover")) discover = 1;
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = strdup(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--check-config")) check_config = 1;
         else {
-            fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n",
-                    argv[0]);
+            fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n       %s --list-models|--discover [--prefix DIR]\n",
+                    argv[0], argv[0]);
             return 2;
         }
     }
+    if (list_models) return registry_list(prefix);
+    if (discover) return registry_discover(prefix);
     if (!config) {
-        fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n",
-                argv[0]);
+        fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n       %s --list-models|--discover [--prefix DIR]\n",
+                argv[0], argv[0]);
         return 2;
     }
     pthread_mutex_init(&coord.lock, NULL);

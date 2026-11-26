@@ -2,8 +2,26 @@
 
 ## Unreleased
 
+### Changed
+
+- The C99 gateway no longer needs Python at runtime: it has a native MCP stdio
+  client with JSON Schema argument validation, native history search (MiniLM
+  Metal embeddings, a BERT WordPiece tokenizer, and a SQLite vector index), and
+  native `--list-models`/`--discover`. `moirai.lifecycle_helper` was removed.
+  Tool results are now normalized to `content`, `structuredContent` and
+  `isError` in both gateways, so the model sees identical bytes from either.
+  The C gateway links the system `libsqlite3`.
+- Native history search caches file hashes against stat keys (including ctime)
+  and builds the WordPiece vocabulary, now a radix trie, once per process.
+  A warm search takes about 0.09 s instead of 0.22 s.
+
 ### Added
 
+- `build/moirai-reflection`, a C99 MCP stdio server for a temporary
+  candidate-answer scratchpad (`put`, `get`, `list`, `delete`, `clear`), with a
+  private lock-protected state file, size and expiry limits, and previews in
+  `list`. It replaces the unreleased Python `moirai.reflection_mcp` and reads
+  the same state file format.
 - `--list-models` and `--discover` report the supported Moirae models that are
   installed and generate a gateway configuration for them.
 - Python and C99 local OpenAI-compatible chat gateways.

@@ -37,6 +37,9 @@ python3 -m moirai --discover > moirai.discovered.json
 python3 -m moirai --config moirai.discovered.json    # or build/moirai (C99 gateway)
 ```
 
+The C99 gateway answers `--list-models`, `--discover` and `--prefix DIR` itself,
+so `build/moirai --discover > moirai.discovered.json` needs no Python.
+
 A model counts as installed only when its session tools, frontends, backend,
 Metal kernel library and weights are all present, so a discovered
 configuration passes the strict executable preflight. IDs are
@@ -79,9 +82,33 @@ primitive available to future native Moirai compaction work; Python
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-client matrix.
 
 The C99 gateway includes configuration preflight, readiness, metrics, bounded
-admission, and the same non-loopback authentication/origin guard. Managed
-conversation, MCP, memory, compaction, and client-owned tool continuation stay
-Python-only until their state machines are ported and validated separately.
+admission, and the same non-loopback authentication/origin guard. It runs
+without a Python process: it speaks MCP over stdio itself (`src/mcp.c`, with
+argument validation in `src/schema.c`), searches conversation history with
+Moirae's MiniLM embedder and a private SQLite index (`src/history.c`,
+`src/wordpiece.c`), and discovers installed models (`src/registry.c`). It links
+only libc and the system `libsqlite3`. Compaction and the Python-only
+ownership commands remain Python-only until their state machines are ported
+and validated separately. An MCP server it launches may itself be written in
+any language, including Python.
+
+The native MCP client supports newline-delimited stdio servers and checks tool
+arguments against a JSON Schema subset (`type`, `enum`, `const`, `properties`,
+`required`, `additionalProperties`, `items`, bounds, `pattern`, `allOf`,
+`anyOf`, `oneOf`, `not`, local `$ref`). A tool whose schema uses a keyword
+outside that subset is refused rather than called unchecked. The native history
+index uses its own embedder identity, so switching between the Python and C
+gateways rebuilds a conversation's index once.
+
+The index identity depends on the SHA-256 of the embedding model directory,
+the `minilm` executable and library, and the weights. The gateway caches each
+hash against the file's stat key (device, inode, size, mtime and ctime) and
+reads a file again only when that key changes; ctime cannot be set from user
+space, so restoring an old mtime does not hide an edit. A file modified within
+the last two seconds is never trusted from the cache. The cache lives in the
+gateway process, so the first search after a start reads the weights once
+(about 90 MB). The WordPiece vocabulary, a radix trie, is built once and shared
+until `vocab.txt` or `tokenizer.json` changes.
 
 The default loopback configuration does not require authentication. To bind
 outside localhost, set a secret environment variable and explicit origins:
@@ -414,6 +441,54 @@ Granite-H sessions are currently supported. Client-owned IDE tools use the
 separate OpenAI tool-call path described in "Continue CLI tool compatibility";
 Moirai does not execute those calls. General chat templates, remote MCP
 transports, and side-effecting tool policy remain out of scope.
+
+### Temporary reflection scratchpad
+
+`build/moirai-reflection` provides one minimal, non-networked tool for draft,
+compare, and revise loops. It is a standalone C99 program (`make
+build/moirai-reflection`, no Python and no third-party libraries) that serves
+MCP over stdio, so it works with both gateways. Its `reflection_scratchpad`
+tool accepts `put`, `get`, `list`, `delete`, and `clear` operations. State is
+kept in one configured private temporary JSON file because Moirai starts a
+fresh stdio MCP process for each operation; an in-memory server would not
+retain drafts between rounds.
+
+```json
+{
+  "mcp_servers": {
+    "reflection": {
+      "command": "/absolute/path/to/moirai/build/moirai-reflection",
+      "args": ["--state-file", "/private/tmp/moirai-reflection.json"],
+      "env": {},
+      "allowed_tools": ["reflection_scratchpad"],
+      "timeout": 20
+    }
+  },
+  "mcp_orchestration": {
+    "tools": ["reflection/reflection_scratchpad"],
+    "max_rounds": 6
+  }
+}
+```
+
+Operations: `put` stores or replaces a draft (`candidate_id` and non-blank
+`content`), `get` returns one draft in full, `list` returns each draft's id,
+length and a 120-character preview (oldest first, so the model's context is not
+filled with every draft), `delete` removes one, and `clear` removes all. The
+`operation` argument is an enum, so a client validates it before the call.
+`revision` is a counter shared by all drafts that orders them by last write.
+
+The server permits at most eight candidate labels, 16,000 characters per
+candidate, and expires unused entries after one hour. `--max-candidates`,
+`--max-text-chars` and `--ttl-seconds` can raise these up to 32, 50,000 and
+24 hours, which keeps every result inside Moirai's 256 KiB tool-result limit.
+The state and lock files are opened without following symlinks and are refused
+unless they are regular files owned by the current user with no group or world
+permissions; a state file larger than the configured limits could produce is
+treated as invalid. It never reads `AGENTS.md` or canonical conversation
+history. The model should load those instructions through its normal
+system-prompt path, then use this tool only to preserve candidate output before
+checking and revising it. Stored text is treated as untrusted data.
 
 **Trust the server before configuring it:** starting a stdio server runs its
 executable with your user permissions. The allowlist restricts which tools

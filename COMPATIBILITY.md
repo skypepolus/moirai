@@ -27,13 +27,15 @@ parsing, one-time calls, and round bounds. It intentionally does not claim
 managed compaction replacement or write-capable agent policy. Pressure-gated
 same-engine suspend/resume and bounded helper-backed history search are covered;
 compaction remains planning-only until C has safe engine-link replacement.
-Ordinary C chat, tools, pressure policy, and release/metrics paths do not
-launch Python. A Python lifecycle worker remains only for canonical ownership
-digest compatibility and history operations; configured MCP also continues to
-use the tested Python MCP transport helper.
+The C gateway no longer launches Python at all. MCP discovery and calls use a
+native stdio client with JSON Schema argument validation, history search uses a
+native MiniLM client, WordPiece tokenizer, and SQLite vector index, and model
+discovery is built in. Tool results reach the model in the same canonical form
+as from the Python gateway (`content`, `structuredContent`, `isError`).
 Basic managed create/resume/release/title and clean Python-compatible
 conversation replay are now covered; exact engine-link, fork, and crash
 recovery parity remain unclaimed.
-Ownership digest/link write and match now run natively in C. The lifecycle
-helper is limited to history/ML operations and optional tokenizer planning.
+Ownership digest/link write and match run natively in C. The former
+`moirai.lifecycle_helper` worker has been removed; C never called its
+compaction planner.
 See Roadmap Phases 13 and 14 for the feature-gated parity and measurement plan.
