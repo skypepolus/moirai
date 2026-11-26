@@ -7,7 +7,7 @@ C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clan
 SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 
-.PHONY: all test release-check clean
+.PHONY: all test release-check benchmark clean
 all: build/moirai
 
 build/moirai: $(SRC) $(HDR)
@@ -45,6 +45,15 @@ release-check:
 	./build/moirai --config moirai.qwen.json --check-config
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
 	python3 -m unittest tests.test_parity
+
+benchmark:
+	$(C_BUILD_CC) $(CFLAGS) $(SRC) -o build/moirai -lpthread
+	python3 benchmarks/benchmark_gateways.py \
+	  --workloads health,readiness,chat,reuse,stream,large,tool,mcp,history,disconnect \
+	  --warmup 3 --runs 10 --output benchmarks/results/synthetic.jsonl
+	python3 benchmarks/analyze_gateways.py \
+	  --noise-percent 10 benchmarks/results/synthetic.jsonl \
+	  > benchmarks/results/synthetic-report.json
 
 clean:
 	rm -rf build

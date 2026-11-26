@@ -799,6 +799,17 @@ without turning implementation language into an unsupported performance claim.
 workload, with command lines and raw results checked into the repository or a
 documented artifact location.
 
+**Checkpoint:** `benchmarks/benchmark_gateways.py` now runs equivalent Python
+and C synthetic workloads and writes raw JSONL samples; the analyzer emits
+median/p95/p99, RSS/thread, and noise-threshold decisions. The first measured
+matrix covers health, readiness, ordinary/reused chat, streaming, 64 KiB text,
+client tools, configured MCP, history, and disconnect draining with 3 warm-up
+and 10 measured runs. On Apple M5 Max/macOS 27, C used roughly 2 MiB RSS versus
+about 25 MiB for Python and was materially faster on health/readiness. Python
+was faster for the sampled complete fake-engine workflows. Raw data and the
+report are retained under `benchmarks/results/`; the benchmark target does not
+claim model-token throughput from these synthetic results.
+
 ## Dependencies and non-goals
 
 - No Moirae or Ananke changes are planned for the initial phases. If the

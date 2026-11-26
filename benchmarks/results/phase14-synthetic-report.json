@@ -1,0 +1,375 @@
+{
+  "comparisons": [
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 447706917,
+          "p95": 471249250
+        },
+        "latency_ns": {
+          "mean": 442227450,
+          "median": 447734209,
+          "p95": 471274792,
+          "p99": 471274792,
+          "stdev": 36396119
+        },
+        "rss_kib_median": 2016,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 35.27,
+      "python": {
+        "first_event_ns": {
+          "median": 330977917,
+          "p95": 429512500
+        },
+        "latency_ns": {
+          "mean": 343356233,
+          "median": 330992209,
+          "p95": 429529125,
+          "p99": 429529125,
+          "stdev": 29531144
+        },
+        "rss_kib_median": 25824,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "chat"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 490708416,
+          "p95": 498490166
+        },
+        "latency_ns": {
+          "mean": 480668292,
+          "median": 490708416,
+          "p95": 498490166,
+          "p99": 498490166,
+          "stdev": 32187491
+        },
+        "rss_kib_median": 2000,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 27.81,
+      "python": {
+        "first_event_ns": {
+          "median": 383932875,
+          "p95": 386811958
+        },
+        "latency_ns": {
+          "mean": 383279238,
+          "median": 383932875,
+          "p95": 386811958,
+          "p99": 386811958,
+          "stdev": 2621859
+        },
+        "rss_kib_median": 25104,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "disconnect"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 387417,
+          "p95": 476792
+        },
+        "latency_ns": {
+          "mean": 393092,
+          "median": 387167,
+          "p95": 476542,
+          "p99": 476542,
+          "stdev": 65033
+        },
+        "rss_kib_median": 1984,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "C faster",
+      "median_latency_change_percent": -18.17,
+      "python": {
+        "first_event_ns": {
+          "median": 473333,
+          "p95": 539833
+        },
+        "latency_ns": {
+          "mean": 469508,
+          "median": 473125,
+          "p95": 539583,
+          "p99": 539583,
+          "stdev": 78231
+        },
+        "rss_kib_median": 24816,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "health"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 244483708,
+          "p95": 257877416
+        },
+        "latency_ns": {
+          "mean": 214386183,
+          "median": 244498583,
+          "p95": 257892583,
+          "p99": 257892583,
+          "stdev": 56157503
+        },
+        "rss_kib_median": 2128,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 36.68,
+      "python": {
+        "first_event_ns": {
+          "median": 178867375,
+          "p95": 184423875
+        },
+        "latency_ns": {
+          "mean": 179198217,
+          "median": 178888625,
+          "p95": 184444125,
+          "p99": 184444125,
+          "stdev": 3129042
+        },
+        "rss_kib_median": 25952,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "history"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 459211542,
+          "p95": 469657209
+        },
+        "latency_ns": {
+          "mean": 456974192,
+          "median": 459278334,
+          "p95": 469714000,
+          "p99": 469714000,
+          "stdev": 11911562
+        },
+        "rss_kib_median": 2928,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 30.77,
+      "python": {
+        "first_event_ns": {
+          "median": 351165333,
+          "p95": 356987750
+        },
+        "latency_ns": {
+          "mean": 351338912,
+          "median": 351205041,
+          "p95": 357020208,
+          "p99": 357020208,
+          "stdev": 2844706
+        },
+        "rss_kib_median": 27872,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "large"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 1377782125,
+          "p95": 1410341208
+        },
+        "latency_ns": {
+          "mean": 1371473046,
+          "median": 1377797125,
+          "p95": 1410355250,
+          "p99": 1410355250,
+          "stdev": 35759101
+        },
+        "rss_kib_median": 2160,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 47.57,
+      "python": {
+        "first_event_ns": {
+          "median": 933658000,
+          "p95": 1063555125
+        },
+        "latency_ns": {
+          "mean": 969655571,
+          "median": 933677625,
+          "p95": 1063569875,
+          "p99": 1063569875,
+          "stdev": 55603873
+        },
+        "rss_kib_median": 71200,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "mcp"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 374291,
+          "p95": 458125
+        },
+        "latency_ns": {
+          "mean": 378933,
+          "median": 374291,
+          "p95": 458125,
+          "p99": 458125,
+          "stdev": 69487
+        },
+        "rss_kib_median": 2016,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "C faster",
+      "median_latency_change_percent": -23.4,
+      "python": {
+        "first_event_ns": {
+          "median": 488625,
+          "p95": 590458
+        },
+        "latency_ns": {
+          "mean": 495804,
+          "median": 488625,
+          "p95": 590458,
+          "p99": 590458,
+          "stdev": 71517
+        },
+        "rss_kib_median": 25568,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "readiness"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 460749334,
+          "p95": 473984541
+        },
+        "latency_ns": {
+          "mean": 461153575,
+          "median": 460771584,
+          "p95": 474012708,
+          "p99": 474012708,
+          "stdev": 8751488
+        },
+        "rss_kib_median": 2032,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 32.79,
+      "python": {
+        "first_event_ns": {
+          "median": 346970875,
+          "p95": 352679458
+        },
+        "latency_ns": {
+          "mean": 347074083,
+          "median": 346998042,
+          "p95": 352706625,
+          "p99": 352706625,
+          "stdev": 4192168
+        },
+        "rss_kib_median": 25936,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "reuse"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 438209,
+          "p95": 501375
+        },
+        "latency_ns": {
+          "mean": 432366183,
+          "median": 453286917,
+          "p95": 466401250,
+          "p99": 466401250,
+          "stdev": 45122783
+        },
+        "rss_kib_median": 2032,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 30.15,
+      "python": {
+        "first_event_ns": {
+          "median": 751750,
+          "p95": 853875
+        },
+        "latency_ns": {
+          "mean": 347977046,
+          "median": 348274625,
+          "p95": 352028292,
+          "p99": 352028292,
+          "stdev": 2774433
+        },
+        "rss_kib_median": 25408,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "stream"
+    },
+    {
+      "c": {
+        "first_event_ns": {
+          "median": 395916291,
+          "p95": 412144625
+        },
+        "latency_ns": {
+          "mean": 378048479,
+          "median": 395930958,
+          "p95": 412164083,
+          "p99": 412164083,
+          "stdev": 46066921
+        },
+        "rss_kib_median": 2048,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "decision": "Python faster",
+      "median_latency_change_percent": 36.33,
+      "python": {
+        "first_event_ns": {
+          "median": 290407375,
+          "p95": 294792500
+        },
+        "latency_ns": {
+          "mean": 288590421,
+          "median": 290429917,
+          "p95": 294815458,
+          "p99": 294815458,
+          "stdev": 5379768
+        },
+        "rss_kib_median": 25760,
+        "runs": 10,
+        "threads_max": 1
+      },
+      "workload": "tool"
+    }
+  ],
+  "noise_percent": 10.0
+}

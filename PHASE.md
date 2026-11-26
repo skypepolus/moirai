@@ -1,4 +1,4 @@
-# Current phase: deep C parity planning
+# Current phase: measured C/Python performance
 
 ## Status
 
@@ -65,6 +65,12 @@ configured MCP, and optional memory/compaction state machines in that order.
 Each milestone has its own parity exit before advertised support expands.
 Phase 14 then benchmarks equivalent Python/C workloads and decides per feature
 whether C materially improves latency, RSS, throughput, or reliability.
+
+Phase 14's first synthetic matrix is complete. It measures lightweight HTTP
+paths, gateway text/stream/reuse/tool/MCP/history/disconnect workflows, process
+RSS and threads, and deterministic p50/p95/p99 latency. Results support a
+workload-specific split: C for low-RSS readiness/liveness paths and Python for
+the currently faster complete orchestration workflows.
 
 Phase 13.1's deterministic supported-core fixtures are implemented in the
 release gate. The next parity milestone is catalog prompt-frame equality and
