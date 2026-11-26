@@ -107,4 +107,7 @@ void coord_metrics_json(Coord* c, Buf* out);
 
 void coord_close(Coord* c);
 
+/* Async-signal-safe. Waits for a session to start or reply give up promptly once set. */
+void coord_request_stop(void);
+
 #endif

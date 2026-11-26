@@ -59,6 +59,7 @@ elif role == "output":
     with open(os.path.join(d, "output.pid"), "w") as f:
         f.write(str(os.getpid()))
     out = sys.stdout.buffer
+    time.sleep(float(os.environ.get("FAKE_MOIRAE_START_DELAY", "0")))
     out.write(b"\x01")
     out.flush()
     while not os.path.exists(os.path.join(d, "stop")):

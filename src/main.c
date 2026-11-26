@@ -342,13 +342,24 @@ static void respond_json(Conn* c, int status, const char* reason, const Buf* bod
     respond(c, status, reason, "application/json", body->p ? body->p : "", body->n);
 }
 
-static void respond_error(Conn* c, int status, const char* reason, const char* message) {
+/* A managed session's ID is included so a client whose first turn failed can still release it. */
+static void respond_session_error(Conn* c, int status, const char* reason, const char* message,
+                                  const char* session) {
     Buf b = {0};
     buf_puts(&b, "{\"error\":{\"message\":");
     json_put_string(&b, message, strlen(message));
-    buf_puts(&b, ",\"type\":\"moirai_error\"}}");
+    buf_puts(&b, ",\"type\":\"moirai_error\"");
+    if (session && *session) {
+        buf_puts(&b, ",\"moirai_session_id\":");
+        json_put_string(&b, session, strlen(session));
+    }
+    buf_puts(&b, "}}");
     respond_json(c, status, reason, &b);
     buf_free(&b);
+}
+
+static void respond_error(Conn* c, int status, const char* reason, const char* message) {
+    respond_session_error(c, status, reason, message, NULL);
 }
 
 static void new_id(char* out, size_t n) {
@@ -1095,7 +1106,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                 char resume_error[256] = "";
                 if (coord_resume(&coord, model, matching, resume_error,
                                  sizeof resume_error) != 0) {
-                    respond_error(c, 502, "Bad Gateway", resume_error);
+                    respond_session_error(c, 502, "Bad Gateway", resume_error, managed);
                     return;
                 }
             }
@@ -1120,8 +1131,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     char err[256] = "";
     int admitted = coord_admit(&coord, err, sizeof err);
     if (admitted) {
-        respond_error(c, admitted == 2 ? 429 : 503,
-                      admitted == 2 ? "Too Many Requests" : "Service Unavailable", err);
+        respond_session_error(c, admitted == 2 ? 429 : 503,
+                              admitted == 2 ? "Too Many Requests" : "Service Unavailable", err, managed);
         buf_free(&r.text);
         for (size_t i = 0; i < messages->count; i++) {
             free(conversation[i].role);
@@ -1278,11 +1289,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     } else if (rc == 2) {
         respond_error(c, 429, "Too Many Requests", err);
     } else if (rc == 3) {
-        respond_error(c, 503, "Service Unavailable", err);
+        respond_session_error(c, 503, "Service Unavailable", err, managed);
     } else if (rc != 0) {
-        respond_error(c, 502, "Bad Gateway", err);
+        respond_session_error(c, 502, "Bad Gateway", err, managed);
     } else if (end == 0x18) {
-        respond_error(c, 502, "Bad Gateway", "the backend failed while generating");
+        respond_session_error(c, 502, "Bad Gateway", "the backend failed while generating", managed);
     } else {
         Buf b = {0};
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":", r.id,
@@ -1552,6 +1563,7 @@ done:
 static void on_signal(int sig) {
     (void)sig;
     stop_requested = 1;
+    coord_request_stop();
 }
 
 int main(int argc, char** argv) {

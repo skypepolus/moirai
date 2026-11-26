@@ -6,10 +6,12 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -46,7 +48,8 @@ SCENARIOS = [
 
 
 class GatewayFixture:
-    def __init__(self, implementation, env=None, chat_template=None, mcp=False):
+    def __init__(self, implementation, env=None, chat_template=None, mcp=False,
+                 session_root=None):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -71,7 +74,7 @@ class GatewayFixture:
                 "fake": model,
                 "granite": dict(model, chat_template="granite-4.0-h-small"),
             },
-            "session_root": str(sessions),
+            "session_root": str(session_root or sessions),
             "ownership_root": str(self.root / "ownership"),
             "ready_timeout": 20,
             "reply_timeout": 20,
@@ -465,6 +468,52 @@ class ParityTests(unittest.TestCase):
                                  "another conversation leaked into this one")
             existing = ownership / ids[0] / "conversation.json"
             self.assertTrue(existing.exists())
+        finally:
+            fixture.close()
+
+    def test_c_failed_first_turn_returns_a_releasable_session_id(self):
+        """The client used to get no ID, and every later request failed with 409."""
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_REPLY_FAIL": "1"})
+        try:
+            payload = {"model": "granite", "moirai_session_id": "new",
+                       "messages": [{"role": "user", "content": "hello"}]}
+            failed = fixture.run(payload)
+            self.assertEqual(failed["status"], 502, failed)
+            session = failed["body"]["error"]["moirai_session_id"]
+            self.assertRegex(session, r"^[0-9A-F]{16}$")
+            released = urllib.request.Request(
+                "%s/v1/moirai/sessions/%s/release" % (fixture.url, session), b"", method="POST")
+            urllib.request.urlopen(released, timeout=30).close()
+            self.assertEqual(fixture.run(payload)["status"], 502)  # not 409
+        finally:
+            fixture.close()
+
+    def test_c_shutdown_does_not_wait_for_session_startup(self):
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_START_DELAY": "25"})
+        try:
+            request = threading.Thread(target=fixture.run, args=({
+                "model": "granite", "messages": [{"role": "user", "content": "hello"}]},), daemon=True)
+            request.start()
+            time.sleep(1.5)  # the session is now starting
+            started = time.monotonic()
+            fixture.process.send_signal(signal.SIGTERM)
+            # Start-up would take 25 s; stopping only has to wait out the engine's own shutdown.
+            fixture.process.wait(timeout=14)
+            self.assertLess(time.monotonic() - started, 14)
+            request.join(timeout=30)
+        finally:
+            fixture.close()
+
+    def test_c_wrong_session_root_fails_fast(self):
+        elsewhere = tempfile.mkdtemp(prefix="moirai-wrong-root-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(elsewhere, ignore_errors=True))
+        fixture = GatewayFixture("c", {}, session_root=elsewhere)  # ready_timeout is 20 s
+        try:
+            started = time.monotonic()
+            result = fixture.run({"model": "granite", "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(result["status"], 502, result)
+            self.assertIn("session_root", result["body"]["error"]["message"])
+            self.assertLess(time.monotonic() - started, 10)
         finally:
             fixture.close()
 

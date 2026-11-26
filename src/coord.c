@@ -170,6 +170,10 @@ static void trim(Buf* b) {
         b->p[--b->n] = '\0';
 }
 
+static volatile sig_atomic_t stopping;
+
+void coord_request_stop(void) { stopping = 1; }
+
 static int alive(pid_t* pid) {
     if (*pid <= 0) return 0;
     if (waitpid(*pid, NULL, WNOHANG) == 0) return 1;
@@ -177,12 +181,13 @@ static int alive(pid_t* pid) {
     return 0;
 }
 
+/* While the gateway is stopping, a process that ignores shutdown is signalled sooner. */
 static void reap(pid_t* pid, int wait_ms) {
-    long deadline = now_ms() + wait_ms;
+    long deadline = now_ms() + (stopping && wait_ms > 3000 ? 3000 : wait_ms);
     while (alive(pid) && now_ms() < deadline) sleep_ms(50);
     if (*pid > 0) {
         kill(*pid, SIGTERM);
-        deadline = now_ms() + 10000;
+        deadline = now_ms() + (stopping ? 3000 : 10000);
         while (alive(pid) && now_ms() < deadline) sleep_ms(50);
     }
     if (*pid > 0) {
@@ -219,6 +224,22 @@ static void on_start_event(void* ctx, WireEvent ev, const char* d, size_t n) {
 }
 
 /* Waits until the output frontend said ready and the backend socket exists. */
+/*
+ * Session tools create <session_root>/<id> before they print the ID, so a
+ * missing directory means session_root does not match where Moirae creates
+ * sessions. Fail now instead of waiting out ready_timeout.
+ */
+static int session_dir_exists(Coord* c, const char* id, char* err, size_t errlen) {
+    char path[1024];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", c->root, id);
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    snprintf(err, errlen,
+             "session directory %s does not exist; session_root must be where Moirae creates sessions",
+             path);
+    return 0;
+}
+
 static int wait_ready(Coord* c, Session* s, char* err, size_t errlen) {
     char path[1024];
     int ready = 0;
@@ -229,7 +250,10 @@ static int wait_ready(Coord* c, Session* s, char* err, size_t errlen) {
     struct stat st;
     int rc = 0;
     while (!(ready && stat(path, &st) == 0)) {
-        if (!alive(&s->backend) || !alive(&s->output)) {
+        if (stopping) {
+            snprintf(err, errlen, "the gateway is shutting down");
+            rc = -1;
+        } else if (!alive(&s->backend) || !alive(&s->output)) {
             snprintf(err, errlen, "a Moirae process exited during start-up");
             rc = -1;
         } else if (now_ms() > deadline) {
@@ -266,6 +290,7 @@ static Session* session_open(Coord* c, const Model* m, char* err, size_t errlen)
         goto fail;
     }
     memcpy(s->id, out.p, out.n + 1);
+    if (!session_dir_exists(c, s->id, err, errlen)) goto fail;
 
     int pipefd[2];
     int devnull = open("/dev/null", O_RDONLY);
@@ -333,17 +358,21 @@ static int session_reply(Coord* c, Session* s, CoordEmit emit, void* ctx, int* e
     WireParser parser;
     ReplyCtx r = {emit, ctx, 0};
     wire_parser_init(&parser);
+    long deadline = now_ms() + c->reply_ms;
     while (!r.end) {
         struct pollfd pfd = {s->out_fd, POLLIN, 0};
-        int p = poll(&pfd, 1, c->reply_ms);
+        int p = poll(&pfd, 1, 200);
+        if (p == 0 && !stopping && now_ms() < deadline) continue;
         unsigned char tmp[4096];
         ssize_t n = p > 0 ? read(s->out_fd, tmp, sizeof tmp) : -1;
         if (p <= 0 || n <= 0) {
-            snprintf(err, errlen, "%s", p == 0 ? "timed out waiting for the reply"
-                                               : "output frontend stopped before the reply ended");
+            snprintf(err, errlen, "%s", stopping ? "the gateway is shutting down"
+                                       : p == 0 ? "timed out waiting for the reply"
+                                                : "output frontend stopped before the reply ended");
             wire_parser_free(&parser);
             return -1;
         }
+        deadline = now_ms() + c->reply_ms;
         wire_feed(&parser, tmp, (size_t)n, on_reply_event, &r);
     }
     wire_parser_free(&parser);
@@ -1039,6 +1068,10 @@ static Session* session_resume(Coord* c, const Model* model, const char* id,
     session->model = model;
     session->out_fd = -1;
     snprintf(session->id, sizeof session->id, "%s", id);
+    if (!session_dir_exists(c, session->id, err, errlen)) {
+        session_close(session);
+        return NULL;
+    }
     int pipefd[2];
     int devnull = open("/dev/null", O_RDONLY);
     if (pipe(pipefd)) {
