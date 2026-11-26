@@ -31,6 +31,7 @@ test: build/moirai
 	python3 -m unittest discover -s tests -p test_history_memory.py
 	python3 -m unittest discover -s tests -p test_mcp.py
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
+	python3 -m unittest tests.test_parity
 
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config

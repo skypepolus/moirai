@@ -66,6 +66,11 @@ Each milestone has its own parity exit before advertised support expands.
 Phase 14 then benchmarks equivalent Python/C workloads and decides per feature
 whether C materially improves latency, RSS, throughput, or reliability.
 
+Phase 13.1's deterministic supported-core fixtures are implemented in the
+release gate. The next parity milestone is catalog prompt-frame equality and
+exact-transcript reuse; unsupported multi-role/tool state remains explicitly
+outside the current C matrix.
+
 ## Architectural boundary
 
 - **Moirai owns:** chat API compatibility, conversation adaptation, MCP

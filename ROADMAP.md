@@ -609,6 +609,13 @@ subsystem begins.
 **Exit:** the release gate rejects any normalized response or session-state
 divergence for the supported core chat matrix.
 
+**Checkpoint:** `tests/test_parity.py` now launches fresh Python and C
+gateways against the same fake Moirae process and compares normalized
+non-streaming, streaming, text-part, length-limit, and backend-failure
+fixtures, including active input-mode state. Nondeterministic IDs and
+timestamps are removed; response status, body/chunk order, finish reason,
+and live session state remain comparison fields.
+
 ### 13.2. Catalog prompts and transcript reuse
 
 - Port the ChatML and Granite-H renderers from the shared catalog rather than
