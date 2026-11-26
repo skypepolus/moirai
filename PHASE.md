@@ -7,7 +7,9 @@ MCP stdio client with schema validation, native history search (MiniLM, a
 WordPiece tokenizer and a SQLite vector index), native model discovery, and a C
 reflection-scratchpad MCP server (`build/moirai-reflection`).
 
-Phase 16 is in progress. The C paths had only been tested against fake engines,
+Phase 16 is in progress. Continuous integration is defined (`.github/workflows`):
+a fast tier, a sanitizer tier and a live-model tier, with ASan/UBSan and
+ThreadSanitizer clean on the gateway. The C paths had only been tested against fake engines,
 so they were run against real models. With Granite 4.0 H Small Q4_K_M through
 `build/moirai`, `tests/e2e_granite.py` passed 28 of 28 history-search and
 reflection cases after one fix. With RWKV-7 1.5B through the Python gateway, the
@@ -175,9 +177,10 @@ flow.
    collected; the three lock-up defects found live are fixed.
 2. Resolve the runaway replies past end tokens (Granite 4.2, Mamba-Codestral)
    in Moirae.
-3. Add continuous integration with a fast tier (unit, parity, ASan/UBSan) and a
-   slow tier (live evaluations where weights exist).
-4. Add fuzz targets and a ThreadSanitizer run.
+3. Run the new GitHub workflows once (`ci.yml`, and `live.yml` on a runner with
+   the weights) and fix whatever the hosted environment shows.
+4. Add fuzz targets, and move the remaining `fork()` call sites (`coord.c`,
+   `mcp.c`, `main.c`) to `posix_spawn`.
 5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the
    Continue IDE extension.
 6. Reduce maintenance cost and start-up time: one source for the Python and C

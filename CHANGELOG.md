@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Native history search starts the MiniLM process with `posix_spawn` instead of
+  `fork()` in a multithreaded process, which deadlocked under ThreadSanitizer.
+- Tests that needed an installed Qwen model or the `tokenizers` package now skip
+  when it is absent.
 - C gateway: "new" managed sessions could receive a repeated ID (the ID mixed
   the clock with the process ID) and then silently adopt an older session's
   conversation, leaking its transcript into the prompt. IDs are now random
@@ -34,6 +38,10 @@
 
 ### Added
 
+- Continuous integration: `.github/workflows/ci.yml` (`make ci-fast`,
+  `make ci-sanitize`) and `live.yml` (`make live`, real models, self-hosted).
+  New targets: `asan`, `tsan`, `check-tables`, `live`; `requirements-test.txt`.
+- A concurrent history-search test and driver for ThreadSanitizer.
 - `tests/e2e_granite.py` and `tests/e2e_continue.py`: live evaluations that run
   the C gateway with Granite (history search and reflection scratchpad) and the
   Continue CLI with RWKV, recording pass/fail per case as JSON lines under

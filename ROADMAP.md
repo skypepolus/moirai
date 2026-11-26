@@ -898,17 +898,32 @@ fake engines and unit fixtures.
 
 ### 16.3. Quality and safety
 
-- **Continuous integration.** Fast tier: C unit tests, parity tests, ASan/UBSan
-  builds. Slow tier: the live evaluations, run only where weights exist.
-- **Fuzzing.** libFuzzer or AFL targets for the JSON parser, schema validator,
-  MCP client, WordPiece tokenizer and the reflection server's state parser.
-  Only small random-mutation runs have been done.
-- **Thread safety.** Run `history.c` (shared hash cache and vocabulary) and the
-  coordinator under ThreadSanitizer; the gateway is multithreaded and this has
-  not been done.
-- **Tokenizer drift.** Regenerate `src/wordpiece_tables.h` in CI and fail if it
-  differs. One known mismatch with the Hugging Face tokenizer exists for a
-  character whose Unicode category changed between versions (U+166D).
+- **Continuous integration — defined and verified locally.**
+  `.github/workflows/ci.yml` runs `make ci-fast` (build, the full test suite and
+  the Unicode-table check) and `make ci-sanitize` (AddressSanitizer + UBSan, then
+  ThreadSanitizer) on every push and pull request. `.github/workflows/live.yml`
+  runs `make live`, the real-Granite evaluation, on a self-hosted runner labelled
+  `moirae-weights`, on demand and weekly, and uploads its JSON lines. The fast and sanitizer
+  jobs were run on a fresh virtualenv with an empty `HOME` (no models), which found two things a development machine hides: a Qwen
+  preflight test that assumed an installed model, and a compaction test that
+  needs the `tokenizers` package (now in `requirements-test.txt`). The workflows
+  themselves have not run on GitHub yet; the first run may need a
+  `CROSS_REPO_TOKEN` secret if `ananke` is private.
+- **Sanitizers — done for the gateway.** ASan/UBSan are clean across the gateway,
+  parity, MCP client, reflection, tokenizer and history tests. ThreadSanitizer
+  reports no data race in the gateway (49 tests), the parity suite (15) or six
+  concurrent history searches. It did expose a lock-order hang between TSan and
+  `fork()` in a multithreaded process; the history embedder now starts with
+  `posix_spawn`. The same `fork()` + `unsetenv` pattern remains in `coord.c`,
+  `mcp.c` and `main.c` (`memory_pressure`); convert them too.
+- **Fuzzing (open).** libFuzzer or AFL targets for the JSON parser, schema
+  validator, MCP client, WordPiece tokenizer and the reflection server's state
+  parser. Only small random-mutation runs have been done.
+- **Tokenizer drift — done.** `make check-tables` regenerates
+  `src/wordpiece_tables.h` and fails if it differs (skipped when Python's Unicode
+  version differs from the committed tables). One known mismatch with the
+  Hugging Face tokenizer exists for a character whose Unicode category changed
+  between versions (U+166D).
 - **Test hygiene.** Interrupted fixture runs left `fake_moirae.py` backends and
   frontends running for many hours. Reap children on abnormal exit.
 

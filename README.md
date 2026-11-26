@@ -61,6 +61,24 @@ active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
 unhealthy models return HTTP 503. Readiness responses do not expose configured
 command arguments or paths.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request, and each step is
+a Makefile target you can run locally (set `CC="xcrun --sdk macosx clang"` on
+macOS and install `requirements-test.txt`):
+
+```bash
+make ci-fast       # build, the whole test suite, Unicode-table drift check; needs no model
+make ci-sanitize   # AddressSanitizer + UBSan, then ThreadSanitizer, over the C gateway and tools
+make live          # real Granite through the C gateway: history search and reflection scratchpad
+```
+
+Tests that need model weights skip themselves, so `ci-fast` works on a machine
+with nothing installed. `live.yml` runs `make live` weekly and on demand on a
+self-hosted runner labelled `moirae-weights`, and uploads the per-case JSON
+lines. The C sources include `../ananke`, so the workflows check out both
+repositories side by side.
+
 Run the Python compatibility/security release gate with:
 
 ```bash
