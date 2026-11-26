@@ -7,8 +7,15 @@
 | Continue CLI 1.5.47 / Granite-H Q4 | Yes | Yes | Read-only `Read` round trip | Live 2026-11-25 validation plus gateway regression | Supported, read-only |
 | Continue write/terminal actions | Not claimed | Not claimed | Not tested | None | Unsupported |
 | Cline/Roo | Not claimed | Not claimed | Not tested | None | Unsupported |
-| C99 gateway | Basic chat | Basic streaming | No | Existing binary suite | No tool compatibility |
+| C99 gateway | Yes | Yes | Request validation only | Binary suite and Phase 8–11 parity checks | Core chat supported; orchestration/tool continuation unsupported |
 
 The release gate below covers the repeatable local portions of this matrix.
 Live model/client evidence is retained in the roadmap and README; it must be
 repeated when the client, model template, or tool protocol changes.
+
+The C gateway now provides the Phase 8–11 core controls: 1 MiB request limit,
+bounded queued admission, overload responses, readiness, aggregate metrics,
+configuration checks, executable validation, and authenticated/CORS gating.
+Its restricted C release scope accepts exactly one configured origin.
+It intentionally does not claim Python-only managed ownership, compaction,
+memory, MCP execution, role-aware templates, or client-tool continuations.

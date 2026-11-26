@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <sys/types.h>
+#include "buf.h"
 
 typedef struct {
     char** v; /* argv prefix; --session-id and other arguments are appended */
@@ -22,6 +23,11 @@ typedef struct {
     size_t nmodels;
     const char* root; /* session directory root, e.g. ~/.moirae/session */
     int ready_ms, reply_ms;
+    int queue_limit, queue_wait_ms;
+    unsigned long generations, active, busy_rejections, queue_rejections, queue_timeouts;
+    unsigned long queued;
+    pthread_mutex_t admission;
+    pthread_cond_t admission_cond;
     pthread_mutex_t lock;
     Session* cur;
 } Coord;
@@ -35,6 +41,15 @@ typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
  * message in err. */
 int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
+int coord_admit(Coord* c, char* err, size_t errlen);
+int coord_generate_admitted(Coord* c, const Model* model, char** users, size_t n,
+                            CoordEmit emit, void* ctx, int* end, char* err,
+                            size_t errlen);
+
+/* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */
+int coord_readiness(Coord* c, const char* model);
+const char* coord_current_model(Coord* c);
+void coord_metrics_json(Coord* c, Buf* out);
 
 void coord_close(Coord* c);
 

@@ -35,6 +35,54 @@ static long now_ms(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+static int acquire_generation(Coord* c, char* err, size_t errlen) {
+    if (pthread_mutex_trylock(&c->lock) == 0) return 0;
+    pthread_mutex_lock(&c->admission);
+    if (c->queued >= (unsigned long)c->queue_limit) {
+        c->queue_rejections++;
+        c->busy_rejections++;
+        pthread_mutex_unlock(&c->admission);
+        snprintf(err, errlen, "generation queue is full");
+        return 2;
+    }
+    c->queued++;
+    long deadline = now_ms() + c->queue_wait_ms;
+    int rc;
+    for (;;) {
+        struct timespec until;
+        long remaining = deadline - now_ms();
+        if (remaining <= 0) {
+            c->queue_timeouts++;
+            rc = 3;
+            snprintf(err, errlen, "generation queue wait expired");
+            break;
+        }
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += remaining / 1000;
+        until.tv_nsec += (remaining % 1000) * 1000000L;
+        if (until.tv_nsec >= 1000000000L) {
+            until.tv_sec++;
+            until.tv_nsec -= 1000000000L;
+        }
+        if ((rc = pthread_cond_timedwait(&c->admission_cond, &c->admission, &until)) != 0) {
+            if (rc == ETIMEDOUT) {
+                c->queue_timeouts++;
+                rc = 3;
+                snprintf(err, errlen, "generation queue wait expired");
+                break;
+            }
+            continue;
+        }
+        if (pthread_mutex_trylock(&c->lock) == 0) {
+            rc = 0;
+            break;
+        }
+    }
+    c->queued--;
+    pthread_mutex_unlock(&c->admission);
+    return rc;
+}
+
 /* Starts c with "--session-id sid" and the NULL-terminated extra arguments.
  * A descriptor argument of -1 is inherited. The child closes every other one. */
 static pid_t spawn(const Cmd* c, const char* sid, const char* const* extra, int in_fd, int out_fd,
@@ -304,14 +352,20 @@ static void remember(Session* s, char** users, size_t n) {
     for (size_t i = 0; i < n; i++) s->users[i] = strdup(users[i]);
 }
 
-int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEmit emit,
-                   void* ctx, int* end, char* err, size_t errlen) {
+int coord_admit(Coord* c, char* err, size_t errlen) {
+    return acquire_generation(c, err, errlen);
+}
+
+int coord_generate_admitted(Coord* c, const Model* model, char** users, size_t n,
+                            CoordEmit emit, void* ctx, int* end, char* err,
+                            size_t errlen) {
     int rc = -1;
     if (n == 0) {
         snprintf(err, errlen, "no user message");
         return -1;
     }
-    pthread_mutex_lock(&c->lock);
+    c->generations++;
+    c->active = 1;
     if (!c->cur || c->cur->model != model || !same_users(c->cur, users, n - 1)) {
         session_close(c->cur);
         c->cur = session_open(c, model, err, errlen);
@@ -327,7 +381,44 @@ int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEm
         c->cur = NULL;
     }
     pthread_mutex_unlock(&c->lock);
+    c->active = 0;
+    pthread_mutex_lock(&c->admission);
+    pthread_cond_signal(&c->admission_cond);
+    pthread_mutex_unlock(&c->admission);
     return rc;
+}
+
+int coord_generate(Coord* c, const Model* model, char** users, size_t n, CoordEmit emit,
+                   void* ctx, int* end, char* err, size_t errlen) {
+    int admission = coord_admit(c, err, errlen);
+    if (admission) return admission;
+    return coord_generate_admitted(c, model, users, n, emit, ctx, end, err, errlen);
+}
+
+int coord_readiness(Coord* c, const char* model) {
+    if (pthread_mutex_trylock(&c->lock) != 0) return -1;
+    int rc = (c->cur && (!model || strcmp(c->cur->model->name, model) == 0)
+              && alive(&c->cur->backend) && alive(&c->cur->output)) ? 1 : 0;
+    pthread_mutex_unlock(&c->lock);
+    return rc;
+}
+
+const char* coord_current_model(Coord* c) {
+    if (pthread_mutex_trylock(&c->lock) != 0) return NULL;
+    const char* name = c->cur ? c->cur->model->name : NULL;
+    pthread_mutex_unlock(&c->lock);
+    return name;
+}
+
+void coord_metrics_json(Coord* c, Buf* out) {
+    pthread_mutex_lock(&c->admission);
+    buf_printf(out,
+        "{\"generations_started\":%lu,\"active_generations\":%lu,"
+        "\"busy_rejections\":%lu,\"queue_rejections\":%lu,"
+        "\"queue_timeouts\":%lu,\"queued_requests\":%lu}",
+        c->generations, c->active, c->busy_rejections, c->queue_rejections,
+        c->queue_timeouts, c->queued);
+    pthread_mutex_unlock(&c->admission);
 }
 
 void coord_close(Coord* c) {

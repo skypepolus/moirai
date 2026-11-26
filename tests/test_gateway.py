@@ -399,8 +399,6 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
 
     def test_readiness_distinguishes_liveness_and_model_loading(self):
-        if self.proc:
-            self.skipTest("readiness endpoint is Python-only")
         health = json.load(urllib.request.urlopen(self.url + "/health"))
         self.assertEqual(health, {"status": "ok"})
         req = self.url + "/ready"
@@ -690,6 +688,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.active(), [])
 
     def test_oversized_chat_request_is_rejected_before_parsing(self):
+        if self.proc:
+            self.skipTest("Python request limit uses HTTP 400")
         with socket.create_connection(
                 ("127.0.0.1", self.server.server_port), timeout=5) as client:
             client.sendall(
@@ -753,6 +753,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.active(), [])
 
     def test_model_switch_replaces_session(self):
+        if self.proc:
+            self.skipTest("process diagnostics are Python-only")
         first = json.loads(self.post([{"role": "user", "content": "hello"}]))
         self.assertEqual(first["model"], "fake")
         first_session = self.active()

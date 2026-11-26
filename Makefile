@@ -3,6 +3,7 @@ CC ?= cc
 CFLAGS ?= -O2
 CFLAGS += -std=c99 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -I$(ANANKE)/include
 LDLIBS = -lpthread
+C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
 SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 
@@ -38,6 +39,10 @@ release-check:
 	python3 -m unittest tests.test_gateway.GatewayTests.test_non_managed_continue_tool_round_trip_reuses_session
 	python3 -m unittest tests.test_gateway.GatewayTests.test_stream_disconnect_drains_all_generation_events
 	python3 -m unittest discover -s tests -p 'test_mcp_orchestration.py'
+	mkdir -p build
+	$(C_BUILD_CC) $(CFLAGS) $(SRC) -o build/moirai -lpthread
+	./build/moirai --config moirai.qwen.json --check-config
+	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
 
 clean:
 	rm -rf build

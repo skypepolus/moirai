@@ -19,11 +19,13 @@
 #include "json.h"
 
 #define MAX_HEADER 65536
-#define MAX_BODY (8u << 20)
+#define MAX_BODY (1u << 20)
 
 static Coord coord;
 static const Model* default_model;
 static volatile sig_atomic_t stop_requested;
+static char* allowed_origin;
+static char* auth_token;
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -54,6 +56,27 @@ static int load_cmd(const JVal* v, Cmd* cmd) {
     }
     cmd->n = (int)v->count;
     return 1;
+}
+
+static int command_executable(const Cmd* cmd) {
+    if (cmd->n == 0) return 0;
+    if (strchr(cmd->v[0], '/')) return access(cmd->v[0], X_OK) == 0;
+    const char* path = getenv("PATH");
+    if (!path) return 0;
+    while (*path) {
+        const char* end = strchr(path, ':');
+        size_t n = end ? (size_t)(end - path) : strlen(path);
+        char candidate[1024];
+        if (n + strlen(cmd->v[0]) + 2 < sizeof candidate) {
+            memcpy(candidate, path, n);
+            candidate[n] = '/';
+            strcpy(candidate + n + 1, cmd->v[0]);
+            if (access(candidate, X_OK) == 0) return 1;
+        }
+        if (!end) break;
+        path = end + 1;
+    }
+    return 0;
 }
 
 static int load_config(const char* path, char** host, int* port) {
@@ -89,17 +112,53 @@ static int load_config(const char* path, char** host, int* port) {
             return -1;
         }
         load_cmd(json_get(m, "shutdown"), &out->shutdown);
+        if (!command_executable(&out->create) || !command_executable(&out->backend) ||
+            !command_executable(&out->input) || !command_executable(&out->output) ||
+            (out->shutdown.n && !command_executable(&out->shutdown))) {
+            fprintf(stderr, "moirai: model %s contains a missing or non-executable command\n",
+                    out->name);
+            return -1;
+        }
     }
     const char* def = json_str(json_get(root, "default_model"));
     default_model = &coord.models[0];
-    for (size_t i = 0; def && i < coord.nmodels; i++)
-        if (strcmp(coord.models[i].name, def) == 0) default_model = &coord.models[i];
+    if (def) {
+        default_model = NULL;
+        for (size_t i = 0; i < coord.nmodels; i++)
+            if (strcmp(coord.models[i].name, def) == 0) default_model = &coord.models[i];
+        if (!default_model) {
+            fprintf(stderr, "moirai: default_model is not configured\n");
+            return -1;
+        }
+    } else {
+        default_model = &coord.models[0];
+    }
     const char* v = json_str(json_get(root, "session_root"));
     coord.root = expand(v ? v : "~/.moirae/session");
     const JVal* t = json_get(root, "ready_timeout");
     coord.ready_ms = (t && t->type == J_NUM ? (int)t->num : 900) * 1000;
     t = json_get(root, "reply_timeout");
     coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 600) * 1000;
+    t = json_get(root, "queue_limit");
+    coord.queue_limit = t && t->type == J_NUM ? (int)t->num : 2;
+    t = json_get(root, "queue_wait");
+    coord.queue_wait_ms = (t && t->type == J_NUM ? (int)t->num : 30) * 1000;
+    if (coord.queue_limit < 0 || coord.queue_limit > 100 ||
+        coord.queue_wait_ms <= 0 || coord.ready_ms <= 0 || coord.reply_ms <= 0) {
+        fprintf(stderr, "moirai: invalid timeout or queue setting\n");
+        return -1;
+    }
+    const JVal* origins = json_get(root, "allowed_origins");
+    if (origins) {
+        if (origins->type != J_ARR || origins->count != 1 ||
+            origins->items[0]->type != J_STR) {
+            fprintf(stderr, "moirai: C gateway currently requires exactly one allowed origin\n");
+            return -1;
+        }
+        allowed_origin = strdup(origins->items[0]->str);
+    }
+    const char* env = json_str(json_get(root, "auth_token_env"));
+    if (env) auth_token = getenv(env) ? strdup(getenv(env)) : strdup("");
     if (!*host) {
         v = json_str(json_get(root, "host"));
         *host = strdup(v ? v : "127.0.0.1");
@@ -107,6 +166,11 @@ static int load_config(const char* path, char** host, int* port) {
     if (!*port) {
         t = json_get(root, "port");
         *port = t && t->type == J_NUM ? (int)t->num : 8080;
+    }
+    if (strcmp(*host, "127.0.0.1") && strcmp(*host, "localhost") &&
+        (!env || !auth_token || !auth_token[0] || !allowed_origin)) {
+        fprintf(stderr, "moirai: non-loopback host requires auth_token_env and allowed_origins\n");
+        return -1;
     }
     return 0;
 }
@@ -116,6 +180,7 @@ static int load_config(const char* path, char** host, int* port) {
 typedef struct {
     int fd;
     int alive;
+    const char* origin;
 } Conn;
 
 static void write_all(Conn* c, const char* p, size_t n) {
@@ -138,8 +203,17 @@ static const char* const CORS =
 static void respond(Conn* c, int status, const char* reason, const char* ctype, const char* body,
                     size_t n) {
     Buf h = {0};
-    buf_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
-               status, reason, ctype, n, CORS);
+    buf_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n",
+               status, reason, ctype, n);
+    if (allowed_origin) {
+        if (c->origin && !strcmp(c->origin, allowed_origin))
+            buf_printf(&h, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", allowed_origin);
+        buf_puts(&h, "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+    } else {
+        buf_puts(&h, CORS);
+    }
+    buf_puts(&h, "Connection: close\r\n\r\n");
     write_all(c, h.p, h.n);
     write_all(c, body, n);
     buf_free(&h);
@@ -195,12 +269,25 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
         buf_put(&r->text, s, n);
         return;
     }
+
     Buf d = {0};
     buf_puts(&d, "{\"content\":");
     json_put_string(&d, s, n);
     buf_putc(&d, '}');
     sse_chunk(r, d.p, NULL);
     buf_free(&d);
+}
+
+static int token_equal(const char* a, const char* b) {
+    size_t an = strlen(a), bn = strlen(b);
+    unsigned char diff = (unsigned char)(an ^ bn);
+    size_t n = an > bn ? an : bn;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ac = i < an ? (unsigned char)a[i] : 0;
+        unsigned char bc = i < bn ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ac ^ bc);
+    }
+    return diff == 0;
 }
 
 /* Returns the text of one message's content: a string, or the text parts. */
@@ -220,11 +307,56 @@ static char* message_text(const JVal* content) {
     return b.p ? b.p : strdup("");
 }
 
+static int valid_tools(const JVal* req) {
+    const JVal* tools = json_get(req, "tools");
+    if (!tools) return 1;
+    if (tools->type != J_ARR) return 0;
+    for (size_t i = 0; i < tools->count; i++) {
+        const JVal* tool = tools->items[i];
+        const char* type = json_str(json_get(tool, "type"));
+        const JVal* function = json_get(tool, "function");
+        const char* name = json_str(json_get(function, "name"));
+        const JVal* parameters = json_get(function, "parameters");
+        if (!type || strcmp(type, "function") || !function || function->type != J_OBJ ||
+            !name || !name[0] || (parameters && parameters->type != J_OBJ))
+            return 0;
+        for (size_t j = 0; j < i; j++) {
+            const JVal* prior = json_get(tools->items[j], "function");
+            const char* prior_name = json_str(json_get(prior, "name"));
+            if (prior_name && !strcmp(prior_name, name)) return 0;
+        }
+    }
+    const JVal* choice = json_get(req, "tool_choice");
+    if (choice && !tools) return 0;
+    if (choice && choice->type == J_STR) {
+        if (strcmp(choice->str, "auto") && strcmp(choice->str, "none") &&
+            strcmp(choice->str, "required"))
+            return 0;
+    } else if (choice) {
+        const char* type = json_str(json_get(choice, "type"));
+        const char* selected = json_str(json_get(json_get(choice, "function"), "name"));
+        if (!type || strcmp(type, "function") || !selected) return 0;
+        size_t i;
+        for (i = 0; i < tools->count; i++) {
+            const char* name = json_str(json_get(json_get(tools->items[i], "function"), "name"));
+            if (name && !strcmp(name, selected)) break;
+        }
+        if (i == tools->count) return 0;
+    }
+    return 1;
+}
+
 static void handle_chat(Conn* c, const char* body, size_t n) {
     JVal* req = json_parse(body, n);
     const JVal* messages = json_get(req, "messages");
     if (!req || !messages || messages->type != J_ARR || messages->count == 0) {
         respond_error(c, 400, "Bad Request", "bad request: expected a non-empty messages array");
+        json_free(req);
+        return;
+    }
+    if (!valid_tools(req)) {
+        respond_error(c, 400, "Bad Request",
+                      "bad request: invalid function tools");
         json_free(req);
         return;
     }
@@ -275,17 +407,33 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
 
     Reply r = {c, stream && stream->type == J_BOOL && stream->boolean, model->name, {0}, {0}};
     new_id(r.id, sizeof r.id);
-    if (r.stream) {
-        char head[512];
-        int len = snprintf(head, sizeof head,
-                           "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                           "Cache-Control: no-cache\r\n%sConnection: close\r\n\r\n", CORS);
-        write_all(c, head, (size_t)len);
-        sse_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
-    }
     int end = 0;
     char err[256] = "";
-    int rc = coord_generate(&coord, model, users, nusers, on_piece, &r, &end, err, sizeof err);
+    int admitted = coord_admit(&coord, err, sizeof err);
+    if (admitted) {
+        respond_error(c, admitted == 2 ? 429 : 503,
+                      admitted == 2 ? "Too Many Requests" : "Service Unavailable", err);
+        buf_free(&r.text);
+        for (size_t i = 0; i < nusers; i++) free(users[i]);
+        free(users);
+        json_free(req);
+        return;
+    }
+    if (r.stream) {
+        Buf head = {0};
+        buf_puts(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n");
+        if (allowed_origin && c->origin && !strcmp(c->origin, allowed_origin))
+            buf_printf(&head, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n",
+                       allowed_origin);
+        if (!allowed_origin) buf_puts(&head, CORS);
+        buf_puts(&head, "Connection: close\r\n\r\n");
+        write_all(c, head.p, head.n);
+        buf_free(&head);
+        sse_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
+    }
+    int rc = coord_generate_admitted(
+        &coord, model, users, nusers, on_piece, &r, &end, err, sizeof err);
     if (r.stream) {
         if (rc != 0 || end == 0x18) {
             Buf b = {0};
@@ -298,6 +446,10 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         }
         if (rc == 0) sse_chunk(&r, "{}", end == 0x17 ? "\"length\"" : "\"stop\"");
         write_all(c, "data: [DONE]\n\n", 14);
+    } else if (rc == 2) {
+        respond_error(c, 429, "Too Many Requests", err);
+    } else if (rc == 3) {
+        respond_error(c, 503, "Service Unavailable", err);
     } else if (rc != 0) {
         respond_error(c, 502, "Bad Gateway", err);
     } else if (end == 0x18) {
@@ -328,14 +480,18 @@ static void handle_models(Conn* c) {
         json_put_string(&b, coord.models[i].name, strlen(coord.models[i].name));
         buf_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"moirae\"}", (long)time(NULL));
     }
+
     buf_puts(&b, "]}");
     respond_json(c, 200, "OK", &b);
     buf_free(&b);
 }
 
+
+
 /* Reads one request; returns 0 and the body in *body, or an HTTP status. */
 static int read_request(int fd, char* method, size_t mlen, char* path, size_t plen, Buf* in,
-                        size_t* body_at, size_t* body_len) {
+                        size_t* body_at, size_t* body_len, char** origin,
+                        char** authorization) {
     size_t head_end = 0;
     char tmp[4096];
     for (;;) {
@@ -364,6 +520,16 @@ static int read_request(int fd, char* method, size_t mlen, char* path, size_t pl
     int chunked = 0;
     for (char* h = line_end + 2; h < in->p + head_end - 2;) {
         char* eol = strstr(h, "\r\n");
+        if (strncasecmp(h, "origin:", 7) == 0) {
+            char* value = h + 7;
+            while (value < eol && (*value == ' ' || *value == '\t')) value++;
+            *origin = strndup(value, (size_t)(eol - value));
+        }
+        if (strncasecmp(h, "authorization:", 14) == 0) {
+            char* value = h + 14;
+            while (value < eol && (*value == ' ' || *value == '\t')) value++;
+            *authorization = strndup(value, (size_t)(eol - value));
+        }
         *eol = '\0';
         if (strncasecmp(h, "content-length:", 15) == 0) clen = (size_t)strtoull(h + 15, NULL, 10);
         if (strncasecmp(h, "transfer-encoding:", 18) == 0 && strcasestr(h + 18, "chunked")) chunked = 1;
@@ -382,11 +548,30 @@ static int read_request(int fd, char* method, size_t mlen, char* path, size_t pl
 }
 
 static void* serve(void* arg) {
-    Conn c = {(int)(intptr_t)arg, 1};
+    Conn c = {(int)(intptr_t)arg, 1, NULL};
     Buf in = {0};
     char method[16] = "", path[1024] = "";
     size_t at = 0, len = 0;
-    int rc = read_request(c.fd, method, sizeof method, path, sizeof path, &in, &at, &len);
+    char* origin = NULL;
+    char* authorization = NULL;
+    int rc = read_request(c.fd, method, sizeof method, path, sizeof path, &in, &at, &len,
+                          &origin, &authorization);
+    c.origin = origin;
+    if (allowed_origin && origin && strcmp(origin, allowed_origin)) {
+        respond_error(&c, 403, "Forbidden", "origin is not allowed");
+        goto done;
+    }
+    if (auth_token) {
+        const char prefix[] = "Bearer ";
+        if (!authorization || strncmp(authorization, prefix, sizeof prefix - 1) ||
+            !token_equal(authorization + sizeof prefix - 1, auth_token)) {
+            respond_error(&c, authorization ? 403 : 401,
+                          authorization ? "Forbidden" : "Unauthorized",
+                          authorization ? "invalid bearer token"
+                                        : "bearer authentication required");
+            goto done;
+        }
+    }
     if (rc == 400) respond_error(&c, 400, "Bad Request", "bad request");
     else if (rc == 411) respond_error(&c, 411, "Length Required", "chunked bodies are not supported");
     else if (rc == 413) respond_error(&c, 413, "Payload Too Large", "request too large");
@@ -403,6 +588,29 @@ static void* serve(void* arg) {
             buf_free(&b);
         } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
             handle_models(&c);
+        } else if (strcmp(method, "GET") == 0 &&
+                   (!strcmp(path, "/ready") || !strcmp(path, "/v1/moirai/readiness"))) {
+            int ready = coord_readiness(&coord, NULL);
+            const char* active_model = coord_current_model(&coord);
+            Buf b = {0};
+            buf_printf(&b, "{\"ready\":%s,\"status\":\"%s\"",
+                       ready == 1 ? "true" : "false",
+                       ready == 1 ? "ready" : ready == -1 ? "generating" : "not_loaded");
+            if (active_model) {
+                buf_puts(&b, ",\"model\":");
+                json_put_string(&b, active_model, strlen(active_model));
+            }
+            buf_putc(&b, '}');
+            respond_json(&c, ready == 1 || ready == -1 ? 200 : 503,
+                         ready == 1 || ready == -1 ? "OK" : "Service Unavailable", &b);
+            buf_free(&b);
+        } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/metrics")) {
+            Buf b = {0};
+            buf_puts(&b, "{\"metrics\":");
+            coord_metrics_json(&coord, &b);
+            buf_putc(&b, '}');
+            respond_json(&c, 200, "OK", &b);
+            buf_free(&b);
         } else if (strcmp(method, "POST") == 0 &&
                    (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/chat/completions"))) {
             handle_chat(&c, in.p + at, len);
@@ -410,6 +618,9 @@ static void* serve(void* arg) {
             respond_error(&c, 404, "Not Found", "not found");
         }
     }
+done:
+    free(origin);
+    free(authorization);
     buf_free(&in);
     close(c.fd);
     return NULL;
@@ -422,23 +633,33 @@ static void on_signal(int sig) {
 
 int main(int argc, char** argv) {
     const char* config = NULL;
+    int check_config = 0;
     char* host = NULL;
     int port = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) config = argv[++i];
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = strdup(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--check-config")) check_config = 1;
         else {
-            fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N]\n", argv[0]);
+            fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n",
+                    argv[0]);
             return 2;
         }
     }
     if (!config) {
-        fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N]\n", argv[0]);
+        fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n",
+                argv[0]);
         return 2;
     }
     pthread_mutex_init(&coord.lock, NULL);
+    pthread_mutex_init(&coord.admission, NULL);
+    pthread_cond_init(&coord.admission_cond, NULL);
     if (load_config(config, &host, &port) != 0) return 1;
+    if (check_config) {
+        printf("configuration is valid: %s\n", config);
+        return 0;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);

@@ -571,6 +571,20 @@ high-performance C versions. Preserve the Python versions as behavioral
 references, test feature and lifecycle parity, and benchmark performance
 before making performance claims.
 
+**Status:** core parity checkpoint complete. The C99 gateway now has
+configuration preflight (`--check-config`), executable validation, 1 MiB body
+limits, bounded queued admission with full/timeout responses, readiness and
+aggregate metrics, and non-loopback authentication/origin enforcement. It
+validates OpenAI tool request shape but deliberately does not execute or
+continue client tools. Managed ownership, canonical conversation replay,
+compaction, memory, MCP orchestration, role-aware catalog prompting, and native
+tool-call SSE remain Python-only. The C and Python gateway suites are both
+repeatable; performance results must remain scenario-specific.
+
+The implementation retains the repository's bounded C JSON parser rather than
+adding libjq, avoiding a new runtime dependency while preserving the existing
+allocator and failure model.
+
 ## Dependencies and non-goals
 
 - No Moirae or Ananke changes are planned for the initial phases. If the

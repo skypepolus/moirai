@@ -1,4 +1,4 @@
-# Current phase: compatibility and security release gate
+# Current phase: C99 core parity
 
 ## Status
 
@@ -54,6 +54,10 @@ non-loopback exposure. The Python release gate covers configuration,
 authentication, CORS, Continue client-owned tools, disconnect draining, and
 configured MCP orchestration without claiming write-agent, Cline/Roo, or C99
 tool parity.
+
+Phase 12 ports the gateway's bounded-request, readiness, preflight, metrics,
+and security core to C99. Python remains the behavioral reference for managed
+conversation ownership, memory, MCP orchestration, and client-owned tool loops.
 
 ## Architectural boundary
 

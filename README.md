@@ -36,6 +36,11 @@ make release-check
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-client matrix.
 
+The C99 gateway includes configuration preflight, readiness, metrics, bounded
+admission, and the same non-loopback authentication/origin guard. Managed
+conversation, MCP, memory, compaction, and client-owned tool continuation stay
+Python-only until their state machines are ported and validated separately.
+
 The default loopback configuration does not require authentication. To bind
 outside localhost, set a secret environment variable and explicit origins:
 
