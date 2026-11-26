@@ -5,6 +5,7 @@
 | OpenAI-compatible request shape | Yes | Yes | Yes, Granite-H | `test_gateway.py` | Supported |
 | Chatbox/Qwen | Yes | Yes | N/A | Live Qwen 2.5 32B smoke test | Chat only |
 | Continue CLI 1.5.47 / Granite-H Q4 | Yes | Yes | Read-only `Read` round trip | Live 2026-11-25 validation plus gateway regression | Supported, read-only |
+| RWKV-7 1.5B / Continue Chat | Chat target | Streaming | Pending | Native two-turn handoff and gateway config fixture | Integration target; live client validation pending |
 | Continue write/terminal actions | Not claimed | Not claimed | Not tested | None | Unsupported |
 | Cline/Roo | Not claimed | Not claimed | Not tested | None | Unsupported |
 | C99 gateway | Yes | Yes | Granite-H call/return round trip | Binary suite and Python/C parity fixtures | Core + client-owned and configured read-only MCP supported; write policy unsupported |

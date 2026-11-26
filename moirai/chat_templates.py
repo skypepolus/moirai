@@ -125,6 +125,20 @@ def render(model, messages):
         user = messages[-1][1] if messages[-1][0] == "user" else ""
         return "<|startoftext|>%s" % user
 
+    if style == "rwkv":
+        parts = []
+        for role, content in messages:
+            if role in ("system", "developer"):
+                parts.append("System: %s\n\n" % content)
+            elif role == "user":
+                parts.append("User: %s\n\n" % content)
+            elif role == "assistant":
+                parts.append("Assistant: %s\n\n" % content)
+            elif role == "tool":
+                parts.append("User: Function output:\n%s\n\n" % content)
+        parts.append("Assistant: <think></think")
+        return "".join(parts)
+
     if style == "mistral":
         user = messages[-1][1] if messages[-1][0] == "user" else ""
         return "<s>[INST]%s[/INST]" % user

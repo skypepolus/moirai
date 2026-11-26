@@ -437,8 +437,9 @@ class Coordinator:
         compaction = self.models[model].get("compaction")
         if compaction is not None and session_id is None:
             raise EngineError("compaction requires a managed conversation")
-        if client_tools and self.models[model].get("chat_template", model) != "granite-4.0-h-small":
-            raise EngineError("client-owned tools currently require the Granite-H template")
+        if client_tools and self.models[model].get("chat_template", model) not in (
+                "granite-4.0-h-small", "rwkv7-1.5b-20260805"):
+            raise EngineError("client-owned tools require Granite-H or RWKV-7")
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
             session, reuse = self._select_session(model, messages, session_id)

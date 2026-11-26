@@ -1,0 +1,26 @@
+{
+  "host": "127.0.0.1",
+  "port": 8091,
+  "default_model": "rwkv7-1.5b-fp16",
+  "session_root": "~/.moirae/session",
+  "ready_timeout": 900,
+  "reply_timeout": 600,
+  "models": {
+    "rwkv7-1.5b-fp16": {
+      "chat_template": "rwkv7-1.5b-20260805",
+      "session_create": "~/.moirae/bin/rwkv7/rwkv7_session_create",
+      "backend": "~/.moirae/bin/rwkv7/rwkv7_backend",
+      "input_frontend": [
+        "~/.moirae/bin/rwkv7/rwkv7_input",
+        "--tokenizer",
+        "~/.moirae/models/rwkv7-1.5b-20260805/tokenizer.aot"
+      ],
+      "output_frontend": [
+        "~/.moirae/bin/rwkv7/rwkv7_output",
+        "--tokenizer",
+        "~/.moirae/models/rwkv7-1.5b-20260805/tokenizer.aot"
+      ],
+      "shutdown": "~/.moirae/bin/rwkv7/rwkv7_shutdown"
+    }
+  }
+}
