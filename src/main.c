@@ -284,6 +284,13 @@ typedef struct {
     const char* model;
     char id[48];
     Buf text; /* non-streaming accumulator */
+    Buf tool_text;
+    int tool_state;
+    ClientTool* tools;
+    size_t ntools;
+    char call_id[48];
+    char call_name[256];
+    char call_arguments[16384];
 } Reply;
 
 static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
@@ -300,6 +307,20 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
 
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
+    if (is_control && n == 11 && !memcmp(s, "<tool_call>", 11)) {
+        r->tool_state = 1;
+        r->tool_text.n = 0;
+        return;
+    }
+    if (is_control && n == 12 && !memcmp(s, "</tool_call>", 12)) {
+        r->tool_state = 2;
+        return;
+    }
+    if (r->tool_state == 1) {
+        if (is_control) r->tool_state = -1;
+        else buf_put(&r->tool_text, s, n);
+        return;
+    }
     if (is_control && !is_think(s, n)) return;
     if (!r->stream) {
         buf_put(&r->text, s, n);
@@ -312,6 +333,62 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     buf_putc(&d, '}');
     sse_chunk(r, d.p, NULL);
     buf_free(&d);
+}
+
+static int parse_tool_call(Reply* reply) {
+    if (reply->tool_state != 2 || reply->tool_text.n > 16384) return 0;
+    JVal* call = json_parse(reply->tool_text.p, reply->tool_text.n);
+    const char* name = json_str(json_get(call, "name"));
+    const JVal* arguments = json_get(call, "arguments");
+    JVal* parsed_arguments = NULL;
+    if (!name || !arguments) {
+        json_free(call);
+        return 0;
+    }
+    if (arguments->type == J_STR) {
+        parsed_arguments = json_parse(arguments->str, arguments->len);
+        if (!parsed_arguments || parsed_arguments->type != J_OBJ) {
+            json_free(parsed_arguments);
+            json_free(call);
+            return 0;
+        }
+        arguments = parsed_arguments;
+    } else if (arguments->type != J_OBJ) {
+        json_free(call);
+        return 0;
+    }
+    size_t i;
+    for (i = 0; i < reply->ntools; i++)
+        if (!strcmp(reply->tools[i].name, name)) break;
+    if (i == reply->ntools) {
+        json_free(call);
+        return 0;
+    }
+    Buf encoded = {0};
+    json_put_value_spaced(&encoded, arguments);
+    if (encoded.n >= sizeof reply->call_arguments) {
+        buf_free(&encoded);
+        json_free(parsed_arguments);
+        json_free(call);
+        return 0;
+    }
+    snprintf(reply->call_name, sizeof reply->call_name, "%s", name);
+    memcpy(reply->call_arguments, encoded.p, encoded.n + 1);
+    snprintf(reply->call_id, sizeof reply->call_id, "call_%016llx%04x",
+             (unsigned long long)time(NULL), (unsigned)getpid() & 0xffff);
+    buf_free(&encoded);
+    json_free(call);
+    return 1;
+}
+
+static void tool_call_json(Buf* out, Reply* reply) {
+    buf_puts(out, "{\"id\":");
+    json_put_string(out, reply->call_id, strlen(reply->call_id));
+    buf_puts(out, ",\"type\":\"function\",\"function\":{\"name\":");
+    json_put_string(out, reply->call_name, strlen(reply->call_name));
+    buf_puts(out, ",\"arguments\":");
+    json_put_string(out, reply->call_arguments, strlen(reply->call_arguments));
+    buf_puts(out, "}}");
 }
 
 static int token_equal(const char* a, const char* b) {
@@ -348,6 +425,22 @@ static int load_messages(const JVal* messages, ChatMessage* out) {
     for (size_t i = 0; i < messages->count; i++) {
         const char* role = json_str(json_get(messages->items[i], "role"));
         char* content = message_text(json_get(messages->items[i], "content"));
+        if (role && !strcmp(role, "tool")) {
+            const char* call_id = json_str(json_get(messages->items[i], "tool_call_id"));
+            if (!call_id) {
+                free(content);
+                return 0;
+            }
+            Buf framed = {0};
+            buf_puts(&framed, "{\"tool_call_id\": ");
+            json_put_string(&framed, call_id, strlen(call_id));
+            buf_puts(&framed, ", \"content\": ");
+            json_put_string(&framed, content, strlen(content));
+            buf_putc(&framed, '}');
+            free(content);
+            content = framed.p;
+            role = "user";
+        }
         if (!role || !content) {
             for (size_t j = 0; j < i; j++) {
                 free(out[j].role);
@@ -416,8 +509,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         return;
     }
     const char* last = json_str(json_get(messages->items[messages->count - 1], "role"));
-    if (!last || strcmp(last, "user") != 0) {
-        respond_error(c, 400, "Bad Request", "bad request: the last message must come from the user");
+    if (!last || (strcmp(last, "user") && strcmp(last, "tool"))) {
+        respond_error(c, 400, "Bad Request",
+                      "bad request: the last message must come from the user or a tool");
         json_free(req);
         return;
     }
@@ -464,6 +558,37 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             return;
         }
     }
+    ClientTool* client_tools = NULL;
+    size_t n_client_tools = 0;
+    const JVal* tools_value = json_get(req, "tools");
+    if (tools_value && tools_value->type == J_ARR && tools_value->count) {
+        client_tools = calloc(tools_value->count, sizeof *client_tools);
+        for (size_t i = 0; i < tools_value->count; i++) {
+            const JVal* function = json_get(tools_value->items[i], "function");
+            const char* name = json_str(json_get(function, "name"));
+            const char* description = json_str(json_get(function, "description"));
+            const JVal* parameters = json_get(function, "parameters");
+            Buf schema = {0};
+            buf_puts(&schema, "{\"type\": \"function\", \"function\": {\"name\": ");
+            json_put_string(&schema, name, strlen(name));
+            buf_puts(&schema, ", \"description\": ");
+            json_put_string(&schema, description ? description : "",
+                            description ? strlen(description) : 0);
+            buf_puts(&schema, ", \"parameters\": ");
+            if (parameters) {
+                Buf raw = {0};
+                json_put_value_spaced(&raw, parameters);
+                buf_put(&schema, raw.p, raw.n);
+                buf_free(&raw);
+            } else {
+                buf_puts(&schema, "{}");
+            }
+            buf_puts(&schema, "}}");
+            client_tools[i].name = strdup(name);
+            client_tools[i].schema_json = schema.p;
+            n_client_tools++;
+        }
+    }
     const JVal* stream = json_get(req, "stream");
     const char* requested = json_str(json_get(req, "moirai_session_id"));
     char managed_sid[17] = "";
@@ -508,7 +633,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         return;
     }
 
-    Reply r = {c, stream && stream->type == J_BOOL && stream->boolean, model->name, {0}, {0}};
+    Reply r = {c, stream && stream->type == J_BOOL && stream->boolean,
+               model->name, {0}, {0}, {0}, 0, client_tools, n_client_tools,
+               {0}, {0}, {0}};
     new_id(r.id, sizeof r.id);
     int end = 0;
     char err[256] = "";
@@ -541,8 +668,14 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         sse_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
     }
     int rc = coord_generate_admitted(
-        &coord, model, conversation, messages->count, on_piece, &r, &end, err,
+        &coord, model, conversation, messages->count,
+        client_tools, n_client_tools, on_piece, &r, &end, err,
         sizeof err);
+    int has_tool_call = rc == 0 && parse_tool_call(&r);
+    if (r.tool_state && !has_tool_call) {
+        rc = -1;
+        snprintf(err, sizeof err, "invalid client tool request");
+    }
     if (r.stream) {
         if (rc != 0 || end == 0x18) {
             Buf b = {0};
@@ -553,7 +686,17 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             write_all(c, b.p, b.n);
             buf_free(&b);
         }
-        if (rc == 0) sse_chunk(&r, "{}", end == 0x17 ? "\"length\"" : "\"stop\"");
+        if (has_tool_call) {
+            Buf delta = {0};
+            buf_puts(&delta, "{\"tool_calls\":[");
+            tool_call_json(&delta, &r);
+            buf_puts(&delta, "]}");
+            sse_chunk(&r, delta.p, NULL);
+            buf_free(&delta);
+        }
+        if (rc == 0)
+            sse_chunk(&r, "{}", has_tool_call ? "\"tool_calls\""
+                                               : end == 0x17 ? "\"length\"" : "\"stop\"");
         write_all(c, "data: [DONE]\n\n", 14);
     } else if (rc == 2) {
         respond_error(c, 429, "Too Many Requests", err);
@@ -569,8 +712,14 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                    (long)time(NULL));
         json_put_string(&b, model->name, strlen(model->name));
         buf_puts(&b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        json_put_string(&b, r.text.p ? r.text.p : "", r.text.n);
-        buf_printf(&b, "},\"finish_reason\":\"%s\"}]}", end == 0x17 ? "length" : "stop");
+        if (has_tool_call) buf_puts(&b, "null,\"tool_calls\":[");
+        else json_put_string(&b, r.text.p ? r.text.p : "", r.text.n);
+        if (has_tool_call) {
+            tool_call_json(&b, &r);
+            buf_puts(&b, "]");
+        }
+        buf_printf(&b, "},\"finish_reason\":\"%s\"}]}", has_tool_call ? "tool_calls"
+                    : end == 0x17 ? "length" : "stop");
         if (managed) {
             size_t old = b.n;
             b.p[b.n - 1] = '\0';
@@ -584,11 +733,17 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_free(&b);
     }
     buf_free(&r.text);
+    buf_free(&r.tool_text);
     for (size_t i = 0; i < messages->count; i++) {
         free(conversation[i].role);
         free(conversation[i].content);
     }
     free(conversation);
+    for (size_t i = 0; i < n_client_tools; i++) {
+        free(client_tools[i].name);
+        free(client_tools[i].schema_json);
+    }
+    free(client_tools);
     json_free(req);
 }
 

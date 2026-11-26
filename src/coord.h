@@ -24,6 +24,11 @@ typedef struct {
     char* content;
 } ChatMessage;
 
+typedef struct {
+    char* name;
+    char* schema_json;
+} ClientTool;
+
 typedef struct Session Session;
 
 typedef struct {
@@ -53,11 +58,13 @@ typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
  * when the earlier turns match) and streams the reply to emit.
  * Returns 0 and sets *end to 0x03 ETX, 0x17 ETB or 0x18 CAN; or -1 with a
  * message in err. */
-int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n, CoordEmit emit,
+int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
+                   ClientTool* tools, size_t ntools, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
 int coord_admit(Coord* c, char* err, size_t errlen);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                            CoordEmit emit, void* ctx, int* end, char* err,
+                            ClientTool* tools, size_t ntools, CoordEmit emit,
+                            void* ctx, int* end, char* err,
                             size_t errlen);
 
 /* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */

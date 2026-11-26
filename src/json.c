@@ -269,3 +269,57 @@ void json_put_string(Buf* out, const char* s, size_t n) {
     }
     buf_putc(out, '"');
 }
+
+void json_put_value(Buf* out, const JVal* value) {
+    if (!value) {
+        buf_puts(out, "null");
+        return;
+    }
+
+    if (value->type == J_NULL) buf_puts(out, "null");
+    else if (value->type == J_BOOL) buf_puts(out, value->boolean ? "true" : "false");
+    else if (value->type == J_NUM) buf_printf(out, "%.17g", value->num);
+    else if (value->type == J_STR) json_put_string(out, value->str, value->len);
+    else if (value->type == J_ARR) {
+        buf_putc(out, '[');
+        for (size_t i = 0; i < value->count; i++) {
+            if (i) buf_putc(out, ',');
+            json_put_value(out, value->items[i]);
+        }
+        buf_putc(out, ']');
+    } else {
+        buf_putc(out, '{');
+        for (size_t i = 0; i < value->count; i++) {
+            if (i) buf_putc(out, ',');
+            json_put_string(out, value->keys[i], strlen(value->keys[i]));
+            buf_putc(out, ':');
+            json_put_value(out, value->items[i]);
+        }
+        buf_putc(out, '}');
+    }
+}
+
+void json_put_value_spaced(Buf* out, const JVal* value) {
+    if (!value || value->type == J_NULL || value->type == J_BOOL ||
+        value->type == J_NUM || value->type == J_STR) {
+        json_put_value(out, value);
+        return;
+    }
+    if (value->type == J_ARR) {
+        buf_putc(out, '[');
+        for (size_t i = 0; i < value->count; i++) {
+            if (i) buf_puts(out, ", ");
+            json_put_value_spaced(out, value->items[i]);
+        }
+        buf_putc(out, ']');
+        return;
+    }
+    buf_putc(out, '{');
+    for (size_t i = 0; i < value->count; i++) {
+        if (i) buf_puts(out, ", ");
+        json_put_string(out, value->keys[i], strlen(value->keys[i]));
+        buf_puts(out, ": ");
+        json_put_value_spaced(out, value->items[i]);
+    }
+    buf_putc(out, '}');
+}

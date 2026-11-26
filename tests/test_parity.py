@@ -65,7 +65,10 @@ class GatewayFixture:
         if chat_template:
             model["chat_template"] = chat_template
         config = {
-            "models": {"fake": model},
+            "models": {
+                "fake": model,
+                "granite": dict(model, chat_template="granite-4.0-h-small"),
+            },
             "session_root": str(sessions),
             "ownership_root": str(self.root / "ownership"),
             "ready_timeout": 20,
@@ -223,6 +226,94 @@ class ParityTests(unittest.TestCase):
             finally:
                 for fixture in fixtures:
                     fixture.close()
+
+    def test_client_owned_tool_round_trip_matches(self):
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }]
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
+            try:
+                first_messages = [{"role": "user", "content": "inspect README"}]
+                first = fixture.run({
+                    "model": "granite", "messages": first_messages,
+                    "tools": tools, "tool_choice": "auto",
+                })
+                call = first["body"]["choices"][0]["message"]["tool_calls"][0]
+                raw_call_id = call["id"]
+                continued = fixture.run({
+                    "model": "granite",
+                    "messages": first_messages + [{
+                        "role": "assistant", "content": None,
+                        "tool_calls": [call],
+                    }, {
+                        "role": "tool", "tool_call_id": call["id"],
+                        "content": "README contents",
+                    }],
+                    "tools": tools,
+                })
+                call["id"] = "<call>"
+                text = continued["body"]["choices"][0]["message"]["content"]
+                continued["body"]["choices"][0]["message"]["content"] = text.replace(
+                    raw_call_id, "<call>")
+                state = fixture.state()
+                if state:
+                    state[0]["input_frames"] = state[0]["input_frames"].replace(
+                        raw_call_id.encode().hex(), b"<call>".hex())
+                results.append({"first": first, "continued": continued,
+                                "state": state})
+            finally:
+                fixture.close()
+        self.assertEqual(results[1], results[0])
+        self.assertEqual(results[0]["first"]["body"]["choices"][0]["finish_reason"],
+                         "tool_calls")
+        self.assertEqual(results[0]["continued"]["body"]["choices"][0]["finish_reason"],
+                         "stop")
+
+    def test_client_owned_tool_streaming_matches(self):
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object"},
+            },
+        }]
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
+            try:
+                result = fixture.run({
+                    "model": "granite",
+                    "messages": [{"role": "user", "content": "inspect README"}],
+                    "tools": tools, "stream": True,
+                })
+                for chunk in result["body"]:
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    for call in delta.get("tool_calls", []):
+                        call["id"] = "<call>"
+                results.append(result)
+            finally:
+                fixture.close()
+        self.assertEqual(results[1], results[0])
+        finishes = [
+            chunk["choices"][0]["finish_reason"]
+            for chunk in results[0]["body"]
+            if chunk.get("choices")
+            and chunk["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(finishes, ["tool_calls"])
 
 
 if __name__ == "__main__":

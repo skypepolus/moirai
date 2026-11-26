@@ -26,5 +26,7 @@ const char* json_str(const JVal* v); /* NULL unless v is a string */
 
 /* Appends s as a quoted JSON string. s must be UTF-8. */
 void json_put_string(Buf* out, const char* s, size_t n);
+void json_put_value(Buf* out, const JVal* value);
+void json_put_value_spaced(Buf* out, const JVal* value);
 
 #endif

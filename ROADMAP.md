@@ -674,6 +674,14 @@ engine-link handoff, forks, and full crash-maintenance parity remain open.
 Python with the same visible response semantics and no execution inside
 moirai.
 
+**Checkpoint:** C now renders the exact client-owned Granite-H tool catalog,
+strictly parses `<tool_call>` control frames, accepts object or JSON-string
+arguments, validates requested names, emits OpenAI `tool_calls` with generated
+IDs in non-streaming and SSE responses, and frames role `tool` results as
+`<tool_response>` on the reused session. Python/C parity fixtures compare tool
+prompts, complete result frames, visible responses, finish reasons, and
+session input modes after normalizing nondeterministic call IDs.
+
 ### 13.5. Configured MCP orchestration
 
 - Port registry/config validation, namespaced tool identities, allowlists,
