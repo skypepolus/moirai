@@ -604,15 +604,23 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             buf_free(&catalog);
             text_segment(out, &started, 1, "</tools>", 8);
             Buf guidance = {0};
-            buf_puts(&guidance, "\nFor a tool call, return a JSON object with the exact "
-                     "listed tool name and an arguments object within ");
+            if (tools[0].client_owned)
+                buf_puts(&guidance, "\nFor a tool call, return a JSON object with the exact "
+                         "listed tool name and an arguments object within ");
+            else
+                buf_puts(&guidance, "\nFor a tool call, return a JSON object with its "
+                         "namespaced name and an arguments object within ");
             text_segment(out, &started, 0, guidance.p, guidance.n);
             buf_free(&guidance);
             text_segment(out, &started, 1, "<tool_call>", 11);
             Buf example = {0};
-            buf_puts(&example, "{\"name\":");
-            json_put_string(&example, tools[0].name, strlen(tools[0].name));
-            buf_puts(&example, ",\"arguments\":{}}");
+            if (tools[0].client_owned) {
+                buf_puts(&example, "{\"name\":");
+                json_put_string(&example, tools[0].name, strlen(tools[0].name));
+                buf_puts(&example, ",\"arguments\":{}}");
+            } else {
+                buf_puts(&example, "{\"name\":\"server/tool\",\"arguments\":{}}");
+            }
             text_segment(out, &started, 0, example.p, example.n);
             buf_free(&example);
             text_segment(out, &started, 1, "</tool_call>", 12);
@@ -738,6 +746,21 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
     if (admission) return admission;
     return coord_generate_admitted(c, model, messages, n, tools, ntools,
                                     emit, ctx, end, err, errlen);
+}
+
+int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
+                        int* end, char* err, size_t errlen) {
+    pthread_mutex_lock(&c->lock);
+    if (!c->cur) {
+        pthread_mutex_unlock(&c->lock);
+        snprintf(err, errlen, "no active model session for tool follow-up");
+        return -1;
+    }
+    int rc = session_send(c->cur, prompt, 1, err, errlen);
+    if (rc == 0)
+        rc = session_reply(c, c->cur, emit, ctx, end, err, errlen);
+    pthread_mutex_unlock(&c->lock);
+    return rc;
 }
 
 int coord_readiness(Coord* c, const char* model) {

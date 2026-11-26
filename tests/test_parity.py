@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import socket
@@ -44,7 +45,7 @@ SCENARIOS = [
 
 
 class GatewayFixture:
-    def __init__(self, implementation, env=None, chat_template=None):
+    def __init__(self, implementation, env=None, chat_template=None, mcp=False):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -75,6 +76,20 @@ class GatewayFixture:
             "reply_timeout": 20,
             "queue_limit": 0,
         }
+        if mcp:
+            config["mcp_servers"] = {
+                "local": {
+                    "command": sys.executable,
+                    "args": [str(ROOT / "tests" / "fake_mcp.py")],
+                    "env": {"MCP_TEST_STATE": str(self.root / "mcp-state")},
+                    "allowed_tools": ["echo"],
+                    "timeout": 20,
+                },
+            }
+            (self.root / "mcp-state").mkdir()
+            config["models"]["granite"]["mcp_orchestration"] = {
+                "tools": ["local/echo"], "max_rounds": 2,
+            }
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
         if implementation == "python":
@@ -314,6 +329,56 @@ class ParityTests(unittest.TestCase):
             and chunk["choices"][0]["finish_reason"] is not None
         ]
         self.assertEqual(finishes, ["tool_calls"])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("mcp"),
+        "MCP dependencies required")
+    def test_configured_mcp_round_trip_matches(self):
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, {"FAKE_MOIRAE_MCP_TOOL": "1"}, mcp=True)
+            try:
+                result = fixture.run({
+                    "model": "granite",
+                    "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "use echo"}],
+                })
+                result["body"].pop("moirai_session_id", None)
+                results.append({
+                    "result": result,
+                    "calls": (fixture.root / "mcp-state" / "calls").read_text(),
+                    "state": fixture.state(),
+                })
+            finally:
+                fixture.close()
+        self.assertEqual(results[1], results[0])
+        self.assertEqual(results[0]["calls"], "hello\n")
+        self.assertIn("MCP remembered answer",
+                      results[0]["result"]["body"]["choices"][0]["message"]["content"])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("mcp"),
+        "MCP dependencies required")
+    def test_configured_mcp_limit_prevents_extra_execution(self):
+        fixture = GatewayFixture(
+            "c", {
+                "FAKE_MOIRAE_MCP_TOOL": "1",
+                "FAKE_MOIRAE_MCP_ALWAYS_CALL": "1",
+            }, mcp=True)
+        try:
+            result = fixture.run({
+                "model": "granite",
+                "moirai_session_id": "new",
+                "messages": [{"role": "user", "content": "always call"}],
+            })
+            self.assertEqual(result["status"], 502)
+            self.assertIn("request limit", json.dumps(result["body"]))
+            self.assertEqual(
+                (fixture.root / "mcp-state" / "calls").read_text(),
+                "hello\nhello\n")
+        finally:
+            fixture.close()
 
 
 if __name__ == "__main__":

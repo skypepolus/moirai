@@ -18,6 +18,7 @@
 #include "buf.h"
 #include "coord.h"
 #include "json.h"
+#include "wire.h"
 
 #define MAX_HEADER 65536
 #define MAX_BODY (1u << 20)
@@ -27,6 +28,8 @@ static const Model* default_model;
 static volatile sig_atomic_t stop_requested;
 static char* allowed_origin;
 static char* auth_token;
+static char* config_path;
+static char* mcp_python;
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -97,6 +100,7 @@ static JVal* load_catalog(void) {
 }
 
 static int load_config(const char* path, char** host, int* port) {
+    config_path = strdup(path);
     FILE* f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "moirai: cannot open %s: %s\n", path, strerror(errno));
@@ -115,6 +119,13 @@ static int load_config(const char* path, char** host, int* port) {
         return -1;
     }
     JVal* catalog = load_catalog();
+    const JVal* mcp_servers = json_get(root, "mcp_servers");
+    if (mcp_servers && mcp_servers->type == J_OBJ && mcp_servers->count) {
+        const char* command = json_str(json_get(
+            mcp_servers->items[0], "command"));
+        if (command && strstr(command, "python"))
+            mcp_python = expand(command);
+    }
     coord.nmodels = models->count;
     coord.models = calloc(models->count, sizeof *coord.models);
     for (size_t i = 0; i < models->count; i++) {
@@ -145,6 +156,27 @@ static int load_config(const char* path, char** host, int* port) {
             return -1;
         }
         load_cmd(json_get(m, "shutdown"), &out->shutdown);
+        const JVal* orchestration = json_get(m, "mcp_orchestration");
+        if (orchestration) {
+            const JVal* tools = json_get(orchestration, "tools");
+            if (!tools || tools->type != J_ARR || !tools->count) {
+                fprintf(stderr, "moirai: MCP orchestration tools must be non-empty\n");
+                return -1;
+            }
+            out->mcp.selected_tools = calloc(tools->count,
+                                             sizeof *out->mcp.selected_tools);
+            for (size_t j = 0; j < tools->count; j++) {
+                const char* selected = json_str(tools->items[j]);
+                if (!selected || !strchr(selected, '/')) return -1;
+                out->mcp.selected_tools[j] = strdup(selected);
+            }
+            out->mcp.nselected = tools->count;
+            const JVal* rounds = json_get(orchestration, "max_rounds");
+            out->mcp.max_rounds = rounds && rounds->type == J_NUM ?
+                (int)rounds->num : 3;
+            if (out->mcp.max_rounds < 1 || out->mcp.max_rounds > 8)
+                return -1;
+        }
         if (!command_executable(&out->create) || !command_executable(&out->backend) ||
             !command_executable(&out->input) || !command_executable(&out->output) ||
             (out->shutdown.n && !command_executable(&out->shutdown))) {
@@ -333,6 +365,151 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     buf_putc(&d, '}');
     sse_chunk(r, d.p, NULL);
     buf_free(&d);
+}
+
+static int run_command(const char* const argv[], Buf* out, Buf* error) {
+        int pout[2], perr[2];
+        if (pipe(pout) || pipe(perr)) return -1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            dup2(pout[1], STDOUT_FILENO);
+            dup2(perr[1], STDERR_FILENO);
+            close(pout[0]); close(pout[1]);
+            close(perr[0]); close(perr[1]);
+            execvp(argv[0], (char* const*)argv);
+            _exit(127);
+}
+        close(pout[1]); close(perr[1]);
+        if (pid < 0) return -1;
+        char tmp[4096];
+        ssize_t n;
+        while ((n = read(pout[0], tmp, sizeof tmp)) > 0)
+            buf_put(out, tmp, (size_t)n);
+        while ((n = read(perr[0], tmp, sizeof tmp)) > 0)
+            buf_put(error, tmp, (size_t)n);
+        close(pout[0]); close(perr[0]);
+        int status;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+
+static int discover_mcp_tools(const Model* model, ClientTool* tools) {
+        size_t found = 0;
+        for (size_t i = 0; i < model->mcp.nselected; i++) {
+            char qualified[512];
+            snprintf(qualified, sizeof qualified, "%s", model->mcp.selected_tools[i]);
+            char* slash = strchr(qualified, '/');
+            if (!slash) continue;
+            *slash = '\0';
+            const char* server = qualified;
+            const char* wanted = slash + 1;
+            const char* argv[] = {
+                mcp_python ? mcp_python : "python3", "-m",
+                "moirai.mcp_cli", "--config", config_path,
+                "list", server, NULL,
+            };
+            Buf output = {0}, error = {0};
+            if (run_command(argv, &output, &error) != 0) {
+                buf_free(&output); buf_free(&error);
+                return -1;
+}
+            JVal* listing = json_parse(output.p, output.n);
+            const JVal* available = json_get(listing, "tools");
+            if (!available || available->type != J_ARR) {
+                json_free(listing); buf_free(&output); buf_free(&error);
+                return -1;
+            }
+            for (size_t j = 0; j < available->count; j++) {
+                const char* name = json_str(json_get(available->items[j], "name"));
+                const JVal* allowed = json_get(available->items[j], "allowed");
+                if (!name || strcmp(name, wanted) || !allowed || !allowed->boolean) continue;
+                const JVal* parameters = json_get(available->items[j], "inputSchema");
+                const char* description = json_str(json_get(
+                    available->items[j], "description"));
+                Buf schema = {0};
+                buf_puts(&schema, "{\"type\": \"function\", \"function\": {\"name\": ");
+                json_put_string(&schema, model->mcp.selected_tools[i],
+                                strlen(model->mcp.selected_tools[i]));
+                buf_puts(&schema, ", \"description\": ");
+                json_put_string(&schema, description ? description : "",
+                                description ? strlen(description) : 0);
+                buf_puts(&schema, ", \"parameters\": ");
+                if (parameters) json_put_value_spaced(&schema, parameters);
+                else buf_puts(&schema, "{}");
+                buf_puts(&schema, "}}");
+                tools[found].name = strdup(model->mcp.selected_tools[i]);
+                tools[found].schema_json = schema.p;
+                found++;
+            }
+            json_free(listing); buf_free(&output); buf_free(&error);
+        }
+        return found == model->mcp.nselected ? (int)found : -1;
+    }
+
+static int execute_mcp_tool(const char* qualified, const char* arguments,
+                                Buf* result, char* err, size_t errlen) {
+        char server[256], confirm[512];
+        snprintf(server, sizeof server, "%s", qualified);
+        char* slash = strchr(server, '/');
+        if (!slash) return -1;
+        *slash = '\0';
+        snprintf(confirm, sizeof confirm, "CALL %s", qualified);
+        const char* argv[] = {
+            mcp_python ? mcp_python : "python3", "-m",
+            "moirai.mcp_cli", "--config", config_path,
+            "call", server, slash + 1, "--arguments", arguments,
+            "--confirm", confirm, NULL,
+        };
+        Buf error = {0};
+        if (run_command(argv, result, &error) != 0) {
+            snprintf(err, errlen, "MCP tool call failed");
+            buf_free(&error);
+            return -1;
+}
+        buf_free(&error);
+        if (result->n > 256 * 1024) {
+            snprintf(err, errlen, "MCP tool result exceeds size limit");
+            return -1;
+        }
+        return 0;
+    }
+
+static void mcp_response_prompt(const char* name, const char* helper_result,
+                                    Buf* prompt) {
+        JVal* value = json_parse(helper_result, strlen(helper_result));
+        const JVal* result = json_get(value, "result");
+        Buf envelope = {0};
+        buf_puts(&envelope, "{\"tool\": ");
+        json_put_string(&envelope, name, strlen(name));
+        buf_puts(&envelope, ", \"result\": ");
+        if (result) json_put_value_spaced(&envelope, result);
+        else buf_puts(&envelope, "null");
+        buf_putc(&envelope, '}');
+        int started = 0;
+        wire_encode_segment(prompt, started, 1, "<|start_of_role|>",
+                            strlen("<|start_of_role|>"));
+        started = 1;
+        wire_encode_segment(prompt, started, 0, "user", 4);
+        wire_encode_segment(prompt, started, 1, "<|end_of_role|>",
+                            strlen("<|end_of_role|>"));
+        wire_encode_segment(prompt, started, 0, "\n", 1);
+        wire_encode_segment(prompt, started, 1, "<tool_response>", 15);
+        Buf response = {0};
+        buf_putc(&response, '\n');
+        buf_put(&response, envelope.p, envelope.n);
+        buf_putc(&response, '\n');
+        wire_encode_segment(prompt, started, 0, response.p, response.n);
+        wire_encode_segment(prompt, started, 1, "</tool_response>", 16);
+        wire_encode_segment(prompt, started, 1, "<|end_of_text|>",
+                            strlen("<|end_of_text|>"));
+        wire_encode_segment(prompt, started, 0, "\n", 1);
+        wire_encode_segment(prompt, started, 1, "<|start_of_role|>",
+                            strlen("<|start_of_role|>"));
+        wire_encode_segment(prompt, started, 0, "assistant", 9);
+        wire_encode_segment(prompt, started, 1, "<|end_of_role|>",
+                            strlen("<|end_of_role|>"));
+        wire_finish(prompt);
+        buf_free(&response); buf_free(&envelope); json_free(value);
 }
 
 static int parse_tool_call(Reply* reply) {
@@ -586,7 +763,22 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_puts(&schema, "}}");
             client_tools[i].name = strdup(name);
             client_tools[i].schema_json = schema.p;
+            client_tools[i].client_owned = 1;
             n_client_tools++;
+        }
+    } else if (model->mcp.nselected) {
+        client_tools = calloc(model->mcp.nselected, sizeof *client_tools);
+        n_client_tools = (size_t)discover_mcp_tools(model, client_tools);
+        if ((int)n_client_tools < 0) {
+            free(client_tools);
+            respond_error(c, 502, "Bad Gateway", "MCP discovery failed");
+            for (size_t i = 0; i < messages->count; i++) {
+                free(conversation[i].role);
+                free(conversation[i].content);
+            }
+            free(conversation);
+            json_free(req);
+            return;
         }
     }
     const JVal* stream = json_get(req, "stream");
@@ -672,6 +864,29 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         client_tools, n_client_tools, on_piece, &r, &end, err,
         sizeof err);
     int has_tool_call = rc == 0 && parse_tool_call(&r);
+    int mcp_loop = model->mcp.nselected && !tools_value;
+    for (int round = 0; has_tool_call && mcp_loop && round < model->mcp.max_rounds; round++) {
+        Buf helper_result = {0}, followup = {0};
+        if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result,
+                             err, sizeof err) != 0) {
+            rc = -1;
+            buf_free(&helper_result);
+            break;
+        }
+        mcp_response_prompt(r.call_name, helper_result.p, &followup);
+        buf_free(&helper_result);
+        r.tool_state = 0;
+        r.tool_text.n = 0;
+        rc = coord_tool_followup(&coord, &followup, on_piece, &r, &end,
+                                 err, sizeof err);
+        buf_free(&followup);
+        if (rc != 0) break;
+        has_tool_call = parse_tool_call(&r);
+    }
+    if (has_tool_call && mcp_loop) {
+        rc = -1;
+        snprintf(err, sizeof err, "MCP tool request limit exceeded");
+    }
     if (r.tool_state && !has_tool_call) {
         rc = -1;
         snprintf(err, sizeof err, "invalid client tool request");

@@ -7,7 +7,7 @@
 | Continue CLI 1.5.47 / Granite-H Q4 | Yes | Yes | Read-only `Read` round trip | Live 2026-11-25 validation plus gateway regression | Supported, read-only |
 | Continue write/terminal actions | Not claimed | Not claimed | Not tested | None | Unsupported |
 | Cline/Roo | Not claimed | Not claimed | Not tested | None | Unsupported |
-| C99 gateway | Yes | Yes | Granite-H call/return round trip | Binary suite and Python/C parity fixtures | Core + client-owned read-only tools supported; MCP/write actions unsupported |
+| C99 gateway | Yes | Yes | Granite-H call/return round trip | Binary suite and Python/C parity fixtures | Core + client-owned and configured read-only MCP supported; write policy unsupported |
 
 The release gate below covers the repeatable local portions of this matrix.
 Live model/client evidence is retained in the roadmap and README; it must be
@@ -19,8 +19,10 @@ configuration checks, executable validation, and authenticated/CORS gating.
 Its restricted C release scope accepts exactly one configured origin.
 ChatML and Granite-H first-turn frames and exact transcript-extension reuse
 now have Python/C byte parity.
-It intentionally does not claim Python-only compaction, memory, MCP execution,
-or write-capable agent policy.
+Configured MCP orchestration uses the existing Python stdio helper as the
+trusted transport while C owns discovery selection, model-loop policy, strict
+parsing, one-time calls, and round bounds. It intentionally does not claim
+Python-only compaction, memory, or write-capable agent policy.
 Basic managed create/resume/release/title and clean Python-compatible
 conversation replay are now covered; exact engine-link, fork, and crash
 recovery parity remain unclaimed.

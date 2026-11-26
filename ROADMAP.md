@@ -697,6 +697,15 @@ session input modes after normalizing nondeterministic call IDs.
 **Exit:** fake-model plus real-stdio C MCP tests match Python one-time
 execution, round limits, timeout, crash cleanup, and redaction behavior.
 
+**Checkpoint:** C now loads selected `mcp_orchestration` tools, discovers
+allowlisted schemas through the trusted `moirai.mcp_cli` subprocess, renders
+the namespaced Granite-H MCP catalog, validates emitted calls, executes each
+selected tool once, frames the result as untrusted data, and bounds follow-up
+rounds. The C transport intentionally delegates stdio session lifecycle to the
+already-tested Python helper rather than adding a second MCP implementation.
+Parity covers a real local MCP round trip and verifies that the configured
+round limit prevents a third execution.
+
 ### 13.6. Memory, compaction, and pressure recovery
 
 - Port incremental history indexing references and scoped search framing;

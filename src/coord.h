@@ -12,11 +12,18 @@ typedef struct {
 } Cmd;
 
 typedef struct {
+    char** selected_tools;
+    size_t nselected;
+    int max_rounds;
+} MCPConfig;
+
+typedef struct {
     char* name;
     char* chat_template;
     char* template_style;
     char* default_system;
     Cmd create, backend, input, output, shutdown;
+    MCPConfig mcp;
 } Model;
 
 typedef struct {
@@ -27,6 +34,7 @@ typedef struct {
 typedef struct {
     char* name;
     char* schema_json;
+    int client_owned;
 } ClientTool;
 
 typedef struct Session Session;
@@ -66,6 +74,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                             ClientTool* tools, size_t ntools, CoordEmit emit,
                             void* ctx, int* end, char* err,
                             size_t errlen);
+int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
+                        int* end, char* err, size_t errlen);
 
 /* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */
 int coord_readiness(Coord* c, const char* model);

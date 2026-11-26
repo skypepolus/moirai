@@ -99,6 +99,18 @@ elif role == "output":
                               b'\x1a\x1d</tool_call>\x1a\x03')
                     out.flush()
                     continue
+            if os.environ.get("FAKE_MOIRAE_MCP_TOOL"):
+                if (('"tool":"local/echo"' in text or
+                     '"tool": "local/echo"' in text) and
+                        not os.environ.get("FAKE_MOIRAE_MCP_ALWAYS_CALL")):
+                    out.write(b"\x02\x1eMCP remembered answer\x1a\x03")
+                    out.flush()
+                    continue
+                out.write(b'\x02\x1d<tool_call>\x1a\x1e'
+                              b'{"name":"local/echo","arguments":{"text":"hello"}}'
+                              b'\x1a\x1d</tool_call>\x1a\x03')
+                out.flush()
+                continue
             if os.environ.get("FAKE_MOIRAE_CONTROL"):
                 out.write(b"\x02\x1dthink\x1a\x1eecho: \x1a")
             else:

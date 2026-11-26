@@ -220,7 +220,9 @@ def _execute(server, action, tool_name, arguments):
     except ImportError as exc:
         raise MCPCommandError(
             "MCP requires Python 3.11+ and the optional requirements-mcp.txt dependencies") from exc
-    previous_handler = signal.signal(signal.SIGTERM, _interrupt)
+    previous_handler = None
+    if threading.current_thread() is threading.main_thread():
+        previous_handler = signal.signal(signal.SIGTERM, _interrupt)
     try:
         try:
             return anyio.run(_run, server, action, tool_name, arguments)
@@ -239,7 +241,8 @@ def _execute(server, action, tool_name, arguments):
             raise MCPCommandError("MCP operation failed: " +
                                   "; ".join(_group_messages(known)) + suffix) from exc
     finally:
-        signal.signal(signal.SIGTERM, previous_handler)
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 def main(argv=None):
