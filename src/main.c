@@ -1072,9 +1072,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                     respond_error(c, 409, "Conflict", "release the active managed session first");
                     return;
                 }
-                snprintf(managed_sid, sizeof managed_sid, "%016llX",
-                         ((unsigned long long)time(NULL) << 8 |
-                          (unsigned long long)getpid()) & 0xFFFFFFFFFFFFULL);
+                unsigned long long random_id;
+                arc4random_buf(&random_id, sizeof random_id);
+                snprintf(managed_sid, sizeof managed_sid, "%016llX", random_id);
             } else {
                 snprintf(managed_sid, sizeof managed_sid, "%s", requested);
                 for (char* p = managed_sid; *p; p++) *p = (char)toupper((unsigned char)*p);
@@ -1248,6 +1248,10 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     if (r.tool_state && !has_tool_call) {
         rc = -1;
         snprintf(err, sizeof err, "invalid client tool request");
+        if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))
+            fprintf(stderr, "moirai: rejected tool call (state %d, %zu bytes): %.*s\n", r.tool_state,
+                    r.tool_text.n, (int)(r.tool_text.n < 400 ? r.tool_text.n : 400),
+                    r.tool_text.p ? r.tool_text.p : "");
     }
     if (r.stream) {
         if (rc != 0 || end == 0x18) {

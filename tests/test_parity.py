@@ -5,6 +5,7 @@ import json
 import importlib.util
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -438,6 +439,32 @@ class ParityTests(unittest.TestCase):
             state = fixture.state()
             self.assertEqual(state[0]["input_modes"], ["raw", "raw"])
             self.assertEqual(len(list((fixture.root / "sessions").iterdir())), 1)
+        finally:
+            fixture.close()
+
+    def test_c_new_managed_sessions_never_share_a_conversation(self):
+        """Session IDs used to repeat, so a "new" session silently adopted an older transcript."""
+        fixture = GatewayFixture("c", {})
+        try:
+            ids = []
+            for number in range(16):
+                result = fixture.run({
+                    "model": "granite", "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "note %d" % number}]})
+                self.assertEqual(result["status"], 200, result)
+                session = result["body"]["moirai_session_id"]
+                ids.append(session)
+                released = urllib.request.Request(
+                    "%s/v1/moirai/sessions/%s/release" % (fixture.url, session), b"", method="POST")
+                urllib.request.urlopen(released, timeout=30).close()
+            self.assertEqual(len(set(ids)), len(ids))
+            ownership = fixture.root / "ownership"
+            for number, session in enumerate(ids):
+                transcript = (ownership / session / "conversation.json").read_text()
+                self.assertEqual(set(re.findall(r"note (\d+)", transcript)), {str(number)},
+                                 "another conversation leaked into this one")
+            existing = ownership / ids[0] / "conversation.json"
+            self.assertTrue(existing.exists())
         finally:
             fixture.close()
 

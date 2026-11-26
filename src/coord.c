@@ -1159,10 +1159,9 @@ int coord_set_managed(Coord* c, const char* session_id, int create) {
         c->owner_fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
         if (c->owner_fd < 0 || flock(c->owner_fd, LOCK_EX | LOCK_NB) != 0)
             goto conflict;
-        if (!create) {
-            snprintf(path, sizeof path, "%s/conversation.json", directory);
-            if (access(path, R_OK) != 0) goto conflict;
-        }
+        snprintf(path, sizeof path, "%s/conversation.json", directory);
+        /* A new session must never adopt an existing conversation. */
+        if (create ? access(path, F_OK) == 0 : access(path, R_OK) != 0) goto conflict;
     }
     c->managed = 1;
     snprintf(c->managed_id, sizeof c->managed_id, "%s", session_id);
