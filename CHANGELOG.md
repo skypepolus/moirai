@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed
+
+- Every child process is started with `posix_spawn` (`src/proc.c`) instead of
+  `fork()` and `exec`: engine tools, MCP servers, the MiniLM process and
+  `memory_pressure`. The child inherits only descriptors 0, 1 and 2, the
+  environment without `DYLD_INSERT_LIBRARIES` and `LD_PRELOAD`, and an MCP
+  server still gets its own process group and whitelisted environment. A
+  command that cannot be started now fails immediately with its error.
+- C sources measure strings once: string literals use `sizeof`/`LIT()`, JSON
+  strings use their stored length, paths are built from known lengths with
+  `"%.*s"` or `memcpy`, and `buf_puts` takes a literal's length at compile time.
+  About 160 `strlen()` calls became 47, each the single measurement of an input
+  whose length is not otherwise known. Message copies also keep embedded NULs
+  that `strdup` used to truncate.
+
 ### Fixed
 
 - Native history search starts the MiniLM process with `posix_spawn` instead of

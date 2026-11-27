@@ -913,9 +913,10 @@ fake engines and unit fixtures.
   parity, MCP client, reflection, tokenizer and history tests. ThreadSanitizer
   reports no data race in the gateway (49 tests), the parity suite (15) or six
   concurrent history searches. It did expose a lock-order hang between TSan and
-  `fork()` in a multithreaded process; the history embedder now starts with
-  `posix_spawn`. The same `fork()` + `unsetenv` pattern remains in `coord.c`,
-  `mcp.c` and `main.c` (`memory_pressure`); convert them too.
+  `fork()` in a multithreaded process. Every child process (engine tools, MCP
+  servers, the MiniLM process and `memory_pressure`) is now started by
+  `proc_spawn` (`src/proc.c`) with `posix_spawn`, so no `fork()`, `exec` or
+  `unsetenv` remains in the gateway.
 - **Fuzzing (open).** libFuzzer or AFL targets for the JSON parser, schema
   validator, MCP client, WordPiece tokenizer and the reflection server's state
   parser. Only small random-mutation runs have been done.

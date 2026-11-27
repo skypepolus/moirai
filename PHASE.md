@@ -179,8 +179,8 @@ flow.
    in Moirae.
 3. Run the new GitHub workflows once (`ci.yml`, and `live.yml` on a runner with
    the weights) and fix whatever the hosted environment shows.
-4. Add fuzz targets, and move the remaining `fork()` call sites (`coord.c`,
-   `mcp.c`, `main.c`) to `posix_spawn`.
+4. Add fuzz targets for the JSON parser, schema validator, MCP client,
+   tokenizer and the reflection state parser.
 5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the
    Continue IDE extension.
 6. Reduce maintenance cost and start-up time: one source for the Python and C
