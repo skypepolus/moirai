@@ -916,8 +916,10 @@ fake engines and unit fixtures.
   `tests/test_template_tokens.py` (gateway tokens equal the frontend's for all
   ten model families) and `test_message_text_never_becomes_a_control_token`.
 - **Open: capability gap.** The Python gateway reports and supports features the C
-  gateway does not (`/v1/models` capabilities, client tools beyond Granite-H,
-  compaction). Port them or state the gap in the C `/v1/models` output.
+  gateway does not (`/v1/models` capabilities, client tools beyond Granite-H).
+  Conversation compaction is no longer part of the gap: the C gateway has it,
+  tested against Python (`tests/test_compaction_parity.py`). Port the rest or
+  state the gap in the C `/v1/models` output.
 
 ### 16.3. Quality and safety
 

@@ -180,9 +180,10 @@ flow.
    template's special tokens as plain text; they are control tokens now.
    Long contexts: transformers keep memory compaction; the recurrent models
    rewind their history instead. Done for RWKV-7 and Mamba-Codestral (the saved
-   state covers the history, so the next prompt starts it over); Granite-H,
-   Zamba2 and Jamba keep an attention cache and are open. See
-   [moirae/PHASE.md](../moirae/PHASE.md).
+   state covers the history, so the next prompt starts it over). Granite-H,
+   Zamba2 and Jamba keep an attention cache as large as the context window, so
+   they get gateway compaction (both gateways) and a restart checkpoint
+   instead. See [moirae/PHASE.md](../moirae/PHASE.md).
 3. Deferred until another developer joins: run the GitHub workflows once
    (`ci.yml`, and `live.yml` on a runner with the weights) and fix whatever the
    hosted environment shows.
