@@ -16,6 +16,14 @@
   (`tests/e2e_granite.py`) passes 14 of 14. RWKV-7's prompt is unchanged. The history tool's
   lenient parsing stays as a safeguard. It was a Q4 weakness shown up by the compact layout, not a
   `[TOOL_CALLS]` token: Granite has none (that is Mistral's).
+  A 12-turn managed chat with a 512-token compaction budget and history search (a fact in turn 1, a
+  question in turn 12, three shuffled orders of filler turns) answered correctly on FP16 weights in
+  all 3 runs of the C gateway and all 3 of the Python gateway, and on Q4 in 3 of 3 Python runs;
+  the C gateway on Q4 got 3 of 5. The old and new example layouts did the same on Q4, as did Granite's
+  own system wording, so those misses are the 4-bit model answering "I can't search" or searching for
+  the wrong thing, not a malformed call (none was rejected in any run). One filler wording ("Reply
+  with just ok") made the Python gateway answer 502 "invalid tool-call framing" when the model wrote
+  `Ok.` and then an empty `<tool_call>`; the gateway does not tolerate that yet.
 
 ### Added
 
