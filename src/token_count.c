@@ -65,10 +65,11 @@ int main(int argc, char **argv) {
         munmap(mapped, size);
         return 1;
     }
-    uint32_t tokens[4 * ANANKE_BPE_MAX_TEXT];
+    static uint32_t tokens[4 * ANANKE_BPE_MAX_TEXT];
+    static unsigned char work[ANANKE_BPE_WORK_SIZE(ANANKE_BPE_MAX_TEXT)];
     int count = ananke_bpe_tokenize(
         mapped, size, text, (int)used, tokens,
-        sizeof(tokens) / sizeof(tokens[0]));
+        sizeof(tokens) / sizeof(tokens[0]), work, sizeof(work));
     free(text);
     munmap(mapped, size);
     if (count < 0) return 1;

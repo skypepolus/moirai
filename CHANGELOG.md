@@ -8,7 +8,8 @@
   frontend takes about four bytes of text for each token of its context window (RWKV-7 64 KB,
   Mamba-Codestral and Granite 4.2 512 KB, Jamba 1 MB). A 200 KB message went through both
   gateways on Mamba-Codestral. To make that usable the shared tokenizer (`ananke_bpe.c`)
-  allocates its working memory per call instead of statically and merges in O(n log n): a
+  takes a caller-supplied working buffer (it allocates nothing; `ananke_bpe_tokenize` has two
+  new arguments, `work` and `work_size`) and merges in O(n log n): a
   SentencePiece text is one piece, and the old quadratic scan took about 40 s for 500 KB. It
   now takes 0.15 s for 450 KB and gives the reference tokenizer's tokens.
 
