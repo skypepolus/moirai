@@ -91,7 +91,7 @@ class TemplateTokenTests(unittest.TestCase):
     def test_gateway_prompt_tokenizes_like_the_frontend_template(self):
         checked = 0
         for template, (prefix, installed, built) in FRONTENDS.items():
-            directory = next((d for d in (installed, built) if (d / f"{prefix}_input_frontend").exists()
+            directory = next((d for d in (built, installed) if (d / f"{prefix}_input_frontend").exists()
                               and (d / f"{prefix}_session_create").exists()), None)
             if directory is None or template not in CATALOG:
                 continue

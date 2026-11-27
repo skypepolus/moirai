@@ -220,6 +220,9 @@ def render_segments(model, messages):
     if rendered is None:
         return None
     segments = []
+    if spec["style"] == "rwkv":
+        # A raw prompt is the whole prompt; RWKV's frontend no longer adds the history's first token.
+        segments.append(("control", "<|endoftext|>"))
     for index, piece in enumerate(rendered.split(_OPEN)):
         if index:
             token, piece = piece.split(_CLOSE, 1)

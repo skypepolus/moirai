@@ -795,6 +795,8 @@ static int render_text_style(const Model* model, ChatMessage* messages,
         return 1;
     }
     if (!strcmp(style, "rwkv")) {
+        /* A raw prompt is the whole prompt; RWKV's frontend does not add the history's first token. */
+        CTL(p, "<|endoftext|>");
         for (size_t i = 0; i < n; i++) {
             if (is_system_role(&messages[i])) buf_puts(p, "System: ");
             else if (role_is(&messages[i], "user")) buf_puts(p, "User: ");

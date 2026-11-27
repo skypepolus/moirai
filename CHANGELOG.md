@@ -13,6 +13,9 @@
   is still text. `render_segments` (Python) and `wire_encode_marked` (C) do it;
   `tests/test_template_tokens.py` checks that the gateway's tokens equal the
   frontend's own for every model with a frontend installed or built.
+- A raw prompt for a new RWKV-7 session begins with the `<|endoftext|>` control token. The
+  RWKV-7 input frontend used to add it itself, in raw mode as well; it now follows the protocol
+  and adds nothing to a raw message.
 - `encode_segments` accepts control-token names with non-ASCII characters
   (DeepSeek's `<｜User｜>`).
 
