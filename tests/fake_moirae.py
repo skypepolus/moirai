@@ -76,6 +76,8 @@ elif role == "input":
         sys.stdout.buffer.write(b"\x06")
     sys.stdout.buffer.flush()
 elif role == "output":
+    with open(os.path.join(d, "output_args"), "w") as f:
+        f.write(" ".join(sys.argv[1:]))  # what the gateway started the frontend with
     if os.path.exists(os.path.join(d, "stop")):
         os.remove(os.path.join(d, "stop"))
     with open(os.path.join(d, "output.pid"), "w") as f:

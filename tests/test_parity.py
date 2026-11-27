@@ -311,6 +311,23 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(c["status"], 400)
         self.assertEqual(c["state"], [], "no engine session may be started")
 
+    def test_gateways_never_ask_the_output_frontend_for_colour(self):
+        """Colour is for a developer's terminal; a gateway reads GS name SUB segments, so it says --no-color."""
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation)
+            try:
+                self.assertEqual(fixture.run(SCENARIOS[0]["payload"])["status"], 200)
+                started = [(directory / "output_args").read_text().split()
+                           for directory in (fixture.root / "sessions").iterdir()
+                           if (directory / "output_args").exists()]
+                self.assertTrue(started, implementation)
+                for arguments in started:
+                    with self.subTest(implementation=implementation, arguments=arguments):
+                        self.assertIn("--no-color", arguments)
+                        self.assertNotIn("--color", arguments)
+            finally:
+                fixture.close()
+
     def test_a_held_incomplete_character_ends_at_a_control_token_in_both_gateways(self):
         python, c = self._results(SCENARIOS[0]["payload"], {"FAKE_MOIRAE_BROKEN_CHARACTER": "1"})
         self.assertEqual(c, python)
