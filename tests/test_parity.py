@@ -49,7 +49,7 @@ SCENARIOS = [
 
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
-                 session_root=None, compaction=None):
+                 session_root=None, compaction=None, templates=()):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -104,6 +104,8 @@ class GatewayFixture:
             }
         if compaction:
             config["models"]["granite"]["compaction"] = compaction
+        for template in templates:
+            config["models"]["t-" + template] = dict(model, chat_template=template)
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
         if implementation == "python":
@@ -274,6 +276,40 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(c, python)
         self.assertEqual(c["status"], 400)
         self.assertEqual(c["body"]["error"]["code"], "context_length_exceeded")
+
+    def test_models_report_the_same_capabilities_except_where_c_has_none(self):
+        sys.path.insert(0, str(ROOT))
+        from moirai.chat_templates import CATALOG
+
+        listed = {}
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, templates=tuple(CATALOG))
+            try:
+                data = json.load(urllib.request.urlopen(fixture.url + "/v1/models", timeout=30))["data"]
+                listed[implementation] = {m["id"]: m["moirai"]["capabilities"] for m in data}
+            finally:
+                fixture.close()
+        for name, python in listed["python"].items():
+            c = listed["c"][name]
+            with self.subTest(model=name):
+                self.assertEqual(set(c), {"client_tools", "mcp_orchestration", "history_memory", "compaction"})
+                if CATALOG.get(name[2:], {}).get("style") == "rwkv":
+                    # Client-owned tools and MCP orchestration for RWKV-7 are Python-only.
+                    self.assertEqual(c, dict(python, client_tools=False, mcp_orchestration=False))
+                else:
+                    self.assertEqual(c, python)
+        self.assertTrue(listed["c"]["t-granite-4.0-h-small"]["client_tools"])
+        self.assertFalse(listed["c"]["t-qwen2.5-32b"]["client_tools"])
+
+    def test_client_tools_for_a_model_without_them_are_refused_in_both(self):
+        tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+        python, c = self._results({"messages": [{"role": "user", "content": "hello"}], "tools": tools},
+                                  chat_template="qwen2.5-32b")
+        for result in (python, c):
+            self.assertIn("not supported", result["body"]["error"].pop("message"))
+        self.assertEqual(c, python)
+        self.assertEqual(c["status"], 400)
+        self.assertEqual(c["state"], [], "no engine session may be started")
 
     def test_catalog_frames_and_exact_reuse_match(self):
         for template in ("qwen2.5-32b", "granite-4.0-h-small"):

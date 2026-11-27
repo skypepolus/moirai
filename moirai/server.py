@@ -265,6 +265,8 @@ class Handler(BaseHTTPRequestHandler):
         model = self._model(body)
         if model is None:
             return
+        if tools and not capabilities(self.coordinator.models[model].get("chat_template", model))["client_tools"]:
+            return self._error(400, "client-owned tools are not supported by model " + model)
         try:
             session_id = self._session_id(body, model, messages)
         except ValueError as exc:

@@ -922,11 +922,15 @@ fake engines and unit fixtures.
   4.2 8B and on Mamba-Codestral ends every reply with EOS. Regression tests:
   `tests/test_template_tokens.py` (gateway tokens equal the frontend's for all
   ten model families) and `test_message_text_never_becomes_a_control_token`.
-- **Open: capability gap.** The Python gateway reports and supports features the C
-  gateway does not (`/v1/models` capabilities, client tools beyond Granite-H).
-  Conversation compaction is no longer part of the gap: the C gateway has it,
-  tested against Python (`tests/test_compaction_parity.py`). Port the rest or
-  state the gap in the C `/v1/models` output.
+- **Narrowed: capability gap.** Both gateways now report `moirai.capabilities` in
+  `/v1/models` (a parity test compares them for every catalog template) and refuse
+  tools for a model without client-tool support with HTTP 400. The C gateway
+  ignored such tools before. Conversation compaction is in both
+  (`tests/test_compaction_parity.py`). What remains Python-only is RWKV-7: client
+  tools and MCP orchestration (the C gateway renders the Granite-H tool prompt
+  only) and the `capabilities` it reports say so. Porting it needs the RWKV tool
+  prompt and tool-response text in `src/coord.c` and `src/main.c`, plus a live
+  RWKV run.
 
 ### 16.3. Quality and safety
 

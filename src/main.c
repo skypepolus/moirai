@@ -982,6 +982,24 @@ static int valid_tools(const JVal* req) {
     return 1;
 }
 
+typedef struct {
+    int client_tools, mcp_orchestration, history_memory, compaction;
+} Capabilities;
+
+/* What this gateway offers for a model; the Python gateway reports the same fields. */
+static Capabilities model_capabilities(const Model* model) {
+    const char* template = model->chat_template ? model->chat_template : model->name;
+    const char* style = model->template_style ? model->template_style : "";
+    int granite_h = !strcmp(template, "granite-4.0-h-small");
+    Capabilities caps = {
+        granite_h,
+        !strcmp(style, "granite_h"),
+        granite_h,
+        !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h"),
+    };
+    return caps;
+}
+
 static void handle_chat(Conn* c, const char* body, size_t n) {
     JVal* req = json_parse(body, n);
     const JVal* messages = json_get(req, "messages");
@@ -1049,6 +1067,22 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     ClientTool* client_tools = NULL;
     size_t n_client_tools = 0;
     const JVal* tools_value = json_get(req, "tools");
+    if (tools_value && tools_value->type == J_ARR && tools_value->count &&
+        !model_capabilities(model).client_tools) {
+        Buf message = {0};
+        buf_puts(&message, "client-owned tools are not supported by model ");
+        buf_put(&message, model->name, model->name_n);
+        buf_put(&message, "", 1);
+        respond_error(c, 400, "Bad Request", message.p);
+        buf_free(&message);
+        for (size_t i = 0; i < messages->count; i++) {
+            free(conversation[i].role);
+            free(conversation[i].content);
+        }
+        free(conversation);
+        json_free(req);
+        return;
+    }
     if (tools_value && tools_value->type == J_ARR && tools_value->count) {
         client_tools = calloc(tools_value->count, sizeof *client_tools);
         for (size_t i = 0; i < tools_value->count; i++) {
@@ -1390,9 +1424,15 @@ static void handle_models(Conn* c) {
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
     for (size_t i = 0; i < coord.nmodels; i++) {
         if (i) buf_putc(&b, ',');
+        Capabilities caps = model_capabilities(&coord.models[i]);
         buf_puts(&b, "{\"id\":");
         json_put_string(&b, coord.models[i].name, coord.models[i].name_n);
-        buf_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"moirae\"}", (long)time(NULL));
+        buf_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"moirae\","
+                       "\"moirai\":{\"capabilities\":{\"client_tools\":%s,\"mcp_orchestration\":%s,"
+                       "\"history_memory\":%s,\"compaction\":%s}}}",
+                   (long)time(NULL), caps.client_tools ? "true" : "false",
+                   caps.mcp_orchestration ? "true" : "false", caps.history_memory ? "true" : "false",
+                   caps.compaction ? "true" : "false");
     }
 
     buf_puts(&b, "]}");

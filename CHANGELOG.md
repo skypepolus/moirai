@@ -4,6 +4,11 @@
 
 ### Added
 
+- The C gateway reports `moirai.capabilities` (`client_tools`, `mcp_orchestration`,
+  `history_memory`, `compaction`) in `/v1/models`, as the Python gateway does; a parity test
+  compares them for every catalog template. RWKV-7 client tools and MCP orchestration are
+  Python-only, and the C gateway reports them as unavailable.
+
 - The Python gateway removes the engine sessions it creates and nobody can resume: compaction
   summary sessions, sessions that failed to start, and the session a compaction replaced, whose
   conversation link is replaced with the new one (`maintenance.discard_engine_session`, the checks
@@ -40,6 +45,9 @@
   so it is not offered compaction.
 
 ### Fixed
+
+- A request with `tools` for a model without client-tool support is HTTP 400 in both gateways.
+  The C gateway used to ignore the tools and answer as plain chat; the Python gateway answered 502.
 
 - A compaction configuration that left out `reserve_tokens`, `recent_messages` or
   `summary_max_chars` passed validation, which gives them defaults, and then crashed the

@@ -50,11 +50,13 @@ Falcon3 and the generic `deepseek-r1` alias have no engine and are not listed.
 RWKV-7 selects FP16 or Q8_0 from its weights file (`MOIRAE_RWKV7_WEIGHTS`), so
 discovery lists the FP16 file under `~/.moirae/weights`.
 
-`GET /v1/models` on the Python gateway also reports what each model supports
-under `moirai.capabilities`: `client_tools`, `mcp_orchestration`,
-`history_memory` and `compaction`. Today client-owned tools are available for
-Granite 4.0 H Small and RWKV-7 only; other models receive chat only, and a
-request with tools for them is rejected with an explicit error.
+`GET /v1/models` reports what each model supports under `moirai.capabilities`
+(`client_tools`, `mcp_orchestration`, `history_memory` and `compaction`), in both
+gateways. Client-owned tools are available for Granite 4.0 H Small in both and
+for RWKV-7 in the Python gateway only, which is also the only one with MCP
+orchestration for RWKV-7. A request with tools for any other model is refused
+with HTTP 400 (before, the C gateway ignored the tools and the Python gateway
+answered 502).
 
 `/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
 active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
