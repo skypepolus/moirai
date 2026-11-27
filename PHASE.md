@@ -101,7 +101,10 @@ outside the current C matrix.
 Phase 13's supported C scope is complete: prompt/reuse, managed replay and
 clean exact-link handoff, client-owned tools, configured MCP, and bounded
 pressure/history lifecycle are covered, and so is conversation compaction (a native port of
-the Python behavior, tested against it). Fork/crash maintenance tooling remains an
+the Python behavior, tested against it; the summaries roll forward in both gateways). Both gateways
+report `moirai.capabilities`, answer a prompt that does not fit with 400 `context_length_exceeded`,
+and refuse tools for a model without client-tool support; RWKV-7 client tools and MCP orchestration
+remain Python-only. Fork/crash maintenance tooling remains an
 unadvertised deferred gate. The next
 phase is benchmark measurement over these equivalent supported surfaces.
 
@@ -174,8 +177,9 @@ flow.
 
 ## Next steps (Phase 16)
 
-1. Run `--gc-sessions` on the existing `~/.moirae/session` after reviewing the
-   report. Engine sessions are otherwise collected (ROADMAP Phase 16.2).
+1. Done: `--gc-sessions` was run on `~/.moirae/session`: 400 collectable sessions
+   (1.9 GB) removed, the 12 referenced kept. Both gateways now remove the engine
+   sessions they create and nobody can resume (ROADMAP Phase 16.2).
 2. Runaway replies past end tokens: fixed. The gateways sent every non-ChatML
    template's special tokens as plain text; they are control tokens now.
    Long contexts: transformers keep memory compaction; the recurrent models
