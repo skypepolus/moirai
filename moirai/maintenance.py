@@ -377,19 +377,47 @@ def gc_delete(engine_root, roots, session_id):
         stack.enter_context(_file_lock(os.path.join(directory, "context.meta")))
         stack.enter_context(_file_lock(os.path.join(directory, BACKEND_LOCK), create=True))
         _assert_no_engine_artifacts(directory, session_id)
-        quarantine = tempfile.mkdtemp(prefix=".moirai-gc-", dir=engine_root)
-        destination = os.path.join(quarantine, session_id)
-        try:
-            os.rename(directory, destination)
-        except OSError:
-            os.rmdir(quarantine)
-            raise
-        try:
-            shutil.rmtree(destination)
-            os.rmdir(quarantine)
-        except OSError as exc:
-            raise OwnershipError("deletion incomplete; inspect quarantine: " + quarantine) from exc
+        _remove_directory(engine_root, directory, session_id)
     return {"status": "deleted", "session_id": session_id, "engine_root": engine_root}
+
+
+def _remove_directory(engine_root, directory, session_id):
+    quarantine = tempfile.mkdtemp(prefix=".moirai-gc-", dir=engine_root)
+    destination = os.path.join(quarantine, session_id)
+    try:
+        os.rename(directory, destination)
+    except OSError:
+        os.rmdir(quarantine)
+        raise
+    try:
+        shutil.rmtree(destination)
+        os.rmdir(quarantine)
+    except OSError as exc:
+        raise OwnershipError("deletion incomplete; inspect quarantine: " + quarantine) from exc
+
+
+def discard_engine_session(engine_root, session_id):
+    """Removes an engine session that this process created and that no conversation links.
+
+    It is for sessions nobody can resume: compaction summaries, sessions that failed to start and
+    sessions a compaction replaced. Anything in use is left for `gc`. Returns whether it was removed.
+    """
+    if os.environ.get("MOIRAI_KEEP_ENGINE_SESSIONS") or not shutil.rmtree.avoids_symlink_attacks:
+        return False
+    try:
+        engine_root = _root(engine_root)
+        session_id = _id(session_id)
+        directory = _directory(engine_root, session_id)
+        with contextlib.ExitStack() as stack:
+            if _exists(os.path.join(directory, "context.meta")):
+                stack.enter_context(_file_lock(os.path.join(directory, "context.meta")))
+            stack.enter_context(_file_lock(os.path.join(directory, BACKEND_LOCK), create=True))
+            _assert_no_engine_artifacts(directory, session_id)
+            _remove_directory(engine_root, directory, session_id)
+        return True
+    except (OSError, OwnershipError, subprocess.SubprocessError) as exc:
+        print("moirai: kept engine session %s: %s" % (session_id, exc), file=sys.stderr)
+        return False
 
 
 def _confirm(action, session_id, supplied):

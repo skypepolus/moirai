@@ -4,6 +4,7 @@ Roles: session_create, backend, input, output, shutdown. State lives in
 $FAKE_MOIRAE_ROOT/<id>/. The reply to "x" is "echo: x" in two segments.
 """
 import os
+import random
 import sys
 import time
 
@@ -28,8 +29,8 @@ if role == "session_create":
         if count == int(fail_at):
             print("simulated session_create failure", file=sys.stderr)
             sys.exit(1)
-    sid = "%016X" % (int(time.time() * 1000) & 0xFFFFFFFFFFFF)
-    os.makedirs(os.path.join(root, sid))
+    sid = "%016X" % random.getrandbits(48)  # the clock repeats within a millisecond
+    os.makedirs(os.path.join(root, sid), mode=0o700)
     print(sid)
 elif role == "backend":
     with open(os.path.join(d, "backend.pid"), "w") as f:

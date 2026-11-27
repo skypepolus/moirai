@@ -47,6 +47,11 @@ class QueueTimeoutError(BusyError):
     pass
 
 
+def _discard_engine_session(session_root, session_id):
+    from .maintenance import discard_engine_session
+    return discard_engine_session(session_root, session_id)
+
+
 def _format_messages(model, messages):
     rendered = render_chat_template(model, messages)
     if rendered is not None:
@@ -151,6 +156,9 @@ class Session:
                     if self.maintenance_fd is not None:
                         os.close(self.maintenance_fd)
                         self.maintenance_fd = None
+            if activated and session_id is None:
+                # No conversation links a session that never started.
+                _discard_engine_session(session_root, self.id)
             raise
 
     def _abort_start(self):
@@ -560,15 +568,20 @@ class Coordinator:
                 if not summary or len(summary) > compaction.option(config, "summary_max_chars"):
                     raise EngineError("compaction summary is empty or too large")
             finally:
-                if not summary_session.close():
+                clean = summary_session.close()
+                if clean:
+                    _discard_engine_session(self.session_root, summary_session.id)
+                else:
                     raise OwnershipError("summary session did not shut down cleanly")
+            old_id = session.id
             replacement = Session(
                 model, self.models[model], self.session_root, self.ready_timeout,
                 ownership_root=self.ownership_root,
                 conversation_id=self._conversation.id)
             replacement.managed = True
-            self._conversation.add_link(replacement, self.session_root, None)
+            self._conversation.replace_link(old_id, replacement, self.session_root, None)
             self._session = replacement
+            _discard_engine_session(self.session_root, old_id)
             return summary
         except Exception:
             try:

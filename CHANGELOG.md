@@ -4,6 +4,13 @@
 
 ### Added
 
+- The Python gateway removes the engine sessions it creates and nobody can resume: compaction
+  summary sessions, sessions that failed to start, and the session a compaction replaced, whose
+  conversation link is replaced with the new one (`maintenance.discard_engine_session`, the checks
+  of `gc delete`). Before, each compacted turn left two directories on disk, and the conversation
+  record kept a dead link for each. Other linked sessions stay; `MOIRAI_KEEP_ENGINE_SESSIONS=1`
+  keeps all.
+
 - A prompt that does not fit the model is now HTTP 400 with the OpenAI error code
   `context_length_exceeded` (`type: invalid_request_error`, `param: messages`), in both gateways;
   it was 502, which clients treat as a server fault and retry. Streaming responses carry the same

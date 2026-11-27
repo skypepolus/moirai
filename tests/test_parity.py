@@ -56,7 +56,7 @@ class GatewayFixture:
         self.directory = tempfile.TemporaryDirectory(prefix="moirai-parity-")
         self.root = Path(self.directory.name)
         sessions = self.root / "sessions"
-        sessions.mkdir()
+        sessions.mkdir(mode=0o700)
         self.env["FAKE_MOIRAE_ROOT"] = str(sessions)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))

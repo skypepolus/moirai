@@ -112,9 +112,9 @@ class CompactionTests(unittest.TestCase):
         }
         with mock.patch.object(compaction, "validate_config"):
             coordinator = Coordinator(models)
-        old = mock.Mock()
+        old = mock.Mock(id="0000000000000001")
         old.close.return_value = True
-        summary = mock.Mock()
+        summary = mock.Mock(id="0000000000000002")
         summary.events.return_value = iter([
             ("text", "Preserve project X."), ("end", "ETX")])
         summary.close.return_value = True
@@ -123,6 +123,7 @@ class CompactionTests(unittest.TestCase):
         coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
         with mock.patch("moirai.coordinator.Session",
                         side_effect=[summary, replacement]), \
+                mock.patch("moirai.coordinator._discard_engine_session") as discard, \
                 mock.patch("moirai.coordinator._frame_prompt",
                            return_value=(b"summary", True)):
             result = coordinator._compact(
@@ -131,8 +132,10 @@ class CompactionTests(unittest.TestCase):
         old.close.assert_called_once()
         self.assertIs(coordinator._session, replacement)
         self.assertTrue(replacement.managed)
-        coordinator._conversation.add_link.assert_called_once_with(
-            replacement, coordinator.session_root, None)
+        coordinator._conversation.replace_link.assert_called_once_with(
+            "0000000000000001", replacement, coordinator.session_root, None)
+        self.assertEqual([call.args[1] for call in discard.call_args_list],
+                         ["0000000000000002", "0000000000000001"])
 
     def test_turn_preparation_updates_reuse_and_preserves_recent_memory_context(self):
         coordinator = Coordinator({})
@@ -198,9 +201,9 @@ class CompactionTests(unittest.TestCase):
             "shutdown": "shutdown",
         }}
         coordinator = Coordinator(models)
-        old = mock.Mock()
+        old = mock.Mock(id="0000000000000001")
         old.close.return_value = True
-        summary = mock.Mock()
+        summary = mock.Mock(id="0000000000000002")
         summary.events.return_value = iter([("end", "ETB")])
         summary.close.return_value = True
         coordinator._session = old
@@ -244,9 +247,9 @@ class CompactionTests(unittest.TestCase):
             "shutdown": "shutdown",
         }}
         coordinator = Coordinator(models)
-        old = mock.Mock()
+        old = mock.Mock(id="0000000000000001")
         old.close.return_value = True
-        summary = mock.Mock()
+        summary = mock.Mock(id="0000000000000002")
         summary.events.return_value = iter([
             ("text", "Preserve the active migration constraint."), ("end", "ETX")])
         summary.close.return_value = True

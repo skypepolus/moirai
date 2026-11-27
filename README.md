@@ -270,7 +270,15 @@ directory to a private quarantine under the engine root before removing it. If
 removal fails, the error identifies the quarantine for manual inspection. It does
 not remove external KV files, PID links, ownership records, or stale sockets.
 Do not delete those artifacts or force locks without separately verifying them.
-Recovery and deletion have isolated fake-engine tests, not live crash tests.
+
+The Python gateway also removes, without being asked, the engine sessions that it
+creates and that no conversation can resume: a compaction's summary session, a
+session that failed to start, and the session a compaction replaced (the
+conversation's link to it is replaced as well). It uses the same checks as `gc
+delete` (locks, processes, sockets, quarantine) and leaves a session it cannot
+prove idle for `gc`. Every other linked session stays, because the conversation
+record links it for resume and handoff. `MOIRAI_KEEP_ENGINE_SESSIONS=1` keeps
+all of them.Recovery and deletion have isolated fake-engine tests, not live crash tests.
 
 ### Collect engine sessions (C gateway)
 

@@ -170,6 +170,11 @@ class Conversation:
                                    "digest": self._digest() if revision is not None else None})
         self.save()
 
+    def replace_link(self, old_id, session, session_root, revision):
+        """Links `session` in place of the engine session `old_id`, which can no longer be resumed."""
+        self.data["links"] = [link for link in self.data["links"] if link["id"] != old_id]
+        self.add_link(session, session_root, revision)
+
     def begin(self, user, replayable):
         self.data["pending"] = True
         self.data["pending_user"] = user

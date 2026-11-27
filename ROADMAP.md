@@ -897,9 +897,16 @@ fake engines and unit fixtures.
   live check with Granite: 1 created, 1 replaced, 0 left after shutdown. The
   e2e harness removes the sessions its throwaway conversations linked.
   **Not yet run on the existing 2,493 directories**; the report found 2,310
-  collectable and 12 referenced.
+  collectable and 12 referenced. It has now been run: 400 collectable sessions
+  (1.9 GB, left by test and live runs) were removed and the 12 referenced kept.
+  The Python gateway now discards the engine sessions it creates and nobody can
+  resume: compaction summary sessions, sessions that failed to start, and the
+  session a compaction replaced (its link is replaced too). It keeps every other
+  linked session, because its conversation record links them for resume and
+  handoff; unmanaged chats each have such a record, so their engine sessions
+  stay until `maintenance gc`.
   Still open: a linked session is kept when its conversation is deleted, which
-  the sweep collects; the Python gateway still relies on `maintenance gc`.
+  the sweep collects.
 - **Open: unterminated tool calls (watch).** One malformed Granite reply (valid
   JSON then `[]}`, no `</tool_call>`) was seen, but only while the leak above was
   active. It has not recurred; keep the evaluation running before treating it

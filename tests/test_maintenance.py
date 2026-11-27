@@ -1,4 +1,6 @@
+import contextlib
 import fcntl
+import io
 import json
 import os
 import socket
@@ -221,6 +223,27 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(len(quarantines), 1)
         self.assertTrue((quarantines[0] / ORPHAN).is_dir())
         self.assertFalse((self.engines / ORPHAN).exists())
+
+    def test_discard_removes_an_idle_engine_session_and_keeps_a_busy_one(self):
+        idle, busy = self.engine(ORPHAN), self.engine(SOURCE)
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            with (busy / "backend.lock").open("r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertFalse(maintenance.discard_engine_session(str(self.engines), SOURCE))
+            with mock.patch.dict(os.environ, {"MOIRAI_KEEP_ENGINE_SESSIONS": "1"}):
+                self.assertFalse(maintenance.discard_engine_session(str(self.engines), ORPHAN))
+            self.assertTrue(idle.is_dir())
+            self.assertTrue(maintenance.discard_engine_session(str(self.engines), ORPHAN))
+        self.assertFalse(idle.exists())
+        self.assertTrue(busy.is_dir())
+        self.assertEqual(list(self.engines.glob(".moirai-gc-*")), [])
+
+    def test_a_session_that_fails_to_start_leaves_no_engine_directory(self):
+        with mock.patch.dict(os.environ, self.env | {"FAKE_MOIRAE_START_DELAY": "5"}):
+            with self.assertRaisesRegex(Exception, "start-up timed out"):
+                Session("fake", self.model, str(self.engines), 1, ownership_root=str(self.owners))
+        self.assertEqual([path.name for path in self.engines.iterdir()], [])
 
     def test_cli_requires_explicit_deletion_acknowledgements(self):
         self.engine(ORPHAN)

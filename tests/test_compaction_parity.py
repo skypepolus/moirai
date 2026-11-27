@@ -211,20 +211,25 @@ class CompactionParityTests(unittest.TestCase):
         finally:
             fixture.close()
 
-    def test_c_removes_the_sessions_compaction_replaced(self):
-        """Every compaction used to leave the session it replaced on disk until an offline sweep."""
-        fixture = self.fixture("c", Path(self.directory.name) / "trail-cleanup")
-        try:
-            session = "new"
-            for topic in ("alpha", "beta", "gamma"):
-                result = fixture.run({"model": "granite", "moirai_session_id": session,
-                                      "messages": [{"role": "user", "content": self.message(topic)}]})
-                self.assertEqual(result["status"], 200, result)
-                session = result["body"]["moirai_session_id"]
-            engines = [path for path in (fixture.root / "sessions").iterdir() if path.is_dir()]
-            self.assertEqual(len(engines), 1, "only the engine session the conversation is using remains")
-        finally:
-            fixture.close()
+    def test_compaction_removes_the_sessions_it_replaced_and_its_summary_sessions(self):
+        """Every compaction used to leave the session it replaced, and its summary session, on disk."""
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = self.fixture(implementation, Path(self.directory.name) / ("cleanup-" + implementation))
+                try:
+                    session = "new"
+                    for topic in ("alpha", "beta", "gamma"):
+                        result = fixture.run({"model": "granite", "moirai_session_id": session,
+                                              "messages": [{"role": "user", "content": self.message(topic)}]})
+                        self.assertEqual(result["status"], 200, result)
+                        session = result["body"]["moirai_session_id"]
+                    engines = [path for path in (fixture.root / "sessions").iterdir() if path.is_dir()]
+                    self.assertEqual(len(engines), 1, "only the engine session the conversation is using remains")
+                    links = json.loads((fixture.root / "ownership" / session / "conversation.json")
+                                       .read_text())["links"]
+                    self.assertEqual([link["id"] for link in links], [engines[0].name])
+                finally:
+                    fixture.close()
 
     def test_compaction_needs_a_managed_conversation(self):
         for implementation in ("python", "c"):
