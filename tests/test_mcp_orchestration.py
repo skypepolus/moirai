@@ -323,6 +323,20 @@ class MCPOrchestrationTests(unittest.TestCase):
             "hello", [{"name": "local/echo"}], "granite_h", None, (), history=False
         )
 
+    def test_split_call_drops_an_empty_call_and_leaves_other_framing_to_the_parsers(self):
+        opening, closing = ("control", "<tool_call>"), ("control", "</tool_call>")
+        body = ("text", '{"name":"Read","arguments":{}}')
+        split = Coordinator._split_call
+        self.assertEqual(split([("text", "hi")]), ([("text", "hi")], None))
+        self.assertEqual(split([opening, body, closing]), ([], [opening, body, closing]))
+        # Words before a call that says something are not a call the parsers will accept.
+        self.assertEqual(split([("text", "Ok."), opening, body, closing]),
+                         ([], [("text", "Ok."), opening, body, closing]))
+        for empty in ([opening], [opening, ("text", "\n")], [opening, closing], [opening, ("text", " "), closing]):
+            self.assertEqual(split([("text", "Ok.")] + empty), ([("text", "Ok.")], None))
+            self.assertEqual(split(empty), ([], None))
+        self.assertEqual(split([("text", "x"), closing]), ([], [("text", "x"), closing]))
+
     def test_client_turn_catalog_uses_exact_tool_name(self):
         prompt = mcp_orchestration.client_initial_prompt(
             "hello", [{"name": "Read", "inputSchema": {

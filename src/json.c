@@ -1,5 +1,6 @@
 #include "json.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,6 +10,28 @@ typedef struct {
     const char* p;
     const char* end;
 } Cursor;
+
+/* The length of the number at p as RFC 8259 spells it (-?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?), or 0. */
+static size_t number_length(const char* p, const char* end) {
+    const char* start = p;
+    if (p < end && *p == '-') p++;
+    if (p >= end || *p < '0' || *p > '9') return 0;
+    if (*p == '0') p++;
+    else while (p < end && *p >= '0' && *p <= '9') p++;
+    if (p < end && *p == '.') {
+        const char* digits = ++p;
+        while (p < end && *p >= '0' && *p <= '9') p++;
+        if (p == digits) return 0;
+    }
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        p++;
+        if (p < end && (*p == '+' || *p == '-')) p++;
+        const char* digits = p;
+        while (p < end && *p >= '0' && *p <= '9') p++;
+        if (p == digits) return 0;
+    }
+    return (size_t)(p - start);
+}
 
 static JVal* parse_value(Cursor* c, int depth);
 
@@ -218,13 +241,13 @@ static JVal* parse_value(Cursor* c, int depth) {
         default: {
             char* end;
             char tmp[64];
-            size_t n = 0;
-            while (c->p + n < c->end && n < sizeof tmp - 1 && strchr("+-0123456789.eE", c->p[n])) n++;
-            if (n == 0) return NULL;
+            size_t n = number_length(c->p, c->end);
+            if (n == 0 || n >= sizeof tmp) return NULL;
             memcpy(tmp, c->p, n);
             tmp[n] = '\0';
             double d = strtod(tmp, &end);
-            if (*end) return NULL;
+            /* A number too large for a double is no value this program could write back as JSON. */
+            if (*end || !isfinite(d)) return NULL;
             c->p += n;
             v = make(J_NUM);
             if (v) v->num = d;

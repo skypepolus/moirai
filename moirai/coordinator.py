@@ -741,15 +741,14 @@ class Coordinator:
                 events.append(event)
             if reason is None:
                 raise EngineError("history memory model reply did not end")
-            has_call = any(event == ("control", "<tool_call>") or
-                           event == ("control", "</tool_call>") for event in events)
-            if not has_call:
-                yield from self._final_events(events, reason, memory, evidence, True)
+            reply, call = self._split_call(events)
+            if call is None:
+                yield from self._final_events(reply, reason, memory, evidence, True)
                 return
             if reason != "ETX":
                 raise EngineError("history tool request did not complete")
             try:
-                query = history_memory.parse_call(events)
+                query = history_memory.parse_call(call)
             except (ValueError, RecursionError) as exc:
                 raise EngineError("invalid history tool request: %s" % exc) from exc
             if round_number == history_memory.MAX_ROUNDS:
@@ -818,17 +817,16 @@ class Coordinator:
         for round_number in range(config.get("max_rounds", mcp_orchestration.MAX_ROUNDS) + 1):
             events, reason = self._bounded_reply_events(
                 session, "MCP model output")
-            has_call = any(event == ("control", "<tool_call>") or
-                           event == ("control", "</tool_call>") for event in events)
-            if not has_call:
-                yield from events
+            reply, call = self._split_call(events)
+            if call is None:
+                yield from reply
                 yield ("end", reason)
                 return
             if reason != "ETX":
                 raise EngineError("MCP tool request did not complete")
             if round_number == config.get("max_rounds", mcp_orchestration.MAX_ROUNDS):
                 raise EngineError("MCP tool request limit exceeded")
-            self._mcp_round(session, registry, allowed, events, tool_events)
+            self._mcp_round(session, registry, allowed, call, tool_events)
 
     def _mcp_round(self, session, registry, allowed, events, tool_events):
         """Runs the MCP tool a reply asked for and sends its result to the model."""
@@ -866,15 +864,14 @@ class Coordinator:
         history_calls = mcp_calls = 0
         while True:
             events, reason = self._bounded_reply_events(session, "tool model output")
-            has_call = any(event == ("control", "<tool_call>") or
-                           event == ("control", "</tool_call>") for event in events)
-            if not has_call:
-                yield from self._final_events(events, reason, memory, evidence, mcp_calls == 0)
+            reply, call = self._split_call(events)
+            if call is None:
+                yield from self._final_events(reply, reason, memory, evidence, mcp_calls == 0)
                 return
             if reason != "ETX":
                 raise EngineError("tool request did not complete")
             try:
-                query = history_memory.parse_call(events)
+                query = history_memory.parse_call(call)
             except (ValueError, RecursionError):
                 query = None
             if query is not None:
@@ -887,24 +884,23 @@ class Coordinator:
                 if mcp_calls == mcp_limit:
                     raise EngineError("MCP tool request limit exceeded")
                 mcp_calls += 1
-                self._mcp_round(session, registry, allowed, events, tool_events)
+                self._mcp_round(session, registry, allowed, call, tool_events)
 
     def _client_tool_events(self, session, tools, tool_events):
         from . import mcp_orchestration
 
         allowed = {tool["function"]["name"] for tool in tools}
         events, reason = self._bounded_reply_events(session, "client tool model output")
-        has_call = any(event == ("control", "<tool_call>") or
-                       event == ("control", "</tool_call>") for event in events)
-        if not has_call:
-            yield from events
+        reply, call = self._split_call(events)
+        if call is None:
+            yield from reply
             yield ("end", reason)
             return
         if reason != "ETX":
             raise EngineError("client tool request did not complete")
         try:
             name, arguments = mcp_orchestration.parse_call(
-                events, allowed, allow_string_arguments=True)
+                call, allowed, allow_string_arguments=True)
         except ValueError as exc:
             raise EngineError("invalid client tool request: %s" % exc) from exc
         call_id = "call_" + __import__("uuid").uuid4().hex
@@ -918,6 +914,23 @@ class Coordinator:
                                        "tool_call_id": call_id}})
         yield ("client_tool_call", call)
         yield ("end", "TOOL")
+
+    @staticmethod
+    def _split_call(events):
+        """(reply, call): the model's reply, or the call it made (None when it made no call).
+
+        A call that is only markers and whitespace (the model began one and stopped) is no call: the
+        words before it are the reply. Words before a call that says something stay a framing error,
+        which the parsers report.
+        """
+        opening, closing = ("control", "<tool_call>"), ("control", "</tool_call>")
+        if opening not in events:
+            return (events, None) if closing not in events else ([], events)
+        index = events.index(opening)
+        if all(event in (opening, closing) or (event[0] == "text" and not event[1].strip())
+               for event in events[index:]):
+            return events[:index], None
+        return [], events
 
     def _bounded_reply_events(self, session, description):
         events, size, reason = [], 0, None

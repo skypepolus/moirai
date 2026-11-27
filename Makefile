@@ -8,7 +8,7 @@ SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schem
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
-.PHONY: all test release-check benchmark clean ci-fast ci-sanitize asan tsan check-tables live
+.PHONY: all test release-check benchmark clean ci-fast ci-sanitize asan tsan check-tables live fuzz
 all: build/moirai build/moirai-reflection
 
 build/moirai-token-count: src/token_count.c $(TOKENIZER_SRC) $(ANANKE)/include/ananke_tokenizer.h $(ANANKE)/include/ananke_vocab.h
@@ -122,6 +122,46 @@ check-tables:
 ci-fast: test check-tables
 
 ci-sanitize: asan tsan
+
+# ---- fuzzing ------------------------------------------------------------------
+# Each harness defines LLVMFuzzerTestOneInput. Without the libFuzzer runtime (Apple's clang has none)
+# tests/fuzz/driver.c mutates seed inputs with a fixed generator under ASan and UBSan; with it
+# (FUZZ_LIBFUZZER=1) libFuzzer drives them. The tokenizer harnesses need their vocabularies and do
+# nothing without them: FUZZ_BPE_VOCAB, FUZZ_WORDPIECE_VOCAB (both default to files under ~/.moirae) and
+# FUZZ_RWKV_TOKENIZER. FUZZ_RUNS sets the mutated runs of each harness, FUZZ_SEED the generator's seed.
+
+FUZZ_TARGETS = json schema mcp reflection bpe rwkv wordpiece
+FUZZ_RUNS ?= 20000
+FUZZ_SEED ?= 1
+FUZZ_DRIVER = $(if $(FUZZ_LIBFUZZER),-fsanitize=fuzzer,tests/fuzz/driver.c)
+FUZZ_COMPILE = $(CC) $(CFLAGS) $(ASAN_FLAGS) -Wno-unused-function -Itests/fuzz $(FUZZ_DRIVER)
+
+build/fuzz/fuzz_json: tests/fuzz/fuzz_json.c tests/fuzz/driver.c tests/fuzz/fuzz.h src/json.c src/buf.c $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_json.c src/json.c src/buf.c -o $@ -lm
+build/fuzz/fuzz_schema: tests/fuzz/fuzz_schema.c tests/fuzz/driver.c tests/fuzz/fuzz.h src/schema.c src/json.c src/buf.c $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_schema.c src/schema.c src/json.c src/buf.c -o $@ -lm
+build/fuzz/fuzz_mcp: tests/fuzz/fuzz_mcp.c tests/fuzz/driver.c tests/fuzz/fuzz.h src/mcp.c src/schema.c src/json.c src/buf.c src/proc.c $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_mcp.c src/schema.c src/json.c src/buf.c src/proc.c -o $@ -lm
+build/fuzz/fuzz_reflection: tests/fuzz/fuzz_reflection.c tests/fuzz/driver.c tests/fuzz/fuzz.h src/reflection_mcp.c src/json.c src/buf.c $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_reflection.c src/json.c src/buf.c -o $@ -lm
+build/fuzz/fuzz_bpe: tests/fuzz/fuzz_bpe.c tests/fuzz/driver.c tests/fuzz/fuzz.h $(TOKENIZER_SRC) $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_bpe.c $(TOKENIZER_SRC) -o $@
+build/fuzz/fuzz_rwkv: tests/fuzz/fuzz_rwkv.c tests/fuzz/driver.c tests/fuzz/fuzz.h $(ANANKE)/src/ananke_rwkv.c $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_rwkv.c $(ANANKE)/src/ananke_rwkv.c -o $@
+build/fuzz/fuzz_wordpiece: tests/fuzz/fuzz_wordpiece.c tests/fuzz/driver.c tests/fuzz/fuzz.h src/wordpiece.c src/buf.c $(HDR)
+	@mkdir -p build/fuzz
+	$(FUZZ_COMPILE) tests/fuzz/fuzz_wordpiece.c src/wordpiece.c src/buf.c -o $@
+
+fuzz: $(addprefix build/fuzz/fuzz_,$(FUZZ_TARGETS))
+	@set -e; for target in $(FUZZ_TARGETS); do \
+	  ./build/fuzz/fuzz_$$target -runs=$(FUZZ_RUNS) -seed=$(FUZZ_SEED) $(FUZZ_ARGS); \
+	done
 
 # Real-model evaluations: Granite through the C gateway (history search and the
 # reflection scratchpad). Fails if any case fails. Needs weights under ~/.moirae.

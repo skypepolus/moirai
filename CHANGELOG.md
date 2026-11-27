@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added (fuzzing)
+
+- **`make fuzz`.** Harnesses in `tests/fuzz/` for the JSON parser (its own output must parse
+  back to the same value), the schema validator, the MCP client (a server's replies as a stream,
+  through `rpc`, `discover` and the result formatter, which is now `format_call_result`), the
+  reflection server (state file contents and requests; the state it saves must load again), and
+  the BPE, RWKV (tokens must spell the text) and WordPiece tokenizers. They are libFuzzer harnesses;
+  without a libFuzzer runtime a built-in driver mutates seed inputs under ASan and UBSan. Two million
+  runs of each found one bug, below.
+
+### Fixed (JSON numbers)
+
+- **The C JSON parser accepted numbers it could not write back.** A number too large for a double
+  (`1e9990`) parsed to infinity, and the writers print that as `inf`, which is not JSON: a tool
+  argument like it would have been sent to an MCP server as invalid JSON. The parser now follows
+  RFC 8259 (no `+1`, `.5`, `1.` or `01`, as in Python) and refuses a number that is not finite.
+
+### Fixed (a call that stops short)
+
+- **A model that began a tool call and stopped made a request fail.** A reply of `Ok.`, then an
+  opening `<tool_call>` marker and nothing more, was a 502 ("invalid tool-call framing" in the
+  Python gateway, "invalid client tool request" in the C gateway). It is now the model's reply
+  (`Ok.`, finish reason `stop`) in both, for client tools, MCP and history search. Words before a
+  call that does say something stay a framing error in the Python gateway, as before. The C gateway
+  also drops the words before a call from the final answer of a non-streamed request, as Python does.
+
 ### Fixed (Granite tool calls)
 
 - **Granite's malformed tool calls were mostly the prompt's doing.** Both gateways showed the call

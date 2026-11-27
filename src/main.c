@@ -910,6 +910,14 @@ static int parse_tool_call(Reply* reply) {
     return 1;
 }
 
+/* A call that is only markers and whitespace: the model began one and stopped, so its words are the reply. */
+static int empty_call(const Reply* reply) {
+    if (reply->tool_state != 1 && reply->tool_state != 2) return 0;
+    for (size_t i = 0; i < reply->tool_text.n; i++)
+        if (!isspace((unsigned char)reply->tool_text.p[i])) return 0;
+    return 1;
+}
+
 static void tool_call_json(Buf* out, Reply* reply) {
     buf_puts(out, "{\"id\":");
     json_put_string(out, reply->call_id, reply->call_id_n);
@@ -1371,6 +1379,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_free(&helper_result);
         r.tool_state = 0;
         r.tool_text.n = 0;
+        /* Words before a call are not part of the answer that follows its result. */
+        if (!r.stream) r.text.n = 0;
         rc = coord_tool_followup(&coord, &followup, on_piece, &r, &end,
                                  err, sizeof err);
         buf_free(&followup);
@@ -1389,7 +1399,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         }
         coord_note_engine(&coord);
     }
-    if (r.tool_state && !has_tool_call) {
+    if (r.tool_state && !has_tool_call && !empty_call(&r)) {
         rc = -1;
         snprintf(err, sizeof err, "invalid client tool request");
         if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))

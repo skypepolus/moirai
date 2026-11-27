@@ -72,6 +72,7 @@ macOS and install `requirements-test.txt`):
 make ci-fast       # build, the whole test suite, Unicode-table drift check; needs no model
 make ci-sanitize   # AddressSanitizer + UBSan, then ThreadSanitizer, over the C gateway and tools
 make live          # real Granite through the C gateway: history search and reflection scratchpad
+make fuzz          # the fuzz harnesses in tests/fuzz under ASan and UBSan (FUZZ_RUNS=20000 runs each)
 ```
 
 Tests that need model weights skip themselves, so `ci-fast` works on a machine
@@ -852,6 +853,13 @@ with Continue CLI 1.5.47 successfully read `README.md` and answered
 ```bash
 make test    # wire codec and gateway against a fake moirae session
 ```
+
+`make fuzz` fuzzes the JSON parser, schema validator, MCP client, reflection server and the BPE,
+RWKV and WordPiece tokenizers. The tokenizer harnesses need vocabularies: `FUZZ_BPE_VOCAB` and
+`FUZZ_WORDPIECE_VOCAB` default to files under `~/.moirae`, `FUZZ_RWKV_TOKENIZER` must be set; each
+does nothing without its file. `FUZZ_RUNS`, `FUZZ_SEED` and `FUZZ_ARGS` (for example
+`-max_len=16384`) tune a run, and an input that crashes one is saved as `fuzz-crash-<target>.bin`.
+With a libFuzzer runtime, `make fuzz FUZZ_LIBFUZZER=1` uses it instead of the built-in mutator.
 
 MCP integration tests are skipped if the optional dependencies are unavailable.
 Run them with the MCP environment using

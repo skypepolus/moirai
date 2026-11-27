@@ -972,9 +972,16 @@ fake engines and unit fixtures.
   servers, the MiniLM process and `memory_pressure`) is now started by
   `proc_spawn` (`src/proc.c`) with `posix_spawn`, so no `fork()`, `exec` or
   `unsetenv` remains in the gateway.
-- **Fuzzing (open).** libFuzzer or AFL targets for the JSON parser, schema
-  validator, MCP client, WordPiece tokenizer and the reflection server's state
-  parser. Only small random-mutation runs have been done.
+- **Fuzzing — done (shallow).** `make fuzz` runs harnesses (`tests/fuzz/`) for the
+  JSON parser, schema validator, MCP client (a server's replies as a stream), the
+  reflection server (state file and requests), the BPE, RWKV and WordPiece tokenizers.
+  Each defines `LLVMFuzzerTestOneInput`, so libFuzzer drives it where the toolchain has it
+  (`FUZZ_LIBFUZZER=1`); Apple's clang has no libFuzzer runtime, so a built-in driver mutates
+  seed inputs under ASan and UBSan with a fixed seed. It is not coverage guided. 2,000,000
+  runs of each harness found one bug: a number too large for a double parsed to
+  infinity, which the JSON writers spell `inf` (the parser is now strict RFC 8259 and
+  refuses non-finite numbers). Coverage-guided fuzzing and the C engine frontends'
+  parsers remain open.
 - **Tokenizer drift — done.** `make check-tables` regenerates
   `src/wordpiece_tables.h` and fails if it differs (skipped when Python's Unicode
   version differs from the committed tables). One known mismatch with the

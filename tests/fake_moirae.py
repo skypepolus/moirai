@@ -150,6 +150,11 @@ elif role == "output":
                               b'{"query":"old fact"}}' + junk + b'\x1a' + close + b'\x03')
                     out.flush()
                     continue
+            if os.environ.get("FAKE_MOIRAE_EMPTY_CALL"):
+                # The model starts a call and stops: some words, an opening marker and nothing else.
+                out.write(b"\x02\x1eOk.\x1a\x1d<tool_call>\x1a\x03")
+                out.flush()
+                continue
             if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):
                 # The tool's result: a JSON message for Granite, a sentence for RWKV.
                 if '"tool_call_id":' not in text and "The tool returned this output" not in text:

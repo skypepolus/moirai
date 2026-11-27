@@ -191,8 +191,8 @@ flow.
 3. Deferred until another developer joins: run the GitHub workflows once
    (`ci.yml`, and `live.yml` on a runner with the weights) and fix whatever the
    hosted environment shows.
-4. Add fuzz targets for the JSON parser, schema validator, MCP client,
-   tokenizer and the reflection state parser.
+4. Fuzz targets exist (`make fuzz`, `tests/fuzz/`); the next step is coverage-guided
+   runs with libFuzzer where available, and fuzzing the engine frontends' parsers.
 5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the
    Continue IDE extension.
 6. Reduce maintenance cost and start-up time: one source for the Python and C

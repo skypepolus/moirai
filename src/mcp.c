@@ -641,6 +641,36 @@ done:
     return status;
 }
 
+/* The part of a tool result a model needs. Returns 0 with *out extended, or -1 with *err set. */
+static int format_call_result(const JVal* result, Buf* out, char* err, size_t errlen) {
+    const JVal* content = json_get(result, "content");
+    if (json_get(result, "inputRequests") || json_get(result, "inputRequired"))
+        return set_err(err, errlen, "tool requested additional input; it was not retried");
+    if (!content || content->type != J_ARR)
+        return set_err(err, errlen, "tool result is invalid or unsupported; the call may have executed");
+    /* Only what a model needs, in a fixed order; protocol metadata is dropped. */
+    Buf body = {0};
+    buf_puts(&body, "{\"result\":{\"content\":");
+    put_content(&body, content);
+    const JVal* structured = json_get(result, "structuredContent");
+    if (structured && structured->type != J_NULL) {
+        buf_puts(&body, ",\"structuredContent\":");
+        json_put_value(&body, structured);
+    }
+    const JVal* flag = json_get(result, "isError");
+    buf_puts(&body, flag && flag->type == J_BOOL && flag->boolean ? ",\"isError\":true"
+                                                                 : ",\"isError\":false");
+    buf_puts(&body, "}}");
+    int status = 0;
+    if (body.n > MCP_MAX_BYTES) {
+        status = set_err(err, errlen, "tool result exceeds the size limit");
+    } else {
+        buf_put(out, body.p, body.n);
+    }
+    buf_free(&body);
+    return status;
+}
+
 int mcp_call_tool(const McpServer* server, const char* tool, const char* arguments_json,
                   Buf* out, char* err, size_t errlen) {
     if (errlen) err[0] = '\0';
@@ -698,36 +728,7 @@ int mcp_call_tool(const McpServer* server, const char* tool, const char* argumen
             snprintf(err + used, errlen - used, "; a tool call may have executed");
         goto done;
     }
-    const JVal* content = json_get(result, "content");
-    if (json_get(result, "inputRequests") || json_get(result, "inputRequired")) {
-        set_err(err, errlen, "tool requested additional input; it was not retried");
-        goto done;
-    }
-    if (!content || content->type != J_ARR) {
-        set_err(err, errlen,
-                "tool result is invalid or unsupported; the call may have executed");
-        goto done;
-    }
-    /* Only what a model needs, in a fixed order; protocol metadata is dropped. */
-    Buf body = {0};
-    buf_puts(&body, "{\"result\":{\"content\":");
-    put_content(&body, content);
-    const JVal* structured = json_get(result, "structuredContent");
-    if (structured && structured->type != J_NULL) {
-        buf_puts(&body, ",\"structuredContent\":");
-        json_put_value(&body, structured);
-    }
-    const JVal* flag = json_get(result, "isError");
-    buf_puts(&body, flag && flag->type == J_BOOL && flag->boolean ? ",\"isError\":true"
-                                                                 : ",\"isError\":false");
-    buf_puts(&body, "}}");
-    if (body.n > MCP_MAX_BYTES) {
-        set_err(err, errlen, "tool result exceeds the size limit");
-    } else {
-        buf_put(out, body.p, body.n);
-        status = 0;
-    }
-    buf_free(&body);
+    status = format_call_result(result, out, err, errlen);
 done:
     json_free(result);
     discovery_free(&d);
