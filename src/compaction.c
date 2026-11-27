@@ -161,11 +161,15 @@ size_t compaction_chunk_end(const Compaction* c, const ChatMessage* messages, si
 void compaction_digest(const ChatMessage* messages, size_t n, char out[65]) {
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);
+    /* Each role and content behind its length and a colon, as compaction.digest does in Python. */
     for (size_t i = 0; i < n; i++) {
+        char prefix[32];
+        int length = snprintf(prefix, sizeof prefix, "%zu:", messages[i].role_n);
+        CC_SHA256_Update(&context, prefix, (CC_LONG)length);
         CC_SHA256_Update(&context, messages[i].role, (CC_LONG)messages[i].role_n);
-        CC_SHA256_Update(&context, "\0", 1);
+        length = snprintf(prefix, sizeof prefix, "%zu:", messages[i].content_n);
+        CC_SHA256_Update(&context, prefix, (CC_LONG)length);
         CC_SHA256_Update(&context, messages[i].content, (CC_LONG)messages[i].content_n);
-        CC_SHA256_Update(&context, "\0", 1);
     }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &context);

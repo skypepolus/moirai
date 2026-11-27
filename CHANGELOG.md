@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed (rolling compaction survives a restart)
+
+- **A restarted gateway summarized the whole chat again.** The rolling summary (what it covers, a digest
+  of those messages, the text, and the engine session seeded with it) lived only in memory, so after a
+  restart the next compaction started over from the first message: it spent a run of summary requests
+  on history already summarized, summarized a summary's worth of detail a second time, and could fail
+  with 409 "conversation prefix is too large to summarize" for a chat that was fine before. It is now
+  saved beside the conversation record (`compaction.json`: private file, written atomically, read with
+  `O_NOFOLLOW`, an owner and size check and strict validation) after each compaction and read when a
+  managed conversation has no summary in memory. It is used only while the digest of the messages it
+  covers still matches, so a stale or foreign file costs a new summary and nothing else; a failure to
+  write it is logged and does not fail the turn. `tests/test_compaction_parity.py` restarts a gateway
+  mid-chat (Python to Python, C to C, Python to C) and damages the file in five ways.
+- **The two gateways computed different digests,** so a summary could never have been shared: Python hashed
+  a JSON list, C hashed `role NUL content NUL`. Both now hash each role and content as UTF-8 behind its
+  length and a colon (also unambiguous where the C form was not).
+- A fake-engine race that made some tests fail with "a Moirae process exited during start-up": the
+  fake output frontend and backend both removed a stale `stop` file, and the second one crashed.
+
 ### Added (fuzzing)
 
 - **`make fuzz`.** Harnesses in `tests/fuzz/` for the JSON parser (its own output must parse

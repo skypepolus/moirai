@@ -118,9 +118,9 @@ class GatewayFixture:
             launch = [str(C_GATEWAY)]
         else:
             raise AssertionError("unknown implementation")
+        self.command = launch + ["--config", str(config_path), "--port", str(port)]
         self.process = subprocess.Popen(
-            launch + ["--config", str(config_path), "--port", str(port)],
-            cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL,
+            self.command, cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE)
         self.launch = launch
         self.config_path = config_path
@@ -140,6 +140,20 @@ class GatewayFixture:
             except OSError:
                 time.sleep(0.05)
         raise AssertionError("%s gateway did not start" % self.implementation)
+
+    def restart(self, implementation=None):
+        """Stops the gateway and starts it again on the same configuration and state, as the other
+        implementation when one is named."""
+        self.process.stderr.close()
+        self.process.terminate()
+        self.process.wait(timeout=30)
+        if implementation:
+            self.implementation = implementation
+            self.launch = [sys.executable, "-m", "moirai"] if implementation == "python" else [str(C_GATEWAY)]
+            self.command = self.launch + ["--config", str(self.config_path), "--port", str(self.port)]
+        self.process = subprocess.Popen(
+            self.command, cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self._wait_ready()
 
     def close(self):
         if self.process.stderr:

@@ -743,8 +743,11 @@ summarizes just the messages the summary does not cover yet, after the summary i
 `[earlier summary]` in the request). Messages that do not fit one request of `summary_max_chars`
 are summarized in runs, each after the summary of the ones before. So a chat can grow far past
 `summary_max_chars`; only a single message longer than that cannot be summarized (HTTP 409), and
-the summary itself must stay within it. The state is kept in the running gateway: after a restart,
-the first compaction summarizes the whole older history again, in runs.
+the summary itself must stay within it. The summary is kept with the conversation record
+(`compaction.json` beside `conversation.json`, private to the user, written atomically), so a restarted
+gateway goes on from it, and the C gateway can go on from one the Python gateway saved. It is used only while
+the digest of the messages it covers still matches the conversation, so a stale, damaged or foreign file
+is ignored and costs one new summary, in runs.
 
 If summarization or replacement fails, Moirai attempts to resume the original
 clean engine session and reports the error; it does not silently discard the

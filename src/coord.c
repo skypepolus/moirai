@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1205,6 +1206,99 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
 }
 
 /* Whether the conversation, as its engine would receive it, outgrew the budget: 1, 0, or -1. */
+/*
+ * The rolling summary is kept beside the conversation record (compaction.json, the same file the Python
+ * gateway writes), so that a restarted gateway, or the other one, goes on from it instead of summarizing
+ * the whole history again. It is a hint: it is used only while the digest of the messages it covers still
+ * matches, so a stale or foreign file costs a new summary and nothing else.
+ */
+#define ROLLING_FILE "compaction.json"
+#define ROLLING_MAX_BYTES (1u << 20)
+
+static void rolling_path(const Coord* c, char* path, size_t size) {
+    snprintf(path, size, "%s/%s/" ROLLING_FILE, c->ownership_root, c->managed_id);
+}
+
+static void rolling_save(const Coord* c) {
+    if (!c->ownership_root || !c->managed || !c->rolling.summary) return;
+    Buf out = {0};
+    buf_printf(&out, "{\"covers\":%zu,\"digest\":\"%s\",\"engine\":", c->rolling.covers, c->rolling.digest);
+    json_put_string(&out, c->rolling.engine, strlen(c->rolling.engine));
+    buf_puts(&out, ",\"summary\":");
+    json_put_string(&out, c->rolling.summary, c->rolling.summary_n);
+    buf_puts(&out, ",\"version\":1}");
+    char path[1024], temporary[1100];
+    rolling_path(c, path, sizeof path);
+    snprintf(temporary, sizeof temporary, "%s.XXXXXX", path);
+    int fd = mkstemp(temporary);
+    int ok = fd >= 0;
+    for (size_t sent = 0; ok && sent < out.n;) {
+        ssize_t n = write(fd, out.p + sent, out.n - sent);
+        if (n <= 0) ok = 0;
+        else sent += (size_t)n;
+    }
+    ok = ok && fchmod(fd, 0600) == 0 && fsync(fd) == 0;
+    if (fd >= 0) ok = close(fd) == 0 && ok;
+    ok = ok && rename(temporary, path) == 0;
+    if (!ok) {
+        fprintf(stderr, "moirai: could not save the compaction summary: %s\n", strerror(errno));
+        if (fd >= 0) unlink(temporary);
+    }
+    buf_free(&out);
+}
+
+static int all_hex(const char* text, size_t n, size_t want, int lower_only) {
+    if (n != want) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isxdigit((unsigned char)text[i]) || (lower_only && isupper((unsigned char)text[i]))) return 0;
+    return 1;
+}
+
+/* Replaces the in-memory summary with the one kept for the managed conversation, when there is a good one. */
+static void rolling_load(Coord* c) {
+    if (!c->ownership_root || !c->managed) return;
+    char path[1024];
+    rolling_path(c, path, sizeof path);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat info;
+    Buf text = {0};
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == getuid() && !(info.st_mode & 077) &&
+        (unsigned long long)info.st_size <= ROLLING_MAX_BYTES) {
+        char block[8192];
+        ssize_t n;
+        while ((n = read(fd, block, sizeof block)) > 0 && text.n <= ROLLING_MAX_BYTES) buf_put(&text, block, (size_t)n);
+        if (n < 0 || text.n > ROLLING_MAX_BYTES) text.n = 0;
+    }
+    close(fd);
+    JVal* root = text.n ? json_parse(text.p, text.n) : NULL;
+    buf_free(&text);
+    const JVal* version = root && root->type == J_OBJ && root->count == 5 ? json_get(root, "version") : NULL;
+    const JVal* covers = version ? json_get(root, "covers") : NULL;
+    const JVal* digest = covers ? json_get(root, "digest") : NULL;
+    const JVal* summary = digest ? json_get(root, "summary") : NULL;
+    const JVal* engine = summary ? json_get(root, "engine") : NULL;
+    int ok = engine && version->type == J_NUM && version->num == 1 && covers->type == J_NUM &&
+             covers->num == floor(covers->num) && covers->num >= 1 && covers->num <= 1e7 &&
+             digest->type == J_STR && all_hex(digest->str, digest->len, 64, 1) && summary->type == J_STR &&
+             engine->type == J_STR && all_hex(engine->str, engine->len, 16, 0) && strlen(summary->str) == summary->len;
+    if (ok) {
+        ok = 0;
+        for (size_t i = 0; i < summary->len; i++)
+            if (!isspace((unsigned char)summary->str[i])) ok = 1;
+    }
+    if (ok) {
+        free(c->rolling.summary);
+        c->rolling.summary = str_dup_n(summary->str, summary->len);
+        c->rolling.summary_n = summary->len;
+        c->rolling.covers = (size_t)covers->num;
+        snprintf(c->rolling.digest, sizeof c->rolling.digest, "%s", digest->str);
+        snprintf(c->rolling.engine, sizeof c->rolling.engine, "%s", engine->str);
+        snprintf(c->rolling.conversation, sizeof c->rolling.conversation, "%s", c->managed_id);
+    }
+    json_free(root);
+}
+
 static int over_budget(const Model* model, ChatMessage* messages, size_t n, char* err, size_t errlen) {
     Buf framed = {0};
     render_prompt(model, messages, n, NULL, 0, 1, &framed);
@@ -1255,6 +1349,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
             compaction_failed = 1;
         } else {
             /* A stored summary stands for the first `covers` messages, if they are still the same. */
+            if (!(c->rolling.summary && !strcmp(c->rolling.conversation, c->managed_id))) rolling_load(c);
             char digest[65] = "";
             int rolled = c->rolling.summary && c->rolling.covers < effective_n &&
                          !strcmp(c->rolling.conversation, c->managed_id);
@@ -1326,6 +1421,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                     compaction_digest(effective, c->rolling.covers, c->rolling.digest);
                     snprintf(c->rolling.conversation, sizeof c->rolling.conversation, "%s", c->managed_id);
                     snprintf(c->rolling.engine, sizeof c->rolling.engine, "%s", c->cur->id);
+                    rolling_save(c);
                 }
                 buf_free(&fresh);
             }

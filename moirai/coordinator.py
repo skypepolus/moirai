@@ -542,13 +542,20 @@ class Coordinator:
         self._rolling = {"conversation": self._conversation.id, "covers": covers,
                          "digest": compaction.digest(prompt_messages[:covers]),
                          "summary": summary, "engine": self._session.id}
+        try:
+            compaction.save_state(self._conversation.directory, self._rolling)
+        except (OSError, ValueError) as exc:
+            print("moirai: could not save the compaction summary: %s" % exc, file=sys.stderr)
         return compaction.compacted_messages(summary, recent), False, summary, True
 
     def _rolling_summary(self, messages):
         from . import compaction
         state = self._rolling
+        if self._conversation is not None and (state is None or state["conversation"] != self._conversation.id):
+            # A new process, or another conversation: go on from the summary kept with the record.
+            saved = compaction.load_state(self._conversation.directory)
+            state = self._rolling = dict(saved, conversation=self._conversation.id) if saved else None
         if (state is None or self._conversation is None
-                or state["conversation"] != self._conversation.id
                 or state["covers"] >= len(messages)
                 or compaction.digest(messages[:state["covers"]]) != state["digest"]):
             return None

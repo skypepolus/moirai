@@ -23,6 +23,8 @@ class CompactionTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
+        self.conversation_directory = str(Path(self.directory.name) / "conversation")
+        Path(self.conversation_directory).mkdir(mode=0o700)
         self.tokenizer = Path(self.directory.name) / "tokenizer.json"
         real = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1, "rendered": 2},
                                   unk_token="[UNK]"))
@@ -124,7 +126,7 @@ class CompactionTests(unittest.TestCase):
         summary.close.return_value = True
         replacement = mock.Mock(id="ABCDEF1234567890")
         coordinator._session = old
-        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
         with mock.patch("moirai.coordinator.Session",
                         side_effect=[summary, replacement]), \
                 mock.patch("moirai.coordinator._discard_engine_session") as discard, \
@@ -155,19 +157,44 @@ class CompactionTests(unittest.TestCase):
 
     def test_a_stored_summary_applies_only_to_the_history_it_covers(self):
         coordinator = Coordinator({})
-        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
         messages = [("user", "one"), ("assistant", "two"), ("user", "three")]
         coordinator._rolling = {"conversation": "1234567890ABCDEF", "covers": 2,
                                 "digest": compaction.digest(messages[:2]), "summary": "s", "engine": "E"}
         self.assertIsNotNone(coordinator._rolling_summary(messages))
         self.assertIsNone(coordinator._rolling_summary([("user", "other"), *messages[1:]]))
         self.assertIsNone(coordinator._rolling_summary(messages[:2]), "a new message must follow it")
-        coordinator._conversation = mock.Mock(id="FEDCBA0987654321")
+        coordinator._conversation = mock.Mock(id="FEDCBA0987654321", directory=self.conversation_directory)
         self.assertIsNone(coordinator._rolling_summary(messages))
+
+    def test_a_saved_summary_is_read_back_only_when_it_is_private_and_well_formed(self):
+        directory = self.conversation_directory
+        state = {"covers": 4, "digest": compaction.digest([("user", "a")]), "summary": "s \u00e9",
+                 "engine": "ABCDEF1234567890"}
+        self.assertIsNone(compaction.load_state(directory))
+        compaction.save_state(directory, state)
+        path = Path(directory) / compaction.STATE_FILE
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(compaction.load_state(directory), state)
+        for broken in ({"covers": 0}, {"covers": True}, {"digest": "x"}, {"summary": " "}, {"engine": "E"},
+                       {"extra": 1}):
+            path.write_text(json.dumps(dict({"version": 1, **state}, **broken)))
+            path.chmod(0o600)
+            self.assertIsNone(compaction.load_state(directory), broken)
+        path.write_text("{")
+        self.assertIsNone(compaction.load_state(directory))
+        path.write_text(json.dumps({"version": 1, **state}))
+        path.chmod(0o644)
+        self.assertIsNone(compaction.load_state(directory), "a file others can read is not trusted")
+        path.unlink()
+        path.symlink_to(Path(directory) / "elsewhere")
+        self.assertIsNone(compaction.load_state(directory))
+        with self.assertRaises(ValueError):
+            compaction.save_state(directory, dict(state, covers=0))
 
     def test_turn_preparation_updates_reuse_and_preserves_recent_memory_context(self):
         coordinator = Coordinator({})
-        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
         coordinator._session = mock.Mock(id="ABCDEF1234567890")
         compacted = [("system", "Earlier summary"), ("user", "recent"),
                      ("user", "current")]
@@ -196,7 +223,7 @@ class CompactionTests(unittest.TestCase):
         }
         original = mock.Mock()
         replacement = mock.Mock()
-        conversation = mock.Mock(id="1234567890ABCDEF")
+        conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
         coordinator._conversation = conversation
         prompt = [("user", "old"), ("assistant", "reply"), ("user", "current")]
         with mock.patch.object(coordinator, "_select_session",
@@ -237,7 +264,7 @@ class CompactionTests(unittest.TestCase):
         summary.events.return_value = iter([("end", "ETB")])
         summary.close.return_value = True
         coordinator._session = old
-        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
         with mock.patch("moirai.coordinator.Session", return_value=summary), \
                 mock.patch("moirai.coordinator._frame_prompt",
                            return_value=(b"summary", True)), \
@@ -283,7 +310,7 @@ class CompactionTests(unittest.TestCase):
         summary.events.return_value = iter([
             ("text", "Preserve the active migration constraint."), ("end", "ETX")])
         summary.close.return_value = True
-        conversation = mock.Mock(id="1234567890ABCDEF")
+        conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
         conversation.data = {"messages": [{"role": "user", "content": "canonical"}]}
         coordinator._session = old
         coordinator._conversation = conversation

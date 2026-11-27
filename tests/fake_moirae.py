@@ -104,8 +104,11 @@ elif role == "input":
 elif role == "output":
     with open(os.path.join(d, "output_args"), "w") as f:
         f.write(" ".join(sys.argv[1:]))  # what the gateway started the frontend with
-    if os.path.exists(os.path.join(d, "stop")):
+    try:
+        # The backend clears a stale stop file at the same moment; whoever is second finds it gone.
         os.remove(os.path.join(d, "stop"))
+    except FileNotFoundError:
+        pass
     with open(os.path.join(d, "output.pid"), "w") as f:
         f.write(str(os.getpid()))
     out = sys.stdout.buffer

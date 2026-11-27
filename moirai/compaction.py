@@ -4,6 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
+import tempfile
 
 from tokenizers import Tokenizer
 
@@ -128,10 +131,18 @@ def summary_messages(old_messages, max_chars, prior=None):
 
 
 def digest(messages):
-    """Identifies a run of messages, so a stored summary is used only for the history it covers."""
-    payload = json.dumps([list(message) for message in messages], ensure_ascii=True,
-                         separators=(",", ":"))
-    return hashlib.sha256(payload.encode()).hexdigest()
+    """Identifies a run of messages, so a stored summary is used only for the history it covers.
+
+    The C gateway computes the same value (compaction_digest), because either may read a summary the
+    other saved: each role and content, as its UTF-8 bytes behind their length and a colon.
+    """
+    hasher = hashlib.sha256()
+    for role, content in messages:
+        for part in (role, content):
+            data = part.encode("utf-8", "surrogatepass")
+            hasher.update(b"%d:" % len(data))
+            hasher.update(data)
+    return hasher.hexdigest()
 
 
 def compacted_messages(summary, recent):
@@ -139,3 +150,59 @@ def compacted_messages(summary, recent):
         raise OwnershipError("compaction summary was empty")
     return [("system", "Earlier conversation summary (canonical history remains available):\n"
              + summary.strip()), *recent]
+
+
+# The summary a conversation was last compacted to, kept beside its record so that a restarted gateway
+# (or the other one) goes on from it. It is a hint: it is used only while the digest of the messages it
+# covers still matches, so a stale or foreign file costs a new summary and nothing else.
+STATE_FILE = "compaction.json"
+MAX_STATE_BYTES = 1 << 20
+_STATE_KEYS = {"version", "covers", "digest", "summary", "engine"}
+
+
+def _valid_state(data):
+    return (isinstance(data, dict) and set(data) == _STATE_KEYS and data["version"] == 1
+            and type(data["covers"]) is int and 1 <= data["covers"] <= 10 ** 7
+            and isinstance(data["digest"], str) and re.fullmatch(r"[0-9a-f]{64}", data["digest"])
+            and isinstance(data["summary"], str) and data["summary"].strip()
+            and isinstance(data["engine"], str) and re.fullmatch(r"[0-9A-Fa-f]{16}", data["engine"]))
+
+
+def save_state(directory, state):
+    """Writes the rolling summary of a conversation (covers, digest, summary, engine) atomically."""
+    record = {"version": 1, "covers": state["covers"], "digest": state["digest"],
+              "summary": state["summary"], "engine": state["engine"]}
+    if not _valid_state(record):
+        raise ValueError("invalid compaction state")
+    descriptor, path = tempfile.mkstemp(prefix=".compaction-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump(record, file, ensure_ascii=True, sort_keys=True)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(path, os.path.join(directory, STATE_FILE))
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def load_state(directory):
+    """The saved rolling summary of a conversation, or None when there is none or it is not trusted."""
+    try:
+        descriptor = os.open(os.path.join(directory, STATE_FILE), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > MAX_STATE_BYTES):
+            return None
+        with os.fdopen(descriptor, "r", encoding="utf-8") as file:
+            descriptor = None
+            data = json.load(file)
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return {key: data[key] for key in ("covers", "digest", "summary", "engine")} if _valid_state(data) else None

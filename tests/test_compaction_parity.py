@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 
 try:
@@ -272,6 +273,104 @@ class CompactionParityTests(unittest.TestCase):
         self.assertTrue(all(len(prompt) < 2 * 512 + 800 for prompt in requests))
         # A turn after a compaction goes to the same session, so its prompt is only the new message.
         self.assertGreaterEqual(len([prompt for prompt in prompts if prompt.startswith("note ")]), 4)
+
+    def chat(self, implementation, turns, restarts, **kwargs):
+        """Prompts of a managed chat whose gateway is restarted (as `restarts` names) before some turns."""
+        trail = Path(self.directory.name) / ("chat-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
+        fixture = self.fixture(implementation, trail, {"summary_max_chars": 2000}, **kwargs)
+        session, mark = "new", {}
+        try:
+            for number, text in enumerate(turns):
+                if number in restarts:
+                    mark[number] = len(trail.read_text().split("\n--\n")) - 1
+                    self.assertTrue((fixture.root / "ownership" / session / "compaction.json").exists())
+                    if restarts[number] != implementation:
+                        # A handoff to the other gateway starts with the session released.
+                        urllib.request.urlopen(urllib.request.Request(
+                            "%s/v1/moirai/sessions/%s/release" % (fixture.url, session), b"", method="POST"),
+                            timeout=30).close()
+                    fixture.restart(restarts[number])
+                result = fixture.run({"model": "granite", "moirai_session_id": session,
+                                      "messages": [{"role": "user", "content": text}]})
+                self.assertEqual(result["status"], 200, (number, result))
+                session = result["body"]["moirai_session_id"]
+            return trail.read_text().split("\n--\n")[:-1], mark
+        finally:
+            fixture.close()
+
+    def test_a_restarted_gateway_goes_on_from_the_summary_it_saved(self):
+        """The summary is kept with the conversation, so after a restart the next compaction summarizes
+        only what the summary does not cover, after that summary, instead of the whole chat again. The
+        The C gateway may go on from the Python one's file: both write and read the same one. (The
+        other way round Python cannot take over a C conversation on this template, saved summary or not.)"""
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 6 for number in range(16)]
+        for first, second in (("python", "python"), ("c", "c"), ("python", "c")):
+            with self.subTest(first=first, then=second):
+                prompts, mark = self.chat(first, turns, {7: second})
+                after = [prompt for prompt in prompts[mark[7]:] if "<earlier_conversation>" in prompt]
+                self.assertTrue(after, "the chat compacts again after the restart")
+                self.assertTrue(all("[earlier summary]\n" + SUMMARY in prompt for prompt in after), after)
+                self.assertFalse(any("note 0:" in prompt for prompt in after),
+                                 "the earliest messages are not summarized a second time")
+
+    def test_a_saved_summary_of_another_history_is_not_used(self):
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 6 for number in range(16)]
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("stale-%s" % implementation)
+                fixture = self.fixture(implementation, trail, {"summary_max_chars": 2000})
+                try:
+                    session = "new"
+                    for number, text in enumerate(turns):
+                        if number == 7:
+                            record = fixture.root / "ownership" / session / "compaction.json"
+                            data = json.loads(record.read_text())
+                            data["digest"] = "0" * 64
+                            record.write_text(json.dumps(data))
+                            record.chmod(0o600)
+                            fixture.restart()
+                        result = fixture.run({"model": "granite", "moirai_session_id": session,
+                                              "messages": [{"role": "user", "content": text}]})
+                        self.assertEqual(result["status"], 200, (number, result))
+                        session = result["body"]["moirai_session_id"]
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                finally:
+                    fixture.close()
+                # The first compaction after the restart starts from the beginning, not from the stale summary.
+                after = [prompt for prompt in prompts if "<earlier_conversation>" in prompt]
+                self.assertIn("note 0:", after[-1] if len(after) == 1 else " ".join(after[1:]))
+
+    def test_a_saved_summary_that_is_not_private_or_valid_is_not_used(self):
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 6 for number in range(16)]
+        damage = {
+            "world-readable": lambda path, data: path.chmod(0o644),
+            "not json": lambda path, data: path.write_text("{"),
+            "extra key": lambda path, data: path.write_text(json.dumps(dict(data, extra=1))),
+            "empty summary": lambda path, data: path.write_text(json.dumps(dict(data, summary="  "))),
+            "covers zero": lambda path, data: path.write_text(json.dumps(dict(data, covers=0))),
+        }
+        for implementation in ("python", "c"):
+            for name, harm in damage.items():
+                with self.subTest(implementation=implementation, damage=name):
+                    trail = Path(self.directory.name) / ("damaged-%s-%s" % (implementation, name.replace(" ", "-")))
+                    fixture = self.fixture(implementation, trail, {"summary_max_chars": 2000})
+                    try:
+                        session = "new"
+                        for number, text in enumerate(turns):
+                            if number == 7:
+                                record = fixture.root / "ownership" / session / "compaction.json"
+                                data = json.loads(record.read_text())
+                                harm(record, data)
+                                fixture.restart()
+                            result = fixture.run({"model": "granite", "moirai_session_id": session,
+                                                  "messages": [{"role": "user", "content": text}]})
+                            self.assertEqual(result["status"], 200, (number, result))
+                            session = result["body"]["moirai_session_id"]
+                        prompts = trail.read_text().split("\n--\n")[:-1]
+                    finally:
+                        fixture.close()
+                    after = [prompt for prompt in prompts if "<earlier_conversation>" in prompt]
+                    self.assertIn("note 0:", " ".join(after[1:]))
 
     def test_c_history_search_survives_compaction_and_the_summary_says_how_far_to_trust_it(self):
         """A compacted session still offers the history tool, and the summary is part of its tool prompt."""
