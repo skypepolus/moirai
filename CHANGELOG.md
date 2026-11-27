@@ -15,8 +15,8 @@
   refuses for size no longer ruins a managed conversation: the Python gateway had left the turn
   pending and the conversation unclean (so every later turn was 409), and the C gateway discarded
   the live session; both now keep the conversation and the session, and the next turn works.
-  Recurrent models that start their history over (RWKV-7, Mamba-Codestral) are summarized too when
-  their session is marked full, which they would not need.
+  RWKV-7 and Mamba-Codestral, which start a full history over themselves, are not affected: their
+  templates do not support `compaction`, so both gateways refuse that setting for them.
 
 - One session can offer history search and MCP tools together, in both gateways. A model
   configured with `history_memory` and `mcp_orchestration` (Granite 4.0 H Small) gets one tool prompt

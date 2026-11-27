@@ -334,11 +334,13 @@ class CompactionParityTests(unittest.TestCase):
                                                                          "compaction": compaction})
                     self.assertNotEqual(status, 0)
                     self.assertIn(message, stderr)
-            with self.subTest(implementation=implementation, expected="template"):
-                status, stderr = self.check_config(implementation, {"chat_template": "bitnet-b1.58-2b-4t",
-                                                                     "compaction": valid})
-                self.assertNotEqual(status, 0)
-                self.assertIn("compaction requires a replayable ChatML-style or granite_h template", stderr)
+            # RWKV-7 and Mamba-Codestral start a full history over themselves, so they never compact.
+            for template in ("bitnet-b1.58-2b-4t", "rwkv7-1.5b-20260805", "mamba-codestral-7b"):
+                with self.subTest(implementation=implementation, template=template):
+                    status, stderr = self.check_config(implementation, {"chat_template": template,
+                                                                         "compaction": valid})
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("compaction requires a replayable ChatML-style or granite_h template", stderr)
 
     def test_each_gateway_needs_its_own_tokenizer(self):
         without_vocabulary = {key: value for key, value in self.compaction.items() if key != "aot_vocabulary"}
