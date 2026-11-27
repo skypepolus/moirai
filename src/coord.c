@@ -343,6 +343,13 @@ fail:
     return NULL;
 }
 
+/* The input frontends print one of these when a prompt does not fit the model. */
+static int prompt_too_long(const char* err) {
+    return strstr(err, "prompt rejected") &&
+           (strstr(err, "Prompt exceeds") || strstr(err, "Prompt is too long") ||
+            strstr(err, "it is too long"));
+}
+
 static int session_send(Session* s, const Buf* msg, int raw,
                         char* err, size_t errlen) {
     int result = -1;
@@ -1199,7 +1206,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     pthread_mutex_lock(&c->admission);
     pthread_cond_signal(&c->admission_cond);
     pthread_mutex_unlock(&c->admission);
-    return conflict ? 4 : rc;
+    return conflict ? 4 : (rc != 0 && !compaction_failed && prompt_too_long(err)) ? COORD_CONTEXT_EXCEEDED : rc;
 }
 
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
@@ -1222,6 +1229,8 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
     int rc = session_send(c->cur, prompt, 1, err, errlen);
     if (rc == 0)
         rc = session_reply(c, c->cur, emit, ctx, end, err, errlen);
+    else if (prompt_too_long(err))
+        rc = COORD_CONTEXT_EXCEEDED;
     pthread_mutex_unlock(&c->lock);
     return rc;
 }

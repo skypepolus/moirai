@@ -226,6 +226,55 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(c, python)
         self.assertEqual(c["status"], 502)
 
+    def test_a_prompt_that_does_not_fit_is_a_context_length_error_in_both(self):
+        env = {"FAKE_MOIRAE_MAX_PROMPT": "300"}
+        long = "word " * 200
+        for scenario in ({"messages": [{"role": "user", "content": long}]},
+                         {"model": "granite", "moirai_session_id": "new",
+                          "messages": [{"role": "user", "content": long}]}):
+            with self.subTest(managed="moirai_session_id" in scenario):
+                python, c = self._results(scenario, env)
+                for result in (python, c):
+                    result["body"]["error"].pop("moirai_session_id", None)
+                    self.assertIn("Prompt exceeds the context window", result["body"]["error"].pop("message"))
+                self.assertEqual(c, python)
+                self.assertEqual(c["status"], 400)
+                self.assertEqual(c["body"]["error"]["code"], "context_length_exceeded")
+                self.assertEqual(c["body"]["error"]["type"], "invalid_request_error")
+        for result in self._results({"messages": [{"role": "user", "content": "hello"}]}, env):
+            self.assertEqual(result["status"], 200)
+
+    def test_a_streamed_prompt_that_does_not_fit_reports_the_code(self):
+        payload = {"stream": True, "messages": [{"role": "user", "content": "word " * 200}]}
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_MAX_PROMPT": "300"})
+            try:
+                result = fixture.run(payload)
+                errors = [chunk["error"] for chunk in result["body"]
+                          if isinstance(chunk, dict) and "error" in chunk]
+                self.assertEqual([error.get("code") for error in errors],
+                                 ["context_length_exceeded"], (implementation, result))
+            finally:
+                fixture.close()
+
+    def test_a_rejection_that_is_not_about_size_stays_a_bad_gateway_in_both(self):
+        python, c = self._results(SCENARIOS[0]["payload"], {
+            "FAKE_MOIRAE_REJECT": "[Input Frontend] Session is not ready (status 3)."})
+        for result in (python, c):
+            self.assertIn("Session is not ready", result["body"]["error"].pop("message"))
+        self.assertEqual(c, python)
+        self.assertEqual(c["status"], 502)
+        self.assertNotIn("code", c["body"]["error"])
+
+    def test_a_message_that_is_too_long_is_a_context_length_error_in_both(self):
+        python, c = self._results(SCENARIOS[0]["payload"], {
+            "FAKE_MOIRAE_REJECT": "[Input Frontend] Message rejected: it is too long."})
+        for result in (python, c):
+            result["body"]["error"].pop("message")
+        self.assertEqual(c, python)
+        self.assertEqual(c["status"], 400)
+        self.assertEqual(c["body"]["error"]["code"], "context_length_exceeded")
+
     def test_catalog_frames_and_exact_reuse_match(self):
         for template in ("qwen2.5-32b", "granite-4.0-h-small"):
             fixtures = []

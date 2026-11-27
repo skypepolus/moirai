@@ -82,11 +82,14 @@ typedef struct {
 /* Called for each piece of the reply: text, or a control token name. */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 
+#define COORD_CONTEXT_EXCEEDED 5
+
 /* Sends the last of users[0..n) to a session of `model` (reusing the live one
  * when the earlier turns match) and streams the reply to emit.
  * Returns 0 and sets *end to 0x03 ETX, 0x17 ETB or 0x18 CAN; or -1 with a
  * message in err, or 4 with one when compaction cannot summarize the older
- * messages (a conflict, as in the Python gateway). */
+ * messages (a conflict, as in the Python gateway), or COORD_CONTEXT_EXCEEDED
+ * when the engine refused the prompt because it does not fit. */
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                    ClientTool* tools, size_t ntools, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);

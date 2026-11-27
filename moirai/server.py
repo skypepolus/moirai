@@ -16,7 +16,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .coordinator import (
-    BusyError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
+    BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
 from . import model_registry
 from .chat_templates import capabilities
@@ -152,6 +152,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _error(self, status, message):
         self._json(status, {"error": {"message": message, "type": "moirai_error"}})
+
+    def _context_error(self, exc):
+        self._json(400, {"error": {
+            "message": "the prompt does not fit the model's context window: " + str(exc),
+            "type": "invalid_request_error", "param": "messages",
+            "code": "context_length_exceeded"}})
 
     def do_OPTIONS(self):
         if not self._security_allowed():
@@ -300,6 +306,8 @@ class Handler(BaseHTTPRequestHandler):
                             session_id = next(generation)[1]
                         except OwnershipError as exc:
                             return self._error(409, str(exc))
+                        except ContextLengthError as exc:
+                            return self._context_error(exc)
                         except (EngineError, OSError) as exc:
                             return self._error(502, str(exc))
                     events = self._timed_events(visible(generation), started)
@@ -357,6 +365,8 @@ class Handler(BaseHTTPRequestHandler):
                 reason = end or reason
         except OwnershipError as exc:
             return self._error(409, str(exc))
+        except ContextLengthError as exc:
+            return self._context_error(exc)
         except (EngineError, OSError) as exc:
             return self._error(502, str(exc))
         if reason == "CAN":
@@ -401,6 +411,9 @@ class Handler(BaseHTTPRequestHandler):
                     emit(self._chunk(cid, model, piece))
                 elif piece:
                     emit(self._chunk(cid, model, {"content": piece}))
+        except ContextLengthError as exc:
+            emit({"error": {"message": str(exc), "type": "invalid_request_error",
+                            "param": "messages", "code": "context_length_exceeded"}})
         except (EngineError, OwnershipError, OSError) as exc:
             emit({"error": {"message": str(exc)}})
         emit(b"[DONE]")

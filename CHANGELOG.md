@@ -4,6 +4,16 @@
 
 ### Added
 
+- A prompt that does not fit the model is now HTTP 400 with the OpenAI error code
+  `context_length_exceeded` (`type: invalid_request_error`, `param: messages`), in both gateways;
+  it was 502, which clients treat as a server fault and retry. Streaming responses carry the same
+  fields in their error event. The gateway recognizes the input frontends' refusals ("Prompt
+  exceeds the context window", "Prompt exceeds available session history or context capacity",
+  "Prompt is too long", "Message rejected: it is too long", the tokenizer's "Prompt exceeds the
+  token limit") from standard error. Any other refusal is still 502. A compaction summary request
+  that does not fit stays a 502, as it is the gateway's own request. Checked live with Zamba2
+  (4,096-token window) through the C gateway; `tests/test_parity.py` covers both gateways.
+
 - The C gateway compacts long conversations, as the Python gateway does (`src/compaction.c`,
   `src/coord.c`). When a managed conversation outgrows `context_tokens - reserve_tokens`, it closes
   the live session, has a temporary session of the same model summarize the older messages, and

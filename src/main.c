@@ -356,12 +356,16 @@ static void respond_json(Conn* c, int status, const char* reason, const Buf* bod
 }
 
 /* A managed session's ID is included so a client whose first turn failed can still release it. */
-static void respond_session_error(Conn* c, int status, const char* reason, const char* message,
-                                  const char* session) {
+static void respond_session_error_code(Conn* c, int status, const char* reason, const char* message,
+                                       const char* session, int context_exceeded) {
     Buf b = {0};
     buf_puts(&b, "{\"error\":{\"message\":");
     json_put_string(&b, message, strlen(message));
-    buf_puts(&b, ",\"type\":\"moirai_error\"");
+    if (context_exceeded)
+        buf_puts(&b, ",\"type\":\"invalid_request_error\",\"param\":\"messages\","
+                     "\"code\":\"context_length_exceeded\"");
+    else
+        buf_puts(&b, ",\"type\":\"moirai_error\"");
     if (session && *session) {
         buf_puts(&b, ",\"moirai_session_id\":");
         json_put_string(&b, session, SESSION_ID_LEN);
@@ -369,6 +373,11 @@ static void respond_session_error(Conn* c, int status, const char* reason, const
     buf_puts(&b, "}}");
     respond_json(c, status, reason, &b);
     buf_free(&b);
+}
+
+static void respond_session_error(Conn* c, int status, const char* reason, const char* message,
+                                  const char* session) {
+    respond_session_error_code(c, status, reason, message, session, 0);
 }
 
 static void respond_error(Conn* c, int status, const char* reason, const char* message) {
@@ -1299,6 +1308,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_puts(&b, "data: {\"error\":{\"message\":");
             if (rc != 0) json_put_string(&b, err, strlen(err));
             else json_put_string(&b, LIT("the backend failed while generating"));
+            if (rc == COORD_CONTEXT_EXCEEDED)
+                buf_puts(&b, ",\"type\":\"invalid_request_error\",\"param\":\"messages\","
+                             "\"code\":\"context_length_exceeded\"");
             buf_puts(&b, "}}\n\n");
             write_all(c, b.p, b.n);
             buf_free(&b);
@@ -1321,6 +1333,13 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         respond_session_error(c, 503, "Service Unavailable", err, managed);
     } else if (rc == 4) {
         respond_session_error(c, 409, "Conflict", err, managed);
+    } else if (rc == COORD_CONTEXT_EXCEEDED) {
+        Buf message = {0};
+        buf_puts(&message, "the prompt does not fit the model's context window: ");
+        buf_put(&message, err, strlen(err));
+        buf_put(&message, "", 1);
+        respond_session_error_code(c, 400, "Bad Request", message.p, managed, 1);
+        buf_free(&message);
     } else if (rc != 0) {
         respond_session_error(c, 502, "Bad Gateway", err, managed);
     } else if (end == 0x18) {

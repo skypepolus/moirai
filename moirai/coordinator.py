@@ -27,6 +27,14 @@ class EngineError(RuntimeError):
     pass
 
 
+class ContextLengthError(EngineError):
+    """The input frontend refused the prompt because it does not fit the model."""
+
+
+# What the input frontends print on standard error when a prompt does not fit.
+PROMPT_TOO_LONG = ("Prompt exceeds", "Prompt is too long", "it is too long")
+
+
 class BusyError(EngineError):
     pass
 
@@ -186,7 +194,10 @@ class Session:
             if reply == bytes([wire.NAK]):
                 time.sleep(0.05)
                 continue
-            raise EngineError("prompt rejected: " + run.stderr.decode("utf-8", "replace").strip())
+            detail = run.stderr.decode("utf-8", "replace").strip()
+            if any(marker in detail for marker in PROMPT_TOO_LONG):
+                raise ContextLengthError("prompt rejected: " + detail)
+            raise EngineError("prompt rejected: " + detail)
         raise EngineError("session stayed busy")
 
     def events(self, reply_timeout):
@@ -533,7 +544,10 @@ class Coordinator:
                 message, raw = _frame_prompt(
                     self.models[model].get("chat_template", model),
                     summary_prompt, False)
-                summary_session.send(message, raw=raw)
+                try:
+                    summary_session.send(message, raw=raw)
+                except ContextLengthError as exc:
+                    raise EngineError(str(exc)) from exc
                 text, reason = [], None
                 for event in summary_session.events(self.reply_timeout):
                     if event[0] == "end":

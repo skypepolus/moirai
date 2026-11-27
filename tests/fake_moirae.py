@@ -55,6 +55,14 @@ elif role == "input":
             segments.append(segment)
             index = end + 1
         text = b"".join(segments).decode("utf-8", "replace")
+        limit = os.environ.get("FAKE_MOIRAE_MAX_PROMPT")
+        reject = os.environ.get("FAKE_MOIRAE_REJECT")
+        if reject or (limit and len(text) > int(limit)):
+            # What the real input frontends do when they refuse a prompt.
+            print(reject or "[Input Frontend] Prompt exceeds the context window.", file=sys.stderr)
+            sys.stdout.buffer.write(b"\x18")
+            sys.stdout.buffer.flush()
+            sys.exit(1)
         with open(os.path.join(d, "log"), "a") as f:
             f.write(text + "\n")
         if os.environ.get("FAKE_MOIRAE_TRAIL"):
