@@ -2,7 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- Compaction works for Zamba2 and Kanana too: their `chatml_no_system` template renders the
+  summary as a system turn like ChatML. A live Zamba2 chat with a 512-token budget compacted at
+  turn 6 and still answered a question about turn 1. Jamba is a base model with no chat turns,
+  so it is not offered compaction.
+
 ### Fixed
+
+- A compaction configuration that left out `reserve_tokens`, `recent_messages` or
+  `summary_max_chars` passed validation, which gives them defaults, and then crashed the
+  gateway with a `KeyError` the first time a conversation was compacted. The defaults (2048,
+  6 and 12000) are now applied wherever the values are read.
 
 - A message over 16 KB no longer fails with HTTP 502 "it is too long": each model's input
   frontend takes about four bytes of text for each token of its context window (RWKV-7 64 KB,

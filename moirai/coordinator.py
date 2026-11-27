@@ -529,7 +529,7 @@ class Coordinator:
                 ownership_root=self.ownership_root)
             try:
                 summary_prompt = compaction.summary_messages(
-                    old_messages, config["summary_max_chars"])
+                    old_messages, compaction.option(config, "summary_max_chars"))
                 message, raw = _frame_prompt(
                     self.models[model].get("chat_template", model),
                     summary_prompt, False)
@@ -543,7 +543,7 @@ class Coordinator:
                 if reason != "ETX":
                     raise EngineError("compaction summary did not complete normally")
                 summary = "".join(text).strip()
-                if not summary or len(summary) > config["summary_max_chars"]:
+                if not summary or len(summary) > compaction.option(config, "summary_max_chars"):
                     raise EngineError("compaction summary is empty or too large")
             finally:
                 if not summary_session.close():

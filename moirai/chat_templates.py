@@ -243,5 +243,5 @@ def capabilities(template):
         "client_tools": template in CLIENT_TOOL_TEMPLATES,
         "mcp_orchestration": style in ("granite_h", "rwkv"),
         "history_memory": template == "granite-4.0-h-small",
-        "compaction": style in ("chatml", "granite_h"),
+        "compaction": style in ("chatml", "chatml_no_system", "granite_h"),
     }

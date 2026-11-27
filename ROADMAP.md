@@ -239,7 +239,7 @@ future work.
   same-model session summarizes the older prefix, then a fresh session is
   seeded with the summary and recent turns. The canonical conversation remains
   unchanged, and failures attempt to resume the original clean engine link.
-  ChatML and Granite-H templates are supported; the client receives a visible
+  ChatML, ChatML-without-default-system (Zamba2, Kanana) and Granite-H templates are supported; the client receives a visible
   compaction warning. A real Granite Q4_K_M smoke compacted a 394-token
   transcript at a 512-token configured context, resumed verified semantic
   retrieval, answered with the exact source fact, and left canonical messages

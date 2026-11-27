@@ -222,6 +222,13 @@ class CapabilityTests(unittest.TestCase):
             "history_memory": False, "compaction": True})
         self.assertFalse(any(capabilities("not-a-template").values()))
 
+    def test_compaction_covers_the_hybrids_that_have_a_chat_template(self):
+        # Zamba2 renders a system message like ChatML; Jamba is a base model with no turns,
+        # and Mamba-Codestral's template folds a system message into the user turn.
+        self.assertTrue(capabilities("zamba2-7b-instruct")["compaction"])
+        self.assertFalse(capabilities("jamba-v0.1")["compaction"])
+        self.assertFalse(capabilities("mamba-codestral-7b")["compaction"])
+
     def test_only_two_templates_offer_client_tools(self):
         enabled = sorted(template for template in CATALOG
                          if capabilities(template)["client_tools"])

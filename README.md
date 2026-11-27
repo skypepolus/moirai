@@ -705,7 +705,9 @@ are not rewritten. A compaction warning is visible to the client.
 If summarization or replacement fails, Moirai attempts to resume the original
 clean engine session and reports the error; it does not silently discard the
 pending turn or delete canonical messages. Compaction currently supports the
-catalog's `chatml` and `granite_h` templates. The tokenizer and configured
+catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana) and `granite_h` templates.
+`reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
+and take the values shown above when left out. The tokenizer and configured
 limits are preflighted at startup.
 
 ## How it works

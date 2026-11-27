@@ -49,6 +49,22 @@ class CompactionTests(unittest.TestCase):
             self.assertFalse(compaction.needed(
                 self.config, "granite-4.0-h-small", [("user", "hello")]))
 
+    def test_optional_fields_take_their_documented_defaults(self):
+        minimal = {"tokenizer": self.config["tokenizer"], "context_tokens": 4096}
+        with mock.patch.dict(compaction.CATALOG, {"test-template": {"style": "chatml"}}):
+            compaction.validate_config(minimal, "test-template")
+        tokenizer = mock.Mock()
+        tokenizer.encode.return_value.ids = list(range(2049))
+        with mock.patch.object(compaction, "tokenizer_instance", return_value=tokenizer), \
+                mock.patch.object(compaction, "render_chat_template", return_value="rendered"):
+            self.assertTrue(compaction.needed(minimal, "granite-4.0-h-small", [("user", "hello")]))
+            tokenizer.encode.return_value.ids = list(range(2048))
+            self.assertFalse(compaction.needed(minimal, "granite-4.0-h-small", [("user", "hello")]))
+        messages = [("user", "u%d" % i) for i in range(10)]
+        old, recent = compaction.split(minimal, messages)
+        self.assertEqual(recent, messages[-6:])
+        self.assertEqual(compaction.option(minimal, "summary_max_chars"), 12000)
+
     def test_split_preserves_recent_turns_and_summary_is_bounded(self):
         messages = [("user", "u%d" % i) for i in range(10)]
         old, recent = compaction.split(self.config, messages)
@@ -73,6 +89,16 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(result[1:], recent)
         with self.assertRaisesRegex(OwnershipError, "empty"):
             compaction.compacted_messages(" ", recent)
+
+    def test_zamba2_template_carries_the_summary_as_a_system_turn(self):
+        from moirai.chat_templates import render_segments
+        compacted = compaction.compacted_messages("verified summary", [("user", "latest")])
+        segments = render_segments("zamba2-7b-instruct", compacted)
+        self.assertEqual(segments[0], ("control", "<|im_start|>"))
+        self.assertTrue(segments[1][1].startswith("system\nEarlier conversation summary"))
+        self.assertIn("verified summary", segments[1][1])
+        self.assertEqual(segments[2], ("control", "<|im_end|>"))
+        self.assertEqual(segments[-2:], [("control", "<|im_start|>"), ("text", "assistant\n")])
 
     def test_coordinator_rebuilds_session_after_successful_summary(self):
         models = {

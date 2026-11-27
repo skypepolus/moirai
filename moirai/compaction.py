@@ -13,6 +13,12 @@ ALLOWED = {
     "tokenizer", "context_tokens", "reserve_tokens", "recent_messages",
     "summary_max_chars",
 }
+DEFAULTS = {"reserve_tokens": 2048, "recent_messages": 6, "summary_max_chars": 12000}
+
+
+def option(config, name):
+    """A configured value, or the default of an optional field."""
+    return config.get(name, DEFAULTS[name])
 
 
 def validate_config(config, template):
@@ -22,11 +28,11 @@ def validate_config(config, template):
     if not isinstance(tokenizer, str) or not tokenizer:
         raise ValueError("compaction requires a local tokenizer JSON path")
     if not capabilities(template)["compaction"]:
-        raise ValueError("compaction requires a replayable chatml or granite_h template")
+        raise ValueError("compaction requires a replayable ChatML-style or granite_h template")
     context = config.get("context_tokens")
-    reserve = config.get("reserve_tokens", 2048)
-    recent = config.get("recent_messages", 6)
-    summary_chars = config.get("summary_max_chars", 12000)
+    reserve = option(config, "reserve_tokens")
+    recent = option(config, "recent_messages")
+    summary_chars = option(config, "summary_max_chars")
     if type(context) is not int or context < 512:
         raise ValueError("compaction context_tokens must be at least 512")
     if type(reserve) is not int or not 128 <= reserve < context:
@@ -57,12 +63,12 @@ def estimate_tokens(config, template, messages):
 
 
 def needed(config, template, messages):
-    budget = config["context_tokens"] - config["reserve_tokens"]
+    budget = config["context_tokens"] - option(config, "reserve_tokens")
     return estimate_tokens(config, template, messages) > budget
 
 
 def split(config, messages):
-    recent_count = config["recent_messages"]
+    recent_count = option(config, "recent_messages")
     old, recent = [], list(messages)
     while len(recent) > recent_count:
         old.append(recent.pop(0))
