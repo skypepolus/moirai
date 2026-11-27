@@ -20,6 +20,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -209,6 +210,19 @@ def run_reflection(gateway, state, repeat, only):
             yield record
 
 
+def remove_engine_sessions(work, prefix):
+    """Managed sessions keep their engine session for resuming; this run's conversations go away with `work`."""
+    for record in (work / "ownership").glob("*/conversation.json"):
+        try:
+            links = json.loads(record.read_text()).get("links", [])
+        except (OSError, ValueError):
+            continue
+        for link in links:
+            identifier = str(link.get("id", ""))
+            if re.fullmatch(r"[0-9A-Fa-f]{16}", identifier):
+                shutil.rmtree(Path(prefix) / "session" / identifier, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--gateway", default=str(ROOT / "build" / "moirai"))
@@ -229,6 +243,8 @@ def main():
         else:
             work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="moirai-e2e-")))
         os.chmod(work, 0o700)
+        if not args.work_dir:
+            stack.callback(remove_engine_sessions, work, prefix)
         base = base_config(args.gateway, prefix, work)
         plans = []
         if args.mode in ("history", "all"):

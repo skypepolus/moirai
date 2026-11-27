@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include "coord.h"
+#include "engine_gc.h"
 #include "proc.h"
 
 #include <errno.h>
@@ -220,6 +221,26 @@ static void session_close(Session* s) {
     free(s);
 }
 
+/* Closes a session that nobody will resume and removes its engine directory unless a conversation links it. */
+static void session_discard(Coord* c, Session* s) {
+    if (!s) return;
+    char id[sizeof s->id];
+    memcpy(id, s->id, sizeof id);
+    session_close(s);
+    if (!id[0] || engine_keep_requested()) return;
+    if (c->managed && c->ownership_root) {
+        char path[1024];
+        IdSet links = {0};
+        snprintf(path, sizeof path, "%s/%s/conversation.json",
+                 c->ownership_root, c->managed_id);
+        int unreadable = conversation_links(path, &links) != 0;
+        int linked = idset_has(&links, id);
+        idset_free(&links);
+        if (unreadable || linked) return;
+    }
+    engine_session_remove(c->root, id);
+}
+
 static void on_start_event(void* ctx, WireEvent ev, const char* d, size_t n) {
     (void)d;
     (void)n;
@@ -314,7 +335,7 @@ static Session* session_open(Coord* c, const Model* m, char* err, size_t errlen)
 fail:
     buf_free(&out);
     buf_free(&errb);
-    session_close(s);
+    session_discard(c, s);
     return NULL;
 }
 
@@ -968,7 +989,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         reuse = same_messages(c->cur, effective, c->cur->nmessages);
     }
     if (!reuse) {
-        session_close(c->cur);
+        session_discard(c, c->cur);
         c->cur = session_open(c, model, err, errlen);
     }
     Session* s = c->cur;
@@ -985,7 +1006,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                  collector.text.p ? collector.text.p : "");
         write_managed_conversation(c, s->messages, s->nmessages);
     } else {
-        session_close(c->cur);
+        session_discard(c, c->cur);
         c->cur = NULL;
     }
     buf_free(&collector.text);
@@ -1207,7 +1228,7 @@ int coord_release(Coord* c, const char* session_id) {
         pthread_mutex_unlock(&c->lock);
         return -1;
     }
-    session_close(c->cur);
+    session_discard(c, c->cur);
     c->cur = NULL;
     char path[1024], temporary[1024];
     snprintf(path, sizeof path, "%s/%s/conversation.json",
@@ -1279,7 +1300,7 @@ void coord_metrics_json(Coord* c, Buf* out) {
 
 void coord_close(Coord* c) {
     pthread_mutex_lock(&c->lock);
-    session_close(c->cur);
+    session_discard(c, c->cur);
     c->cur = NULL;
     if (c->owner_fd >= 0) close(c->owner_fd);
     if (c->conversation_fd >= 0) close(c->conversation_fd);

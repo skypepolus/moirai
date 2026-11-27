@@ -20,6 +20,7 @@
 
 #include "buf.h"
 #include "coord.h"
+#include "engine_gc.h"
 #include "mcp.h"
 #include "proc.h"
 #include "history.h"
@@ -547,7 +548,18 @@ static int persist_engine_link(const Model* model, const char* engine_id,
     }
     fwrite(updated.p, 1, updated.n, target);
     fflush(target); fsync(fileno(target)); fclose(target);
-    chmod(temp, 0600); rename(temp, path);
+    chmod(temp, 0600);
+    if (rename(temp, path) == 0 && !engine_keep_requested()) {
+        /* The record now links one engine session; the ones it linked before are unreferenced. */
+        const JVal* before = json_get(conversation, "links");
+        for (size_t i = 0; before && before->type == J_ARR && i < before->count; i++) {
+            const JVal* previous = json_get(before->items[i], "id");
+            if (previous && previous->type == J_STR &&
+                id_is_session_id(previous->str, previous->len) &&
+                strcmp(previous->str, engine_id))
+                engine_session_remove(coord.root, previous->str);
+        }
+    }
     char engine_dir[1024], engine_path[1024];
     snprintf(engine_dir, sizeof engine_dir, "%s/%s",
              coord.ownership_root, engine_id);
@@ -1579,32 +1591,42 @@ static void on_signal(int sig) {
     coord_request_stop();
 }
 
+#define GATEWAY_USAGE \
+    "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n" \
+    "       %s --list-models|--discover [--prefix DIR]\n" \
+    "       %s --config FILE --gc-sessions [--delete] [--min-age-days N] [--other-ownership-root DIR]\n"
+
 int main(int argc, char** argv) {
     const char* config = NULL;
     int check_config = 0;
     char* host = NULL;
     int port = 0;
     const char* prefix = "~/.moirae";
-    int list_models = 0, discover = 0;
+    int list_models = 0, discover = 0, gc_sessions = 0, gc_remove = 0, min_age_days = 1;
+    const char* gc_roots[9];
+    size_t ngc_roots = 1; /* [0] is the configured ownership_root */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) config = argv[++i];
         else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) prefix = argv[++i];
         else if (!strcmp(argv[i], "--list-models")) list_models = 1;
         else if (!strcmp(argv[i], "--discover")) discover = 1;
+        else if (!strcmp(argv[i], "--gc-sessions")) gc_sessions = 1;
+        else if (!strcmp(argv[i], "--delete")) gc_remove = 1;
+        else if (!strcmp(argv[i], "--min-age-days") && i + 1 < argc) min_age_days = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--other-ownership-root") && i + 1 < argc &&
+                 ngc_roots < sizeof gc_roots / sizeof *gc_roots) gc_roots[ngc_roots++] = expand(argv[++i]);
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = strdup(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--check-config")) check_config = 1;
         else {
-            fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n       %s --list-models|--discover [--prefix DIR]\n",
-                    argv[0], argv[0]);
+            fprintf(stderr, GATEWAY_USAGE, argv[0], argv[0], argv[0]);
             return 2;
         }
     }
     if (list_models) return registry_list(prefix);
     if (discover) return registry_discover(prefix);
     if (!config) {
-        fprintf(stderr, "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n       %s --list-models|--discover [--prefix DIR]\n",
-                argv[0], argv[0]);
+        fprintf(stderr, GATEWAY_USAGE, argv[0], argv[0], argv[0]);
         return 2;
     }
     pthread_mutex_init(&coord.lock, NULL);
@@ -1616,6 +1638,15 @@ int main(int argc, char** argv) {
     if (check_config) {
         printf("configuration is valid: %s\n", config);
         return 0;
+    }
+    if (gc_sessions) {
+        if (min_age_days < 0) {
+            fprintf(stderr, "moirai: --min-age-days must not be negative\n");
+            return 2;
+        }
+        gc_roots[0] = coord.ownership_root;
+        EngineSweep sweep = {coord.root, gc_roots, ngc_roots, gc_remove, min_age_days};
+        return engine_sweep(&sweep);
     }
 
     struct sigaction sa;

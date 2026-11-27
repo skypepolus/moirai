@@ -271,6 +271,32 @@ not remove external KV files, PID links, ownership records, or stale sockets.
 Do not delete those artifacts or force locks without separately verifying them.
 Recovery and deletion have isolated fake-engine tests, not live crash tests.
 
+### Collect engine sessions (C gateway)
+
+Moirae creates `~/.moirae/session/<ID>` for every session and never removes it
+(about 0.5 MB each). The C gateway removes the engine sessions it created once
+nothing refers to them: when a session is replaced, when a turn fails, on
+release, and on shutdown. It keeps a session that the managed conversation's
+`links` name, because that link is what lets a later request resume it. A removal
+is skipped when a backend still holds `backend.lock` or a frontend still answers
+on a socket. Set `MOIRAI_KEEP_ENGINE_SESSIONS=1` to keep every session, for
+example to inspect a failed turn.
+
+Sessions left by earlier versions or by crashes are collected by hand:
+
+```sh
+build/moirai --config moirai.json --gc-sessions            # report only
+build/moirai --config moirai.json --gc-sessions --delete   # remove what the report listed
+```
+
+A session is a candidate when no conversation in the configured `ownership_root`
+(or in a root named with `--other-ownership-root DIR`, repeatable) links it, it
+is at least `--min-age-days N` old (default 1, so a session that is just being
+created is safe), and no process holds it. The command prints one JSON report
+(`collectable`, `removed`, `busy`, `failed`) and stops without removing anything
+if any conversation record cannot be read. Sessions used directly with Moirai are
+not linked by any conversation, so list the report first.
+
 ### Search completed conversation history
 
 The Python history CLI builds a private, per-conversation SQLite FTS5 index

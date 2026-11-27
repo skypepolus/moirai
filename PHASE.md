@@ -173,10 +173,13 @@ flow.
 
 ## Next steps (Phase 16)
 
-1. Decide how empty engine session directories under `~/.moirae/session` are
-   collected; the three lock-up defects found live are fixed.
+1. Run `--gc-sessions` on the existing `~/.moirae/session` after reviewing the
+   report. Engine sessions are otherwise collected (ROADMAP Phase 16.2).
 2. Resolve the runaway replies past end tokens (Granite 4.2, Mamba-Codestral)
-   in Moirae.
+   in Moirae. Decided direction: transformers keep memory compaction; the
+   recurrent models (Mamba, RWKV) dump a state checkpoint when the history
+   reaches half its capacity and then reset the history. See
+   [moirae/PHASE.md](../moirae/PHASE.md).
 3. Run the new GitHub workflows once (`ci.yml`, and `live.yml` on a runner with
    the weights) and fix whatever the hosted environment shows.
 4. Add fuzz targets for the JSON parser, schema validator, MCP client,

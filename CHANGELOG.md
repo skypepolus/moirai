@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- The C gateway removes the engine sessions it creates (`src/engine_gc.c`) when
+  they are replaced, fail, are released or the gateway stops, unless a managed
+  conversation links them; `MOIRAI_KEEP_ENGINE_SESSIONS=1` keeps them.
+  `moirai --config FILE --gc-sessions [--delete] [--min-age-days N]
+  [--other-ownership-root DIR]` collects sessions left by earlier versions.
+  Moirae never removed its session directories (about 0.5 MB each; 2,493 and
+  1 GB were found).
+
 ### Changed
 
 - Every child process is started with `posix_spawn` (`src/proc.c`) instead of

@@ -883,9 +883,20 @@ fake engines and unit fixtures.
   sessions under `~/.moirae/session`. It now checks that `<session_root>/<id>`
   exists as soon as the session tool returns the ID and fails in milliseconds with
   an error naming `session_root`. Regression test: `test_c_wrong_session_root_fails_fast`.
-- **Open: empty engine session directories accumulate.** A released or failed
-  session leaves its directory under `~/.moirae/session` (2,447 were found).
-  Decide who collects them; the Python `maintenance gc` handles linked sessions only.
+- **Fixed: engine session directories accumulated.** A released or failed
+  session left its directory under `~/.moirae/session` (2,493 were found, about
+  1 GB). The C gateway now removes the engine sessions it created when they are
+  replaced, fail, are released or the gateway stops, unless a managed
+  conversation links them (`src/engine_gc.c`). `moirai --gc-sessions [--delete]`
+  collects older ones: unlinked in every named ownership root, older than
+  `--min-age-days`, no `backend.lock` holder, no live socket; an unreadable
+  conversation record stops it before any removal. Tests: `tests/test_engine_gc.py`;
+  live check with Granite: 1 created, 1 replaced, 0 left after shutdown. The
+  e2e harness removes the sessions its throwaway conversations linked.
+  **Not yet run on the existing 2,493 directories**; the report found 2,310
+  collectable and 12 referenced.
+  Still open: a linked session is kept when its conversation is deleted, which
+  the sweep collects; the Python gateway still relies on `maintenance gc`.
 - **Open: unterminated tool calls (watch).** One malformed Granite reply (valid
   JSON then `[]}`, no `</tool_call>`) was seen, but only while the leak above was
   active. It has not recurred; keep the evaluation running before treating it
