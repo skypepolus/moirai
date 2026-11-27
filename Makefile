@@ -48,7 +48,7 @@ test: build/moirai build/test_mcp_client
 	python3 -m unittest discover -s tests -p test_history_memory.py
 	python3 -m unittest discover -s tests -p test_mcp.py
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
-	python3 -m unittest tests.test_parity tests.test_engine_gc
+	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens
 	python3 -m unittest tests.test_registry_parity tests.test_wordpiece_parity tests.test_history_native
 	python3 -m unittest tests.test_reflection_mcp
 
@@ -63,7 +63,7 @@ release-check:
 	$(C_BUILD_CC) $(CFLAGS) $(SRC) -o build/moirai $(LDLIBS)
 	./build/moirai --config moirai.qwen.json --check-config
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
-	python3 -m unittest tests.test_parity tests.test_engine_gc
+	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens
 	$(C_BUILD_CC) $(CFLAGS) src/token_count.c $(TOKENIZER_SRC) -o build/moirai-token-count
 
 benchmark:

@@ -901,8 +901,17 @@ fake engines and unit fixtures.
   JSON then `[]}`, no `</tool_call>`) was seen, but only while the leak above was
   active. It has not recurred; keep the evaluation running before treating it
   as an engine fault.
-- **Open: runaway replies.** Granite 4.2 and Mamba-Codestral generate past their
-  end tokens into invented turns. Tracked in `moirae/PHASE.md`.
+- **Fixed: runaway replies.** Granite 4.2 and Mamba-Codestral generated past
+  their end tokens into invented turns, but only through the gateway. Both
+  gateways sent the special tokens of every non-ChatML template as ordinary text
+  (`wire_encode`), so the model saw `<`, `|`, `im`, `_start`... instead of one
+  token each (Granite: 96 tokens against the frontend's 26). The renderers now
+  mark the template's own tokens and the wire layer sends them as control
+  segments; message text that spells a token stays text, and the marker bytes
+  are replaced in messages (`wire_put_text`). Live, a three-turn chat on Granite
+  4.2 8B and on Mamba-Codestral ends every reply with EOS. Regression tests:
+  `tests/test_template_tokens.py` (gateway tokens equal the frontend's for all
+  ten model families) and `test_message_text_never_becomes_a_control_token`.
 - **Open: capability gap.** The Python gateway reports and supports features the C
   gateway does not (`/v1/models` capabilities, client tools beyond Granite-H,
   compaction). Port them or state the gap in the C `/v1/models` output.

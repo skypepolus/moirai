@@ -175,15 +175,16 @@ flow.
 
 1. Run `--gc-sessions` on the existing `~/.moirae/session` after reviewing the
    report. Engine sessions are otherwise collected (ROADMAP Phase 16.2).
-2. Resolve the runaway replies past end tokens (Granite 4.2, Mamba-Codestral)
-   in Moirae. Decided direction: transformers keep memory compaction; the
-   recurrent models rewind their history instead. Done for RWKV-7 and
-   Mamba-Codestral (the saved state covers the history, so the next prompt
-   starts it over); Granite-H, Zamba2 and Jamba keep an attention cache and are
-   open. A C tokenizer bug that broke Codestral, Jamba and Zamba2 prompts was
-   found on the way and fixed. See [moirae/PHASE.md](../moirae/PHASE.md).
-3. Run the new GitHub workflows once (`ci.yml`, and `live.yml` on a runner with
-   the weights) and fix whatever the hosted environment shows.
+2. Runaway replies past end tokens: fixed. The gateways sent every non-ChatML
+   template's special tokens as plain text; they are control tokens now.
+   Long contexts: transformers keep memory compaction; the recurrent models
+   rewind their history instead. Done for RWKV-7 and Mamba-Codestral (the saved
+   state covers the history, so the next prompt starts it over); Granite-H,
+   Zamba2 and Jamba keep an attention cache and are open. See
+   [moirae/PHASE.md](../moirae/PHASE.md).
+3. Deferred until another developer joins: run the GitHub workflows once
+   (`ci.yml`, and `live.yml` on a runner with the weights) and fix whatever the
+   hosted environment shows.
 4. Add fuzz targets for the JSON parser, schema validator, MCP client,
    tokenizer and the reflection state parser.
 5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the

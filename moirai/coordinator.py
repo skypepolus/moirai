@@ -14,7 +14,7 @@ import time
 
 from . import wire
 from .chat_templates import (CATALOG, capabilities, render as render_chat_template,
-                             render_chatml_segments)
+                             render_segments)
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 from .processes import ProcessRegistry, global_snapshot
@@ -54,11 +54,10 @@ def _format_messages(model, messages):
 def _frame_prompt(template, messages, reuse):
     if reuse:
         return wire.encode_message(messages[-1][1]), False
-    segments = render_chatml_segments(template, messages)
+    segments = render_segments(template, messages)
     if segments is not None:
         return wire.encode_segments(segments), True
-    prompt = _format_messages(template, messages)
-    return wire.encode_message(prompt), render_chat_template(template, messages) is not None
+    return wire.encode_message(_format_messages(template, messages)), False
 
 
 def _expand(cmd):

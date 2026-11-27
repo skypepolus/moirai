@@ -597,15 +597,27 @@ static int is_system_role(const ChatMessage* m) {
     return role_is(m, "system") || role_is(m, "developer");
 }
 
+/* A special token of the template being rendered; see WIRE_MARK_OPEN. */
+static void put_control(Buf* out, const char* token, size_t n) {
+    buf_putc(out, WIRE_MARK_OPEN);
+    buf_put(out, token, n);
+    buf_putc(out, WIRE_MARK_CLOSE);
+}
+#define CTL(out, literal) put_control((out), (literal), sizeof(literal) - 1)
+
 static void put_content(Buf* out, const ChatMessage* m) {
-    buf_put(out, m->content, m->content_n);
+    wire_put_text(out, m->content, m->content_n);
+}
+
+static void put_role(Buf* out, const ChatMessage* m) {
+    wire_put_text(out, m->role, m->role_n);
 }
 
 static void put_trimmed(Buf* out, const ChatMessage* m) {
     size_t start = 0, end = m->content_n;
     while (start < end && isspace((unsigned char)m->content[start])) start++;
     while (end > start && isspace((unsigned char)m->content[end - 1])) end--;
-    buf_put(out, m->content + start, end - start);
+    wire_put_text(out, m->content + start, end - start);
 }
 
 /* Text after the last "</think>", or the whole content without one. */
@@ -614,72 +626,87 @@ static void put_after_reasoning(Buf* out, const ChatMessage* m) {
     size_t marker_n = sizeof marker - 1, from = 0;
     for (size_t i = 0; i + marker_n <= m->content_n; i++)
         if (!memcmp(m->content + i, marker, marker_n)) from = i + marker_n;
-    buf_put(out, m->content + from, m->content_n - from);
+    wire_put_text(out, m->content + from, m->content_n - from);
 }
 
 /*
  * Plain-text layouts for the remaining catalog styles. Each mirrors the
  * Python renderer in moirai/chat_templates.py, which follows the model's
- * official chat template; the control tokens travel as ordinary text.
+ * official chat template. The template's own special tokens are marked (CTL)
+ * so wire_encode_marked sends them as control tokens; message text never is.
  */
 static int render_text_style(const Model* model, ChatMessage* messages,
                              size_t n, Buf* p) {
     const char* style = model->template_style;
     if (!strcmp(style, "chatml_no_system")) {
         for (size_t i = 0; i < n; i++) {
-            buf_puts(p, "<|im_start|>");
+            CTL(p, "<|im_start|>");
             if (is_system_role(&messages[i])) buf_puts(p, "system");
-            else buf_put(p, messages[i].role, messages[i].role_n);
+            else put_role(p, &messages[i]);
             buf_putc(p, '\n');
             put_content(p, &messages[i]);
-            buf_puts(p, "<|im_end|>\n");
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
         }
-        buf_puts(p, "<|im_start|>assistant\n");
+        CTL(p, "<|im_start|>");
+        buf_puts(p, "assistant\n");
         return 1;
     }
     if (!strcmp(style, "chatml_empty_system")) {
         size_t first = 0;
-        buf_puts(p, "<|im_start|>system\n");
+        CTL(p, "<|im_start|>");
+        buf_puts(p, "system\n");
         if (n && is_system_role(&messages[0])) {
             put_content(p, &messages[0]);
             first = 1;
         }
-        buf_puts(p, "<|im_end|>\n");
+        CTL(p, "<|im_end|>");
+        buf_putc(p, '\n');
         for (size_t i = first; i < n; i++) {
             int assistant = role_is(&messages[i], "assistant");
-            buf_puts(p, "<|im_start|>");
+            CTL(p, "<|im_start|>");
             if (is_system_role(&messages[i])) buf_puts(p, "system");
-            else buf_put(p, messages[i].role, messages[i].role_n);
+            else put_role(p, &messages[i]);
             buf_putc(p, '\n');
-            if (assistant && model->thinking) buf_puts(p, "<think></think>");
+            if (assistant && model->thinking) {
+                CTL(p, "<think>");
+                CTL(p, "</think>");
+            }
             put_content(p, &messages[i]);
-            buf_puts(p, "<|im_end|>\n");
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
         }
-        buf_puts(p, model->thinking ? "<|im_start|>assistant\n<think>\n"
-                                    : "<|im_start|>assistant\n");
+        CTL(p, "<|im_start|>");
+        buf_puts(p, "assistant\n");
+        if (model->thinking) {
+            CTL(p, "<think>");
+            buf_putc(p, '\n');
+        }
         return 1;
     }
     if (!strcmp(style, "deepseek")) {
-        buf_puts(p, "<｜begin▁of▁sentence｜>");
+        CTL(p, "<｜begin▁of▁sentence｜>");
         const ChatMessage* system = NULL;
         for (size_t i = 0; i < n; i++)
             if (is_system_role(&messages[i])) system = &messages[i];
         if (system) put_content(p, system);
         for (size_t i = 0; i < n; i++) {
             if (role_is(&messages[i], "assistant")) {
-                buf_puts(p, "<｜Assistant｜>");
+                CTL(p, "<｜Assistant｜>");
                 put_after_reasoning(p, &messages[i]);
-                buf_puts(p, "<｜end▁of▁sentence｜>");
+                CTL(p, "<｜end▁of▁sentence｜>");
             } else if (role_is(&messages[i], "user")) {
-                buf_puts(p, "<｜User｜>");
+                CTL(p, "<｜User｜>");
                 put_content(p, &messages[i]);
             }
         }
-        buf_puts(p, "<｜Assistant｜><think>\n");
+        CTL(p, "<｜Assistant｜>");
+        CTL(p, "<think>");
+        buf_putc(p, '\n');
         return 1;
     }
     if (!strcmp(style, "deepseek_v2")) {
-        buf_puts(p, "<｜begin▁of▁sentence｜>");
+        CTL(p, "<｜begin▁of▁sentence｜>");
         for (size_t i = 0; i < n; i++) {
             if (role_is(&messages[i], "user")) {
                 buf_puts(p, "User: ");
@@ -688,7 +715,7 @@ static int render_text_style(const Model* model, ChatMessage* messages,
             } else if (role_is(&messages[i], "assistant")) {
                 buf_puts(p, "Assistant: ");
                 put_content(p, &messages[i]);
-                buf_puts(p, "<｜end▁of▁sentence｜>");
+                CTL(p, "<｜end▁of▁sentence｜>");
             } else {
                 put_content(p, &messages[i]);
                 buf_puts(p, "\n\n");
@@ -702,11 +729,12 @@ static int render_text_style(const Model* model, ChatMessage* messages,
             if (role_is(&messages[i], "assistant")) {
                 buf_puts(p, "<|assistant|>\n");
                 put_content(p, &messages[i]);
-                buf_puts(p, "<|endoftext|>\n");
+                CTL(p, "<|endoftext|>");
+                buf_putc(p, '\n');
             } else {
                 buf_puts(p, "<|");
                 if (is_system_role(&messages[i])) buf_puts(p, "system");
-                else buf_put(p, messages[i].role, messages[i].role_n);
+                else put_role(p, &messages[i]);
                 buf_puts(p, "|>\n");
                 put_content(p, &messages[i]);
                 buf_putc(p, '\n');
@@ -716,16 +744,16 @@ static int render_text_style(const Model* model, ChatMessage* messages,
         return 1;
     }
     if (!strcmp(style, "bitnet")) {
-        buf_puts(p, "<|begin_of_text|>");
+        CTL(p, "<|begin_of_text|>");
         for (size_t i = 0; i < n; i++) {
             const char* role = is_system_role(&messages[i]) ? "system"
                                                             : messages[i].role;
             size_t role_n = is_system_role(&messages[i]) ? 6 : messages[i].role_n;
             if (role_n) buf_putc(p, toupper((unsigned char)role[0]));
-            if (role_n > 1) buf_put(p, role + 1, role_n - 1);
+            if (role_n > 1) wire_put_text(p, role + 1, role_n - 1);
             buf_puts(p, ": ");
             put_trimmed(p, &messages[i]);
-            buf_puts(p, "<|eot_id|>");
+            CTL(p, "<|eot_id|>");
         }
         buf_puts(p, "Assistant: ");
         return 1;
@@ -742,27 +770,27 @@ static int render_text_style(const Model* model, ChatMessage* messages,
                 last_user = (long)i;
             }
         }
-        buf_puts(p, "<s>");
+        CTL(p, "<s>");
         for (size_t i = 0; i < n; i++) {
             if (is_system_role(&messages[i])) continue;
             if (role_is(&messages[i], "assistant")) {
                 put_content(p, &messages[i]);
-                buf_puts(p, "</s>");
+                CTL(p, "</s>");
             } else {
-                buf_puts(p, "[INST]");
+                CTL(p, "[INST]");
                 if ((long)i == last_user && system.n) {
-                    buf_put(p, system.p, system.n);
+                    buf_put(p, system.p, system.n); /* already marker-free: built by put_content */
                     buf_puts(p, "\n\n");
                 }
                 put_content(p, &messages[i]);
-                buf_puts(p, "[/INST]");
+                CTL(p, "[/INST]");
             }
         }
         buf_free(&system);
         return 1;
     }
     if (!strcmp(style, "base")) {
-        buf_puts(p, "<|startoftext|>");
+        CTL(p, "<|startoftext|>");
         if (n && role_is(&messages[n - 1], "user")) put_content(p, &messages[n - 1]);
         return 1;
     }
@@ -928,31 +956,41 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
         Buf prompt = {0};
         size_t first = 0;
         if (n && is_system_role(&messages[0])) {
-            buf_puts(&prompt, "<|start_of_role|>system<|end_of_role|>");
+            CTL(&prompt, "<|start_of_role|>");
+            buf_puts(&prompt, "system");
+            CTL(&prompt, "<|end_of_role|>");
             put_content(&prompt, &messages[0]);
-            buf_puts(&prompt, "<|end_of_text|>\n");
+            CTL(&prompt, "<|end_of_text|>");
+            buf_putc(&prompt, '\n');
             first = 1;
         } else if (model->default_system) {
-            buf_puts(&prompt, "<|start_of_role|>system<|end_of_role|>");
+            CTL(&prompt, "<|start_of_role|>");
+            buf_puts(&prompt, "system");
+            CTL(&prompt, "<|end_of_role|>");
             buf_puts(&prompt, model->default_system);
-            buf_puts(&prompt, "<|end_of_text|>\n");
+            CTL(&prompt, "<|end_of_text|>");
+            buf_putc(&prompt, '\n');
         }
         for (size_t i = first; i < n; i++) {
             if (is_system_role(&messages[i])) continue;
-            buf_printf(&prompt, "<|start_of_role|>%s<|end_of_role|>",
-                       messages[i].role);
-            buf_puts(&prompt, messages[i].content);
-            buf_puts(&prompt, "<|end_of_text|>\n");
+            CTL(&prompt, "<|start_of_role|>");
+            put_role(&prompt, &messages[i]);
+            CTL(&prompt, "<|end_of_role|>");
+            put_content(&prompt, &messages[i]);
+            CTL(&prompt, "<|end_of_text|>");
+            buf_putc(&prompt, '\n');
         }
-        buf_puts(&prompt, "<|start_of_role|>assistant<|end_of_role|>");
-        wire_encode(out, prompt.p, prompt.n);
+        CTL(&prompt, "<|start_of_role|>");
+        buf_puts(&prompt, "assistant");
+        CTL(&prompt, "<|end_of_role|>");
+        wire_encode_marked(out, prompt.p, prompt.n);
         buf_free(&prompt);
         return 1;
     }
     {
         Buf prompt = {0};
         int rendered = render_text_style(model, messages, n, &prompt);
-        if (rendered) wire_encode(out, prompt.p, prompt.n);
+        if (rendered) wire_encode_marked(out, prompt.p, prompt.n);
         buf_free(&prompt);
         if (rendered) return 1;
     }

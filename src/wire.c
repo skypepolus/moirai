@@ -14,10 +14,10 @@
 #define ETB 0x17
 #define CAN 0x18
 
-void wire_encode(Buf* out, const char* text, size_t n) {
+/* Appends text as RS runs, with each byte that is not text as its own US segment. */
+static void put_text_segments(Buf* out, const char* text, size_t n) {
     const uint8_t* s = (const uint8_t*)text;
     int open = 0;
-    buf_putc(out, STX);
     for (size_t i = 0; i < n;) {
         int len = moirae_wire_utf8(s + i, n - i);
         if (len > 0) {
@@ -35,7 +35,42 @@ void wire_encode(Buf* out, const char* text, size_t n) {
         }
     }
     if (open) buf_putc(out, MOIRAE_WIRE_SUB);
+}
+
+void wire_encode(Buf* out, const char* text, size_t n) {
+    buf_putc(out, STX);
+    put_text_segments(out, text, n);
     buf_putc(out, ETX);
+}
+
+void wire_encode_marked(Buf* out, const char* prompt, size_t n) {
+    buf_putc(out, STX);
+    size_t i = 0;
+    while (i < n) {
+        size_t run = i;
+        while (run < n && (unsigned char)prompt[run] != (unsigned char)WIRE_MARK_OPEN) run++;
+        put_text_segments(out, prompt + i, run - i);
+        if (run == n) break;
+        size_t name = run + 1, end = name;
+        while (end < n && (unsigned char)prompt[end] != (unsigned char)WIRE_MARK_CLOSE) end++;
+        buf_putc(out, WIRE_GS);
+        buf_put(out, prompt + name, end - name);
+        buf_putc(out, MOIRAE_WIRE_SUB);
+        i = end < n ? end + 1 : n;
+    }
+    buf_putc(out, ETX);
+}
+
+void wire_put_text(Buf* out, const char* text, size_t n) {
+    size_t from = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c != (unsigned char)WIRE_MARK_OPEN && c != (unsigned char)WIRE_MARK_CLOSE) continue;
+        buf_put(out, text + from, i - from);
+        buf_puts(out, "\xEF\xBF\xBD");
+        from = i + 1;
+    }
+    buf_put(out, text + from, n - from);
 }
 
 void wire_encode_segment(Buf* out, int started, int control,

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed
+
+- Both gateways send the special tokens of every chat template as control
+  tokens. Only the ChatML (Qwen) template did; for Granite 4.2, Mamba-Codestral,
+  Granite-H, DeepSeek, BitNet, Falcon3, Jamba, Zamba2 and Kanana they went as
+  ordinary text, so the model saw `<`, `|`, `im`, `_start` where its own
+  frontend sends one token, and Granite 4.2 and Mamba-Codestral ran on past
+  their end tokens into invented turns. Message text that spells a special token
+  is still text. `render_segments` (Python) and `wire_encode_marked` (C) do it;
+  `tests/test_template_tokens.py` checks that the gateway's tokens equal the
+  frontend's own for every model with a frontend installed or built.
+- `encode_segments` accepts control-token names with non-ASCII characters
+  (DeepSeek's `<｜User｜>`).
+
 ### Added
 
 - The C gateway removes the engine sessions it creates (`src/engine_gc.c`) when

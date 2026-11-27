@@ -49,9 +49,22 @@ def render_chatml_segments(model, messages):
     return segments
 
 
+# A template's own special tokens are wrapped in these private-use characters while it is
+# rendered, so they can be sent as control tokens; message text never contains them.
+_OPEN, _CLOSE = "\ue000", "\ue001"
+
+
+def _control(token):
+    return _OPEN + token + _CLOSE
+
+
+def _plain(text):
+    return text.replace(_OPEN, "").replace(_CLOSE, "")
+
+
 def _roles(messages):
-    """Messages with the developer role folded into system."""
-    return [("system" if role == "developer" else role, content)
+    """Messages with the developer role folded into system and no control markers in the text."""
+    return [("system" if role == "developer" else role, _plain(content))
             for role, content in messages]
 
 
@@ -63,7 +76,7 @@ def _split_system(messages):
     return None, messages
 
 
-def render(model, messages):
+def _render_marked(model, messages):
     spec = CATALOG.get(model)
     if spec is None:
         return None
@@ -74,22 +87,22 @@ def render(model, messages):
         return "".join(text for _, text in render_chatml_segments(model, messages))
 
     if style == "chatml_no_system":
-        parts = ["<|im_start|>%s\n%s<|im_end|>\n" % (role, content)
+        parts = ["%s%s\n%s%s\n" % (_control("<|im_start|>"), role, content, _control("<|im_end|>"))
                  for role, content in _roles(messages)]
-        parts.append("<|im_start|>assistant\n")
+        parts.append(_control("<|im_start|>") + "assistant\n")
         return "".join(parts)
 
     if style == "chatml_empty_system":
         thinking = spec.get("thinking")
         system, rest = _split_system(messages)
-        parts = ["<|im_start|>system\n%s<|im_end|>\n" % (system or "")]
+        start, end = _control("<|im_start|>"), _control("<|im_end|>")
+        parts = ["%ssystem\n%s%s\n" % (start, system or "", end)]
         for role, content in rest:
             if role == "assistant" and thinking:
                 # Earlier replies carry no reasoning; the template marks that.
-                content = "<think></think>" + content
-            parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
-        parts.append("<|im_start|>assistant\n<think>\n" if thinking
-                     else "<|im_start|>assistant\n")
+                content = _control("<think>") + _control("</think>") + content
+            parts.append("%s%s\n%s%s\n" % (start, role, content, end))
+        parts.append(start + "assistant\n" + (_control("<think>") + "\n" if thinking else ""))
         return "".join(parts)
 
     if style == "deepseek":
@@ -98,23 +111,24 @@ def render(model, messages):
         for role, content in messages:
             if role == "system":
                 system = content
-        parts = ["<｜begin▁of▁sentence｜>", system]
+        parts = [_control("<｜begin▁of▁sentence｜>"), system]
         for role, content in messages:
             if role == "assistant":
                 content = content.split("</think>")[-1]
-                parts.append("<｜Assistant｜>%s<｜end▁of▁sentence｜>" % content)
+                parts.append("%s%s%s" % (_control("<｜Assistant｜>"), content,
+                                         _control("<｜end▁of▁sentence｜>")))
             elif role == "user":
-                parts.append("<｜User｜>%s" % content)
-        parts.append("<｜Assistant｜><think>\n")
+                parts.append("%s%s" % (_control("<｜User｜>"), content))
+        parts.append(_control("<｜Assistant｜>") + _control("<think>") + "\n")
         return "".join(parts)
 
     if style == "deepseek_v2":
-        parts = ["<｜begin▁of▁sentence｜>"]
+        parts = [_control("<｜begin▁of▁sentence｜>")]
         for role, content in _roles(messages):
             if role == "user":
                 parts.append("User: %s\n\n" % content)
             elif role == "assistant":
-                parts.append("Assistant: %s<｜end▁of▁sentence｜>" % content)
+                parts.append("Assistant: %s%s" % (content, _control("<｜end▁of▁sentence｜>")))
             else:
                 parts.append("%s\n\n" % content)
         parts.append("Assistant:")
@@ -122,40 +136,41 @@ def render(model, messages):
 
     if style == "granite_h":
         system, rest = _split_system(messages)
-        parts = ["<|start_of_role|>system<|end_of_role|>%s<|end_of_text|>\n"
-                 % (system if system is not None else default_system)]
+        role_start, role_end, text_end = (_control("<|start_of_role|>"), _control("<|end_of_role|>"),
+                                         _control("<|end_of_text|>"))
+        parts = ["%ssystem%s%s%s\n" % (role_start, role_end,
+                                       system if system is not None else default_system, text_end)]
         for role, content in rest:
             if role == "system":
                 continue
-            parts.append("<|start_of_role|>%s<|end_of_role|>%s<|end_of_text|>\n"
-                         % (role, content))
-        parts.append("<|start_of_role|>assistant<|end_of_role|>")
+            parts.append("%s%s%s%s%s\n" % (role_start, role, role_end, content, text_end))
+        parts.append(role_start + "assistant" + role_end)
         return "".join(parts)
 
     if style == "falcon":
         parts = []
         for role, content in _roles(messages):
             if role == "assistant":
-                parts.append("<|assistant|>\n%s<|endoftext|>\n" % content)
+                parts.append("<|assistant|>\n%s%s\n" % (content, _control("<|endoftext|>")))
             else:
                 parts.append("<|%s|>\n%s\n" % (role, content))
         parts.append("<|assistant|>\n")
         return "".join(parts)
 
     if style == "bitnet":
-        parts = ["<|begin_of_text|>"]
+        parts = [_control("<|begin_of_text|>")]
         for role, content in _roles(messages):
-            parts.append("%s: %s<|eot_id|>" % (role.capitalize(), content.strip()))
+            parts.append("%s: %s%s" % (role.capitalize(), content.strip(), _control("<|eot_id|>")))
         parts.append("Assistant: ")
         return "".join(parts)
 
     if style == "base":
-        user = messages[-1][1] if messages[-1][0] == "user" else ""
-        return "<|startoftext|>%s" % user
+        user = _plain(messages[-1][1]) if messages[-1][0] == "user" else ""
+        return _control("<|startoftext|>") + user
 
     if style == "rwkv":
         parts = []
-        for role, content in messages:
+        for role, content in _roles(messages):
             if role in ("system", "developer"):
                 parts.append("System: %s\n\n" % content)
             elif role == "user":
@@ -174,17 +189,44 @@ def render(model, messages):
         turns = [(r, c) for r, c in messages if r != "system"]
         last_user = max((i for i, (r, _) in enumerate(turns) if r == "user"),
                         default=None)
-        parts = ["<s>"]
+        parts = [_control("<s>")]
         for index, (role, content) in enumerate(turns):
             if role == "assistant":
-                parts.append("%s</s>" % content)
+                parts.append("%s%s" % (content, _control("</s>")))
             else:
                 if index == last_user and system:
                     content = system + "\n\n" + content
-                parts.append("[INST]%s[/INST]" % content)
+                parts.append("%s%s%s" % (_control("[INST]"), content, _control("[/INST]")))
         return "".join(parts)
 
     return None
+
+
+def render(model, messages):
+    """The prompt as one string, special tokens written out as text."""
+    rendered = _render_marked(model, messages)
+    return None if rendered is None else _plain(rendered)
+
+
+def render_segments(model, messages):
+    """The prompt as ("control", token) and ("text", text) segments, or None without a template.
+
+    Only the template's own special tokens are controls; a message that spells one stays text.
+    """
+    spec = CATALOG.get(model)
+    if spec is not None and spec["style"] == "chatml":
+        return render_chatml_segments(model, messages)
+    rendered = _render_marked(model, messages)
+    if rendered is None:
+        return None
+    segments = []
+    for index, piece in enumerate(rendered.split(_OPEN)):
+        if index:
+            token, piece = piece.split(_CLOSE, 1)
+            segments.append(("control", token))
+        if piece:
+            segments.append(("text", piece))
+    return segments
 
 
 # Templates whose tool-call syntax Moirai can both prompt for and parse.

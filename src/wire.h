@@ -9,6 +9,18 @@
 
 /* Frames one user turn for the input frontend: STX segments ETX. */
 void wire_encode(Buf* out, const char* text, size_t n);
+
+/*
+ * A rendered prompt writes each of the template's own special tokens between
+ * these two bytes, which never occur in UTF-8; wire_encode_marked frames them
+ * as control tokens and everything else as text. A message must not carry them:
+ * wire_put_text replaces them, so message text can never name a control token.
+ */
+#define WIRE_MARK_OPEN '\xFF'
+#define WIRE_MARK_CLOSE '\xFE'
+void wire_encode_marked(Buf* out, const char* prompt, size_t n);
+/* Appends message text with any marker byte replaced by U+FFFD. */
+void wire_put_text(Buf* out, const char* text, size_t n);
 void wire_encode_segment(Buf* out, int started, int control,
                          const char* text, size_t n);
 void wire_finish(Buf* out);

@@ -46,7 +46,7 @@ def encode_segments(segments) -> bytes:
             out.extend(encode_message(value)[1:-1])
         elif kind == "control":
             name = value.encode("utf-8")
-            if not name or any(not _is_text_byte(byte) for byte in name):
+            if not name or any(not (_is_text_byte(byte) or byte >= 0x80) for byte in name):
                 raise ValueError("invalid control token name")
             out.append(GS)
             out.extend(name)
