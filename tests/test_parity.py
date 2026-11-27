@@ -49,7 +49,7 @@ SCENARIOS = [
 
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
-                 session_root=None):
+                 session_root=None, compaction=None):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -102,6 +102,8 @@ class GatewayFixture:
                 "model_dir": "fake-model", "provider": "native",
                 "native_bin": "fake-bin", "native_weights": "fake-weights",
             }
+        if compaction:
+            config["models"]["granite"]["compaction"] = compaction
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
         if implementation == "python":

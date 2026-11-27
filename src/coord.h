@@ -35,6 +35,7 @@ typedef struct {
     size_t history_json_n;
     char* compaction_json;
     char* tokenizer_vocabulary;
+    struct Compaction* compaction; /* parsed "compaction" settings; NULL when not configured */
     char* canonical_config;
     size_t canonical_config_n;
 } Model;
@@ -84,7 +85,8 @@ typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 /* Sends the last of users[0..n) to a session of `model` (reusing the live one
  * when the earlier turns match) and streams the reply to emit.
  * Returns 0 and sets *end to 0x03 ETX, 0x17 ETB or 0x18 CAN; or -1 with a
- * message in err. */
+ * message in err, or 4 with one when compaction cannot summarize the older
+ * messages (a conflict, as in the Python gateway). */
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                    ClientTool* tools, size_t ntools, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);

@@ -19,6 +19,15 @@ def wait_for(path):
 
 
 if role == "session_create":
+    fail_at = os.environ.get("FAKE_MOIRAE_CREATE_FAIL_AT")
+    if fail_at:
+        # Fails the nth session_create (1-based), once, to test what a gateway does when a start fails.
+        counter = root.rstrip("/") + ".creates"  # beside the sessions directory, so it is not mistaken for one
+        count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+        open(counter, "w").write(str(count))
+        if count == int(fail_at):
+            print("simulated session_create failure", file=sys.stderr)
+            sys.exit(1)
     sid = "%016X" % (int(time.time() * 1000) & 0xFFFFFFFFFFFF)
     os.makedirs(os.path.join(root, sid))
     print(sid)
@@ -48,6 +57,10 @@ elif role == "input":
         text = b"".join(segments).decode("utf-8", "replace")
         with open(os.path.join(d, "log"), "a") as f:
             f.write(text + "\n")
+        if os.environ.get("FAKE_MOIRAE_TRAIL"):
+            # Every prompt of every session, in order, for tests that compare two gateways.
+            with open(os.environ["FAKE_MOIRAE_TRAIL"], "a") as f:
+                f.write(text + "\n--\n")
         with open(os.path.join(d, "input_modes"), "a") as f:
             f.write("raw\n" if "--raw" in sys.argv else "normal\n")
         open(os.path.join(d, "prompt"), "w").write(text)
@@ -110,6 +123,18 @@ elif role == "output":
                 out.write(b'\x02\x1d<tool_call>\x1a\x1e'
                               b'{"name":"local/echo","arguments":{"text":"hello"}}'
                               b'\x1a\x1d</tool_call>\x1a\x03')
+                out.flush()
+                continue
+            if os.environ.get("FAKE_MOIRAE_SUMMARY") is not None and "<earlier_conversation>" in text:
+                # A summarization request gets a short fixed answer instead of an echo of the whole prompt.
+                # FAKE_MOIRAE_SUMMARY_FAIL=1 ends it with CAN every time, "once" only the first time.
+                mode = os.environ.get("FAKE_MOIRAE_SUMMARY_FAIL")
+                marker = os.path.join(root, "summary_failed")
+                failing = mode == "1" or (mode == "once" and not os.path.exists(marker))
+                if failing:
+                    open(marker, "w").close()
+                out.write(b"\x02\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
+                          (b"\x18" if failing else b"\x03"))
                 out.flush()
                 continue
             if os.environ.get("FAKE_MOIRAE_CONTROL"):

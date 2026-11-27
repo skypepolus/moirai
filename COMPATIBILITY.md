@@ -23,10 +23,9 @@ ChatML and Granite-H first-turn frames and exact transcript-extension reuse
 now have Python/C byte parity.
 Configured MCP orchestration in C owns discovery selection, model-loop policy,
 strict parsing, one-time calls, and round bounds, over its own stdio client. It
-intentionally does not claim managed compaction replacement or write-capable
-agent policy. Pressure-gated same-engine suspend/resume and bounded history
-search are covered; compaction remains planning-only until C has safe
-engine-link replacement.
+intentionally does not claim write-capable agent policy. Pressure-gated same-engine
+suspend/resume, bounded history search and conversation compaction (ChatML, ChatML without a
+default system turn, and Granite-H templates) are covered.
 The C gateway no longer launches Python at all. MCP discovery and calls use a
 native stdio client with JSON Schema argument validation, history search uses a
 native MiniLM client, WordPiece tokenizer, and SQLite vector index, and model

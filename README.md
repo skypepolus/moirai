@@ -93,9 +93,9 @@ printf 'hello world' |
   build/moirai-token-count ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin
 ```
 
-It links Ananke's shared AOT BPE runtime directly. This is the tokenizer
-primitive available to future native Moirai compaction work; Python
-`tokenizers` remains the current configured compaction backend.
+It links Ananke's shared AOT BPE runtime directly. The C gateway counts tokens with the same
+runtime for its own conversation compaction (`compaction.aot_vocabulary`); the Python
+gateway counts with Python `tokenizers` (`compaction.tokenizer`).
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-client matrix.
 
@@ -104,8 +104,9 @@ admission, and the same non-loopback authentication/origin guard. It runs
 without a Python process: it speaks MCP over stdio itself (`src/mcp.c`, with
 argument validation in `src/schema.c`), searches conversation history with
 Moirae's MiniLM embedder and a private SQLite index (`src/history.c`,
-`src/wordpiece.c`), and discovers installed models (`src/registry.c`). It links
-only libc and the system `libsqlite3`. Compaction and the Python-only
+`src/wordpiece.c`), discovers installed models (`src/registry.c`), and compacts
+long conversations (`src/compaction.c`). It links the system `libsqlite3` and
+Ananke's tokenizer. The Python-only
 ownership commands remain Python-only until their state machines are ported
 and validated separately. An MCP server it launches may itself be written in
 any language, including Python.
@@ -668,18 +669,25 @@ tools use the client-owned OpenAI tool-call path below.
 
 ### Conversation compaction
 
-Managed Python conversations can opt in to bounded compaction. Configure the
+Managed conversations in either gateway can opt in to bounded compaction. Configure the
 generation model's tokenizer and a conservative context budget:
 
 ```json
 "compaction": {
   "tokenizer": "/absolute/path/to/tokenizer.json",
+  "aot_vocabulary": "/absolute/path/to/qwen_vocab_aot.bin",
   "context_tokens": 32768,
   "reserve_tokens": 2048,
   "recent_messages": 6,
   "summary_max_chars": 12000
 }
 ```
+
+The two gateways count tokens differently, so each reads its own tokenizer field and both accept
+the whole object. The Python gateway requires `tokenizer`, a Hugging Face `tokenizer.json`. The C
+gateway requires `aot_vocabulary`, the model's `qwen_vocab_aot.bin` (the tokenizer its input
+frontend uses), and ignores `tokenizer`. Give both to share one configuration. For a prompt with
+no text that looks like a special token the two counts agree exactly.
 
 Long read-only history searches can optionally suspend the model under macOS
 memory pressure:

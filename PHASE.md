@@ -100,8 +100,9 @@ outside the current C matrix.
 
 Phase 13's supported C scope is complete: prompt/reuse, managed replay and
 clean exact-link handoff, client-owned tools, configured MCP, and bounded
-pressure/history lifecycle are covered. Fork/crash maintenance tooling and
-active compaction replacement remain unadvertised deferred gates. The next
+pressure/history lifecycle are covered, and so is conversation compaction (a native port of
+the Python behavior, tested against it). Fork/crash maintenance tooling remains an
+unadvertised deferred gate. The next
 phase is benchmark measurement over these equivalent supported surfaces.
 
 ## Architectural boundary

@@ -10,7 +10,7 @@ from .ownership import OwnershipError
 
 
 ALLOWED = {
-    "tokenizer", "context_tokens", "reserve_tokens", "recent_messages",
+    "tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens", "recent_messages",
     "summary_max_chars",
 }
 DEFAULTS = {"reserve_tokens": 2048, "recent_messages": 6, "summary_max_chars": 12000}
@@ -27,6 +27,10 @@ def validate_config(config, template):
     tokenizer = config.get("tokenizer")
     if not isinstance(tokenizer, str) or not tokenizer:
         raise ValueError("compaction requires a local tokenizer JSON path")
+    # Only the C gateway counts tokens with this vocabulary; a shared configuration carries both.
+    if "aot_vocabulary" in config and (not isinstance(config["aot_vocabulary"], str)
+                                       or not config["aot_vocabulary"]):
+        raise ValueError("compaction aot_vocabulary must be a file path")
     if not capabilities(template)["compaction"]:
         raise ValueError("compaction requires a replayable ChatML-style or granite_h template")
     context = config.get("context_tokens")

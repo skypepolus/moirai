@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "buf.h"
+#include "compaction.h"
 #include "json.h"
 #include "wire.h"
 
@@ -28,6 +29,9 @@ struct Session {
     ChatMessage* messages;
     size_t nmessages;
 };
+
+static Session* session_resume(Coord* c, const Model* model, const char* id, char* err, size_t errlen);
+static void seed_session_messages(Coord* c);
 
 static void sleep_ms(int ms) {
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
@@ -1004,6 +1008,88 @@ int coord_admit(Coord* c, char* err, size_t errlen) {
     return acquire_generation(c, err, errlen);
 }
 
+/* Collects the text of a reply and drops its control tokens. */
+static void collect_summary(void* ctx, int control, const char* text, size_t n) {
+    if (!control) buf_put((Buf*)ctx, text, n);
+}
+
+/* Asks a temporary session of the same model to summarize `old`; see compaction.h.
+ * Returns -2 when the older messages are too large to summarize, which Python reports as a conflict. */
+static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_t nold, Buf* summary,
+                     char* err, size_t errlen) {
+    Buf request = {0}, prompt = {0}, reply = {0};
+    if (compaction_summary_request(model->compaction, old, nold, &request) != 0) {
+        snprintf(err, errlen, "conversation prefix is too large to summarize safely in one request");
+        buf_free(&request);
+        return -2;
+    }
+    char role[] = "user";
+    ChatMessage user = {role, request.p, sizeof role - 1, request.n};
+    int raw = render_prompt(model, &user, 1, NULL, 0, 1, &prompt);
+    Session* temporary = session_open(c, model, err, errlen);
+    int rc = -1, end = 0;
+    if (temporary && session_send(temporary, &prompt, raw, err, errlen) == 0 &&
+        session_reply(c, temporary, collect_summary, &reply, &end, err, errlen) == 0) {
+        if (end != 0x03)
+            snprintf(err, errlen, "compaction summary did not complete normally");
+        else if (compaction_summary_text(model->compaction, reply.p ? reply.p : "", reply.n, summary) != 0)
+            snprintf(err, errlen, "compaction summary is empty or too large");
+        else
+            rc = 0;
+    }
+    session_discard(c, temporary);
+    buf_free(&request);
+    buf_free(&prompt);
+    buf_free(&reply);
+    return rc;
+}
+
+/*
+ * Replaces the live session with an empty one, after summarizing `old` in a temporary one. Only one
+ * model session runs at a time. When the live session was the one being continued and something
+ * fails, it is started again from its saved conversation so the chat can go on.
+ */
+static int compact(Coord* c, const Model* model, int continuing, const ChatMessage* old, size_t nold,
+                   Buf* summary, char* retired, size_t retired_n, char* err, size_t errlen) {
+    char original[sizeof c->cur->id] = "";
+    if (c->cur) {
+        if (continuing) {
+            snprintf(original, sizeof original, "%s", c->cur->id);
+            session_close(c->cur);
+        } else {
+            session_discard(c, c->cur);
+        }
+        c->cur = NULL;
+    }
+    int rc = summarize(c, model, old, nold, summary, err, errlen);
+    if (rc == 0) {
+        c->cur = session_open(c, model, err, errlen);
+        if (!c->cur) rc = -1;
+    }
+    if (rc == 0) {
+        /* The replaced session is no longer needed once the turn succeeds; the caller removes it then. */
+        snprintf(retired, retired_n, "%s", original);
+    } else if (original[0]) {
+        char ignored[256];
+        c->cur = session_resume(c, model, original, ignored, sizeof ignored);
+        seed_session_messages(c);
+    }
+    return rc;
+}
+
+/* Whether the conversation, as its engine would receive it, outgrew the budget: 1, 0, or -1. */
+static int over_budget(const Model* model, ChatMessage* messages, size_t n, char* err, size_t errlen) {
+    Buf framed = {0};
+    render_prompt(model, messages, n, NULL, 0, 1, &framed);
+    long tokens = compaction_wire_tokens(model->compaction, framed.p ? framed.p : "", framed.n);
+    buf_free(&framed);
+    if (tokens < 0) {
+        snprintf(err, errlen, "compaction could not count the tokens of the conversation");
+        return -1;
+    }
+    return compaction_needed(model->compaction, tokens);
+}
+
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, CoordEmit emit,
                             void* ctx, int* end, char* err,
@@ -1028,28 +1114,79 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         !effective[effective_n - 2].content[0]) {
         reuse = same_messages(c->cur, effective, c->cur->nmessages);
     }
-    if (!reuse) {
-        session_discard(c, c->cur);
-        c->cur = session_open(c, model, err, errlen);
+
+    /* The canonical conversation stays whole; only what the engine receives is compacted. */
+    ChatMessage* prompt_messages = effective;
+    size_t prompt_n = effective_n;
+    ChatMessage* compacted = NULL;
+    Buf summary = {0}, summary_message = {0};
+    char retired[sizeof c->cur->id] = ""; /* the session compaction replaced, removed after a good turn */
+    int compaction_failed = 0, did_compact = 0, conflict = 0;
+    if (model->compaction) {
+        int needed = 0;
+        if (!c->managed) {
+            snprintf(err, errlen, "compaction requires a managed conversation");
+            compaction_failed = 1;
+        } else if ((needed = over_budget(model, effective, effective_n, err, errlen)) < 0) {
+            compaction_failed = 1;
+        } else if (needed) {
+            size_t nold = compaction_split(model->compaction, effective, effective_n);
+            int status = 0;
+            if (nold == 0) {
+                snprintf(err, errlen, "conversation cannot be compacted while preserving recent messages");
+                compaction_failed = 1;
+            } else if ((status = compact(c, model, reuse, effective, nold, &summary, retired, sizeof retired,
+                                         err, errlen)) != 0) {
+                compaction_failed = 1;
+                conflict = status == -2;
+            } else {
+                static char system_role[] = "system";
+                compaction_summary_message(&summary, &summary_message);
+                size_t recent = effective_n - nold;
+                compacted = calloc(1 + recent, sizeof *compacted);
+                compacted[0] = (ChatMessage){system_role, summary_message.p, sizeof system_role - 1,
+                                             summary_message.n};
+                memcpy(compacted + 1, effective + nold, recent * sizeof *compacted);
+                prompt_messages = compacted;
+                prompt_n = 1 + recent;
+                did_compact = 1;
+                reuse = 0; /* the replacement session starts empty */
+            }
+        }
     }
-    Session* s = c->cur;
+
     Buf prompt = {0};
-    int raw = render_prompt(model, effective, effective_n, tools, ntools,
-                            !reuse, &prompt);
     TextCollector collector = {emit, ctx, {0}, 0};
-    if (s && session_send(s, &prompt, raw, err, errlen) == 0 &&
-        session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
-        rc = 0;
+    Session* s = NULL;
+    if (!compaction_failed) {
+        if (!reuse && !did_compact) {
+            session_discard(c, c->cur);
+            c->cur = session_open(c, model, err, errlen);
+        }
+        s = c->cur;
+        int raw = render_prompt(model, prompt_messages, prompt_n, tools, ntools,
+                                !reuse, &prompt);
+        if (did_compact) emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
+        if (s && session_send(s, &prompt, raw, err, errlen) == 0 &&
+            session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
+            rc = 0;
+    }
     buf_free(&prompt);
-    if (rc == 0 && *end != 0x18) {
+    if (compaction_failed) {
+        /* The original session, if it could be started again, stays for the next turn. */
+    } else if (rc == 0 && *end != 0x18) {
         remember(s, effective, effective_n,
                  collector.text.p ? collector.text.p : "");
         write_managed_conversation(c, s->messages, s->nmessages);
+        if (retired[0] && !engine_keep_requested()) engine_session_remove(c->root, retired);
     } else {
         session_discard(c, c->cur);
         c->cur = NULL;
     }
     buf_free(&collector.text);
+    buf_free(&summary);
+    buf_free(&summary_message);
+    free(compacted);
     if (effective != messages) {
         for (size_t i = 0; i < effective_n; i++) {
             free(effective[i].role);
@@ -1062,7 +1199,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     pthread_mutex_lock(&c->admission);
     pthread_cond_signal(&c->admission_cond);
     pthread_mutex_unlock(&c->admission);
-    return rc;
+    return conflict ? 4 : rc;
 }
 
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,

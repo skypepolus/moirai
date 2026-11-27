@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "buf.h"
+#include "compaction.h"
 #include "coord.h"
 #include "engine_gc.h"
 #include "mcp.h"
@@ -233,6 +234,12 @@ static int load_config(const char* path, char** host, int* port) {
             out->compaction_json = serialized.p;
             const char* vocabulary = json_str(json_get(compaction, "aot_vocabulary"));
             if (vocabulary) out->tokenizer_vocabulary = expand(vocabulary);
+            char compaction_error[512];
+            if (compaction_parse(compaction, out->template_style, out->tokenizer_vocabulary,
+                                 &out->compaction, compaction_error, sizeof compaction_error)) {
+                fprintf(stderr, "moirai: model %s: %s\n", out->name, compaction_error);
+                return -1;
+            }
         }
         if (!command_executable(&out->create) || !command_executable(&out->backend) ||
             !command_executable(&out->input) || !command_executable(&out->output) ||
@@ -1312,6 +1319,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         respond_error(c, 429, "Too Many Requests", err);
     } else if (rc == 3) {
         respond_session_error(c, 503, "Service Unavailable", err, managed);
+    } else if (rc == 4) {
+        respond_session_error(c, 409, "Conflict", err, managed);
     } else if (rc != 0) {
         respond_session_error(c, 502, "Bad Gateway", err, managed);
     } else if (end == 0x18) {

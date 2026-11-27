@@ -4,6 +4,19 @@
 
 ### Added
 
+- The C gateway compacts long conversations, as the Python gateway does (`src/compaction.c`,
+  `src/coord.c`). When a managed conversation outgrows `context_tokens - reserve_tokens`, it closes
+  the live session, has a temporary session of the same model summarize the older messages, and
+  starts a fresh session seeded with the summary and the recent messages; the canonical
+  conversation is unchanged and the reply starts with the same visible warning. It counts the
+  prompt with the model's AOT vocabulary, the tokenizer its frontend uses, so the count is the
+  length of the prompt the engine receives. Configure `compaction.aot_vocabulary` (the Python
+  gateway keeps `tokenizer`; the two accept each other's field, so one configuration serves both).
+  When a summary fails or the replacement session cannot start, the original session is started
+  again and the turn is an error; older messages too large to summarize answer 409, as in Python.
+  `tests/test_compaction_parity.py` runs the same conversations through both gateways with a fake
+  engine, and a live Zamba2 chat through the C gateway compacted and still answered a question
+  about its first turn.
 - Compaction works for Zamba2 and Kanana too: their `chatml_no_system` template renders the
   summary as a system turn like ChatML. A live Zamba2 chat with a 512-token budget compacted at
   turn 6 and still answered a question about turn 1. Jamba is a base model with no chat turns,

@@ -4,7 +4,7 @@ CFLAGS ?= -O2
 CFLAGS += -std=c99 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -I$(ANANKE)/include
 LDLIBS = -lpthread -lsqlite3
 C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
-SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c
+SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c $(TOKENIZER_SRC)
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
@@ -48,7 +48,7 @@ test: build/moirai build/test_mcp_client
 	python3 -m unittest discover -s tests -p test_history_memory.py
 	python3 -m unittest discover -s tests -p test_mcp.py
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
-	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens
+	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens tests.test_compaction_parity
 	python3 -m unittest tests.test_registry_parity tests.test_wordpiece_parity tests.test_history_native
 	python3 -m unittest tests.test_reflection_mcp
 
@@ -63,7 +63,7 @@ release-check:
 	$(C_BUILD_CC) $(CFLAGS) $(SRC) -o build/moirai $(LDLIBS)
 	./build/moirai --config moirai.qwen.json --check-config
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
-	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens
+	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens tests.test_compaction_parity
 	$(C_BUILD_CC) $(CFLAGS) src/token_count.c $(TOKENIZER_SRC) -o build/moirai-token-count
 
 benchmark:
@@ -100,7 +100,7 @@ build/tsan/moirai: $(SRC) $(HDR)
 asan: build/asan/moirai build/asan/test_mcp_client
 	state=$$(mktemp -d) && ./build/asan/test_mcp_client "$(PYTHON)" "$(CURDIR)/tests/fake_mcp.py" "$$state"; status=$$?; rm -rf "$$state"; exit $$status
 	MOIRAI_BIN=build/asan/moirai $(PYTHON) tests/test_gateway.py
-	MOIRAI_BIN=build/asan/moirai $(PYTHON) -m unittest tests.test_parity tests.test_registry_parity tests.test_engine_gc
+	MOIRAI_BIN=build/asan/moirai $(PYTHON) -m unittest tests.test_parity tests.test_registry_parity tests.test_engine_gc tests.test_compaction_parity
 	MOIRAI_SANITIZE=asan $(PYTHON) -m unittest tests.test_reflection_mcp tests.test_wordpiece_parity tests.test_history_native
 
 tsan: build/tsan/moirai

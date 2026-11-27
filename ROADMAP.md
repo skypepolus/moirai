@@ -588,8 +588,9 @@ allocator and failure model.
 The C gateway has no Python dependency (see Phase 15): macOS memory pressure
 decisions, suspend eligibility, canonical ownership SHA-256, identity/link
 persistence, exact-link matching, MCP stdio transport, and history index/search
-are native. Only tokenizer compaction planning remains Python-only, and C never
-called it.
+are native. Conversation compaction is native too (`src/compaction.c`): it counts tokens
+with the model's AOT vocabulary and follows `moirai/compaction.py`, with Python as the oracle
+(`tests/test_compaction_parity.py`).
 
 ## 13. Deep C state-machine parity
 
@@ -734,14 +735,16 @@ canonical history, warnings, and engine-session lifecycle as Python.
 `moirai.lifecycle_helper` worker, which Phase 15 replaced with native code. C
 owns the same-session suspend/resume and bounds the read-only history tool loop.
 Pressure and history fixtures pass with the same engine session and raw
-follow-up framing. Full compaction replacement is not yet advertised: swapping the active prompt and preserving canonical history in C
-still requires the Phase 13.3 engine-link/fork work to reach a safe exit.
+follow-up framing. Compaction replacement in C swaps the active prompt and keeps the
+canonical history whole: the live session is closed, a temporary session summarizes the older
+messages, and a fresh session is seeded with the summary and the recent turns.
 
 Phase 13's supported scope is now complete: C has exact clean engine-link
-handoff, but active compaction replacement remains deliberately unadvertised.
-The completed pressure/history path is independently usable and does not
-depend on compaction. Any future compaction port must start as a separate
-feature gate with canonical-history and replacement failure tests.
+handoff, and active compaction replacement is implemented behind its own gate
+(`tests/test_compaction_parity.py`: canonical history unchanged, a failed summary, a summary
+that is too large, and a replacement session that cannot start all leave the original session
+running and the conversation intact). The completed pressure/history path is independently
+usable and does not depend on compaction.
 
 ## 14. Measured C/Python performance and reliability
 

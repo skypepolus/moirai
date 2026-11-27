@@ -1,0 +1,298 @@
+"""The C gateway compacts conversations as the Python gateway does.
+
+Both gateways run the same managed conversation against a fake engine, with a budget small enough that
+the second turn outgrows it. They must agree on when to compact, on what the engine is sent (a summary
+request, then a fresh session seeded with the summary and the recent messages), on the visible warning,
+and on the canonical conversation, which compaction never changes. A synthetic tokenizer built once gives
+the Python gateway its Hugging Face JSON and the C gateway its AOT vocabulary, so both count alike.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    from tokenizers import AddedToken, Tokenizer, models, normalizers
+except ImportError:  # optional: see requirements-test.txt
+    raise unittest.SkipTest("the tokenizers package is not installed")
+
+from tests.test_parity import C_GATEWAY, FAKE, ROOT, GatewayFixture
+
+CONVERTER = ROOT.parent / "ananke" / "tools" / "qwen_export" / "convert_vocab_aot.py"
+SPECIAL = ["<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>"]
+SUMMARY = "The user asked about alpha."
+WARNING = "[Memory warning: conversation context compacted; canonical history remains unchanged]"
+
+
+def synthetic_tokenizer(directory):
+    """Byte-fallback SentencePiece-style tokens for lowercase text, plus the Granite-H template tokens."""
+    alphabet = "\u2581abcdefghijklmnopqrstuvwxyz"
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2}
+    for byte in range(256):
+        vocab[f"<0x{byte:02X}>"] = len(vocab)
+    for token in alphabet:
+        vocab.setdefault(token, len(vocab))
+    tokenizer = Tokenizer(models.BPE(vocab, [], byte_fallback=True, unk_token="<unk>"))
+    tokenizer.normalizer = normalizers.Sequence([normalizers.Prepend("\u2581"), normalizers.Replace(" ", "\u2581")])
+    tokenizer.add_special_tokens([AddedToken(token, special=True) for token in SPECIAL])
+    path = Path(directory) / "tokenizer.json"
+    tokenizer.save(str(path))
+    return path
+
+
+class CompactionParityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not C_GATEWAY.exists():
+            raise unittest.SkipTest("C gateway is not built")
+        if not CONVERTER.exists():
+            raise unittest.SkipTest("the ananke vocabulary converter is not available")
+        cls.directory = tempfile.TemporaryDirectory(prefix="moirai-compaction-")
+        root = Path(cls.directory.name)
+        cls.tokenizer = synthetic_tokenizer(root)
+        cls.vocabulary = root / "vocabulary.bin"
+        subprocess.run([sys.executable, str(CONVERTER), "--input", str(cls.tokenizer), "--output",
+                        str(cls.vocabulary), "--control-tokens-output", str(root / "tokens.c")],
+                       check=True, stdout=subprocess.DEVNULL)
+        cls.compaction = {
+            "tokenizer": str(cls.tokenizer), "aot_vocabulary": str(cls.vocabulary),
+            "context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2, "summary_max_chars": 20000,
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def fixture(self, implementation, trail, compaction=None, **env):
+        env.update(FAKE_MOIRAE_TRAIL=str(trail), FAKE_MOIRAE_SUMMARY=env.pop("summary", SUMMARY))
+        return GatewayFixture(implementation, env, compaction=dict(self.compaction, **(compaction or {})))
+
+    @staticmethod
+    def without_ids(reply):
+        """A reply without the session IDs, which differ between any two runs."""
+        body = json.loads(json.dumps(reply["body"]))
+        body.pop("moirai_session_id", None)
+        body.get("error", {}).pop("moirai_session_id", None)
+        return {"status": reply["status"], "body": body}
+
+    def conversation(self, implementation, turns, compaction=None, **env):
+        """Replies, the engine's prompts and the canonical messages of a managed conversation."""
+        trail = Path(self.directory.name) / ("trail-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
+        fixture = self.fixture(implementation, trail, compaction, **env)
+        try:
+            session, replies = "new", []
+            for text in turns:
+                result = fixture.run({"model": "granite", "moirai_session_id": session,
+                                      "messages": [{"role": "user", "content": text}]})
+                replies.append(result)
+                if result["status"] == 200:
+                    session = result["body"]["moirai_session_id"]
+                elif "moirai_session_id" in result["body"].get("error", {}):
+                    session = result["body"]["error"]["moirai_session_id"]
+            canonical = json.loads((fixture.root / "ownership" / session / "conversation.json").read_text())
+            prompts = trail.read_text().split("\n--\n")[:-1] if trail.exists() else []
+            return ([self.without_ids(reply) for reply in replies], prompts,
+                    [(m["role"], m["content"]) for m in canonical["messages"]])
+        finally:
+            fixture.close()
+
+    @staticmethod
+    def message(topic):
+        return ("tell me about " + topic + " in detail ") * 16  # about 480 characters, one token each
+
+    def test_both_gateways_compact_the_same_way(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        python = self.conversation("python", turns)
+        c = self.conversation("c", turns)
+        replies, prompts, canonical = c
+        self.assertEqual(c, python)
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        warned = [WARNING in r["body"]["choices"][0]["message"]["content"] for r in replies]
+        self.assertEqual(warned, [False, True, True], "the first turn fits; the next two outgrow the budget")
+        # Turn 1; then each compaction is a summary request followed by a session seeded with the summary.
+        self.assertEqual(len(prompts), 5, prompts)
+        self.assertIn("<earlier_conversation>", prompts[1])
+        self.assertIn("tell me about alpha", prompts[1])
+        self.assertIn("Earlier conversation summary", prompts[2])
+        self.assertIn(SUMMARY, prompts[2])
+        self.assertIn("tell me about beta", prompts[2])
+        self.assertNotIn("tell me about alpha", prompts[2], "the older turn is replaced by its summary")
+        # Compaction does not change the canonical conversation.
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
+        self.assertIn("tell me about alpha", canonical[0][1])
+
+    def smallest_message_over_budget(self, implementation):
+        """The shortest first message that is over the budget (a one-message conversation cannot be compacted)."""
+        low, high = 100, 1100  # characters: one fits, the other does not
+        while high - low > 1:
+            middle = (low + high) // 2
+            fixture = self.fixture(implementation, Path(self.directory.name) / ("probe-%s-%d" % (implementation, middle)))
+            try:
+                status = fixture.run({"model": "granite", "moirai_session_id": "new",
+                                      "messages": [{"role": "user", "content": "a" * middle}]})["status"]
+            finally:
+                fixture.close()
+            low, high = (middle, high) if status == 200 else (low, middle)
+        return high
+
+    def test_c_counts_the_prompt_its_frontend_would_tokenize(self):
+        """Hugging Face splits a string at its special tokens and normalizes each piece alone, which is how
+        the engine's frontend (and the C gateway) tokenize a prompt's text segments, and each control token
+        is one token. So the two gateways count a prompt identically and reach the budget at the same length."""
+        python = self.smallest_message_over_budget("python")
+        c = self.smallest_message_over_budget("c")
+        self.assertEqual(c, python)
+
+    def test_a_conversation_that_fits_is_not_compacted(self):
+        turns = ["alpha", "beta"]
+        python = self.conversation("python", turns)
+        c = self.conversation("c", turns)
+        self.assertEqual(c, python)
+        self.assertFalse(any(WARNING in r["body"]["choices"][0]["message"]["content"] for r in c[0]))
+        self.assertEqual(len(c[1]), 2)
+
+    def test_a_summary_that_is_too_large_is_an_error_in_both(self):
+        turns = [self.message("alpha"), self.message("beta")]
+        results = [self.conversation(implementation, turns, compaction={"summary_max_chars": 2000},
+                                     summary="word " * 480) for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        replies, _, canonical = results[1]
+        self.assertEqual([r["status"] for r in replies], [200, 502])
+        self.assertIn("compaction summary is empty or too large", json.dumps(replies[1]["body"]))
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"])  # the failed turn changed nothing
+
+    def test_older_messages_too_large_to_summarize_are_a_conflict_in_both(self):
+        turns = [self.message("alpha"), self.message("beta")]
+        results = [self.conversation(implementation, turns, compaction={"summary_max_chars": 512})
+                   for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        replies = results[1][0]
+        self.assertEqual([r["status"] for r in replies], [200, 409])
+        self.assertIn("too large to summarize safely", json.dumps(replies[1]["body"]))
+
+    def test_c_continues_after_a_summary_that_failed(self):
+        """The turn that hit the failure is an error; the conversation, and the next turn, are intact."""
+        turns = [self.message("alpha"), self.message("beta"), self.message("beta")]
+        replies, prompts, canonical = self.conversation("c", turns, FAKE_MOIRAE_SUMMARY_FAIL="once")
+        self.assertEqual([r["status"] for r in replies], [200, 502, 200])
+        self.assertIn("compaction summary did not complete normally", json.dumps(replies[1]["body"]))
+        self.assertIn(WARNING, replies[2]["body"]["choices"][0]["message"]["content"])
+        # Failed turn: no change. Third turn: compacted from the conversation as the first turn left it.
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 2)
+        self.assertEqual(sum("Earlier conversation summary" in prompt for prompt in prompts), 1)
+
+    def test_c_restores_the_original_session_when_the_replacement_cannot_start(self):
+        """The summary worked, then the replacement session failed to start. The turn is an error, but the
+        original session is running again and the conversation goes on."""
+        trail = Path(self.directory.name) / "trail-restore"
+        # Sessions are created in order: the conversation's own, the summary's, then the replacement (3rd).
+        fixture = self.fixture("c", trail, FAKE_MOIRAE_CREATE_FAIL_AT="3")
+        try:
+            def ask(text, session):
+                return fixture.run({"model": "granite", "moirai_session_id": session,
+                                    "messages": [{"role": "user", "content": text}]})
+
+            first = ask(self.message("alpha"), "new")
+            session = first["body"]["moirai_session_id"]
+            failed = ask(self.message("beta"), session)
+            self.assertEqual(first["status"], 200)
+            self.assertEqual(failed["status"], 502)
+            self.assertIn("simulated session_create failure", json.dumps(failed["body"]))
+            self.assertEqual(len(fixture.state()), 1, "the original session was started again")
+            retried = ask(self.message("beta"), session)
+            self.assertEqual(retried["status"], 200, retried)
+            self.assertIn(WARNING, retried["body"]["choices"][0]["message"]["content"])
+            canonical = json.loads((fixture.root / "ownership" / session / "conversation.json").read_text())
+            self.assertEqual([m["role"] for m in canonical["messages"]], ["user", "assistant"] * 2)
+        finally:
+            fixture.close()
+
+    def test_c_removes_the_sessions_compaction_replaced(self):
+        """Every compaction used to leave the session it replaced on disk until an offline sweep."""
+        fixture = self.fixture("c", Path(self.directory.name) / "trail-cleanup")
+        try:
+            session = "new"
+            for topic in ("alpha", "beta", "gamma"):
+                result = fixture.run({"model": "granite", "moirai_session_id": session,
+                                      "messages": [{"role": "user", "content": self.message(topic)}]})
+                self.assertEqual(result["status"], 200, result)
+                session = result["body"]["moirai_session_id"]
+            engines = [path for path in (fixture.root / "sessions").iterdir() if path.is_dir()]
+            self.assertEqual(len(engines), 1, "only the engine session the conversation is using remains")
+        finally:
+            fixture.close()
+
+    def test_compaction_needs_a_managed_conversation(self):
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = self.fixture(implementation, Path(self.directory.name) / "unmanaged")
+                try:
+                    result = fixture.run({"model": "granite", "messages": [{"role": "user", "content": "hello"}]})
+                    self.assertEqual(result["status"], 502)
+                    self.assertIn("compaction requires a managed conversation", json.dumps(result["body"]))
+                finally:
+                    fixture.close()
+
+    def check_config(self, implementation, model):
+        """Runs --check-config on a configuration holding one model; returns (exit status, stderr)."""
+        path = Path(self.directory.name) / ("config-%s.json" % implementation)
+        command = lambda role: [sys.executable, str(FAKE), role]  # noqa: E731
+        spec = {role: command(role) for role in ("session_create", "backend", "shutdown")}
+        spec.update(input_frontend=command("input"), output_frontend=command("output"))
+        spec.update(model)
+        path.write_text(json.dumps({"models": {"granite": spec}}))
+        launch = [sys.executable, "-m", "moirai"] if implementation == "python" else [str(C_GATEWAY)]
+        run = subprocess.run(launch + ["--check-config", "--config", str(path)], cwd=ROOT,
+                             capture_output=True, text=True, timeout=60)
+        return run.returncode, run.stderr
+
+    def test_configuration_is_checked_the_same_way(self):
+        valid = dict(self.compaction)
+        cases = [
+            (dict(valid, surprise=1), "compaction must be an object with supported fields"),
+            (dict(valid, context_tokens=100), "compaction context_tokens must be at least 512"),
+            (dict(valid, reserve_tokens=1024), "compaction reserve_tokens must be between 128 and context_tokens"),
+            (dict(valid, recent_messages=1), "compaction recent_messages must be between 2 and 50"),
+            (dict(valid, summary_max_chars=100), "compaction summary_max_chars must be between 512 and 100000"),
+        ]
+        for implementation in ("python", "c"):
+            self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",
+                                                                "compaction": valid})[0], 0, implementation)
+            for compaction, message in cases:
+                with self.subTest(implementation=implementation, expected=message):
+                    status, stderr = self.check_config(implementation, {"chat_template": "granite-4.0-h-small",
+                                                                         "compaction": compaction})
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(message, stderr)
+            with self.subTest(implementation=implementation, expected="template"):
+                status, stderr = self.check_config(implementation, {"chat_template": "bitnet-b1.58-2b-4t",
+                                                                     "compaction": valid})
+                self.assertNotEqual(status, 0)
+                self.assertIn("compaction requires a replayable ChatML-style or granite_h template", stderr)
+
+    def test_each_gateway_needs_its_own_tokenizer(self):
+        without_vocabulary = {key: value for key, value in self.compaction.items() if key != "aot_vocabulary"}
+        without_tokenizer = {key: value for key, value in self.compaction.items() if key != "tokenizer"}
+        status, stderr = self.check_config("c", {"chat_template": "granite-4.0-h-small",
+                                                  "compaction": without_vocabulary})
+        self.assertNotEqual(status, 0)
+        self.assertIn("compaction requires aot_vocabulary", stderr)
+        status, stderr = self.check_config("python", {"chat_template": "granite-4.0-h-small",
+                                                       "compaction": without_tokenizer})
+        self.assertNotEqual(status, 0)
+        self.assertIn("compaction requires a local tokenizer JSON path", stderr)
+        # The C gateway does not read the Hugging Face tokenizer, so it may be left out.
+        self.assertEqual(self.check_config("c", {"chat_template": "granite-4.0-h-small",
+                                                  "compaction": without_tokenizer})[0], 0)
+        missing = dict(self.compaction, aot_vocabulary=str(Path(self.directory.name) / "missing.bin"))
+        status, stderr = self.check_config("c", {"chat_template": "granite-4.0-h-small", "compaction": missing})
+        self.assertNotEqual(status, 0)
+        self.assertIn("compaction aot_vocabulary must be an existing file", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
