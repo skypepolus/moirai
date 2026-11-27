@@ -910,10 +910,15 @@ fake engines and unit fixtures.
   stay until `maintenance gc`.
   Still open: a linked session is kept when its conversation is deleted, which
   the sweep collects.
-- **Open: unterminated tool calls (watch).** One malformed Granite reply (valid
-  JSON then `[]}`, no `</tool_call>`) was seen, but only while the leak above was
-  active. It has not recurred; keep the evaluation running before treating it
-  as an engine fault.
+- **Fixed: malformed history calls after compaction.** The unterminated-call reply seen
+  earlier (valid JSON then `[]}`, no `</tool_call>`) recurred, and so did a plain extra `}`:
+  a live Granite chat with history search and a 384-token compaction budget got a 502
+  "invalid client tool request" at the first turn after a compaction, with or without the
+  summary guidance below, so it is the model's habit and not a leak. The history tool's parser
+  (both gateways, and only that tool) now accepts a complete call object followed by nothing
+  but stray brackets, and a call whose closing tag is missing; the object is checked as
+  strictly as before. The same chat then ran to the end: two compactions, and the last turn
+  answered the codename from turn 1. Client-owned and MCP tool calls stay strict.
 - **Fixed: runaway replies.** Granite 4.2 and Mamba-Codestral generated past
   their end tokens into invented turns, but only through the gateway. Both
   gateways sent the special tokens of every non-ChatML template as ordinary text

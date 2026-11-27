@@ -642,6 +642,23 @@ class ParityTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_c_history_call_with_stray_brackets_or_no_closing_tag_still_runs(self):
+        """Granite ends some history calls with an extra "}" or "[]}", or leaves out </tool_call>."""
+        for variant in ({"FAKE_MOIRAE_HISTORY_JUNK": "}"}, {"FAKE_MOIRAE_HISTORY_JUNK": "[]}"},
+                        {"FAKE_MOIRAE_HISTORY_NO_CLOSE": "1"}):
+            with self.subTest(variant=variant):
+                fixture = GatewayFixture("c", dict(variant, FAKE_MOIRAE_HISTORY_TOOL="1",
+                                                   MOIRAI_LIFECYCLE_FAKE_HISTORY="1"))
+                try:
+                    result = fixture.run({
+                        "model": "granite", "moirai_session_id": "new",
+                        "messages": [{"role": "user", "content": "request history"}],
+                    })
+                    self.assertEqual(result["status"], 200, result)
+                    self.assertIn("remembered answer", result["body"]["choices"][0]["message"]["content"])
+                finally:
+                    fixture.close()
+
     def test_c_history_memory_uses_bounded_helper_loop(self):
         fixture = GatewayFixture(
             "c", {

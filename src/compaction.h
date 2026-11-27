@@ -64,6 +64,10 @@ void compaction_digest(const ChatMessage* messages, size_t n, char out[65]);
 int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, Buf* out);
 
 /* The system message that carries `summary` in place of the older messages. */
+#define COMPACTION_SUMMARY_PREFIX "Earlier conversation summary (canonical history remains available):\n"
 void compaction_summary_message(const Buf* summary, Buf* out);
+
+/* Whether `message` is that system message; sets *text and *n to the summary it carries. */
+int compaction_is_summary(const ChatMessage* message, const char** text, size_t* n);
 
 #endif

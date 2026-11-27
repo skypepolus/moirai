@@ -98,9 +98,11 @@ elif role == "output":
                     out.flush()
                     continue
                 if "request history" in text:
+                    junk = os.environ.get("FAKE_MOIRAE_HISTORY_JUNK", "").encode()
+                    close = b"" if os.environ.get("FAKE_MOIRAE_HISTORY_NO_CLOSE") else b"\x1d</tool_call>\x1a"
                     out.write(b'\x02\x1d<tool_call>\x1a\x1e'
                               b'{"name":"history_semantic_search","arguments":'
-                              b'{"query":"old fact"}}\x1a\x1d</tool_call>\x1a\x03')
+                              b'{"query":"old fact"}}' + junk + b'\x1a' + close + b'\x03')
                     out.flush()
                     continue
             if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):

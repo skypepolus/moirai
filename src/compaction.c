@@ -187,8 +187,18 @@ int compaction_summary_text(const Compaction* c, const char* text, size_t n, Buf
 }
 
 void compaction_summary_message(const Buf* summary, Buf* out) {
-    buf_puts(out, "Earlier conversation summary (canonical history remains available):\n");
+    buf_puts(out, COMPACTION_SUMMARY_PREFIX);
     buf_put(out, summary->p ? summary->p : "", summary->n);
+}
+
+int compaction_is_summary(const ChatMessage* message, const char** text, size_t* n) {
+    size_t prefix = sizeof COMPACTION_SUMMARY_PREFIX - 1;
+    if (message->role_n != 6 || memcmp(message->role, "system", 6) || message->content_n < prefix ||
+        memcmp(message->content, COMPACTION_SUMMARY_PREFIX, prefix))
+        return 0;
+    *text = message->content + prefix;
+    *n = message->content_n - prefix;
+    return 1;
 }
 
 static int style_supports_compaction(const char* style) {

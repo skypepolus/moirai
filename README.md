@@ -670,6 +670,13 @@ final answer. This verifies provenance independently of the chat model, but
 the QA model's answer-relevance quality still requires model-specific
 evaluation. It is not enabled by default.
 
+History search and compaction work together. The index covers the whole canonical
+conversation, so messages that compaction summarized away stay searchable, and a session
+started by a compaction is seeded with the search tool. Its tool prompt carries the summary,
+marked as context to verify through history search, in both gateways. The gateway also
+tolerates the two slips Granite makes in a search call, stray closing brackets after the call
+and a missing `</tool_call>`; any other malformed call is still refused.
+
 The whole model response is buffered before classification, so SSE and terminal
 output arrive only after generation; tool requests are never shown as answers.
 Indexing and model loading add latency. This is disabled by default, does not

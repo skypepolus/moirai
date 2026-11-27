@@ -257,6 +257,25 @@ class CompactionParityTests(unittest.TestCase):
         # A turn after a compaction goes to the same session, so its prompt is only the new message.
         self.assertGreaterEqual(len([prompt for prompt in prompts if prompt.startswith("note ")]), 4)
 
+    def test_c_history_search_survives_compaction_and_the_summary_says_how_far_to_trust_it(self):
+        """A compacted session still offers the history tool, and the summary is part of its tool prompt."""
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        replies, prompts, canonical = self.conversation(
+            "c", turns, FAKE_MOIRAE_HISTORY_TOOL="1", MOIRAI_LIFECYCLE_FAKE_HISTORY="1")
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        seeded = [prompt for prompt in prompts
+                  if prompt.startswith("<|start_of_role|>system<|end_of_role|>You may call only the listed tools")]
+        self.assertEqual(len(seeded), 3, "the first turn and each compaction start a session with the tool")
+        for prompt in seeded:
+            self.assertIn("history_semantic_search", prompt)
+        for prompt in seeded[1:]:
+            system = prompt.split("<|end_of_text|>", 1)[0]
+            self.assertIn("\nEarlier canonical conversation summary:\n" + SUMMARY, system)
+            self.assertIn("Verify uncertain facts through history search.", system)
+            self.assertEqual(prompt.count("Earlier conversation summary"), 0, "the summary is not repeated as a turn")
+        self.assertNotIn("Earlier canonical conversation summary", seeded[0])
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
+
     def test_compaction_needs_a_managed_conversation(self):
         for implementation in ("python", "c"):
             with self.subTest(implementation=implementation):

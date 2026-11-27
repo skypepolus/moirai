@@ -103,6 +103,21 @@ class HistoryMemoryTests(unittest.TestCase):
                                        ("text", "x" * (history_memory.MAX_CALL_BYTES + 1)),
                                        ("control", "</tool_call>")])
 
+    def test_a_history_call_may_end_with_stray_brackets_or_lack_its_closing_tag(self):
+        call = '{"name":"history_semantic_search","arguments":{"query":"cat"}}'
+        open_tag, close_tag = ("control", "<tool_call>"), ("control", "</tool_call>")
+        for text, closed in ((call + "}", True), (call + "[]}", True), (call + " }\n", True), (call, False)):
+            events = [open_tag, ("text", text)] + ([close_tag] if closed else [])
+            self.assertEqual(history_memory.parse_call(events), "cat", (text, closed))
+        for text in (call + "x", call + '{"a":1}', call + "]}x",
+                     '{"name":"history_semantic_search","arguments":{"query":"a"}',
+                     '{"name":"history_semantic_search","arguments":{"query":"a","query":"b"}}}',
+                     '{"name":"history_semantic_search","arguments":{"query":"a","extra":1}}}'):
+            with self.assertRaises(ValueError, msg=text):
+                history_memory.parse_call([open_tag, ("text", text), close_tag])
+        with self.assertRaises(ValueError):
+            history_memory.parse_call([open_tag, close_tag])
+
     def test_quoted_text_is_not_executed_and_invalid_framing_fails_closed(self):
         quoted = '<tool_call>{"name":"history_semantic_search"}</tool_call>'
         session = self.events([[("text", quoted), ("end", "ETX")]])

@@ -808,9 +808,40 @@ static void mcp_response_prompt(const char* name, size_t name_n, const char* hel
         buf_free(&response); buf_free(&envelope); json_free(value);
 }
 
+/* The length of the first balanced JSON object of text when only stray brackets and whitespace follow
+ * it (Granite sometimes ends a call with an extra "}" or "[]}"), else n. */
+static size_t object_length(const char* text, size_t n) {
+    size_t i = 0;
+    while (i < n && isspace((unsigned char)text[i])) i++;
+    if (i == n || text[i] != '{') return n;
+    int depth = 0, in_string = 0, escaped = 0;
+    for (; i < n; i++) {
+        char ch = text[i];
+        if (in_string) {
+            if (escaped) escaped = 0;
+            else if (ch == '\\') escaped = 1;
+            else if (ch == '"') in_string = 0;
+        } else if (ch == '"') {
+            in_string = 1;
+        } else if (ch == '{') {
+            depth++;
+        } else if (ch == '}' && --depth == 0) {
+            for (size_t rest = i + 1; rest < n; rest++)
+                if (!strchr("[]{} \t\r\n", text[rest])) return n;
+            return i + 1;
+        }
+    }
+    return n;
+}
+
 static int parse_tool_call(Reply* reply) {
-    if (reply->tool_state != 2 || reply->tool_text.n > 16384) return 0;
-    JVal* call = json_parse(reply->tool_text.p, reply->tool_text.n);
+    /* Only the history tool, whose calls are read-only and fully checked, gets this leniency. */
+    int lenient = reply->ntools == 1 && !reply->tools[0].client_owned &&
+                  !strcmp(reply->tools[0].name, "history_semantic_search");
+    if (reply->tool_text.n > 16384 || !(reply->tool_state == 2 || (lenient && reply->tool_state == 1))) return 0;
+    size_t length = lenient ? object_length(reply->tool_text.p ? reply->tool_text.p : "", reply->tool_text.n)
+                            : reply->tool_text.n;
+    JVal* call = json_parse(reply->tool_text.p, length);
     const JVal* name_value = json_get(call, "name");
     const char* name = json_str(name_value);
     const JVal* arguments = json_get(call, "arguments");

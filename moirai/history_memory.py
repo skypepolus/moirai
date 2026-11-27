@@ -154,15 +154,48 @@ def _json_object(text):
     return value
 
 
+_STRAY = frozenset("[]{} \t\r\n")
+
+
+def _object_prefix(text):
+    """The first JSON object of `text` when only stray brackets follow it, else `text` unchanged.
+
+    Granite sometimes ends a call with an extra "}" or with "[]}". The object itself is still checked
+    as strictly as any other.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith("{"):
+        return text
+    depth, in_string, escaped = 0, False, False
+    for index, char in enumerate(stripped):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return stripped[:index + 1] if set(stripped[index + 1:]) <= _STRAY else text
+    return text
+
+
 def parse_call(events):
-    if (len(events) < 3 or events[0] != ("control", "<tool_call>") or
-            events[-1] != ("control", "</tool_call>") or
-            any(kind != "text" for kind, _ in events[1:-1])):
+    """The query of a history tool call; the closing tag may be missing, and stray brackets may follow."""
+    body = events[1:-1] if events and events[-1] == ("control", "</tool_call>") else events[1:]
+    if (len(events) < 2 or events[0] != ("control", "<tool_call>") or not body
+            or any(kind != "text" for kind, _ in body)):
         raise ValueError("invalid tool-call framing")
-    text = "".join(value for _, value in events[1:-1])
+    text = "".join(value for _, value in body)
     if len(text.encode("utf-8")) > MAX_CALL_BYTES:
         raise ValueError("tool call exceeds size limit")
-    call = _json_object(text)
+    call = _json_object(_object_prefix(text))
     if set(call) != {"name", "arguments"} or call["name"] != TOOL_NAME:
         raise ValueError("unsupported tool call")
     arguments = call["arguments"]
