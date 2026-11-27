@@ -113,6 +113,12 @@ class ReplyParser:
                 except ValueError:
                     pass
         else:
+            # The frontend writes a held incomplete character as bytes before a control token, so it
+            # ends here and must not join the text that follows.
+            tail = self._decoder.decode(b"", final=True)
+            self._decoder.reset()
+            if tail:
+                yield ("text", tail)
             yield ("control", data.decode("utf-8", "replace"))
             return
         if text:

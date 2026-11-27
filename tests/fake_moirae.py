@@ -148,6 +148,11 @@ elif role == "output":
                           (b"\x18" if failing else b"\x03"))
                 out.flush()
                 continue
+            if os.environ.get("FAKE_MOIRAE_BROKEN_CHARACTER"):
+                # "a", the first two bytes of a three-byte character, a control token, then "x".
+                out.write(b"\x02\x1ea\x1a\x1f\\xE2\x1a\x1f\\x82\x1a\x1d<think>\x1a\x1ex\x1a\x03")
+                out.flush()
+                continue
             if os.environ.get("FAKE_MOIRAE_CONTROL"):
                 out.write(b"\x02\x1dthink\x1a\x1eecho: \x1a")
             else:

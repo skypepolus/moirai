@@ -311,6 +311,11 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(c["status"], 400)
         self.assertEqual(c["state"], [], "no engine session may be started")
 
+    def test_a_held_incomplete_character_ends_at_a_control_token_in_both_gateways(self):
+        python, c = self._results(SCENARIOS[0]["payload"], {"FAKE_MOIRAE_BROKEN_CHARACTER": "1"})
+        self.assertEqual(c, python)
+        self.assertEqual(c["body"]["choices"][0]["message"]["content"], "a\ufffd<think>x")
+
     def test_catalog_frames_and_exact_reuse_match(self):
         for template in ("qwen2.5-32b", "granite-4.0-h-small"):
             fixtures = []

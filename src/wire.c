@@ -106,6 +106,11 @@ static void finish_segment(WireParser* p, WireHandler h, void* ctx) {
     int kind = p->segment;
     p->segment = 0;
     if (kind == WIRE_GS) {
+        /* A held incomplete character ends before a control token; see wire.py. */
+        if (p->npend) {
+            h(ctx, WIRE_TEXT, "\xEF\xBF\xBD", 3);
+            p->npend = 0;
+        }
         h(ctx, WIRE_CONTROL, p->seg.p ? p->seg.p : "", p->seg.n);
     } else {
         Buf text = {0};
