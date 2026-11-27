@@ -47,6 +47,26 @@ class QueueTimeoutError(BusyError):
     pass
 
 
+# The engine marks a session whose context or history is full in its metadata (PROTOCOL.md).
+_META_MAGIC, _META_VERSION, _META_STATUS = b"MOIRAE01", 4, 52
+_STATUS_FULL = (4, 5)  # context full, history full
+
+
+def _session_is_full(session_root, session_id):
+    """Whether the engine marked this session full, so the next prompt would be refused."""
+    if not isinstance(session_id, str):
+        return False
+    path = os.path.join(os.path.expanduser(session_root), session_id, "context.meta")
+    try:
+        with open(path, "rb") as source:
+            meta = source.read(_META_STATUS + 4)
+    except OSError:
+        return False
+    return (len(meta) == _META_STATUS + 4 and meta[:8] == _META_MAGIC
+            and int.from_bytes(meta[8:12], "little") == _META_VERSION
+            and int.from_bytes(meta[_META_STATUS:_META_STATUS + 4], "little") in _STATUS_FULL)
+
+
 def _discard_engine_session(session_root, session_id):
     from .maintenance import discard_engine_session
     return discard_engine_session(session_root, session_id)
@@ -190,7 +210,7 @@ class Session:
                 time.sleep(0.1)
 
     def send(self, message, raw=False):
-        self.healthy = False
+        was_healthy, self.healthy = self.healthy, False
         args = _expand(self.cfg["input_frontend"]) + ["--session-id", self.id]
         if raw:
             args.append("--raw")
@@ -204,6 +224,7 @@ class Session:
                 continue
             detail = run.stderr.decode("utf-8", "replace").strip()
             if any(marker in detail for marker in PROMPT_TOO_LONG):
+                self.healthy = was_healthy  # the engine took none of the prompt
                 raise ContextLengthError("prompt rejected: " + detail)
             raise EngineError("prompt rejected: " + detail)
         raise EngineError("session stayed busy")
@@ -504,7 +525,11 @@ class Coordinator:
         state = self._rolling_summary(prompt_messages)
         raw = prompt_messages[state["covers"]:] if state else prompt_messages
         effective = compaction.compacted_messages(state["summary"], raw) if state else raw
-        if not compaction.needed(config, template, effective):
+        # A reply cut off by the end of the context leaves the session full; the estimate need not see it
+        # (tool prompts, for one, take room it does not count). Compact then, if there is anything to.
+        full = (reuse and self._session is not None and compaction.split(config, raw)[0] != []
+                and _session_is_full(self.session_root, self._session.id))
+        if not full and not compaction.needed(config, template, effective):
             if state is None:
                 return prompt_messages, reuse, None, False
             live = self._session is not None and self._session.id == state["engine"]
@@ -654,7 +679,13 @@ class Coordinator:
         reason = None
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") == "chatml")
-            session.send(message, raw=raw_template)
+            try:
+                session.send(message, raw=raw_template)
+            except ContextLengthError:
+                # The engine took none of the prompt, so the turn never happened and the chat can go on.
+                conversation.abandon()
+                self._drop()
+                raise
             if client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events)
             elif memory is not None and orchestration is not None:

@@ -147,6 +147,22 @@ class CompactionParityTests(unittest.TestCase):
         c = self.smallest_message_over_budget("c")
         self.assertEqual(c, python)
 
+    def test_a_session_the_engine_filled_is_compacted_though_the_estimate_fits(self):
+        """A reply cut off by the end of the context leaves the engine's session full, and it refuses the
+        next prompt. The gateways read that from the session metadata and compact instead of failing."""
+        turns = ["alpha " * 20, "beta"]
+        python = self.conversation("python", turns, FAKE_MOIRAE_FULL_AFTER="50")
+        c = self.conversation("c", turns, FAKE_MOIRAE_FULL_AFTER="50")
+        self.assertEqual(c, python)
+        replies, prompts, canonical = c
+        self.assertEqual([r["status"] for r in replies], [200, 200])
+        self.assertEqual([WARNING in r["body"]["choices"][0]["message"]["content"] for r in replies],
+                         [False, True])
+        self.assertEqual(len(prompts), 3, prompts)  # turn 1, the summary request, the seeded session
+        self.assertIn(SUMMARY, prompts[2])
+        self.assertIn("beta", prompts[2])
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 2)
+
     def test_a_conversation_that_fits_is_not_compacted(self):
         turns = ["alpha", "beta"]
         python = self.conversation("python", turns)

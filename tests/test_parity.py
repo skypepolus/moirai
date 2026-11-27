@@ -246,6 +246,44 @@ class ParityTests(unittest.TestCase):
         for result in self._results({"messages": [{"role": "user", "content": "hello"}]}, env):
             self.assertEqual(result["status"], 200)
 
+    def test_a_managed_conversation_goes_on_after_a_prompt_that_did_not_fit(self):
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_MAX_PROMPT": "300"})
+            try:
+                first = fixture.run({"model": "granite", "moirai_session_id": "new",
+                                     "messages": [{"role": "user", "content": "hello"}]})
+                session = first["body"]["moirai_session_id"]
+                refused = fixture.run({"model": "granite", "moirai_session_id": session,
+                                       "messages": [{"role": "user", "content": "word " * 200}]})
+                self.assertEqual(refused["status"], 400, (implementation, refused))
+                again = fixture.run({"model": "granite", "moirai_session_id": session,
+                                     "messages": [{"role": "user", "content": "short"}]})
+                self.assertEqual(again["status"], 200, (implementation, again))
+            finally:
+                fixture.close()
+
+    def test_a_full_session_without_compaction_is_a_context_length_error_in_both(self):
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_FULL_AFTER": "50"})
+            try:
+                first = fixture.run({"model": "granite", "moirai_session_id": "new",
+                                     "messages": [{"role": "user", "content": "alpha " * 20}]})
+                self.assertEqual(first["status"], 200, (implementation, first))
+                session = first["body"]["moirai_session_id"]
+                second = fixture.run({"model": "granite", "moirai_session_id": session,
+                                      "messages": [{"role": "user", "content": "beta"}]})
+                second["body"]["error"].pop("moirai_session_id", None)
+                results.append(second)
+            finally:
+                fixture.close()
+        python, c = results
+        self.assertIn("context is full", python["body"]["error"].pop("message"))
+        self.assertIn("context is full", c["body"]["error"].pop("message"))
+        self.assertEqual(c, python)
+        self.assertEqual(c["status"], 400)
+        self.assertEqual(c["body"]["error"]["code"], "context_length_exceeded")
+
     def test_a_streamed_prompt_that_does_not_fit_reports_the_code(self):
         payload = {"stream": True, "messages": [{"role": "user", "content": "word " * 200}]}
         for implementation in ("python", "c"):

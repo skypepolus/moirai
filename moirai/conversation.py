@@ -176,9 +176,17 @@ class Conversation:
         self.add_link(session, session_root, revision)
 
     def begin(self, user, replayable):
+        self._before_turn = self.data["replayable"]
         self.data["pending"] = True
         self.data["pending_user"] = user
         self.data["replayable"] = self.data["replayable"] and replayable
+        self.save()
+
+    def abandon(self):
+        """Takes back a turn the engine refused before it read any of the prompt."""
+        self.data["pending"] = False
+        self.data["pending_user"] = None
+        self.data["replayable"] = self._before_turn
         self.save()
 
     def set_status(self, status):

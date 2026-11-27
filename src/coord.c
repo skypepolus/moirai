@@ -268,6 +268,24 @@ static int session_dir_exists(Coord* c, const char* id, char* err, size_t errlen
     return 0;
 }
 
+/*
+ * The engine marks a session whose context or history is full in context.meta (PROTOCOL.md): the magic, the
+ * layout version and, at offset 52, the status word. A full session refuses the next prompt.
+ */
+static int session_is_full(const Coord* c, const char* id) {
+    char path[1024];
+    unsigned char meta[56];
+    snprintf(path, sizeof path, "%s/%s/context.meta", c->root, id);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t got = fread(meta, 1, sizeof meta, f);
+    fclose(f);
+    if (got != sizeof meta || memcmp(meta, "MOIRAE01", 8) != 0) return 0;
+    unsigned version = meta[8] | meta[9] << 8 | meta[10] << 16 | (unsigned)meta[11] << 24;
+    unsigned status = meta[52] | meta[53] << 8 | meta[54] << 16 | (unsigned)meta[55] << 24;
+    return version == 4 && (status == 4 || status == 5);
+}
+
 static int wait_ready(Coord* c, Session* s, char* err, size_t errlen) {
     char path[1024];
     int ready = 0;
@@ -1194,7 +1212,11 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                 measured = compacted;
                 measured_n = 1 + raw_n;
             }
-            int needed = over_budget(model, measured, measured_n, err, errlen);
+            /* A reply cut off by the end of the context leaves the session full, which the estimate need not
+             * see; compact then, if there is anything to compact. */
+            int full = reuse && c->cur && compaction_split(model->compaction, raw, raw_n) > 0 &&
+                       session_is_full(c, c->cur->id);
+            int needed = full ? 1 : over_budget(model, measured, measured_n, err, errlen);
             if (needed < 0) {
                 compaction_failed = 1;
             } else if (!needed) {
@@ -1247,6 +1269,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     Buf prompt = {0};
     TextCollector collector = {emit, ctx, {0}, 0};
     Session* s = NULL;
+    int kept = 0;
     if (!compaction_failed) {
         if (!reuse && !did_compact) {
             session_discard(c, c->cur);
@@ -1256,9 +1279,13 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         int raw = render_prompt(model, prompt_messages, prompt_n, tools, ntools,
                                 !reuse, &prompt);
         if (did_compact) emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
-        if (s && session_send(s, &prompt, raw, err, errlen) == 0 &&
-            session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
-            rc = 0;
+        if (s) {
+            int sent = session_send(s, &prompt, raw, err, errlen);
+            if (sent == 0 && session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
+                rc = 0;
+            /* The engine took none of a prompt it refused for its size, so a session in use stays good. */
+            kept = sent != 0 && reuse && prompt_too_long(err);
+        }
     }
     buf_free(&prompt);
     if (compaction_failed) {
@@ -1268,7 +1295,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                  collector.text.p ? collector.text.p : "");
         write_managed_conversation(c, s->messages, s->nmessages);
         if (retired[0] && !engine_keep_requested()) engine_session_remove(c->root, retired);
-    } else {
+    } else if (!kept) {
         session_discard(c, c->cur);
         c->cur = NULL;
     }

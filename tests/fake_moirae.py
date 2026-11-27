@@ -48,7 +48,28 @@ elif role == "input":
     if os.path.exists(os.path.join(d, "busy")):
         sys.stdout.buffer.write(b"\x15")
     else:
-        with open(os.path.join(d, "input_frames"), "ab") as f:
+        meta_path = os.path.join(d, "context.meta")
+        if os.path.exists(meta_path):
+            # The engine marked this session full after a reply (see FAKE_MOIRAE_FULL_AFTER below).
+            print("[Input Frontend] Prompt exceeds the context window: the session's context is full "
+                  "(status 4).", file=sys.stderr)
+            sys.stdout.buffer.write(b"\x18")
+            sys.stdout.buffer.flush()
+            sys.exit(1)
+        frames_path = os.path.join(d, "input_frames")
+        used = os.path.getsize(frames_path) if os.path.exists(frames_path) else 0
+        full_after = os.environ.get("FAKE_MOIRAE_FULL_AFTER")
+        if full_after and used + len(data) > int(full_after):
+            # The reply to this prompt fills the session: mark it full the way the engine does, in the
+            # layout of include/qwen_session.h (magic, version 4, struct size, status at offset 52).
+            meta = bytearray(296)
+            meta[0:8] = b"MOIRAE01"
+            meta[8:12] = (4).to_bytes(4, "little")
+            meta[12:16] = (296).to_bytes(4, "little")
+            meta[52:56] = (4).to_bytes(4, "little")
+            with os.fdopen(os.open(meta_path, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as f:
+                f.write(meta)
+        with open(frames_path, "ab") as f:
             f.write(data)
         segments = []
         index = 1

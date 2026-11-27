@@ -4,6 +4,20 @@
 
 ### Added
 
+- A reply that ends because the context is full (ETB) no longer ends the conversation. With
+  `compaction` configured, both gateways read the engine's session status before the next turn and,
+  when the session is full, summarize the older messages and continue in a fresh session, even if
+  their own estimate says the prompt fits (tool prompts and the model's reply take room it does not
+  count). Without compaction the next turn is HTTP 400 `context_length_exceeded`, as before, but the
+  input frontends now say so: before, a full session answered "Session is not ready (status 4)" (502),
+  and a raw prompt that filled the window answered that it "names a control token the model does not
+  have". The RWKV tokenizer now also says "Prompt exceeds the token limit". A prompt the engine
+  refuses for size no longer ruins a managed conversation: the Python gateway had left the turn
+  pending and the conversation unclean (so every later turn was 409), and the C gateway discarded
+  the live session; both now keep the conversation and the session, and the next turn works.
+  Recurrent models that start their history over (RWKV-7, Mamba-Codestral) are summarized too when
+  their session is marked full, which they would not need.
+
 - One session can offer history search and MCP tools together, in both gateways. A model
   configured with `history_memory` and `mcp_orchestration` (Granite 4.0 H Small) gets one tool prompt
   with the MCP tools and `history_semantic_search`; each call is run by its name, in any order within
