@@ -737,7 +737,10 @@ owns the same-session suspend/resume and bounds the read-only history tool loop.
 Pressure and history fixtures pass with the same engine session and raw
 follow-up framing. Compaction replacement in C swaps the active prompt and keeps the
 canonical history whole: the live session is closed, a temporary session summarizes the older
-messages, and a fresh session is seeded with the summary and the recent turns.
+messages, and a fresh session is seeded with the summary and the recent turns. The summary rolls
+forward in both gateways: later turns reuse it, and it is refreshed only when the compacted
+prompt outgrows the budget again, from what it does not cover yet, in runs that fit
+`summary_max_chars` (`test_summaries_roll_forward_and_a_long_chat_never_hits_the_summary_limit`).
 
 Phase 13's supported scope is now complete: C has exact clean engine-link
 handoff, and active compaction replacement is implemented behind its own gate

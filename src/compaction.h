@@ -44,9 +44,21 @@ int compaction_needed(const Compaction* compaction, long tokens);
 /* How many leading messages to summarize; 0 when none can be without losing the recent ones. */
 size_t compaction_split(const Compaction* compaction, const ChatMessage* messages, size_t n);
 
-/* The request that asks a model to summarize messages[0..n). -1 when they are too large. */
+/*
+ * The request that asks a model to summarize messages[0..n), after the summary `prior` of what came
+ * before it (NULL or empty for none). -1 when the messages are too large for one request.
+ */
 int compaction_summary_request(const Compaction* compaction, const ChatMessage* messages, size_t n,
-                               Buf* out);
+                               const Buf* prior, Buf* out);
+
+/*
+ * Where the run of messages that starts at `from` and fits one summary request ends (exclusive), so
+ * a long prefix is summarized in turns; 0 when messages[from..n) holds a message too large for one.
+ */
+size_t compaction_chunk_end(const Compaction* compaction, const ChatMessage* messages, size_t from, size_t n);
+
+/* Identifies messages[0..n) (64 hex digits), so a stored summary is used only for the history it covers. */
+void compaction_digest(const ChatMessage* messages, size_t n, char out[65]);
 
 /* The summary with surrounding whitespace removed, or -1 when it is empty or too large. */
 int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, Buf* out);

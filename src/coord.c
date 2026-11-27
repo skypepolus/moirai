@@ -1020,34 +1020,56 @@ static void collect_summary(void* ctx, int control, const char* text, size_t n) 
     if (!control) buf_put((Buf*)ctx, text, n);
 }
 
-/* Asks a temporary session of the same model to summarize `old`; see compaction.h.
- * Returns -2 when the older messages are too large to summarize, which Python reports as a conflict. */
-static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_t nold, Buf* summary,
-                     char* err, size_t errlen) {
-    Buf request = {0}, prompt = {0}, reply = {0};
-    if (compaction_summary_request(model->compaction, old, nold, &request) != 0) {
-        snprintf(err, errlen, "conversation prefix is too large to summarize safely in one request");
+/* Asks temporary sessions of the same model to summarize `old`, a run at a time, each run after the
+ * summary of the ones before it and of `prior`; see compaction.h.
+ * Returns -2 when a message is too large to summarize, which Python reports as a conflict. */
+static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_t nold, const Buf* prior,
+                     Buf* summary, char* err, size_t errlen) {
+    for (size_t from = 0; from < nold;) {
+        size_t end = compaction_chunk_end(model->compaction, old, from, nold);
+        if (end == 0) {
+            snprintf(err, errlen, "conversation prefix is too large to summarize safely in one request");
+            return -2;
+        }
+        from = end;
+    }
+    Buf carried = {0};
+    if (prior && prior->n) buf_put(&carried, prior->p, prior->n);
+    int rc = 0;
+    for (size_t from = 0; rc == 0 && from < nold;) {
+        size_t end = compaction_chunk_end(model->compaction, old, from, nold);
+        Buf request = {0}, prompt = {0}, reply = {0}, text = {0};
+        compaction_summary_request(model->compaction, old + from, end - from, &carried, &request);
+        char role[] = "user";
+        ChatMessage user = {role, request.p, sizeof role - 1, request.n};
+        int raw = render_prompt(model, &user, 1, NULL, 0, 1, &prompt);
+        Session* temporary = session_open(c, model, err, errlen);
+        int done = -1, stop = 0;
+        if (temporary && session_send(temporary, &prompt, raw, err, errlen) == 0 &&
+            session_reply(c, temporary, collect_summary, &reply, &stop, err, errlen) == 0) {
+            if (stop != 0x03)
+                snprintf(err, errlen, "compaction summary did not complete normally");
+            else if (compaction_summary_text(model->compaction, reply.p ? reply.p : "", reply.n, &text) != 0)
+                snprintf(err, errlen, "compaction summary is empty or too large");
+            else
+                done = 0;
+        }
+        session_discard(c, temporary);
+        if (done == 0) {
+            buf_free(&carried);
+            carried = text;
+            text = (Buf){0};
+            from = end;
+        } else {
+            rc = -1;
+        }
         buf_free(&request);
-        return -2;
+        buf_free(&prompt);
+        buf_free(&reply);
+        buf_free(&text);
     }
-    char role[] = "user";
-    ChatMessage user = {role, request.p, sizeof role - 1, request.n};
-    int raw = render_prompt(model, &user, 1, NULL, 0, 1, &prompt);
-    Session* temporary = session_open(c, model, err, errlen);
-    int rc = -1, end = 0;
-    if (temporary && session_send(temporary, &prompt, raw, err, errlen) == 0 &&
-        session_reply(c, temporary, collect_summary, &reply, &end, err, errlen) == 0) {
-        if (end != 0x03)
-            snprintf(err, errlen, "compaction summary did not complete normally");
-        else if (compaction_summary_text(model->compaction, reply.p ? reply.p : "", reply.n, summary) != 0)
-            snprintf(err, errlen, "compaction summary is empty or too large");
-        else
-            rc = 0;
-    }
-    session_discard(c, temporary);
-    buf_free(&request);
-    buf_free(&prompt);
-    buf_free(&reply);
+    if (rc == 0) *summary = carried;
+    else buf_free(&carried);
     return rc;
 }
 
@@ -1057,7 +1079,8 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
  * fails, it is started again from its saved conversation so the chat can go on.
  */
 static int compact(Coord* c, const Model* model, int continuing, const ChatMessage* old, size_t nold,
-                   Buf* summary, char* retired, size_t retired_n, char* err, size_t errlen) {
+                   const Buf* prior, Buf* summary, char* retired, size_t retired_n, char* err,
+                   size_t errlen) {
     char original[sizeof c->cur->id] = "";
     if (c->cur) {
         if (continuing) {
@@ -1068,7 +1091,7 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
         }
         c->cur = NULL;
     }
-    int rc = summarize(c, model, old, nold, summary, err, errlen);
+    int rc = summarize(c, model, old, nold, prior, summary, err, errlen);
     if (rc == 0) {
         c->cur = session_open(c, model, err, errlen);
         if (!c->cur) rc = -1;
@@ -1130,35 +1153,82 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     char retired[sizeof c->cur->id] = ""; /* the session compaction replaced, removed after a good turn */
     int compaction_failed = 0, did_compact = 0, conflict = 0;
     if (model->compaction) {
-        int needed = 0;
         if (!c->managed) {
             snprintf(err, errlen, "compaction requires a managed conversation");
             compaction_failed = 1;
-        } else if ((needed = over_budget(model, effective, effective_n, err, errlen)) < 0) {
-            compaction_failed = 1;
-        } else if (needed) {
-            size_t nold = compaction_split(model->compaction, effective, effective_n);
-            int status = 0;
-            if (nold == 0) {
-                snprintf(err, errlen, "conversation cannot be compacted while preserving recent messages");
-                compaction_failed = 1;
-            } else if ((status = compact(c, model, reuse, effective, nold, &summary, retired, sizeof retired,
-                                         err, errlen)) != 0) {
-                compaction_failed = 1;
-                conflict = status == -2;
-            } else {
-                static char system_role[] = "system";
-                compaction_summary_message(&summary, &summary_message);
-                size_t recent = effective_n - nold;
-                compacted = calloc(1 + recent, sizeof *compacted);
+        } else {
+            /* A stored summary stands for the first `covers` messages, if they are still the same. */
+            char digest[65] = "";
+            int rolled = c->rolling.summary && c->rolling.covers < effective_n &&
+                         !strcmp(c->rolling.conversation, c->managed_id);
+            if (rolled) {
+                compaction_digest(effective, c->rolling.covers, digest);
+                rolled = !strcmp(digest, c->rolling.digest);
+            }
+            size_t covers = rolled ? c->rolling.covers : 0;
+            ChatMessage* raw = effective + covers;
+            size_t raw_n = effective_n - covers;
+            ChatMessage* measured = effective;
+            size_t measured_n = effective_n;
+            Buf prior = {0};
+            static char system_role[] = "system";
+            if (rolled) {
+                buf_put(&prior, c->rolling.summary, c->rolling.summary_n);
+                compaction_summary_message(&prior, &summary_message);
+                compacted = calloc(1 + raw_n, sizeof *compacted);
                 compacted[0] = (ChatMessage){system_role, summary_message.p, sizeof system_role - 1,
                                              summary_message.n};
-                memcpy(compacted + 1, effective + nold, recent * sizeof *compacted);
-                prompt_messages = compacted;
-                prompt_n = 1 + recent;
-                did_compact = 1;
-                reuse = 0; /* the replacement session starts empty */
+                memcpy(compacted + 1, raw, raw_n * sizeof *compacted);
+                measured = compacted;
+                measured_n = 1 + raw_n;
             }
+            int needed = over_budget(model, measured, measured_n, err, errlen);
+            if (needed < 0) {
+                compaction_failed = 1;
+            } else if (!needed) {
+                if (rolled) {
+                    prompt_messages = compacted;
+                    prompt_n = measured_n;
+                    reuse = reuse && c->cur && !strcmp(c->cur->id, c->rolling.engine);
+                }
+            } else {
+                size_t nold = compaction_split(model->compaction, raw, raw_n);
+                int status = 0;
+                Buf fresh = {0};
+                if (nold == 0) {
+                    snprintf(err, errlen, "conversation cannot be compacted while preserving recent messages");
+                    compaction_failed = 1;
+                } else if ((status = compact(c, model, reuse, raw, nold, rolled ? &prior : NULL, &fresh, retired,
+                                             sizeof retired, err, errlen)) != 0) {
+                    compaction_failed = 1;
+                    conflict = status == -2;
+                } else {
+                    free(compacted);
+                    buf_free(&summary_message);
+                    summary_message = (Buf){0};
+                    compaction_summary_message(&fresh, &summary_message);
+                    size_t recent = raw_n - nold;
+                    compacted = calloc(1 + recent, sizeof *compacted);
+                    compacted[0] = (ChatMessage){system_role, summary_message.p, sizeof system_role - 1,
+                                                 summary_message.n};
+                    memcpy(compacted + 1, raw + nold, recent * sizeof *compacted);
+                    prompt_messages = compacted;
+                    prompt_n = 1 + recent;
+                    did_compact = 1;
+                    reuse = 0; /* the replacement session starts empty */
+                    free(c->rolling.summary);
+                    c->rolling.summary = malloc(fresh.n + 1);
+                    memcpy(c->rolling.summary, fresh.p ? fresh.p : "", fresh.n);
+                    c->rolling.summary[fresh.n] = '\0';
+                    c->rolling.summary_n = fresh.n;
+                    c->rolling.covers = covers + nold;
+                    compaction_digest(effective, c->rolling.covers, c->rolling.digest);
+                    snprintf(c->rolling.conversation, sizeof c->rolling.conversation, "%s", c->managed_id);
+                    snprintf(c->rolling.engine, sizeof c->rolling.engine, "%s", c->cur->id);
+                }
+                buf_free(&fresh);
+            }
+            buf_free(&prior);
         }
     }
 
@@ -1488,6 +1558,8 @@ void coord_close(Coord* c) {
     pthread_mutex_lock(&c->lock);
     session_discard(c, c->cur);
     c->cur = NULL;
+    free(c->rolling.summary);
+    c->rolling.summary = NULL;
     if (c->owner_fd >= 0) close(c->owner_fd);
     if (c->conversation_fd >= 0) close(c->conversation_fd);
     c->owner_fd = c->conversation_fd = -1;

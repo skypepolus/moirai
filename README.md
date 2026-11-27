@@ -715,10 +715,20 @@ the same engine session and sends the result. Restart failure aborts the turn;
 the tool is never retried.
 
 When the rendered active transcript exceeds `context_tokens - reserve_tokens`,
-Moirai closes the active engine session, asks a temporary same-model session to
+Moirai closes the active engine session, asks temporary same-model sessions to
 summarize only the older prefix, then starts a fresh session with that system
 summary and the recent messages. The canonical conversation and vector history
 are not rewritten. A compaction warning is visible to the client.
+
+The summary rolls forward. The gateway remembers what it covers, and later turns send it with
+the messages after it, so it is refreshed only when that compacted prompt outgrows the budget
+again; the turns in between go to the same session as one new message each. A refresh
+summarizes just the messages the summary does not cover yet, after the summary itself (marked
+`[earlier summary]` in the request). Messages that do not fit one request of `summary_max_chars`
+are summarized in runs, each after the summary of the ones before. So a chat can grow far past
+`summary_max_chars`; only a single message longer than that cannot be summarized (HTTP 409), and
+the summary itself must stay within it. The state is kept in the running gateway: after a restart,
+the first compaction summarizes the whole older history again, in runs.
 
 If summarization or replacement fails, Moirai attempts to resume the original
 clean engine session and reports the error; it does not silently discard the

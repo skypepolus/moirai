@@ -77,6 +77,15 @@ typedef struct {
     pthread_cond_t admission_cond;
     pthread_mutex_t lock;
     Session* cur;
+    /* The summary compaction last made for the managed conversation, and what it covers. */
+    struct {
+        char conversation[SESSION_ID_LEN + 1];
+        size_t covers; /* canonical messages the summary stands for */
+        char digest[65];
+        char* summary;
+        size_t summary_n;
+        char engine[64]; /* the engine session seeded with it */
+    } rolling;
 } Coord;
 
 /* Called for each piece of the reply: text, or a control token name. */

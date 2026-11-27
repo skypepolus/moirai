@@ -17,6 +17,10 @@ from moirai.ownership import OwnershipError
 
 class CompactionTests(unittest.TestCase):
     def setUp(self):
+        # These tests use mock sessions; never let them remove anything under the real session root.
+        patcher = mock.patch("moirai.coordinator._discard_engine_session")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.tokenizer = Path(self.directory.name) / "tokenizer.json"
@@ -137,8 +141,34 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in discard.call_args_list],
                          ["0000000000000002", "0000000000000001"])
 
+    def test_long_prefixes_are_summarized_in_runs_after_the_summary_before_them(self):
+        messages = [("user", "x" * 100)] * 7  # each serializes to 107 characters
+        runs = compaction.chunks(messages, 500)
+        self.assertEqual([len(run) for run in runs], [4, 3], "four fit 500 characters with their joins")
+        self.assertEqual(sum(runs, []), messages)
+        with self.assertRaisesRegex(OwnershipError, "too large"):
+            compaction.chunks([("user", "short"), ("user", "y" * 600)], 500)
+        first = compaction.summary_messages(runs[0], 500)[0][1]
+        later = compaction.summary_messages(runs[1], 500, "the summary so far")[0][1]
+        self.assertNotIn("[earlier summary]", first)
+        self.assertIn("<earlier_conversation>\n[earlier summary]\nthe summary so far\n\n[user]\n", later)
+
+    def test_a_stored_summary_applies_only_to_the_history_it_covers(self):
+        coordinator = Coordinator({})
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        messages = [("user", "one"), ("assistant", "two"), ("user", "three")]
+        coordinator._rolling = {"conversation": "1234567890ABCDEF", "covers": 2,
+                                "digest": compaction.digest(messages[:2]), "summary": "s", "engine": "E"}
+        self.assertIsNotNone(coordinator._rolling_summary(messages))
+        self.assertIsNone(coordinator._rolling_summary([("user", "other"), *messages[1:]]))
+        self.assertIsNone(coordinator._rolling_summary(messages[:2]), "a new message must follow it")
+        coordinator._conversation = mock.Mock(id="FEDCBA0987654321")
+        self.assertIsNone(coordinator._rolling_summary(messages))
+
     def test_turn_preparation_updates_reuse_and_preserves_recent_memory_context(self):
         coordinator = Coordinator({})
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF")
+        coordinator._session = mock.Mock(id="ABCDEF1234567890")
         compacted = [("system", "Earlier summary"), ("user", "recent"),
                      ("user", "current")]
         with mock.patch.object(compaction, "needed", return_value=True), \

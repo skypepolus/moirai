@@ -1,6 +1,7 @@
 #include "compaction.h"
 
 #include <ananke_tokenizer.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -115,7 +116,8 @@ size_t compaction_split(const Compaction* c, const ChatMessage* messages, size_t
     return old;
 }
 
-int compaction_summary_request(const Compaction* c, const ChatMessage* messages, size_t n, Buf* out) {
+int compaction_summary_request(const Compaction* c, const ChatMessage* messages, size_t n,
+                               const Buf* prior, Buf* out) {
     Buf serialized = {0};
     for (size_t i = 0; i < n; i++) {
         if (i) buf_puts(&serialized, "\n\n");
@@ -128,11 +130,51 @@ int compaction_summary_request(const Compaction* c, const ChatMessage* messages,
     if (!too_large) {
         buf_puts(out, SUMMARY_INTRO);
         buf_puts(out, "<earlier_conversation>\n");
+        if (prior && prior->n) {
+            buf_puts(out, "[earlier summary]\n");
+            buf_put(out, prior->p, prior->n);
+            buf_puts(out, "\n\n");
+        }
         buf_put(out, serialized.p ? serialized.p : "", serialized.n);
         buf_puts(out, "\n</earlier_conversation>");
     }
     buf_free(&serialized);
     return too_large ? -1 : 0;
+}
+
+/* The characters of one message as it appears in a summary request: "[role]\n" and its content. */
+static size_t serialized_chars(const ChatMessage* message) {
+    return characters(message->role, message->role_n) + 3 + characters(message->content, message->content_n);
+}
+
+size_t compaction_chunk_end(const Compaction* c, const ChatMessage* messages, size_t from, size_t n) {
+    size_t total = 0, end = from;
+    for (; end < n; end++) {
+        size_t size = serialized_chars(&messages[end]);
+        if (size > (size_t)c->summary_max_chars) return 0;
+        if (end > from && total + 2 + size > (size_t)c->summary_max_chars) break;
+        total += (end > from ? 2 : 0) + size;
+    }
+    return end;
+}
+
+void compaction_digest(const ChatMessage* messages, size_t n, char out[65]) {
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    for (size_t i = 0; i < n; i++) {
+        CC_SHA256_Update(&context, messages[i].role, (CC_LONG)messages[i].role_n);
+        CC_SHA256_Update(&context, "\0", 1);
+        CC_SHA256_Update(&context, messages[i].content, (CC_LONG)messages[i].content_n);
+        CC_SHA256_Update(&context, "\0", 1);
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        out[2 * i] = hex[digest[i] >> 4];
+        out[2 * i + 1] = hex[digest[i] & 15];
+    }
+    out[64] = '\0';
 }
 
 int compaction_summary_text(const Compaction* c, const char* text, size_t n, Buf* out) {

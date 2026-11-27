@@ -4,6 +4,20 @@
 
 ### Added
 
+- Compaction summaries roll forward, in both gateways. The gateway remembers what the last summary
+  covers (the number of messages and a digest of them), and later turns send the summary with the
+  messages after it. The model is asked to summarize again only when that compacted prompt outgrows
+  the budget, and then only for the messages the summary does not cover yet, after the summary
+  itself; the turns between go to the same session as one new message each. Before, every turn of
+  a conversation over the budget closed the session, summarized the whole older history again and
+  started another session (two engine sessions a turn), and the older history had to fit one
+  request of `summary_max_chars`, so a long chat soon failed with 409. A prefix that does not fit
+  is now summarized in runs, each after the summary of the ones before; only a single message
+  longer than `summary_max_chars` is refused. A live Zamba2 chat of 24 turns on a 512-token budget
+  compacted three times (turns 11, 16 and 24), the later summaries still named the project from
+  turn 1, and the turns in between were one-message prefills of the same session. The state lives
+  in the running gateway; after a restart the first compaction summarizes the older history again.
+
 - The C gateway reports `moirai.capabilities` (`client_tools`, `mcp_orchestration`,
   `history_memory`, `compaction`) in `/v1/models`, as the Python gateway does; a parity test
   compares them for every catalog template. RWKV-7 client tools and MCP orchestration are

@@ -231,6 +231,32 @@ class CompactionParityTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_summaries_roll_forward_and_a_long_chat_never_hits_the_summary_limit(self):
+        """Compaction summarizes only what the last summary does not cover (after that summary, in runs
+        that each fit the limit) and runs only when the compacted prompt outgrows the budget, so a chat
+        far longer than summary_max_chars goes on, and most turns send just their new message."""
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 6 for number in range(12)]
+        results = [self.conversation(implementation, turns, compaction={"summary_max_chars": 512})
+                   for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, canonical = results[1]
+        self.assertEqual([r["status"] for r in replies], [200] * 12)
+        self.assertEqual(len(canonical), 24)
+        requests = [prompt for prompt in prompts if "<earlier_conversation>" in prompt]
+        seeded = [prompt for prompt in prompts if prompt.startswith(
+            "<|start_of_role|>system<|end_of_role|>Earlier conversation summary")]
+        warned = [WARNING in r["body"]["choices"][0]["message"]["content"] for r in replies]
+        self.assertGreaterEqual(len(requests), 2)
+        self.assertLess(sum(warned), len(turns) - 3, "most turns must not compact")
+        self.assertEqual(len(seeded), sum(warned), "each compaction seeds one new session")
+        self.assertTrue(any("[earlier summary]\n" + SUMMARY in prompt for prompt in requests),
+                        "a later summary starts from the one before it")
+        # The first compaction already had more than summary_max_chars to summarize, in more than one run.
+        self.assertGreater(len(requests), sum(warned))
+        self.assertTrue(all(len(prompt) < 2 * 512 + 800 for prompt in requests))
+        # A turn after a compaction goes to the same session, so its prompt is only the new message.
+        self.assertGreaterEqual(len([prompt for prompt in prompts if prompt.startswith("note ")]), 4)
+
     def test_compaction_needs_a_managed_conversation(self):
         for implementation in ("python", "c"):
             with self.subTest(implementation=implementation):

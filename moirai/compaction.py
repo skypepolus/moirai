@@ -1,6 +1,8 @@
 """Prompt budgeting and bounded conversation compaction."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 
 from tokenizers import Tokenizer
@@ -83,12 +85,37 @@ def split(config, messages):
     return old, recent
 
 
-def summary_messages(old_messages, max_chars):
-    serialized = "\n\n".join("[%s]\n%s" % (role, content)
-                             for role, content in old_messages)
+def _serialize(messages):
+    return "\n\n".join("[%s]\n%s" % (role, content) for role, content in messages)
+
+
+def chunks(old_messages, max_chars):
+    """Consecutive runs of messages that each serialize to at most `max_chars` characters.
+
+    A single message longer than that cannot be summarized safely and is an error.
+    """
+    runs, current = [], []
+    for message in old_messages:
+        if len(_serialize([message])) > max_chars:
+            raise OwnershipError(
+                "conversation prefix is too large to summarize safely in one request")
+        if current and len(_serialize(current + [message])) > max_chars:
+            runs.append(current)
+            current = []
+        current.append(message)
+    if current:
+        runs.append(current)
+    return runs
+
+
+def summary_messages(old_messages, max_chars, prior=None):
+    """The request that summarizes `old_messages`, after the summary `prior` of what came before."""
+    serialized = _serialize(old_messages)
     if len(serialized) > max_chars:
         raise OwnershipError(
             "conversation prefix is too large to summarize safely in one request")
+    if prior:
+        serialized = "[earlier summary]\n%s\n\n%s" % (prior, serialized)
     prompt = (
         "Summarize the earlier conversation for use as context in a later turn. "
         "Preserve only verified goals, constraints, decisions, unresolved work, "
@@ -98,6 +125,13 @@ def summary_messages(old_messages, max_chars):
         "<earlier_conversation>\n%s\n</earlier_conversation>" % serialized
     )
     return [("user", prompt)]
+
+
+def digest(messages):
+    """Identifies a run of messages, so a stored summary is used only for the history it covers."""
+    payload = json.dumps([list(message) for message in messages], ensure_ascii=True,
+                         separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def compacted_messages(summary, recent):
