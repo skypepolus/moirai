@@ -103,6 +103,9 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
                    ClientTool* tools, size_t ntools, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
 int coord_admit(Coord* c, char* err, size_t errlen);
+
+/* The prompt that gives an RWKV model a tool's output (RWKV has no tool-response tokens). */
+void render_rwkv_tool_result(const char* output, size_t n, Buf* out);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, CoordEmit emit,
                             void* ctx, int* end, char* err,

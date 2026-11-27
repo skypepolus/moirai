@@ -31,8 +31,11 @@ class MCPOrchestrationTests(unittest.TestCase):
         text = "".join(value for _, value in prompt)
         self.assertIn("<tool_call>", text)
         self.assertIn('"name":"Read"', text)
-        self.assertTrue(text.startswith("System: "))
+        self.assertEqual([kind for kind, _ in prompt], ["control", "text"])
+        self.assertTrue(prompt[1][1].startswith("System: "))
         self.assertNotIn("<|start_of_role|>", text)
+        # The vocabulary has no tool tokens, and its input frontend refuses unknown controls.
+        self.assertEqual({value for kind, value in prompt if kind == "control"}, {"<|endoftext|>"})
 
     def test_rwkv_client_read_tool_round_trip(self):
         coordinator = Coordinator({})

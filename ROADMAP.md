@@ -943,11 +943,13 @@ fake engines and unit fixtures.
   `/v1/models` (a parity test compares them for every catalog template) and refuse
   tools for a model without client-tool support with HTTP 400. The C gateway
   ignored such tools before. Conversation compaction is in both
-  (`tests/test_compaction_parity.py`). What remains Python-only is RWKV-7: client
-  tools and MCP orchestration (the C gateway renders the Granite-H tool prompt
-  only) and the `capabilities` it reports say so. Porting it needs the RWKV tool
-  prompt and tool-response text in `src/coord.c` and `src/main.c`, plus a live
-  RWKV run.
+  (`tests/test_compaction_parity.py`). **Closed for RWKV-7:** the C gateway now
+  renders the RWKV tool prompt and tool-result text (`render_rwkv_tools` and
+  `render_rwkv_tool_result` in `src/coord.c`), offers client-owned tools and MCP
+  orchestration for it, and reports both in `capabilities`; parity tests compare the
+  bytes both gateways send. A live RWKV-7 run through the Continue CLI passes the same
+  4 of 6 cases as the Python gateway (the two misses are the model answering "2" to
+  "2 plus 2").
 
 ### 16.3. Quality and safety
 

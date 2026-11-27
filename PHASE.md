@@ -104,7 +104,7 @@ pressure/history lifecycle are covered, and so is conversation compaction (a nat
 the Python behavior, tested against it; the summaries roll forward in both gateways). Both gateways
 report `moirai.capabilities`, answer a prompt that does not fit with 400 `context_length_exceeded`,
 and refuse tools for a model without client-tool support; RWKV-7 client tools and MCP orchestration
-remain Python-only. Fork/crash maintenance tooling remains an
+are in both. Fork/crash maintenance tooling remains an
 unadvertised deferred gate. The next
 phase is benchmark measurement over these equivalent supported surfaces.
 

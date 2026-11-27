@@ -175,6 +175,12 @@ static int load_config(const char* path, char** host, int* port) {
         load_cmd(json_get(m, "shutdown"), &out->shutdown);
         const JVal* orchestration = json_get(m, "mcp_orchestration");
         if (orchestration) {
+            if (!out->template_style ||
+                (strcmp(out->template_style, "granite_h") && strcmp(out->template_style, "rwkv"))) {
+                fprintf(stderr, "moirai: model %s: mcp_orchestration requires the granite_h or rwkv template\n",
+                        out->name);
+                return -1;
+            }
             const JVal* tools = json_get(orchestration, "tools");
             if (!tools || tools->type != J_ARR || !tools->count) {
                 fprintf(stderr, "moirai: MCP orchestration tools must be non-empty\n");
@@ -769,7 +775,7 @@ static int execute_mcp_tool(const char* qualified, const char* arguments,
         return 0;
     }
 
-static void mcp_response_prompt(const char* name, size_t name_n, const char* helper_result,
+static void mcp_response_prompt(const Model* model, const char* name, size_t name_n, const char* helper_result,
                                 size_t helper_result_n, Buf* prompt) {
         JVal* value = json_parse(helper_result, helper_result_n);
         const JVal* result = json_get(value, "result");
@@ -780,6 +786,12 @@ static void mcp_response_prompt(const char* name, size_t name_n, const char* hel
         if (result) json_put_value_spaced(&envelope, result);
         else buf_puts(&envelope, "null");
         buf_putc(&envelope, '}');
+        if (model->template_style && !strcmp(model->template_style, "rwkv")) {
+            render_rwkv_tool_result(envelope.p, envelope.n, prompt);
+            buf_free(&envelope);
+            json_free(value);
+            return;
+        }
         int started = 0;
         wire_encode_segment(prompt, started, 1, LIT("<|start_of_role|>"));
         started = 1;
@@ -1029,9 +1041,10 @@ static Capabilities model_capabilities(const Model* model) {
     const char* template = model->chat_template ? model->chat_template : model->name;
     const char* style = model->template_style ? model->template_style : "";
     int granite_h = !strcmp(template, "granite-4.0-h-small");
+    int rwkv = !strcmp(template, "rwkv7-1.5b-20260805");
     Capabilities caps = {
-        granite_h,
-        !strcmp(style, "granite_h"),
+        granite_h || rwkv,
+        !strcmp(style, "granite_h") || !strcmp(style, "rwkv"),
         granite_h,
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h"),
     };
@@ -1353,7 +1366,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_put(&followup, direct.p, direct.n);
             buf_free(&direct);
         } else {
-            mcp_response_prompt(r.call_name, r.call_name_n, helper_result.p, helper_result.n, &followup);
+            mcp_response_prompt(model, r.call_name, r.call_name_n, helper_result.p, helper_result.n, &followup);
         }
         buf_free(&helper_result);
         r.tool_state = 0;

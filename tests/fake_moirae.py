@@ -151,7 +151,8 @@ elif role == "output":
                     out.flush()
                     continue
             if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):
-                if '"tool_call_id":' not in text:
+                # The tool's result: a JSON message for Granite, a sentence for RWKV.
+                if '"tool_call_id":' not in text and "The tool returned this output" not in text:
                     if os.environ.get("FAKE_MOIRAE_MALFORMED_CLIENT_TOOL"):
                         out.write(b'\x02\x1d<tool_call>\x1a\x1e'
                                   b'{"name":"read_file","arguments":"token-secret"}'

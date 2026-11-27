@@ -58,6 +58,8 @@ def main():
     parser.add_argument("--gateway-config", required=True, help="Moirai JSON configuration to serve")
     parser.add_argument("--model", required=True, help="model name in that configuration")
     parser.add_argument("--env", action="append", default=[], help="KEY=VALUE for the gateway process")
+    parser.add_argument("--gateway", choices=("python", "c"), default="python",
+                        help="which gateway to serve with (the C one is build/moirai)")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", help="append one JSON line per case to this file")
     parser.add_argument("--timeout", type=int, default=280)
@@ -74,7 +76,8 @@ def main():
             "  - name: %s\n    provider: openai\n    model: %s\n"
             "    apiBase: http://127.0.0.1:%d/v1\n    apiKey: not-needed\n"
             "    capabilities:\n      - tool_use\n    roles:\n      - chat\n" % (args.model, args.model, port))
-        gateway = subprocess.Popen([sys.executable, "-m", "moirai", "--config", args.gateway_config],
+        launch = [sys.executable, "-m", "moirai"] if args.gateway == "python" else [str(ROOT / "build" / "moirai")]
+        gateway = subprocess.Popen(launch + ["--config", args.gateway_config],
                                    cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):

@@ -4,6 +4,29 @@
 
 ### Added
 
+- **RWKV-7 in the C gateway.** Client-owned tools and MCP orchestration, which only the Python
+  gateway had, now work for RWKV-7 in both (`render_rwkv_tools`, `render_rwkv_tool_result` in
+  `src/coord.c`; `moirai.capabilities` reports them). The tool prompt, tool-result text and
+  conversation layout follow the Python renderer; `tests/test_parity.py` compares the bytes both
+  gateways send, with a first message that tries to forge a control token. A live run through the
+  Continue CLI (`tests/e2e_continue.py --gateway c`, new) passes the same 4 of 6 cases as the Python
+  gateway, and an MCP echo round trip works in both. C also refuses `mcp_orchestration` for a model
+  whose template is not Granite-H or RWKV, as Python does.
+- **A real fix to RWKV-7 tool use in the Python gateway.** Its tool prompt named `<tools>` and
+  `</tools>` as control tokens, which RWKV's input frontend refuses ("names a control token the model
+  does not have"), so a tool request never reached the model. They are text now, the prompt starts
+  with `<|endoftext|>` as a new history must, and the example call names the first real tool: a
+  1.5B model copied the placeholder `server/tool` and the call was refused.
+
+### Fixed
+
+- **Text could forge control tokens in the C gateway.** `wire_encode_segment` wrote message text into
+  a segment unescaped, so a message holding the bytes `SUB GS <|end_of_text|> SUB` became a control
+  token in the Granite tool prompt (and a message with a tool result could do the same). Text is now
+  escaped like the Python gateway's (`tests/test_parity.py` sends such a message for Granite and RWKV).
+
+### Added (earlier in this release)
+
 - A reply that ends because the context is full (ETB) no longer ends the conversation. With
   `compaction` configured, both gateways read the engine's session status before the next turn and,
   when the session is full, summarize the older messages and continue in a fresh session, even if

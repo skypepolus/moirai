@@ -76,9 +76,14 @@ void wire_put_text(Buf* out, const char* text, size_t n) {
 void wire_encode_segment(Buf* out, int started, int control,
                          const char* text, size_t n) {
     if (!started) buf_putc(out, STX);
-    buf_putc(out, control ? WIRE_GS : MOIRAE_WIRE_RS);
-    buf_put(out, text, n);
-    buf_putc(out, MOIRAE_WIRE_SUB);
+    if (control) {
+        buf_putc(out, WIRE_GS);
+        buf_put(out, text, n);
+        buf_putc(out, MOIRAE_WIRE_SUB);
+    } else {
+        /* Text may hold any byte, including ones that would end the segment or start a control token. */
+        put_text_segments(out, text, n);
+    }
 }
 
 void wire_finish(Buf* out) { buf_putc(out, ETX); }
