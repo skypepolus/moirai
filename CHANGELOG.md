@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed (Granite tool calls)
+
+- **Granite's malformed tool calls were mostly the prompt's doing.** Both gateways showed the call
+  format compactly (`<tool_call>{"name":"Read","arguments":{}}</tool_call>`), unlike Granite's chat
+  template, which puts the call on lines of its own with spaces in the JSON. With 4-bit weights, 6 of
+  36 client-tool requests (17%) ended in a comma-separated list of calls and no `</tool_call>`
+  ("invalid client tool request"); in the template's layout 0 of 36 did, and FP16 weights gave 0 of 36
+  in either layout. The example is now `<tool_call>`, newline, `{"name": "Read", "arguments": {}}`,
+  newline, `</tool_call>`. For the tools the gateway runs itself (MCP, history search) it shows the
+  template's own placeholders (`<function-name>`, `<args-json-object>`): a made-up name like
+  `server/tool` was copied verbatim and broke every history search. The live Granite evaluation
+  (`tests/e2e_granite.py`) passes 14 of 14. RWKV-7's prompt is unchanged. The history tool's
+  lenient parsing stays as a safeguard. It was a Q4 weakness shown up by the compact layout, not a
+  `[TOOL_CALLS]` token: Granite has none (that is Mistral's).
+
 ### Added
 
 - **RWKV-7 in the C gateway.** Client-owned tools and MCP orchestration, which only the Python

@@ -94,18 +94,21 @@ def _initial_prompt(user, tools, client_owned, style="granite_h", summary=None, 
     if client_owned:
         call_guidance = ("For a tool call, return a JSON object with the exact "
                          "listed tool name and an arguments object within ")
-        call_example = json.dumps({
-            "name": tools[0]["name"],
-            "arguments": {},
-        }, ensure_ascii=True, separators=(",", ":"))
     else:
         call_guidance = ("For a tool call, return a JSON object with its "
                          "namespaced name and an arguments object within ")
-        call_example = '{"name":"server/tool","arguments":{}}'
-        if style == "rwkv":
-            # A small model copies a placeholder name; a real one, with the shape of a call, works.
-            call_example = json.dumps({"name": tools[0]["name"], "arguments": {}},
-                                      ensure_ascii=True, separators=(",", ":"))
+    if style == "rwkv":
+        # A small model copies a placeholder name; a real one, with the shape of a call, works.
+        call_example = json.dumps({"name": tools[0]["name"], "arguments": {}},
+                                  ensure_ascii=True, separators=(",", ":"))
+    else:
+        # Granite's own template puts a call on lines of its own, with spaces in the JSON. Shown
+        # compactly, the 4-bit model sometimes wrote a comma-separated list of calls and no closing tag
+        # (6 of 36 requests; none in the layout below, and none for FP16 weights).
+        # Tools Moirai runs get the template's own placeholders: the model copied a made-up name (server/tool).
+        call_example = ("\n" + json.dumps({"name": tools[0]["name"], "arguments": {}}, ensure_ascii=True) + "\n"
+                        if client_owned else
+                        '\n{"name": <function-name>, "arguments": <args-json-object>}\n')
     # RWKV's vocabulary has none of these tokens: its tool markers are ordinary text, and its input
     # frontend refuses a control token it does not know.
     marker = "text" if style == "rwkv" else "control"

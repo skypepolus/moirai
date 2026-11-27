@@ -1017,12 +1017,16 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             buf_free(&guidance);
             text_segment(out, &started, 1, "<tool_call>", 11);
             Buf example = {0};
+            /* Granite's own template puts a call on lines of its own, with spaces in the JSON. Shown
+             * compactly, the 4-bit model sometimes wrote a comma-separated list of calls and no closing
+             * tag (6 of 36 requests; none in this layout, and none for FP16 weights). */
             if (tools[0].client_owned) {
-                buf_puts(&example, "{\"name\":");
+                buf_puts(&example, "\n{\"name\": ");
                 json_put_string(&example, tools[0].name, tools[0].name_n);
-                buf_puts(&example, ",\"arguments\":{}}");
+                buf_puts(&example, ", \"arguments\": {}}\n");
             } else {
-                buf_puts(&example, "{\"name\":\"server/tool\",\"arguments\":{}}");
+                /* The tools Moirai runs get the template's own placeholders: the model copied a made-up name. */
+                buf_puts(&example, "\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n");
             }
             text_segment(out, &started, 0, example.p, example.n);
             buf_free(&example);
