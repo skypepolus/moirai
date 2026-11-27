@@ -91,15 +91,24 @@ typedef struct {
     int installed;
     char missing[8][128];
     int nmissing;
+    size_t id_n;
 } Entry;
 
 static char* expand(const char* path) {
-    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && getenv("HOME")) {
-        char* result = malloc(strlen(getenv("HOME")) + strlen(path));
-        sprintf(result, "%s%s", getenv("HOME"), path + 1);
+    const char* home = getenv("HOME");
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && home) {
+        size_t home_n = strlen(home), rest_n = strlen(path + 1);
+        char* result = malloc(home_n + rest_n + 1);
+        memcpy(result, home, home_n);
+        memcpy(result + home_n, path + 1, rest_n + 1);
         return result;
     }
     return strdup(path);
+}
+
+/* The number of characters snprintf stored, given what it returned. */
+static size_t stored(int written, size_t size) {
+    return written < 0 ? 0 : (size_t)written < size ? (size_t)written : size - 1;
 }
 
 static int executable(const char* path) {
@@ -118,25 +127,27 @@ static int regular(const char* path) {
     return ok;
 }
 
-static void join(char* out, size_t size, const char* a, const char* b, const char* c,
-                 const char* d) {
-    snprintf(out, size, "%s%s%s%s%s%s%s", a, b ? "/" : "", b ? b : "", c ? "/" : "",
-             c ? c : "", d ? "/" : "", d ? d : "");
+static size_t join(char* out, size_t size, const char* a, const char* b, const char* c,
+                   const char* d) {
+    return stored(snprintf(out, size, "%s%s%s%s%s%s%s", a, b ? "/" : "", b ? b : "", c ? "/" : "",
+                           c ? c : "", d ? "/" : "", d ? d : ""),
+                  size);
 }
 
-static void tool_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
-                      const char* name) {
+/* Each path helper writes the path to out and returns its length. */
+static size_t tool_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
+                        const char* name) {
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
-    join(out, size, bin, s->tools_dir, name, NULL);
+    return join(out, size, bin, s->tools_dir, name, NULL);
 }
 
-static void backend_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
-                         const char* precision, const char* file) {
+static size_t backend_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
+                           const char* precision, const char* file) {
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
-    if (s->external) join(out, size, bin, s->backend_dir, file, NULL);
-    else join(out, size, bin, s->backend_dir, precision, file);
+    if (s->external) return join(out, size, bin, s->backend_dir, file, NULL);
+    return join(out, size, bin, s->backend_dir, precision, file);
 }
 
 static void note_missing(Entry* e, const char* path) {
@@ -156,8 +167,10 @@ static int collect(const char* prefix, Entry** out) {
             Entry* e = &entries[count++];
             e->spec = s;
             e->precision = ORDER[o].name;
-            if (s->single_precision) snprintf(e->id, sizeof e->id, "%s", s->template_id);
-            else snprintf(e->id, sizeof e->id, "%s-%s", s->template_id, ORDER[o].name);
+            e->id_n = stored(s->single_precision
+                                 ? snprintf(e->id, sizeof e->id, "%s", s->template_id)
+                                 : snprintf(e->id, sizeof e->id, "%s-%s", s->template_id, ORDER[o].name),
+                             sizeof e->id);
             e->label = s->external ? "fp16/q8_0" : s->single_precision ? "ternary"
                                                                        : ORDER[o].name;
             char path[1536];
@@ -193,7 +206,7 @@ int registry_list(const char* prefix) {
     int installed = 0;
     int width = 0;
     for (int i = 0; i < count; i++)
-        if ((int)strlen(entries[i].id) > width) width = (int)strlen(entries[i].id);
+        if ((int)entries[i].id_n > width) width = (int)entries[i].id_n;
     for (int i = 0; i < count; i++) {
         Entry* e = &entries[i];
         installed += e->installed;
@@ -222,44 +235,51 @@ int registry_discover(const char* prefix) {
     Buf out = {0};
     int found = 0;
     char default_model[128] = "";
+    size_t default_model_n = 0;
     buf_puts(&out, "  \"models\": {\n");
     for (int i = 0; i < count; i++) {
         Entry* e = &entries[i];
         if (!e->installed) continue;
         const ModelSpec* s = e->spec;
         char path[1536];
-        if (found++) buf_puts(&out, ",\n");
-        else snprintf(default_model, sizeof default_model, "%s", e->id);
+        size_t path_n;
+        if (found++) {
+            buf_puts(&out, ",\n");
+        } else {
+            memcpy(default_model, e->id, e->id_n + 1);
+            default_model_n = e->id_n;
+        }
         buf_puts(&out, "    ");
-        json_put_string(&out, e->id, strlen(e->id));
+        json_put_string(&out, e->id, e->id_n);
         buf_puts(&out, ": {\n      \"chat_template\": ");
         json_put_string(&out, s->template_id, strlen(s->template_id));
-        tool_path(path, sizeof path, prefix, s, s->create);
+        path_n = tool_path(path, sizeof path, prefix, s, s->create);
         buf_puts(&out, ",\n      \"session_create\": ");
-        json_put_string(&out, path, strlen(path));
-        backend_path(path, sizeof path, prefix, s, e->precision, s->backend);
+        json_put_string(&out, path, path_n);
+        path_n = backend_path(path, sizeof path, prefix, s, e->precision, s->backend);
         buf_puts(&out, ",\n      \"backend\": ");
-        json_put_string(&out, path, strlen(path));
-        tool_path(path, sizeof path, prefix, s, s->shutdown);
+        json_put_string(&out, path, path_n);
+        path_n = tool_path(path, sizeof path, prefix, s, s->shutdown);
         buf_puts(&out, ",\n      \"shutdown\": ");
-        json_put_string(&out, path, strlen(path));
+        json_put_string(&out, path, path_n);
         const char* frontends[] = {s->input, s->output};
         const char* keys[] = {"input_frontend", "output_frontend"};
         for (int f = 0; f < 2; f++) {
-            tool_path(path, sizeof path, prefix, s, frontends[f]);
+            path_n = tool_path(path, sizeof path, prefix, s, frontends[f]);
             buf_printf(&out, ",\n      \"%s\": ", keys[f]);
             if (s->external) {
                 char tokenizer[1536];
-                snprintf(tokenizer, sizeof tokenizer, "%s/%s", prefix, RWKV_TOKENIZER);
+                size_t tokenizer_n = stored(snprintf(tokenizer, sizeof tokenizer, "%s/%s", prefix, RWKV_TOKENIZER),
+                                            sizeof tokenizer);
                 buf_putc(&out, '[');
-                json_put_string(&out, path, strlen(path));
+                json_put_string(&out, path, path_n);
                 buf_putc(&out, ',');
-                json_put_string(&out, "--tokenizer", strlen("--tokenizer"));
+                json_put_string(&out, LIT("--tokenizer"));
                 buf_putc(&out, ',');
-                json_put_string(&out, tokenizer, strlen(tokenizer));
+                json_put_string(&out, tokenizer, tokenizer_n);
                 buf_putc(&out, ']');
             } else {
-                json_put_string(&out, path, strlen(path));
+                json_put_string(&out, path, path_n);
             }
         }
         buf_puts(&out, "\n    }");
@@ -276,10 +296,8 @@ int registry_discover(const char* prefix) {
     size_t length = strlen(prefix);
     while (length > 1 && prefix[length - 1] == '/') length--;
     printf("{\n  \"default_model\": ");
-    char head[256];
-    snprintf(head, sizeof head, "%s", default_model);
     Buf json = {0};
-    json_put_string(&json, head, strlen(head));
+    json_put_string(&json, default_model, default_model_n);
     printf("%s,\n  \"session_root\": \"%.*s/session\",\n  \"ready_timeout\": 900,\n"
            "  \"reply_timeout\": 600,\n%s",
            json.p, (int)length, prefix, out.p);

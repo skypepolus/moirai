@@ -174,12 +174,14 @@ fail:
     return NULL;
 }
 
-static int match(Cursor* c, const char* word) {
-    size_t n = strlen(word);
+static int match_n(Cursor* c, const char* word, size_t n) {
     if ((size_t)(c->end - c->p) < n || memcmp(c->p, word, n) != 0) return 0;
     c->p += n;
     return 1;
 }
+
+/* Consumes a literal such as "true" if the input continues with it. */
+#define match(c, literal) match_n((c), (literal), sizeof(literal) - 1)
 
 static JVal* parse_value(Cursor* c, int depth) {
     if (depth > MAX_DEPTH) return NULL;

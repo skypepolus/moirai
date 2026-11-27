@@ -43,9 +43,10 @@ static McpRegistry mcp_registry;
 static char* expand(const char* s) {
     const char* home = getenv("HOME");
     if (s[0] == '~' && (s[1] == '/' || s[1] == '\0') && home) {
-        char* r = malloc(strlen(home) + strlen(s));
-        strcpy(r, home);
-        strcat(r, s + 1);
+        size_t home_n = strlen(home), rest_n = strlen(s + 1);
+        char* r = malloc(home_n + rest_n + 1);
+        memcpy(r, home, home_n);
+        memcpy(r + home_n, s + 1, rest_n + 1);
         return r;
     }
     return strdup(s);
@@ -74,14 +75,13 @@ static int command_executable(const Cmd* cmd) {
     if (strchr(cmd->v[0], '/')) return access(cmd->v[0], X_OK) == 0;
     const char* path = getenv("PATH");
     if (!path) return 0;
+    const size_t command_n = strlen(cmd->v[0]);
     while (*path) {
         const char* end = strchr(path, ':');
         size_t n = end ? (size_t)(end - path) : strlen(path);
         char candidate[1024];
-        if (n + strlen(cmd->v[0]) + 2 < sizeof candidate) {
-            memcpy(candidate, path, n);
-            candidate[n] = '/';
-            strcpy(candidate + n + 1, cmd->v[0]);
+        if (n + command_n + 2 < sizeof candidate) {
+            snprintf(candidate, sizeof candidate, "%.*s/%.*s", (int)n, path, (int)command_n, cmd->v[0]);
             if (access(candidate, X_OK) == 0) return 1;
         }
 
@@ -139,10 +139,12 @@ static int load_config(const char* path, char** host, int* port) {
     for (size_t i = 0; i < models->count; i++) {
         const JVal* m = models->items[i];
         Model* out = &coord.models[i];
-        out->name = strdup(models->keys[i]);
+        out->name_n = strlen(models->keys[i]);
+        out->name = str_dup_n(models->keys[i], out->name_n);
         Buf canonical = {0};
         json_put_canonical(&canonical, m);
         out->canonical_config = canonical.p;
+        out->canonical_config_n = canonical.n;
         const char* template = json_str(json_get(m, "chat_template"));
         if (template) {
             const JVal* spec = json_get(catalog, template);
@@ -206,6 +208,7 @@ static int load_config(const char* path, char** host, int* port) {
             json_put_value(&serialized, pressure);
             out->pressure_enabled = 1;
             out->pressure_json = serialized.p;
+            out->pressure_json_n = serialized.n;
             const JVal* estimated = json_get(pressure, "estimated_tool_seconds");
             out->pressure_estimated_seconds =
                 estimated && estimated->type == J_NUM ? estimated->num : 10;
@@ -215,6 +218,7 @@ static int load_config(const char* path, char** host, int* port) {
             Buf serialized = {0};
             json_put_value(&serialized, history);
             out->history_json = serialized.p;
+            out->history_json_n = serialized.n;
             char history_error[512];
             if (history_check_config(history, history_error, sizeof history_error)) {
                 fprintf(stderr, "moirai: model %s: %s\n", out->name, history_error);
@@ -352,7 +356,7 @@ static void respond_session_error(Conn* c, int status, const char* reason, const
     buf_puts(&b, ",\"type\":\"moirai_error\"");
     if (session && *session) {
         buf_puts(&b, ",\"moirai_session_id\":");
-        json_put_string(&b, session, strlen(session));
+        json_put_string(&b, session, SESSION_ID_LEN);
     }
     buf_puts(&b, "}}");
     respond_json(c, status, reason, &b);
@@ -379,6 +383,7 @@ typedef struct {
     Conn* conn;
     int stream;
     const char* model;
+    size_t model_n;
     char id[48];
     Buf text; /* non-streaming accumulator */
     Buf tool_text;
@@ -398,7 +403,7 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
     buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
                    "\"model\":",
                r->id, (long)time(NULL));
-    json_put_string(&b, r->model, strlen(r->model));
+    json_put_string(&b, r->model, r->model_n);
     buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":%s,\"finish_reason\":%s}]}\n\n", delta_json,
                finish ? finish : "null");
     write_all(r->conn, b.p, b.n);
@@ -471,16 +476,21 @@ static void sha256_hex(const char* data, size_t size, char out[65]) {
 
 static void identity_json(const Model* model, Buf* out) {
     char config_hash[65], engine_root[PATH_MAX];
-    if (!realpath(coord.root, engine_root))
-        snprintf(engine_root, sizeof engine_root, "%s", coord.root);
-    sha256_hex(model->canonical_config, strlen(model->canonical_config),
-               config_hash);
+    size_t engine_root_n;
+    if (realpath(coord.root, engine_root)) {
+        engine_root_n = strlen(engine_root);
+    } else {
+        int written = snprintf(engine_root, sizeof engine_root, "%s", coord.root);
+        engine_root_n = written < 0 ? 0 : (size_t)written < sizeof engine_root ? (size_t)written
+                                                                            : sizeof engine_root - 1;
+    }
+    sha256_hex(model->canonical_config, model->canonical_config_n, config_hash);
     buf_puts(out, "{\"model\":");
-    json_put_string(out, model->name, strlen(model->name));
+    json_put_string(out, model->name, model->name_n);
     buf_puts(out, ",\"config_hash\":");
     json_put_string(out, config_hash, 64);
     buf_puts(out, ",\"engine_root\":");
-    json_put_string(out, engine_root, strlen(engine_root));
+    json_put_string(out, engine_root, engine_root_n);
     buf_putc(out, '}');
 }
 
@@ -510,7 +520,7 @@ static int persist_engine_link(const Model* model, const char* engine_id,
     identity_json(model, &identity);
     Buf updated = {0};
     buf_puts(&updated, "{\"version\":1,\"id\":");
-    json_put_string(&updated, coord.managed_id, strlen(coord.managed_id));
+    json_put_string(&updated, coord.managed_id, SESSION_ID_LEN);
     buf_puts(&updated, ",\"title\":");
     const JVal* title = json_get(conversation, "title");
     json_put_value(&updated, title);
@@ -547,7 +557,7 @@ static int persist_engine_link(const Model* model, const char* engine_id,
     buf_puts(&record, "{\"version\":1,\"session_id\":");
     json_put_string(&record, engine_id, strlen(engine_id));
     buf_puts(&record, ",\"conversation_id\":");
-    json_put_string(&record, coord.managed_id, strlen(coord.managed_id));
+    json_put_string(&record, coord.managed_id, SESSION_ID_LEN);
     buf_puts(&record, ",\"status\":");
     json_put_string(&record, active ? "active" : "clean",
                     active ? 6 : 5);
@@ -612,7 +622,7 @@ static int matching_engine(const Model* model, const char* conversation_id,
             actual_identity.n == expected_identity.n &&
             !memcmp(actual_identity.p, expected_identity.p,
                     expected_identity.n) &&
-            strlen(link_digest) == 64 &&
+            strnlen(link_digest, 65) == 64 &&
             !memcmp(link_digest, digest, 64)) {
             snprintf(engine_id, id_len, "%s", link_id);
             found = 1;
@@ -637,13 +647,12 @@ static int should_suspend_model(const Model* model) {
         return 0;
     }
     int free_percent = 0;
-    const char* marker = "System-wide memory free percentage:";
+    static const char marker[] = "System-wide memory free percentage:";
     char* at = strstr(result.p, marker);
-    if (at) free_percent = atoi(at + strlen(marker));
+    if (at) free_percent = atoi(at + sizeof marker - 1);
     buf_free(&result); buf_free(&error);
     double minimum = 10.0;
-    JVal* parsed = json_parse(model->pressure_json,
-                              strlen(model->pressure_json));
+    JVal* parsed = json_parse(model->pressure_json, model->pressure_json_n);
     const JVal* configured = json_get(parsed, "min_tool_seconds");
     if (configured && configured->type == J_NUM)
         minimum = configured->num;
@@ -678,28 +687,29 @@ static int discover_mcp_tools(const Model* model, ClientTool* tools) {
                 json_free(listing); buf_free(&output);
                 return -1;
             }
+            /* The model sees the qualified "server/tool" name; wanted only matches the server's list. */
+            const char* selected = model->mcp.selected_tools[i];
+            const size_t selected_n = strlen(selected);
             for (size_t j = 0; j < available->count; j++) {
                 const char* name = json_str(json_get(available->items[j], "name"));
                 const JVal* allowed = json_get(available->items[j], "allowed");
                 if (!name || strcmp(name, wanted) || !allowed || !allowed->boolean) continue;
                 const JVal* parameters = json_get(available->items[j], "inputSchema");
-                const char* description = json_str(json_get(
-                    available->items[j], "description"));
+                const JVal* description_value = json_get(available->items[j], "description");
+                const char* description = json_str(description_value);
                 Buf schema = {0};
                 buf_puts(&schema, "{\"type\": \"function\", \"function\": {\"name\": ");
-                json_put_string(&schema, model->mcp.selected_tools[i],
-                                strlen(model->mcp.selected_tools[i]));
+                json_put_string(&schema, selected, selected_n);
                 buf_puts(&schema, ", \"description\": ");
                 json_put_string(&schema, description ? description : "",
-                                description ? strlen(description) : 0);
+                                description ? description_value->len : 0);
                 buf_puts(&schema, ", \"parameters\": ");
                 if (parameters) json_put_value_sorted_spaced(&schema, parameters);
                 else buf_puts(&schema, "{}");
                 buf_puts(&schema, "}}");
-                tools[found].name = strdup(model->mcp.selected_tools[i]);
+                tools[found].name = str_dup_n(selected, selected_n);
                 tools[found].schema_json = schema.p;
-                tools[found].name_n =
-                    strlen(model->mcp.selected_tools[i]);
+                tools[found].name_n = selected_n;
                 tools[found].schema_n = schema.n;
                 found++;
             }
@@ -737,24 +747,22 @@ static int execute_mcp_tool(const char* qualified, const char* arguments,
         return 0;
     }
 
-static void mcp_response_prompt(const char* name, const char* helper_result,
-                                    Buf* prompt) {
-        JVal* value = json_parse(helper_result, strlen(helper_result));
+static void mcp_response_prompt(const char* name, size_t name_n, const char* helper_result,
+                                size_t helper_result_n, Buf* prompt) {
+        JVal* value = json_parse(helper_result, helper_result_n);
         const JVal* result = json_get(value, "result");
         Buf envelope = {0};
         buf_puts(&envelope, "{\"tool\": ");
-        json_put_string(&envelope, name, strlen(name));
+        json_put_string(&envelope, name, name_n);
         buf_puts(&envelope, ", \"result\": ");
         if (result) json_put_value_spaced(&envelope, result);
         else buf_puts(&envelope, "null");
         buf_putc(&envelope, '}');
         int started = 0;
-        wire_encode_segment(prompt, started, 1, "<|start_of_role|>",
-                            strlen("<|start_of_role|>"));
+        wire_encode_segment(prompt, started, 1, LIT("<|start_of_role|>"));
         started = 1;
         wire_encode_segment(prompt, started, 0, "user", 4);
-        wire_encode_segment(prompt, started, 1, "<|end_of_role|>",
-                            strlen("<|end_of_role|>"));
+        wire_encode_segment(prompt, started, 1, LIT("<|end_of_role|>"));
         wire_encode_segment(prompt, started, 0, "\n", 1);
         wire_encode_segment(prompt, started, 1, "<tool_response>", 15);
         Buf response = {0};
@@ -763,14 +771,11 @@ static void mcp_response_prompt(const char* name, const char* helper_result,
         buf_putc(&response, '\n');
         wire_encode_segment(prompt, started, 0, response.p, response.n);
         wire_encode_segment(prompt, started, 1, "</tool_response>", 16);
-        wire_encode_segment(prompt, started, 1, "<|end_of_text|>",
-                            strlen("<|end_of_text|>"));
+        wire_encode_segment(prompt, started, 1, LIT("<|end_of_text|>"));
         wire_encode_segment(prompt, started, 0, "\n", 1);
-        wire_encode_segment(prompt, started, 1, "<|start_of_role|>",
-                            strlen("<|start_of_role|>"));
+        wire_encode_segment(prompt, started, 1, LIT("<|start_of_role|>"));
         wire_encode_segment(prompt, started, 0, "assistant", 9);
-        wire_encode_segment(prompt, started, 1, "<|end_of_role|>",
-                            strlen("<|end_of_role|>"));
+        wire_encode_segment(prompt, started, 1, LIT("<|end_of_role|>"));
         wire_finish(prompt);
         buf_free(&response); buf_free(&envelope); json_free(value);
 }
@@ -778,7 +783,8 @@ static void mcp_response_prompt(const char* name, const char* helper_result,
 static int parse_tool_call(Reply* reply) {
     if (reply->tool_state != 2 || reply->tool_text.n > 16384) return 0;
     JVal* call = json_parse(reply->tool_text.p, reply->tool_text.n);
-    const char* name = json_str(json_get(call, "name"));
+    const JVal* name_value = json_get(call, "name");
+    const char* name = json_str(name_value);
     const JVal* arguments = json_get(call, "arguments");
     JVal* parsed_arguments = NULL;
     if (!name || !arguments) {
@@ -812,13 +818,15 @@ static int parse_tool_call(Reply* reply) {
         json_free(call);
         return 0;
     }
-    snprintf(reply->call_name, sizeof reply->call_name, "%s", name);
+    int name_written = snprintf(reply->call_name, sizeof reply->call_name, "%.*s", (int)name_value->len, name);
     memcpy(reply->call_arguments, encoded.p, encoded.n + 1);
-    reply->call_name_n = strlen(name);
+    reply->call_name_n = (size_t)name_written < sizeof reply->call_name ? (size_t)name_written
+                                                                         : sizeof reply->call_name - 1;
     reply->call_arguments_n = encoded.n;
-    snprintf(reply->call_id, sizeof reply->call_id, "call_%016llx%04x",
-             (unsigned long long)time(NULL), (unsigned)getpid() & 0xffff);
-    reply->call_id_n = strlen(reply->call_id);
+    int id_written = snprintf(reply->call_id, sizeof reply->call_id, "call_%016llx%04x",
+                              (unsigned long long)time(NULL), (unsigned)getpid() & 0xffff);
+    reply->call_id_n = (size_t)id_written < sizeof reply->call_id ? (size_t)id_written
+                                                                   : sizeof reply->call_id - 1;
     buf_free(&encoded);
     json_free(call);
     return 1;
@@ -847,7 +855,7 @@ static int token_equal(const char* a, const char* b) {
 }
 
 /* Returns the text of one message's content: a string, or the text parts. */
-static char* message_text(const JVal* content) {
+static char* message_text(const JVal* content, size_t* length) {
     Buf b = {0};
     if (content && content->type == J_STR) {
         buf_put(&b, content->str, content->len);
@@ -861,28 +869,35 @@ static char* message_text(const JVal* content) {
         }
 
     }
-    return b.p ? b.p : strdup("");
+    *length = b.n;
+    return b.p ? b.p : str_dup_n(LIT(""));
 }
 
 static int load_messages(const JVal* messages, ChatMessage* out) {
     for (size_t i = 0; i < messages->count; i++) {
-        const char* role = json_str(json_get(messages->items[i], "role"));
-        char* content = message_text(json_get(messages->items[i], "content"));
-        if (role && !strcmp(role, "tool")) {
-            const char* call_id = json_str(json_get(messages->items[i], "tool_call_id"));
+        const JVal* role_value = json_get(messages->items[i], "role");
+        const char* role = json_str(role_value);
+        size_t role_n = role ? role_value->len : 0;
+        size_t content_n;
+        char* content = message_text(json_get(messages->items[i], "content"), &content_n);
+        if (role && role_n == sizeof "tool" - 1 && !memcmp(role, "tool", role_n)) {
+            const JVal* call_id_value = json_get(messages->items[i], "tool_call_id");
+            const char* call_id = json_str(call_id_value);
             if (!call_id) {
                 free(content);
                 return 0;
             }
             Buf framed = {0};
             buf_puts(&framed, "{\"tool_call_id\": ");
-            json_put_string(&framed, call_id, strlen(call_id));
+            json_put_string(&framed, call_id, call_id_value->len);
             buf_puts(&framed, ", \"content\": ");
-            json_put_string(&framed, content, strlen(content));
+            json_put_string(&framed, content, content_n);
             buf_putc(&framed, '}');
             free(content);
             content = framed.p;
+            content_n = framed.n;
             role = "user";
+            role_n = sizeof "user" - 1;
         }
         if (!role || !content) {
             for (size_t j = 0; j < i; j++) {
@@ -892,10 +907,10 @@ static int load_messages(const JVal* messages, ChatMessage* out) {
             free(content);
             return 0;
         }
-        out[i].role = strdup(role);
+        out[i].role = str_dup_n(role, role_n);
         out[i].content = content;
-        out[i].role_n = strlen(role);
-        out[i].content_n = strlen(content);
+        out[i].role_n = role_n;
+        out[i].content_n = content_n;
     }
     return 1;
 }
@@ -1010,16 +1025,18 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         client_tools = calloc(tools_value->count, sizeof *client_tools);
         for (size_t i = 0; i < tools_value->count; i++) {
             const JVal* function = json_get(tools_value->items[i], "function");
-            const char* name = json_str(json_get(function, "name"));
-            const char* description = json_str(json_get(function, "description"));
+            const JVal* name_value = json_get(function, "name");
+            const JVal* description_value = json_get(function, "description");
+            const char* name = json_str(name_value);
+            const char* description = json_str(description_value);
             const JVal* parameters = json_get(function, "parameters");
             Buf schema = {0};
             buf_puts(&schema, "{\"type\": \"function\", \"function\": {\"name\": ");
-            const size_t name_n = strlen(name);
+            const size_t name_n = name_value->len;
             json_put_string(&schema, name, name_n);
             buf_puts(&schema, ", \"description\": ");
             json_put_string(&schema, description ? description : "",
-                            description ? strlen(description) : 0);
+                            description ? description_value->len : 0);
             buf_puts(&schema, ", \"parameters\": ");
             if (parameters) {
                 Buf raw = {0};
@@ -1067,8 +1084,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     char managed_sid[17] = "";
     const char* managed = NULL;
     if (requested) {
-        int valid_sid = strlen(requested) == 16;
-        for (size_t i = 0; i < strlen(requested) && valid_sid; i++)
+        const size_t requested_n = strlen(requested);
+        int valid_sid = requested_n == SESSION_ID_LEN;
+        for (size_t i = 0; i < requested_n && valid_sid; i++)
             valid_sid = isxdigit((unsigned char)requested[i]);
         if ((!strcmp(requested, "new") || valid_sid) &&
             messages->count == 1 &&
@@ -1120,6 +1138,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.conn = c;
     r.stream = stream && stream->type == J_BOOL && stream->boolean;
     r.model = model->name;
+    r.model_n = model->name_n;
     r.tools = client_tools;
     r.ntools = n_client_tools;
     new_id(r.id, sizeof r.id);
@@ -1169,9 +1188,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                         coord_suspend(&coord, suspended_id, sizeof suspended_id,
                                       err, sizeof err) == 0;
         if (history_loop) {
-            JVal* args = json_parse(r.call_arguments, strlen(r.call_arguments));
+            JVal* args = json_parse(r.call_arguments, r.call_arguments_n);
             const char* query = json_str(json_get(args, "query"));
-            JVal* history_config = json_parse(model->history_json, strlen(model->history_json));
+            JVal* history_config = json_parse(model->history_json, model->history_json_n);
             char history_error[512] = "";
             int history_rc;
             if (getenv("MOIRAI_LIFECYCLE_FAKE_HISTORY")) {
@@ -1206,30 +1225,25 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (history_loop) {
             Buf direct = {0};
             int started = 0;
-            wire_encode_segment(&direct, started, 1, "<|start_of_role|>",
-                                strlen("<|start_of_role|>"));
+            wire_encode_segment(&direct, started, 1, LIT("<|start_of_role|>"));
             started = 1;
             wire_encode_segment(&direct, started, 0, "user", 4);
-            wire_encode_segment(&direct, started, 1, "<|end_of_role|>",
-                                strlen("<|end_of_role|>"));
+            wire_encode_segment(&direct, started, 1, LIT("<|end_of_role|>"));
             wire_encode_segment(&direct, started, 0, "\n", 1);
             wire_encode_segment(&direct, started, 1, "<tool_response>", 15);
             wire_encode_segment(&direct, started, 0, helper_result.p,
                                 helper_result.n);
             wire_encode_segment(&direct, started, 1, "</tool_response>", 16);
-            wire_encode_segment(&direct, started, 1, "<|end_of_text|>",
-                                strlen("<|end_of_text|>"));
+            wire_encode_segment(&direct, started, 1, LIT("<|end_of_text|>"));
             wire_encode_segment(&direct, started, 0, "\n", 1);
-            wire_encode_segment(&direct, started, 1, "<|start_of_role|>",
-                                strlen("<|start_of_role|>"));
+            wire_encode_segment(&direct, started, 1, LIT("<|start_of_role|>"));
             wire_encode_segment(&direct, started, 0, "assistant", 9);
-            wire_encode_segment(&direct, started, 1, "<|end_of_role|>",
-                                strlen("<|end_of_role|>"));
+            wire_encode_segment(&direct, started, 1, LIT("<|end_of_role|>"));
             wire_finish(&direct);
             buf_put(&followup, direct.p, direct.n);
             buf_free(&direct);
         } else {
-            mcp_response_prompt(r.call_name, helper_result.p, &followup);
+            mcp_response_prompt(r.call_name, r.call_name_n, helper_result.p, helper_result.n, &followup);
         }
         buf_free(&helper_result);
         r.tool_state = 0;
@@ -1264,8 +1278,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (rc != 0 || end == 0x18) {
             Buf b = {0};
             buf_puts(&b, "data: {\"error\":{\"message\":");
-            const char* m = rc != 0 ? err : "the backend failed while generating";
-            json_put_string(&b, m, strlen(m));
+            if (rc != 0) json_put_string(&b, err, strlen(err));
+            else json_put_string(&b, LIT("the backend failed while generating"));
             buf_puts(&b, "}}\n\n");
             write_all(c, b.p, b.n);
             buf_free(&b);
@@ -1294,7 +1308,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         Buf b = {0};
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":", r.id,
                    (long)time(NULL));
-        json_put_string(&b, model->name, strlen(model->name));
+        json_put_string(&b, model->name, model->name_n);
         buf_puts(&b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
         if (has_tool_call) buf_puts(&b, "null,\"tool_calls\":[");
         else json_put_string(&b, r.text.p ? r.text.p : "", r.text.n);
@@ -1309,7 +1323,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             b.p[b.n - 1] = '\0';
             b.n--;
             buf_puts(&b, ",\"moirai_session_id\":");
-            json_put_string(&b, managed, strlen(managed));
+            json_put_string(&b, managed, SESSION_ID_LEN);
             buf_putc(&b, '}');
             (void)old;
         }
@@ -1337,7 +1351,7 @@ static void handle_models(Conn* c) {
     for (size_t i = 0; i < coord.nmodels; i++) {
         if (i) buf_putc(&b, ',');
         buf_puts(&b, "{\"id\":");
-        json_put_string(&b, coord.models[i].name, strlen(coord.models[i].name));
+        json_put_string(&b, coord.models[i].name, coord.models[i].name_n);
         buf_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"moirae\"}", (long)time(NULL));
     }
 
@@ -1439,22 +1453,25 @@ static void* serve(void* arg) {
     else if (rc == 0) {
         size_t plen = strlen(path);
         while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
-        const char* release_prefix = "/v1/moirai/sessions/";
-        const char* release_suffix = "/release";
-        const char* title_suffix = "/title";
+        static const char release_prefix[] = "/v1/moirai/sessions/";
+        static const char release_suffix[] = "/release";
+        static const char title_suffix[] = "/title";
+        const size_t prefix_n = sizeof release_prefix - 1;
+        const size_t release_n = sizeof release_suffix - 1;
+        const size_t title_n = sizeof title_suffix - 1;
         if (strcmp(method, "OPTIONS") == 0) {
             respond(&c, 204, "No Content", "text/plain", "", 0);
         } else if (strcmp(method, "POST") == 0 &&
-                   !strncmp(path, release_prefix, strlen(release_prefix)) &&
-                   strlen(path) > strlen(release_prefix) + strlen(release_suffix) &&
-                   !strcmp(path + strlen(path) - strlen(release_suffix),
+                   !strncmp(path, release_prefix, prefix_n) &&
+                   plen > prefix_n + release_n &&
+                   !strcmp(path + plen - release_n,
                            release_suffix)) {
             char sid[17] = "";
-            size_t n = strlen(path) - strlen(release_prefix) - strlen(release_suffix);
+            size_t n = plen - prefix_n - release_n;
             if (n != 16) {
                 respond_error(&c, 404, "Not Found", "not found");
             } else {
-                memcpy(sid, path + strlen(release_prefix), 16);
+                memcpy(sid, path + prefix_n, SESSION_ID_LEN);
                 coord_note_engine(&coord);
                 const Model* active_model = NULL;
                 const char* active_name = coord_current_model(&coord);
@@ -1475,18 +1492,18 @@ static void* serve(void* arg) {
                 }
             }
         } else if (strcmp(method, "POST") == 0 &&
-                       !strncmp(path, release_prefix, strlen(release_prefix)) &&
-                       strlen(path) > strlen(release_prefix) + strlen(title_suffix) &&
-                       !strcmp(path + strlen(path) - strlen(title_suffix),
+                       !strncmp(path, release_prefix, prefix_n) &&
+                       plen > prefix_n + title_n &&
+                       !strcmp(path + plen - title_n,
                                title_suffix)) {
                 char sid[17] = "";
-                size_t n = strlen(path) - strlen(release_prefix) - strlen(title_suffix);
+                size_t n = plen - prefix_n - title_n;
                 JVal* body = json_parse(in.p + at, len);
                 const char* title = json_str(json_get(body, "title"));
                 if (n != 16 || !title) {
                     respond_error(&c, 400, "Bad Request", "bad request: title must be a string");
                 } else {
-                    memcpy(sid, path + strlen(release_prefix), 16);
+                    memcpy(sid, path + prefix_n, SESSION_ID_LEN);
                     if (coord_set_title(&coord, sid, title) != 0)
                         respond_error(&c, 409, "Conflict",
                                       "session is not active in this gateway");
@@ -1511,7 +1528,7 @@ static void* serve(void* arg) {
             buf_puts(&b, "{\"session\":");
             if (sid) {
                 buf_puts(&b, "{\"session_id\":");
-                json_put_string(&b, sid, strlen(sid));
+                json_put_string(&b, sid, SESSION_ID_LEN);
                 buf_puts(&b, ",\"managed\":true}}");
             } else {
                 buf_puts(&b, "null}");

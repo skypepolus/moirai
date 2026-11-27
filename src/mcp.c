@@ -26,8 +26,12 @@ static char* dup_expanded(const char* path) {
     if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
         const char* home = getenv("HOME");
         if (home && *home) {
-            char* result = malloc(strlen(home) + strlen(path));
-            if (result) sprintf(result, "%s%s", home, path + 1);
+            size_t home_n = strlen(home), rest_n = strlen(path + 1);
+            char* result = malloc(home_n + rest_n + 1);
+            if (result) {
+                memcpy(result, home, home_n);
+                memcpy(result + home_n, path + 1, rest_n + 1);
+            }
             return result;
         }
     }
@@ -379,8 +383,8 @@ static int read_line(Client* c, Buf* line) {
     }
 }
 
-static int send_object(Client* c, const char* body) {
-    return write_line(c, body, strlen(body));
+static int send_object(Client* c, const char* body, size_t length) {
+    return write_line(c, body, length);
 }
 
 static void reply_to_server_request(Client* c, const JVal* message) {
@@ -399,17 +403,18 @@ static void reply_to_server_request(Client* c, const JVal* message) {
 }
 
 /* Sends a request and waits for its response; *result is owned by the caller. */
-static int rpc(Client* c, const char* method, const char* params, JVal** result) {
+static int rpc(Client* c, const char* method, size_t method_n, const char* params, size_t params_n,
+               JVal** result) {
     long id = ++c->next_id;
     Buf request = {0};
     buf_printf(&request, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":", id);
-    json_put_string(&request, method, strlen(method));
+    json_put_string(&request, method, method_n);
     if (params) {
         buf_puts(&request, ",\"params\":");
-        buf_puts(&request, params);
+        buf_put(&request, params, params_n);
     }
     buf_putc(&request, '}');
-    int status = send_object(c, request.p);
+    int status = send_object(c, request.p, request.n);
     buf_free(&request);
     if (status != 0) return -1;
     for (;;) {
@@ -471,10 +476,10 @@ static int session_open(const McpServer* s, Client* c) {
     c->deadline = now_seconds() + s->timeout;
     if (spawn_server(s, c) != 0) return -1;
     JVal* init = NULL;
-    const char* params =
+    static const char params[] =
         "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
         "\"clientInfo\":{\"name\":\"moirai\",\"version\":\"1\"}}";
-    if (rpc(c, "initialize", params, &init) != 0) return -1;
+    if (rpc(c, LIT("initialize"), params, sizeof params - 1, &init) != 0) return -1;
     const char* version = json_str(json_get(init, "protocolVersion"));
     static const char* const supported[] = {"2024-11-05", "2025-03-26", "2025-06-18",
                                             "2025-11-25"};
@@ -484,7 +489,7 @@ static int session_open(const McpServer* s, Client* c) {
     json_free(init);
     if (!known)
         return set_err(c->err, c->errlen, "MCP server uses an unsupported protocol version");
-    return send_object(c, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    return send_object(c, LIT("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
 }
 
 static void session_close(Client* c) {
@@ -525,7 +530,7 @@ static int discover(Client* c, Discovery* d) {
         }
         buf_puts(&params, "}");
         JVal* result = NULL;
-        int rc = rpc(c, "tools/list", params.p, &result);
+        int rc = rpc(c, LIT("tools/list"), params.p, params.n, &result);
         buf_free(&params);
         if (rc != 0) goto done;
         d->pages[d->npages++] = result;
@@ -641,9 +646,10 @@ int mcp_call_tool(const McpServer* server, const char* tool, const char* argumen
     if (errlen) err[0] = '\0';
     if (!mcp_tool_allowed(server, tool))
         return set_err(err, errlen, "tool is not in this server's allowed_tools");
-    if (strlen(arguments_json) > MCP_MAX_BYTES)
+    const size_t arguments_n = strlen(arguments_json);
+    if (arguments_n > MCP_MAX_BYTES)
         return set_err(err, errlen, "arguments exceed the size limit");
-    JVal* arguments = json_parse(arguments_json, strlen(arguments_json));
+    JVal* arguments = json_parse(arguments_json, arguments_n);
     if (!arguments || arguments->type != J_OBJ) {
         json_free(arguments);
         return set_err(err, errlen, "tool arguments must be an object");
@@ -667,7 +673,7 @@ int mcp_call_tool(const McpServer* server, const char* tool, const char* argumen
     const JVal* schema = json_get(advertised, "inputSchema");
     JVal* default_schema = NULL;
     if (!schema) {
-        default_schema = json_parse("{\"type\":\"object\"}", strlen("{\"type\":\"object\"}"));
+        default_schema = json_parse(LIT("{\"type\":\"object\"}"));
         schema = default_schema;
     }
     char detail[256];
@@ -684,7 +690,7 @@ int mcp_call_tool(const McpServer* server, const char* tool, const char* argumen
     buf_puts(&params, ",\"arguments\":");
     json_put_value(&params, arguments);
     buf_putc(&params, '}');
-    int rc = rpc(&c, "tools/call", params.p, &result);
+    int rc = rpc(&c, LIT("tools/call"), params.p, params.n, &result);
     buf_free(&params);
     if (rc != 0) {
         size_t used = strlen(err);

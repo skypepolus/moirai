@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "session_id.h"
 #include "proc.h"
 #include "wordpiece.h"
 
@@ -58,21 +59,36 @@ static double now_seconds(void) {
 
 /* ---- paths and hashing ---- */
 
+/* "a/b" for strings whose lengths are known. */
+static char* path_join_n(const char* a, size_t a_n, const char* b, size_t b_n) {
+    char* joined = malloc(a_n + b_n + 2);
+    memcpy(joined, a, a_n);
+    joined[a_n] = '/';
+    memcpy(joined + a_n + 1, b, b_n);
+    joined[a_n + 1 + b_n] = '\0';
+    return joined;
+}
+
+static char* path_join(const char* a, const char* b) { return path_join_n(a, strlen(a), b, strlen(b)); }
+
+/* "a/<literal>" */
+#define path_join_lit(a, literal) path_join_n((a), strlen(a), (literal), sizeof(literal) - 1)
+
 static char* absolute_path(const char* path) {
     const char* home = getenv("HOME");
-    char* joined;
     if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && home) {
-        joined = malloc(strlen(home) + strlen(path));
-        sprintf(joined, "%s%s", home, path + 1);
-    } else if (path[0] != '/') {
+        size_t home_n = strlen(home), rest_n = strlen(path + 1);
+        char* joined = malloc(home_n + rest_n + 1);
+        memcpy(joined, home, home_n);
+        memcpy(joined + home_n, path + 1, rest_n + 1);
+        return joined;
+    }
+    if (path[0] != '/') {
         char cwd[4096];
         if (!getcwd(cwd, sizeof cwd)) cwd[0] = '\0';
-        joined = malloc(strlen(cwd) + strlen(path) + 2);
-        sprintf(joined, "%s/%s", cwd, path);
-    } else {
-        joined = strdup(path);
+        return path_join(cwd, path);
     }
-    return joined;
+    return strdup(path);
 }
 
 static void hex_digest(const unsigned char digest[CC_SHA256_DIGEST_LENGTH], char out[65]) {
@@ -110,12 +126,12 @@ static int walk(Hx* h, FileList* list, const char* directory, const char* prefix
     if (!dir) return fail(h, "embedding model must be an existing local directory");
     struct dirent* entry;
     int rc = 0;
+    const size_t directory_n = strlen(directory), prefix_n = strlen(prefix);
     while (rc == 0 && (entry = readdir(dir))) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        char* path = malloc(strlen(directory) + strlen(entry->d_name) + 2);
-        sprintf(path, "%s/%s", directory, entry->d_name);
-        char* relative = malloc(strlen(prefix) + strlen(entry->d_name) + 2);
-        sprintf(relative, "%s%s%s", prefix, prefix[0] ? "/" : "", entry->d_name);
+        char* path = path_join_n(directory, directory_n, entry->d_name, entry->d_namlen);
+        char* relative = prefix_n ? path_join_n(prefix, prefix_n, entry->d_name, entry->d_namlen)
+                                  : str_dup_n(entry->d_name, entry->d_namlen);
         struct stat info;
         if (lstat(path, &info)) {
             rc = fail(h, "embedding model files must be regular files without symlinks");
@@ -418,8 +434,7 @@ static char* read_small(Hx* h, const char* path, size_t* size) {
 }
 
 static JVal* read_json(Hx* h, const char* directory, const char* name) {
-    char* path = malloc(strlen(directory) + strlen(name) + 2);
-    sprintf(path, "%s/%s", directory, name);
+    char* path = path_join(directory, name);
     size_t size;
     char* text = read_small(h, path, &size);
     free(path);
@@ -531,7 +546,7 @@ static int private_directory(Hx* h, const char* path) {
 }
 
 static int hex16(const char* text, int upper_only) {
-    if (strlen(text) != 16) return 0;
+    if (strnlen(text, SESSION_ID_LEN + 1) != SESSION_ID_LEN) return 0;
     for (int i = 0; i < 16; i++) {
         char c = text[i];
         if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (!upper_only && c >= 'a' && c <= 'f')))
@@ -615,7 +630,7 @@ static int valid_links(const JVal* links, size_t message_count) {
         int has_digest = digest && !is_null(digest);
         if (has_revision != has_digest) return 0;
         if (has_digest) {
-            if (!is_str(digest) || strlen(digest->str) != 64) return 0;
+            if (!is_str(digest) || digest->len != 64) return 0;
             for (int k = 0; k < 64; k++) {
                 char c = digest->str[k];
                 if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
@@ -656,8 +671,7 @@ static int valid_conversation(const JVal* data, const char* id) {
 
 static int snapshot_read(Hx* h, const char* directory, const char* id, Snapshot* out) {
     memset(out, 0, sizeof *out);
-    char* path = malloc(strlen(directory) + 24);
-    sprintf(path, "%s/conversation.json", directory);
+    char* path = path_join_lit(directory, "conversation.json");
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     free(path);
     if (fd < 0)
@@ -713,8 +727,7 @@ static int conversation_directory(Hx* h, const char* root, const char* id, char*
         free(base);
         return -1;
     }
-    *directory = malloc(strlen(base) + 18);
-    sprintf(*directory, "%s/%s", base, upper);
+    *directory = path_join_n(base, strlen(base), upper, SESSION_ID_LEN);
     free(base);
     if (private_directory(h, *directory)) {
         free(*directory);
@@ -760,8 +773,7 @@ static int hex_to_bytes(const char* hex, unsigned char* out, size_t size) {
 }
 
 static int source_model_sha(Hx* h, const char* model_dir, char out[65]) {
-    char* path = malloc(strlen(model_dir) + 32);
-    sprintf(path, "%s/model.safetensors", model_dir);
+    char* path = path_join_lit(model_dir, "model.safetensors");
     struct stat info;
     if (!stat(path, &info)) {
         HashResult hash;
@@ -778,7 +790,7 @@ static int source_model_sha(Hx* h, const char* model_dir, char out[65]) {
         json_free(manifest);
         return fail(h, "native model source hash metadata is missing");
     }
-    int valid = strlen(digest->str) == 64;
+    int valid = digest->len == 64;
     for (int i = 0; valid && i < 64; i++)
         valid = (digest->str[i] >= '0' && digest->str[i] <= '9') || (digest->str[i] >= 'a' && digest->str[i] <= 'f');
     if (valid) memcpy(out, digest->str, 65);
@@ -916,8 +928,7 @@ static SharedVocab* vocab_acquire(Hx* h, const char* model_dir, const char* voca
         pthread_mutex_unlock(&vocab_lock);
         return vocab;
     }
-    char* path = malloc(strlen(model_dir) + 16);
-    sprintf(path, "%s/vocab.txt", model_dir);
+    char* path = path_join_lit(model_dir, "vocab.txt");
     char error[256];
     WordPiece* wp = wordpiece_load(path, error, sizeof error);
     free(path);
@@ -1325,8 +1336,7 @@ static int snapshot_unchanged(Hx* h, const char* directory, const char* id, cons
 }
 
 static int rebuild(Hx* h, Embedder* e, const char* directory, const char* id, const Snapshot* snapshot) {
-    char* temporary = malloc(strlen(directory) + 32);
-    sprintf(temporary, "%s/.history-vectors-XXXXXX", directory);
+    char* temporary = path_join_lit(directory, ".history-vectors-XXXXXX");
     int fd = mkstemp(temporary);
     if (fd < 0) {
         free(temporary);
@@ -1366,8 +1376,7 @@ static int rebuild(Hx* h, Embedder* e, const char* directory, const char* id, co
     if (rc == 0) rc = append_chunks(h, e, db, snapshot, 0, &total);
     if (rc == 0) rc = exec_sql(h, db, "COMMIT");
     if (db) sqlite3_close(db);
-    char* index = malloc(strlen(directory) + sizeof INDEX_NAME + 2);
-    sprintf(index, "%s/%s", directory, INDEX_NAME);
+    char* index = path_join_lit(directory, INDEX_NAME);
     if (rc == 0) rc = snapshot_unchanged(h, directory, id, snapshot->digest, "conversation changed during indexing; rebuild again");
     if (rc == 0) rc = embedder_stop(h, e);
     if (rc == 0) rc = embedder_check(h, e);
@@ -1385,8 +1394,7 @@ static int text_equals(sqlite3_stmt* statement, int column, const char* expected
 
 /* Brings the index up to date with the conversation, extending it when only messages were added. */
 static int update_index(Hx* h, Embedder* e, const char* directory, const char* id, const Snapshot* snapshot) {
-    char* index = malloc(strlen(directory) + sizeof INDEX_NAME + 2);
-    sprintf(index, "%s/%s", directory, INDEX_NAME);
+    char* index = path_join_lit(directory, INDEX_NAME);
     struct stat info;
     if (lstat(index, &info) && errno == ENOENT) {
         free(index);
@@ -1457,8 +1465,7 @@ static int update_index(Hx* h, Embedder* e, const char* directory, const char* i
         if (embedder_stop(h, e) || embedder_check(h, e)) return -1;
         return snapshot_unchanged(h, directory, id, snapshot->digest, "conversation changed during indexing; retry");
     }
-    char* temporary = malloc(strlen(directory) + 32);
-    sprintf(temporary, "%s/.history-vectors-XXXXXX", directory);
+    char* temporary = path_join_lit(directory, ".history-vectors-XXXXXX");
     int fd = mkstemp(temporary);
     sqlite3* target = NULL;
     size_t total = 0;
@@ -1535,8 +1542,7 @@ static void put_score(Buf* out, double score) {
 
 static int search_index(Hx* h, Embedder* e, const char* directory, const char* id, const Snapshot* snapshot,
                         const uint32_t* query, size_t query_length, Buf* out) {
-    char* index = malloc(strlen(directory) + sizeof INDEX_NAME + 2);
-    sprintf(index, "%s/%s", directory, INDEX_NAME);
+    char* index = path_join_lit(directory, INDEX_NAME);
     if (private_index(h, index)) {
         free(index);
         return -1;
@@ -1614,7 +1620,7 @@ static int search_index(Hx* h, Embedder* e, const char* directory, const char* i
         qsort(ranked, count, sizeof *ranked, ranked_order);
         if (count > MAX_RESULTS) count = MAX_RESULTS;
         buf_puts(out, "{\"conversation_id\": ");
-        put_ascii_string(out, id, strlen(id));
+        put_ascii_string(out, id, SESSION_ID_LEN);
         buf_puts(out, ", \"results\": [");
         for (size_t i = 0; i < count; i++) {
             size_t position = ranked[i].position;
@@ -1706,9 +1712,10 @@ int history_search(const char* ownership_root, const char* conversation_id, cons
     Embedder* embedder = NULL;
     uint32_t* points = NULL;
     size_t query_length = 0;
-    if (rc == 0 && (!query || !*query || strlen(query) > MAX_QUERY * 4))
+    const size_t query_bytes = query ? strlen(query) : 0;
+    if (rc == 0 && (!query_bytes || query_bytes > MAX_QUERY * 4))
         rc = fail(&h, "query must be non-empty and at most %d characters", MAX_QUERY);
-    if (rc == 0 && utf8_decode(query, strlen(query), &points, &query_length))
+    if (rc == 0 && utf8_decode(query, query_bytes, &points, &query_length))
         rc = fail(&h, "query must be valid UTF-8");
     if (rc == 0 && (query_length > MAX_QUERY))
         rc = fail(&h, "query must be non-empty and at most %d characters", MAX_QUERY);

@@ -30,6 +30,7 @@ struct Node {
 
 struct WordPiece {
     char** tokens;
+    size_t* lengths; /* of each token */
     Node* start;
     Node* cont;
 };
@@ -157,6 +158,7 @@ WordPiece* wordpiece_load(const char* vocab_path, char* err, size_t errlen) {
     }
     WordPiece* t = calloc(1, sizeof *t);
     t->tokens = calloc(WORDPIECE_VOCAB, sizeof *t->tokens);
+    t->lengths = calloc(WORDPIECE_VOCAB, sizeof *t->lengths);
     t->start = node_new();
     t->cont = node_new();
     char line[1024];
@@ -171,14 +173,15 @@ WordPiece* wordpiece_load(const char* vocab_path, char* err, size_t errlen) {
             ok = 0;
             break;
         }
-        t->tokens[count] = strndup(line, length);
+        t->tokens[count] = str_dup_n(line, length);
+        t->lengths[count] = length;
         count++;
     }
     fclose(file);
     if (ok && count == WORDPIECE_VOCAB) {
         for (size_t i = 0; i < count && ok; i++) {
             const char* token = t->tokens[i];
-            size_t size = strlen(token);
+            size_t size = t->lengths[i];
             Node* root = t->start;
             if (size >= 2 && token[0] == '#' && token[1] == '#') {
                 root = t->cont;
@@ -206,6 +209,7 @@ void wordpiece_free(WordPiece* t) {
     if (!t) return;
     for (size_t i = 0; i < WORDPIECE_VOCAB; i++) free(t->tokens[i]);
     free(t->tokens);
+    free(t->lengths);
     node_free(t->start);
     node_free(t->cont);
     free(t);
@@ -465,16 +469,21 @@ static int encode_plain(const WordPiece* t, const uint32_t* text, size_t start, 
     return rc;
 }
 
-static const char* const SPECIALS[] = {"[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"};
-static const uint32_t SPECIAL_IDS[] = {0, WORDPIECE_UNK, WORDPIECE_CLS, WORDPIECE_SEP, 103};
+#define SPECIAL(text, id) {text, sizeof(text) - 1, id}
+static const struct {
+    const char* text;
+    size_t size;
+    uint32_t id;
+} SPECIALS[] = {SPECIAL("[PAD]", 0), SPECIAL("[UNK]", WORDPIECE_UNK), SPECIAL("[CLS]", WORDPIECE_CLS),
+                SPECIAL("[SEP]", WORDPIECE_SEP), SPECIAL("[MASK]", 103)};
 
 static int special_at(const uint32_t* text, size_t length, size_t at) {
     if (text[at] != '[') return -1;
     for (size_t s = 0; s < sizeof SPECIALS / sizeof *SPECIALS; s++) {
-        size_t size = strlen(SPECIALS[s]);
+        size_t size = SPECIALS[s].size;
         if (at + size > length) continue;
         size_t k = 0;
-        while (k < size && text[at + k] == (unsigned char)SPECIALS[s][k]) k++;
+        while (k < size && text[at + k] == (unsigned char)SPECIALS[s].text[k]) k++;
         if (k == size) return (int)s;
     }
     return -1;
@@ -491,8 +500,8 @@ int wordpiece_encode(const WordPiece* t, const uint32_t* text, size_t length, in
         if (i < length && special < 0) continue;
         rc = encode_plain(t, text, plain, i, out, &capacity);
         if (rc == 0 && special >= 0) {
-            size_t size = strlen(SPECIALS[special]);
-            rc = push(out, &capacity, SPECIAL_IDS[special], i, i + size);
+            size_t size = SPECIALS[special].size;
+            rc = push(out, &capacity, SPECIALS[special].id, i, i + size);
             i += size - 1;
             plain = i + 1;
         }

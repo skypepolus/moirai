@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 #include "buf.h"
+#include "session_id.h"
 
 typedef struct {
     char** v; /* argv prefix; --session-id and other arguments are appended */
@@ -19,6 +20,7 @@ typedef struct {
 
 typedef struct {
     char* name;
+    size_t name_n;
     char* chat_template;
     char* template_style;
     char* default_system;
@@ -28,10 +30,13 @@ typedef struct {
     int pressure_enabled;
     double pressure_estimated_seconds;
     char* pressure_json;
+    size_t pressure_json_n;
     char* history_json;
+    size_t history_json_n;
     char* compaction_json;
     char* tokenizer_vocabulary;
     char* canonical_config;
+    size_t canonical_config_n;
 } Model;
 
 typedef struct {
@@ -59,9 +64,10 @@ typedef struct {
     int queue_limit, queue_wait_ms;
     const char* ownership_root;
     int managed;
-    char managed_id[17];
+    char managed_id[SESSION_ID_LEN + 1];
     char engine_id[64];
     char* managed_title;
+    size_t managed_title_n;
     int conversation_fd;
     int owner_fd;
     unsigned long generations, active, busy_rejections, queue_rejections, queue_timeouts;

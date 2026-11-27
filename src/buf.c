@@ -25,7 +25,7 @@ void buf_put(Buf* b, const void* data, size_t n) {
     b->p[b->n] = '\0';
 }
 
-void buf_puts(Buf* b, const char* s) { buf_put(b, s, strlen(s)); }
+void buf_puts_dynamic(Buf* b, const char* s) { buf_put(b, s, strlen(s)); }
 void buf_put_str(Buf* b, Str value) { buf_put(b, value.p, value.n); }
 
 void buf_putc(Buf* b, int c) {
@@ -51,4 +51,16 @@ void buf_free(Buf* b) {
     free(b->p);
     b->p = NULL;
     b->n = b->cap = 0;
+}
+
+char* str_dup_n(const char* s, size_t n) {
+    if (!s) return NULL;
+    char* copy = malloc(n + 1);
+    if (!copy) {
+        fputs("moirai: out of memory\n", stderr);
+        abort();
+    }
+    memcpy(copy, s, n);
+    copy[n] = '\0';
+    return copy;
 }
