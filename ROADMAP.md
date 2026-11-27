@@ -919,6 +919,15 @@ fake engines and unit fixtures.
   but stray brackets, and a call whose closing tag is missing; the object is checked as
   strictly as before. The same chat then ran to the end: two compactions, and the last turn
   answered the codename from turn 1. Client-owned and MCP tool calls stay strict.
+- **Done: history search and MCP tools in one session.** A model configured with both gets one
+  tool prompt and each call is run by its name (a search or an MCP tool), with a limit for each
+  kind, in both gateways. A live Granite chat with compaction ran the scratchpad, a history
+  search and the scratchpad again in one turn.
+- **Fixed: a tool's error ended the request in the C gateway.** When an MCP tool reported `isError`
+  (the live chat asked the scratchpad for a candidate that did not exist), the C gateway answered
+  502. The Python gateway gave the model the result so it could correct itself, as MCP intends, and
+  the C gateway now does too; only a call that cannot be made at all ends the request
+  (`test_a_tool_that_reports_an_error_gives_the_model_the_error_in_both`).
 - **Fixed: runaway replies.** Granite 4.2 and Mamba-Codestral generated past
   their end tokens into invented turns, but only through the gateway. Both
   gateways sent the special tokens of every non-ChatML template as ordinary text

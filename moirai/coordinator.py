@@ -304,8 +304,6 @@ class Coordinator:
                 from .mcp_orchestration import validate_config
                 validate_config(config["mcp_orchestration"],
                                 config.get("chat_template", model), mcp_servers or {})
-                if "history_memory" in config:
-                    raise ValueError("history_memory and mcp_orchestration cannot be combined yet")
         self.models = models
         self.session_root = session_root
         self.ready_timeout = ready_timeout
@@ -551,10 +549,17 @@ class Coordinator:
                 )), True
         if tools is not None:
             from . import mcp_orchestration
+            catalog = list(tools)
+            if memory is not None:
+                from . import history_memory
+                catalog.append({"name": history_memory.TOOL_NAME,
+                                "description": history_memory.TOOL["function"]["description"],
+                                "inputSchema": history_memory.TOOL["function"]["parameters"]})
+            recent = prompt_messages[1:-1] if summary else ()
             return wire.encode_segments(
                 mcp_orchestration.initial_prompt(
-                    user, tools, CATALOG.get(template, {}).get("style")
-                )), True
+                    user, catalog, CATALOG.get(template, {}).get("style"),
+                    summary, recent, history=memory is not None)), True
         if memory is None:
             return _frame_prompt(template, prompt_messages, reuse)
         from . import history_memory
@@ -652,6 +657,8 @@ class Coordinator:
             session.send(message, raw=raw_template)
             if client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events)
+            elif memory is not None and orchestration is not None:
+                events = self._combined_events(session, conversation, memory, orchestration, tool_events)
             elif memory is not None:
                 events = self._memory_events(session, conversation, memory, tool_events)
             elif orchestration is not None:
@@ -690,8 +697,7 @@ class Coordinator:
     def _memory_events(self, session, conversation, memory, tool_events):
         from . import history_memory
 
-        best_evidence = None
-        retrieval_attempted = False
+        evidence = {"best": None, "attempted": False}
         for round_number in range(history_memory.MAX_ROUNDS + 1):
             events, size, reason = [], 0, None
             for event in session.events(self.reply_timeout):
@@ -707,14 +713,7 @@ class Coordinator:
             has_call = any(event == ("control", "<tool_call>") or
                            event == ("control", "</tool_call>") for event in events)
             if not has_call:
-                if retrieval_attempted and memory.get("evidence_model_dir"):
-                    if best_evidence is not None:
-                        yield ("text", best_evidence["answer"])
-                    else:
-                        yield ("text", history_memory.UNSUPPORTED_ANSWER)
-                else:
-                    yield from events
-                yield ("end", reason)
+                yield from self._final_events(events, reason, memory, evidence, True)
                 return
             if reason != "ETX":
                 raise EngineError("history tool request did not complete")
@@ -724,38 +723,61 @@ class Coordinator:
                 raise EngineError("invalid history tool request: %s" % exc) from exc
             if round_number == history_memory.MAX_ROUNDS:
                 raise EngineError("history tool request limit exceeded")
-            retrieval_attempted = True
-            session, suspended = self._suspend_for_memory_pressure(session)
-            try:
-                history_memory.update_index(self.ownership_root, conversation.id, memory)
-                result = history_memory.search(self.ownership_root, conversation.id, memory, query)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                warning = "history retrieval failed: %s" % exc
-                yield ("warning", warning)
-                result = {"error": warning}
+            session = yield from self._history_round(
+                session, conversation, memory, query, tool_events, evidence)
+
+    @staticmethod
+    def _final_events(events, reason, memory, evidence, may_replace):
+        """The model's final reply, or the verified excerpt when an evidence model checks searches."""
+        from . import history_memory
+
+        if may_replace and evidence["attempted"] and memory.get("evidence_model_dir"):
+            if evidence["best"] is not None:
+                yield ("text", evidence["best"]["answer"])
             else:
-                if memory.get("evidence_model_dir"):
-                    try:
-                        from .history_evidence import ExtractiveEvidence
-                        with ExtractiveEvidence(
-                                memory["evidence_model_dir"],
-                                memory["evidence_native_bin"],
-                                memory["evidence_native_weights"],
-                                memory.get("evidence_null_margin", 1.0)) as verifier:
-                            evidence = verifier.verify(
-                                conversation.data["pending_user"], result)
-                        result["evidence"] = evidence
-                        if (evidence["status"] == "supported" and
-                                (best_evidence is None
-                                 or evidence["margin"] > best_evidence["margin"])):
-                            best_evidence = evidence
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        yield ("warning", "history evidence verification failed: %s" % exc)
-            tool_events.append({"name": history_memory.TOOL_NAME,
-                                "arguments": {"query": query}, "result": result})
-            if suspended:
-                session = self._resume_after_memory_pressure(session)
-            session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
+                yield ("text", history_memory.UNSUPPORTED_ANSWER)
+        else:
+            yield from events
+        yield ("end", reason)
+
+    def _history_round(self, session, conversation, memory, query, tool_events, evidence):
+        """Runs one history search and sends its result to the model. Yields warnings and returns the
+        session, which a suspend for memory pressure replaces."""
+        from . import history_memory
+
+        evidence["attempted"] = True
+        session, suspended = self._suspend_for_memory_pressure(session)
+        try:
+            history_memory.update_index(self.ownership_root, conversation.id, memory)
+            result = history_memory.search(self.ownership_root, conversation.id, memory, query)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            warning = "history retrieval failed: %s" % exc
+            yield ("warning", warning)
+            result = {"error": warning}
+        else:
+            if memory.get("evidence_model_dir"):
+                try:
+                    from .history_evidence import ExtractiveEvidence
+                    with ExtractiveEvidence(
+                            memory["evidence_model_dir"],
+                            memory["evidence_native_bin"],
+                            memory["evidence_native_weights"],
+                            memory.get("evidence_null_margin", 1.0)) as verifier:
+                        found = verifier.verify(
+                            conversation.data["pending_user"], result)
+                    result["evidence"] = found
+                    if (found["status"] == "supported" and
+                            (evidence["best"] is None
+                             or found["margin"] > evidence["best"]["margin"])):
+                        evidence["best"] = found
+                except (OSError, ValueError, RuntimeError) as exc:
+                    yield ("warning", "history evidence verification failed: %s" % exc)
+        tool_events.append({"name": history_memory.TOOL_NAME,
+                            "arguments": {"query": query}, "result": result})
+        if suspended:
+            session = self._resume_after_memory_pressure(session)
+        session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
+        return session
 
     def _mcp_events(self, session, config, tool_events):
         from . import mcp_orchestration
@@ -775,22 +797,66 @@ class Coordinator:
                 raise EngineError("MCP tool request did not complete")
             if round_number == config.get("max_rounds", mcp_orchestration.MAX_ROUNDS):
                 raise EngineError("MCP tool request limit exceeded")
+            self._mcp_round(session, registry, allowed, events, tool_events)
+
+    def _mcp_round(self, session, registry, allowed, events, tool_events):
+        """Runs the MCP tool a reply asked for and sends its result to the model."""
+        from . import mcp_orchestration
+
+        try:
+            name, arguments = mcp_orchestration.parse_call(events, allowed)
+            tool_started = time.monotonic()
             try:
-                name, arguments = mcp_orchestration.parse_call(events, allowed)
-                tool_started = time.monotonic()
-                try:
-                    result = mcp_orchestration.call(registry, name, arguments)
-                finally:
-                    self.note_mcp_tool_call(tool_started)
-                framed = mcp_orchestration.response({
-                    "tool": name, "result": result["result"],
-                }, CATALOG.get(self.models.get(session.model, {}).get(
-                    "chat_template", session.model), {}).get("style"))
-            except (ValueError, OSError, RuntimeError) as exc:
-                raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
-            tool_events.append({"name": name, "arguments": arguments,
-                                "result": result["result"]})
-            session.send(wire.encode_segments(framed), raw=True)
+                result = mcp_orchestration.call(registry, name, arguments)
+            finally:
+                self.note_mcp_tool_call(tool_started)
+            framed = mcp_orchestration.response({
+                "tool": name, "result": result["result"],
+            }, CATALOG.get(self.models.get(session.model, {}).get(
+                "chat_template", session.model), {}).get("style"))
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+        tool_events.append({"name": name, "arguments": arguments,
+                            "result": result["result"]})
+        session.send(wire.encode_segments(framed), raw=True)
+
+    def _combined_events(self, session, conversation, memory, config, tool_events):
+        """Both tool sets in one session: each call is a history search or an MCP tool, by its name.
+
+        Each kind has its own limit. A verified excerpt replaces the final answer only when no MCP tool
+        ran, because then the model's answer builds on more than the excerpts.
+        """
+        from . import history_memory, mcp_orchestration
+
+        registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
+        allowed = self._orchestration_tools or {tool["name"] for tool in tools}
+        mcp_limit = config.get("max_rounds", mcp_orchestration.MAX_ROUNDS)
+        evidence = {"best": None, "attempted": False}
+        history_calls = mcp_calls = 0
+        while True:
+            events, reason = self._bounded_reply_events(session, "tool model output")
+            has_call = any(event == ("control", "<tool_call>") or
+                           event == ("control", "</tool_call>") for event in events)
+            if not has_call:
+                yield from self._final_events(events, reason, memory, evidence, mcp_calls == 0)
+                return
+            if reason != "ETX":
+                raise EngineError("tool request did not complete")
+            try:
+                query = history_memory.parse_call(events)
+            except (ValueError, RecursionError):
+                query = None
+            if query is not None:
+                if history_calls == history_memory.MAX_ROUNDS:
+                    raise EngineError("history tool request limit exceeded")
+                history_calls += 1
+                session = yield from self._history_round(
+                    session, conversation, memory, query, tool_events, evidence)
+            else:
+                if mcp_calls == mcp_limit:
+                    raise EngineError("MCP tool request limit exceeded")
+                mcp_calls += 1
+                self._mcp_round(session, registry, allowed, events, tool_events)
 
     def _client_tool_events(self, session, tools, tool_events):
         from . import mcp_orchestration

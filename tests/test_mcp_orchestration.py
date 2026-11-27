@@ -211,6 +211,102 @@ class MCPOrchestrationTests(unittest.TestCase):
                     session, {"max_rounds": 1}, []))
         self.assertEqual(call.call_count, 1)
 
+    # ---- history search and MCP tools in one session ----------------------------------------------
+
+    HISTORY_CALL = [("control", "<tool_call>"),
+                    ("text", '{"name":"history_semantic_search","arguments":{"query":"old fact"}}'),
+                    ("control", "</tool_call>"), ("end", "ETX")]
+    MCP_CALL = [("control", "<tool_call>"),
+                ("text", '{"name":"local/echo","arguments":{"text":"hello"}}'),
+                ("control", "</tool_call>"), ("end", "ETX")]
+
+    def run_combined(self, replies, memory=None, rounds=2, evidence=None):
+        coordinator = Coordinator({})
+        coordinator._conversation = mock.Mock(id="1234567890ABCDEF", data={"pending_user": "question"})
+        session = self.events(replies)
+        tool_events = []
+        verifier = mock.MagicMock()
+        verifier.__enter__.return_value.verify.return_value = evidence or {
+            "status": "supported", "margin": 1.0, "answer": "verified excerpt"}
+        with mock.patch.object(mcp_orchestration, "discover",
+                               return_value=(mock.Mock(), [{"name": "local/echo"}])), \
+                mock.patch.object(mcp_orchestration, "call", return_value={"result": {"content": []}}) as call, \
+                mock.patch("moirai.history_memory.update_index"), \
+                mock.patch("moirai.history_memory.search",
+                           return_value={"results": [{"excerpt": "old fact"}]}) as search, \
+                mock.patch("moirai.history_evidence.ExtractiveEvidence", return_value=verifier):
+            events = list(coordinator._combined_events(
+                session, coordinator._conversation, memory or {}, {"max_rounds": rounds}, tool_events))
+        return events, tool_events, call, search, session
+
+    def test_one_session_can_search_history_and_call_an_mcp_tool(self):
+        events, tool_events, call, search, session = self.run_combined([
+            self.HISTORY_CALL, self.MCP_CALL, [("text", "combined answer"), ("end", "ETX")]])
+        self.assertEqual(events, [("text", "combined answer"), ("end", "ETX")])
+        self.assertEqual([event["name"] for event in tool_events], ["history_semantic_search", "local/echo"])
+        search.assert_called_once()
+        call.assert_called_once()
+        self.assertEqual(session.send.call_count, 2, "each result goes back to the model")
+
+    def test_a_verified_excerpt_replaces_the_answer_only_when_no_mcp_tool_ran(self):
+        memory = {"evidence_model_dir": "m", "evidence_native_bin": "b", "evidence_native_weights": "w"}
+        events, *_ = self.run_combined(
+            [self.HISTORY_CALL, [("text", "model words"), ("end", "ETX")]], memory)
+        self.assertEqual(events, [("text", "verified excerpt"), ("end", "ETX")])
+        events, *_ = self.run_combined(
+            [self.HISTORY_CALL, self.MCP_CALL, [("text", "model words"), ("end", "ETX")]], memory)
+        self.assertEqual(events, [("text", "model words"), ("end", "ETX")])
+
+    def test_each_kind_of_tool_has_its_own_limit(self):
+        from moirai import history_memory
+        with self.assertRaisesRegex(EngineError, "MCP tool request limit"):
+            self.run_combined([self.MCP_CALL] * 2 + [self.HISTORY_CALL], rounds=1)
+        calls = [self.HISTORY_CALL] * (history_memory.MAX_ROUNDS + 1)
+        with self.assertRaisesRegex(EngineError, "history tool request limit"):
+            self.run_combined(calls, rounds=8)
+        # More MCP calls than history is fine while each stays within its own limit.
+        events, tool_events, *_ = self.run_combined(
+            [self.HISTORY_CALL, self.MCP_CALL, self.MCP_CALL, [("text", "ok"), ("end", "ETX")]], rounds=2)
+        self.assertEqual(len(tool_events), 3)
+
+    def test_a_call_that_is_neither_tool_is_refused(self):
+        other = [("control", "<tool_call>"), ("text", '{"name":"other/tool","arguments":{}}'),
+                 ("control", "</tool_call>"), ("end", "ETX")]
+        with self.assertRaisesRegex(EngineError, "invalid or failed MCP tool call"):
+            self.run_combined([other])
+
+    def test_the_combined_prompt_offers_both_tool_sets_and_carries_the_summary(self):
+        coordinator = Coordinator({})
+        prompt = [("system", "Earlier conversation summary (canonical history remains available):\nS"),
+                  ("user", "recent question"), ("assistant", "recent answer"), ("user", "now")]
+        message, raw = coordinator._turn_prompt(
+            "granite-4.0-h-small", prompt, "now", False, {"model_dir": "x"}, "the summary",
+            [{"name": "local/echo", "description": "echo", "inputSchema": {"type": "object"}}])
+        text = message.decode("utf-8", "replace")
+        self.assertTrue(raw)
+        self.assertIn("local/echo", text)
+        self.assertIn("history_semantic_search", text)
+        self.assertIn("Earlier canonical conversation summary:\nthe summary", text)
+        self.assertIn("Verify uncertain facts through history search.", text)
+        self.assertIn("recent question", text)
+        # Without history search the summary is still carried, without that advice.
+        message, _ = coordinator._turn_prompt(
+            "granite-4.0-h-small", prompt, "now", False, None, "the summary",
+            [{"name": "local/echo", "description": "echo", "inputSchema": {"type": "object"}}])
+        text = message.decode("utf-8", "replace")
+        self.assertIn("Earlier canonical conversation summary:\nthe summary", text)
+        self.assertNotIn("history_semantic_search", text)
+        self.assertNotIn("Verify uncertain facts", text)
+
+    def test_a_model_may_configure_both_tool_sets(self):
+        models = {"granite": {"chat_template": "granite-4.0-h-small",
+                              "history_memory": {"model_dir": "x", "provider": "native",
+                                                 "native_bin": "b", "native_weights": "w"},
+                              "mcp_orchestration": {"tools": ["local/echo"]}}}
+        with mock.patch("moirai.history_memory.validate_config"), \
+                mock.patch("moirai.mcp_orchestration.validate_config"):
+            Coordinator(models, mcp_servers={})
+
     def test_turn_catalog_is_injected_only_on_new_session(self):
         coordinator = Coordinator({})
         with mock.patch.object(mcp_orchestration, "initial_prompt",
@@ -221,7 +317,7 @@ class MCPOrchestrationTests(unittest.TestCase):
         self.assertTrue(raw)
         self.assertTrue(message)
         prompt.assert_called_once_with(
-            "hello", [{"name": "local/echo"}], "granite_h"
+            "hello", [{"name": "local/echo"}], "granite_h", None, (), history=False
         )
 
     def test_client_turn_catalog_uses_exact_tool_name(self):

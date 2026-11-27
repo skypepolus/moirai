@@ -677,6 +677,15 @@ marked as context to verify through history search, in both gateways. The gatewa
 tolerates the two slips Granite makes in a search call, stray closing brackets after the call
 and a missing `</tool_call>`; any other malformed call is still refused.
 
+History search and MCP orchestration also work together: a model configured with both
+`history_memory` and `mcp_orchestration` (Granite 4.0 H Small) gets one tool prompt that lists the
+MCP tools and `history_semantic_search`, and each call the model makes is run by its name, a history
+search or an MCP tool, in any order within a turn. The two kinds have limits of their own (three
+searches, and `max_rounds` MCP calls), and a call to any other name is refused. A verified excerpt
+(`evidence_model_dir`) replaces the model's final answer only when no MCP tool ran in the turn,
+because an answer that used a tool builds on more than the excerpts. A compaction summary goes into
+the tool prompt of an MCP-only model too, which the Python gateway used to leave out.
+
 The whole model response is buffered before classification, so SSE and terminal
 output arrive only after generation; tool requests are never shown as answers.
 Indexing and model loading add latency. This is disabled by default, does not

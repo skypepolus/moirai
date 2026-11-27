@@ -764,14 +764,8 @@ static int execute_mcp_tool(const char* qualified, const char* arguments,
             snprintf(err, errlen, "MCP tool call failed");
             return -1;
         }
-        JVal* parsed = json_parse(result->p, result->n);
-        const JVal* flag = json_get(json_get(parsed, "result"), "isError");
-        int reported_error = flag && flag->type == J_BOOL && flag->boolean;
-        json_free(parsed);
-        if (reported_error) {
-            snprintf(err, errlen, "MCP tool call failed");
-            return -1;
-        }
+        /* A result with isError set is for the model to read and correct (as in the Python gateway); only
+         * a call that could not be made at all ends the request. */
         return 0;
     }
 
@@ -810,6 +804,9 @@ static void mcp_response_prompt(const char* name, size_t name_n, const char* hel
 
 /* The length of the first balanced JSON object of text when only stray brackets and whitespace follow
  * it (Granite sometimes ends a call with an extra "}" or "[]}"), else n. */
+#define HISTORY_TOOL "history_semantic_search"
+#define HISTORY_ROUNDS 3
+
 static size_t object_length(const char* text, size_t n) {
     size_t i = 0;
     while (i < n && isspace((unsigned char)text[i])) i++;
@@ -836,8 +833,9 @@ static size_t object_length(const char* text, size_t n) {
 
 static int parse_tool_call(Reply* reply) {
     /* Only the history tool, whose calls are read-only and fully checked, gets this leniency. */
-    int lenient = reply->ntools == 1 && !reply->tools[0].client_owned &&
-                  !strcmp(reply->tools[0].name, "history_semantic_search");
+    int lenient = 0;
+    for (size_t k = 0; k < reply->ntools; k++)
+        if (!reply->tools[k].client_owned && !strcmp(reply->tools[k].name, HISTORY_TOOL)) lenient = 1;
     if (reply->tool_text.n > 16384 || !(reply->tool_state == 2 || (lenient && reply->tool_state == 1))) return 0;
     size_t length = lenient ? object_length(reply->tool_text.p ? reply->tool_text.p : "", reply->tool_text.n)
                             : reply->tool_text.n;
@@ -847,6 +845,15 @@ static int parse_tool_call(Reply* reply) {
     const JVal* arguments = json_get(call, "arguments");
     JVal* parsed_arguments = NULL;
     if (!name || !arguments) {
+        json_free(call);
+        return 0;
+    }
+    /* A call that needed the leniency must be a history call; any other tool's call is read strictly.
+     * Trailing whitespace is not leniency: strict JSON allows it. */
+    int needed_leniency = lenient && reply->tool_state == 1;
+    for (size_t k = length; lenient && k < reply->tool_text.n; k++)
+        if (!isspace((unsigned char)reply->tool_text.p[k])) needed_leniency = 1;
+    if (needed_leniency && strcmp(name, HISTORY_TOOL)) {
         json_free(call);
         return 0;
     }
@@ -1147,9 +1154,10 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             client_tools[i].client_owned = 1;
             n_client_tools++;
         }
-    } else if (model->mcp.nselected) {
-        client_tools = calloc(model->mcp.nselected, sizeof *client_tools);
-        n_client_tools = (size_t)discover_mcp_tools(model, client_tools);
+    } else if (model->mcp.nselected || model->history_json) {
+        /* The MCP tools the model is configured with, then history search: one session offers both. */
+        client_tools = calloc(model->mcp.nselected + 1, sizeof *client_tools);
+        if (model->mcp.nselected) n_client_tools = (size_t)discover_mcp_tools(model, client_tools);
         if ((int)n_client_tools < 0) {
             free(client_tools);
             respond_error(c, 502, "Bad Gateway", "MCP discovery failed");
@@ -1161,16 +1169,18 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             json_free(req);
             return;
         }
-    } else if (model->history_json) {
-        client_tools = calloc(1, sizeof *client_tools);
-        client_tools[0].name = strdup("history_semantic_search");
-        client_tools[0].schema_json = strdup(
-            "{\"type\":\"function\",\"function\":{\"name\":"
-            "\"history_semantic_search\",\"description\":\"Search scoped conversation history\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},"
-            "\"required\":[\"query\"]}}}");
-        client_tools[0].client_owned = 0;
-        n_client_tools = 1;
+        if (model->history_json) {
+            ClientTool* history_tool = &client_tools[n_client_tools++];
+            history_tool->name = strdup(HISTORY_TOOL);
+            history_tool->name_n = strlen(HISTORY_TOOL);
+            history_tool->schema_json = strdup(
+                "{\"type\":\"function\",\"function\":{\"name\":"
+                "\"history_semantic_search\",\"description\":\"Search scoped conversation history\","
+                "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},"
+                "\"required\":[\"query\"]}}}");
+            history_tool->schema_n = strlen(history_tool->schema_json);
+            history_tool->client_owned = 0;
+        }
     }
     const JVal* stream = json_get(req, "stream");
     const char* requested = json_str(json_get(req, "moirai_session_id"));
@@ -1272,15 +1282,22 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     int has_tool_call = rc == 0 && parse_tool_call(&r);
     int mcp_loop = model->mcp.nselected && !tools_value;
     int history_loop = model->history_json != NULL && !tools_value;
-    int max_internal_rounds = history_loop ? 3 : model->mcp.max_rounds;
-    for (int round = 0; has_tool_call && (mcp_loop || history_loop) &&
-         round < max_internal_rounds; round++) {
+    int history_rounds = 0, mcp_rounds = 0;
+    while (has_tool_call && (mcp_loop || history_loop)) {
+        /* A history search or an MCP tool, by name; each has its own limit. */
+        int is_history = history_loop && !strcmp(r.call_name, HISTORY_TOOL);
+        if (is_history ? history_rounds >= HISTORY_ROUNDS : !mcp_loop || mcp_rounds >= model->mcp.max_rounds)
+            break;
+        if (is_history) history_rounds++;
+        else mcp_rounds++;
+        if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))
+            fprintf(stderr, "moirai: tool call %s %.*s\n", r.call_name, (int)r.call_arguments_n, r.call_arguments);
         Buf helper_result = {0}, followup = {0};
         char suspended_id[64] = "";
         int suspended = should_suspend_model(model) &&
                         coord_suspend(&coord, suspended_id, sizeof suspended_id,
                                       err, sizeof err) == 0;
-        if (history_loop) {
+        if (is_history) {
             JVal* args = json_parse(r.call_arguments, r.call_arguments_n);
             const char* query = json_str(json_get(args, "query"));
             JVal* history_config = json_parse(model->history_json, model->history_json_n);
@@ -1315,7 +1332,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_free(&helper_result);
             break;
         }
-        if (history_loop) {
+        if (is_history) {
             Buf direct = {0};
             int started = 0;
             wire_encode_segment(&direct, started, 1, LIT("<|start_of_role|>"));
@@ -1347,7 +1364,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (rc != 0) break;
         has_tool_call = parse_tool_call(&r);
     }
-    if (has_tool_call && (mcp_loop || history_loop)) {
+    if (rc == 0 && has_tool_call && (mcp_loop || history_loop)) {
         rc = -1;
         snprintf(err, sizeof err, "MCP tool request limit exceeded");
     }

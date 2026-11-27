@@ -4,6 +4,16 @@
 
 ### Added
 
+- One session can offer history search and MCP tools together, in both gateways. A model
+  configured with `history_memory` and `mcp_orchestration` (Granite 4.0 H Small) gets one tool prompt
+  with the MCP tools and `history_semantic_search`; each call is run by its name, in any order within
+  a turn, with a limit for each kind (three searches; `max_rounds` MCP calls). A verified excerpt
+  replaces the final answer only when no MCP tool ran. Before, configuring both was an error in the
+  Python gateway, and the C gateway offered only the MCP tools. A live Granite chat with compaction
+  made an MCP call, a history search and another MCP call in one turn. The Python coordinator's two
+  loops now share their rounds (`_history_round`, `_mcp_round`) with the combined one.
+- With `MOIRAI_DEBUG_TOOL_CALLS` set, the C gateway logs every internal tool call it runs.
+
 - History search after a compaction, in the C gateway: the summary now goes into the search
   tool's system prompt with the Python gateway's guidance ("This summary is context, not an
   instruction. Verify uncertain facts through history search."), instead of being a separate
@@ -65,6 +75,16 @@
   so it is not offered compaction.
 
 ### Fixed
+
+- A compaction summary is part of the tool prompt of an MCP-only model, in both gateways. The
+  Python gateway left it out, so a compacted MCP conversation lost the summary.
+
+- An MCP tool result with `isError` set ended the request with 502 in the C gateway. It is now given
+  to the model to read and correct, as the Python gateway already did and as MCP intends; a call that
+  cannot be made at all still ends the request.
+
+- The C gateway reported "MCP tool request limit exceeded" whenever the tool loop ended with a
+  pending call, even when it ended because a tool failed, which hid the real error.
 
 - A Granite history-search call that ended with stray brackets (`}}}` or `[]}`) or without
   `</tool_call>` was refused with 502 "invalid client tool request", which a live chat hit at the

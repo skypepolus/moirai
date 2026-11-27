@@ -49,7 +49,7 @@ SCENARIOS = [
 
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
-                 session_root=None, compaction=None, templates=()):
+                 session_root=None, compaction=None, templates=(), mcp_tools=("echo",)):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -86,13 +86,13 @@ class GatewayFixture:
                     "command": sys.executable,
                     "args": [str(ROOT / "tests" / "fake_mcp.py")],
                     "env": {"MCP_TEST_STATE": str(self.root / "mcp-state")},
-                    "allowed_tools": ["echo"],
+                    "allowed_tools": list(mcp_tools),
                     "timeout": 20,
                 },
             }
             (self.root / "mcp-state").mkdir()
             config["models"]["granite"]["mcp_orchestration"] = {
-                "tools": ["local/echo"], "max_rounds": 2,
+                "tools": ["local/" + name for name in mcp_tools], "max_rounds": 2,
             }
             config["models"]["granite"]["pressure_suspend"] = {
                 "min_tool_seconds": 10, "estimated_tool_seconds": 10,
@@ -661,6 +661,62 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(result["status"], 502, result)
             self.assertIn("session_root", result["body"]["error"]["message"])
             self.assertLess(time.monotonic() - started, 10)
+        finally:
+            fixture.close()
+
+    def test_a_tool_that_reports_an_error_gives_the_model_the_error_in_both(self):
+        """MCP's isError result is for the model to read and correct; it does not end the request."""
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, {"FAKE_MOIRAE_MCP_TOOL": "1", "FAKE_MOIRAE_MCP_NAME": "local/failure"},
+                mcp=True, mcp_tools=("echo", "failure"))
+            try:
+                result = fixture.run({
+                    "model": "granite", "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "use the tool"}]})
+                self.assertEqual(result["status"], 200, (implementation, result))
+                self.assertEqual(result["body"]["choices"][0]["message"]["content"], "MCP remembered answer")
+                frames = bytes.fromhex(fixture.state()[0]["input_frames"])
+                self.assertRegex(frames.decode("utf-8", "replace"), r'"isError": ?true',
+                                 "the model is told the tool failed")
+                results.append(result)
+            finally:
+                fixture.close()
+        self.assertEqual(results[1]["body"]["choices"], results[0]["body"]["choices"])
+
+    def test_c_one_session_offers_history_search_and_mcp_tools(self):
+        fixture = GatewayFixture(
+            "c", {"FAKE_MOIRAE_COMBINED_TOOLS": "1", "MOIRAI_LIFECYCLE_FAKE_HISTORY": "1"}, mcp=True)
+        try:
+            result = fixture.run({
+                "model": "granite", "moirai_session_id": "new",
+                "messages": [{"role": "user", "content": "request both"}],
+            })
+            self.assertEqual(result["status"], 200, result)
+            self.assertEqual(result["body"]["choices"][0]["message"]["content"], "combined answer")
+            state = fixture.state()[0]
+            self.assertEqual(state["input_modes"], ["raw", "raw", "raw"],
+                             "the prompt, then the history result, then the MCP result")
+            frames = bytes.fromhex(state["input_frames"])
+            first = frames.split(b"\x03")[0]
+            self.assertIn(b"history_semantic_search", first)
+            self.assertIn(b"local/echo", first, "both tool sets are in the one prompt")
+        finally:
+            fixture.close()
+
+    def test_c_history_and_mcp_calls_have_limits_of_their_own(self):
+        """An MCP tool that is called again and again stops at its limit; history search is not what counts."""
+        fixture = GatewayFixture(
+            "c", {"FAKE_MOIRAE_MCP_TOOL": "1", "FAKE_MOIRAE_MCP_ALWAYS_CALL": "1",
+                  "MOIRAI_LIFECYCLE_FAKE_HISTORY": "1"}, mcp=True)
+        try:
+            result = fixture.run({
+                "model": "granite", "moirai_session_id": "new",
+                "messages": [{"role": "user", "content": "keep calling"}],
+            })
+            self.assertEqual(result["status"], 502, result)
+            self.assertIn("limit exceeded", result["body"]["error"]["message"])
         finally:
             fixture.close()
 

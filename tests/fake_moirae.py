@@ -33,6 +33,11 @@ if role == "session_create":
     os.makedirs(os.path.join(root, sid), mode=0o700)
     print(sid)
 elif role == "backend":
+    try:
+        # A stop file left by the shutdown of an earlier run of this session must not stop this one.
+        os.remove(os.path.join(d, "stop"))
+    except FileNotFoundError:
+        pass
     with open(os.path.join(d, "backend.pid"), "w") as f:
         f.write(str(os.getpid()))
     open(os.path.join(d, "backend.sock"), "w").close()
@@ -94,6 +99,23 @@ elif role == "output":
             if os.environ.get("FAKE_MOIRAE_HOLD_REPLY"):
                 open(os.path.join(d, "waiting"), "w").close()
                 wait_for(os.path.join(d, "release"))
+            if os.environ.get("FAKE_MOIRAE_COMBINED_TOOLS"):
+                # History search, then an MCP tool, then the answer: each reply follows from the last result.
+                if '"tool": "local/echo"' in text:
+                    out.write(b"\x02\x1ecombined answer\x1a\x03")
+                    out.flush()
+                    continue
+                if "<tool_response>" in text and "excerpt" in text:
+                    out.write(b'\x02\x1d<tool_call>\x1a\x1e'
+                              b'{"name":"local/echo","arguments":{"text":"hello"}}\x1a\x1d</tool_call>\x1a\x03')
+                    out.flush()
+                    continue
+                if "request both" in text:
+                    out.write(b'\x02\x1d<tool_call>\x1a\x1e'
+                              b'{"name":"history_semantic_search","arguments":{"query":"old fact"}}'
+                              b'\x1a\x1d</tool_call>\x1a\x03')
+                    out.flush()
+                    continue
             if os.environ.get("FAKE_MOIRAE_HISTORY_TOOL"):
                 if "<tool_response>" in text:
                     out.write(b"\x02\x1eremembered answer\x1a\x03")
@@ -127,15 +149,16 @@ elif role == "output":
                     out.flush()
                     continue
             if os.environ.get("FAKE_MOIRAE_MCP_TOOL"):
-                if (('"tool":"local/echo"' in text or
-                     '"tool": "local/echo"' in text) and
+                tool = os.environ.get("FAKE_MOIRAE_MCP_NAME", "local/echo")
+                if (('"tool":"%s"' % tool in text or '"tool": "%s"' % tool in text) and
                         not os.environ.get("FAKE_MOIRAE_MCP_ALWAYS_CALL")):
                     out.write(b"\x02\x1eMCP remembered answer\x1a\x03")
                     out.flush()
                     continue
+                arguments = '{"text":"hello"}' if tool == "local/echo" else "{}"
                 out.write(b'\x02\x1d<tool_call>\x1a\x1e'
-                              b'{"name":"local/echo","arguments":{"text":"hello"}}'
-                              b'\x1a\x1d</tool_call>\x1a\x03')
+                          b'{"name":"' + tool.encode() + b'","arguments":' + arguments.encode() + b'}'
+                          b'\x1a\x1d</tool_call>\x1a\x03')
                 out.flush()
                 continue
             if os.environ.get("FAKE_MOIRAE_SUMMARY") is not None and "<earlier_conversation>" in text:
