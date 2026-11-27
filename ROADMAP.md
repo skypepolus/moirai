@@ -949,7 +949,7 @@ fake engines and unit fixtures.
   orchestration for it, and reports both in `capabilities`; parity tests compare the
   bytes both gateways send. A live RWKV-7 run through the Continue CLI passes the same
   4 of 6 cases as the Python gateway (the two misses are the model answering "2" to
-  "2 plus 2").
+  "2 plus 2"), in about 5 s a case now that RWKV prefill is 40 times faster (`moirae/PERFORMANCE.md`).
 
 ### 16.3. Quality and safety
 
