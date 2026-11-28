@@ -24,6 +24,48 @@ real-model measurements, use the same gateway/request sequence with the
 selected Moirae model, record its own timing output separately, and keep model
 startup and steady-state trials distinct.
 
+## Carrying a conversation to another model: recall test
+
+`tests/e2e_recall_transfer.py` asks how much of a long conversation a model still has after it is carried
+over, the question behind switching models. It plants seven facts (a pet's name, a door code, a codename, a
+constraint, a port, a deadline and one among the last messages as a control) in conversations of about 5K,
+10K, 32K and 62K tokens made of pasted documentation, then asks a target model each fact twice per way of
+carrying the conversation over: nothing, the whole conversation replayed, a summary written with
+Moirai's compaction prompts (by Qwen 2.5 32B Q4_K_M, or by the target itself), the same with a prompt that
+asks for every stated detail ("ledger"), and the two earlier messages that best match the question (BM25).
+Tables come from `--report`; the raw rows and the summary texts are in `benchmarks/results/recall-transfer-*.jsonl`.
+The Qwen 2.5 32B tokenizer counted the sizes; the targets tokenize differently. Facts are scored on the first
+line of the reply, because RWKV goes on writing the conversation after its answer.
+
+Facts outside the recent messages that were recalled (of 10, or 12 from 32K tokens), Mamba-Codestral-7B FP16:
+
+| Tokens | none | full replay | summary (32B) | summary (itself) | ledger (32B) | retrieve 2 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5K | 0 | 10 | 6 | 4 | 4 | 10 |
+| 10K | 0 | 8 | 0 | 2 | 2 | 10 |
+| 32K | 0 | 10 | 0 | 0 | 0 | 12 |
+| 62K | 0 | 2 | 0 | 0 | 0 | 12 |
+
+Seconds to answer a question after full replay: 4, 8, 26 and 52; after a summary or retrieval, about 2.
+RWKV-7 1.5B FP16 recalled 2, 0 and 0 facts after full replay at 5K, 10K and 32K tokens (the last was
+rejected: its build takes 16,384 tokens), 0 to 4 after a summary, and 4, 6 and 6 after retrieval.
+
+What this shows, and what it does not:
+
+- Summaries keep the gist but not incidental details. They kept at most one of the planted facts from 10K
+  tokens up and none from 32K, whoever wrote them (the 32B model was not consistently better than the
+  target), and the ledger prompt did not help. A summary that lacks a fact cannot be asked for it; when
+  it had the fact, the model used it.
+- Full replay holds up to about 32K tokens on Mamba-Codestral and then fails, and it is the slowest.
+  On RWKV-7 it fails at once, and its prompt limit rules it out beyond 16K tokens.
+- Retrieval of exact messages recalled everything on Mamba and 4 to 6 facts on RWKV, in about two
+  seconds. It can mislead: asked for a bicycle's name, Mamba answered with the cat's name, because the
+  word "called" retrieved the cat message (the control, 0 of 2 on Mamba).
+- The questions share words with the planted sentences, which favours word-match retrieval; paraphrased
+  questions would need an embedding model. The facts are trivia on purpose, so this says nothing about
+  how well summaries keep goals and decisions. One conversation per size, two replies per question and
+  sampling at the models' defaults, so differences of one or two facts are noise.
+
 ## Experimental alternate allocator
 
 On macOS, set `MOIRAI_C_ALLOCATOR=/absolute/path/to/libproteus-mt3.dylib`
