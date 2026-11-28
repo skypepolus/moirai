@@ -8,7 +8,8 @@ in it, then asks a target model about each fact after carrying the conversation 
   <name>    a summary of the conversation, written by the model <name> with Moirai's own compaction
             prompts and runs, followed by the last messages as they were and the question ("self" is the
             target summarizing for itself; "<name>:ledger" asks for every stated detail instead)
-  retrieve  with --retrieve K: the K earlier messages that best match the question, as they were
+  retrieve:<mode>  with --retrieve K: the K earlier messages that best match the question, as they were
+            (moirai/retrieval.py; mode lexical, semantic or hybrid), then the last messages
 
 A fact counts as recalled when the first line of the reply holds every required word. The last fact sits
 among the recent messages that a summary keeps verbatim, and is a control: it checks that the carried-over
@@ -38,7 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from moirai import compaction  # noqa: E402
+from moirai import compaction, retrieval  # noqa: E402
 
 # (key, what the user says, the question, words the answer needs, where in the conversation)
 FACTS = [
@@ -59,6 +60,16 @@ FACTS = [
 ]
 ACKS = ["Understood. I have read that section.", "Thanks, I have that in front of me.",
         "Got it. Tell me what to do with it.", "Noted. Anything specific to look at?"]
+# The same questions without the words of the planted sentences, for --paraphrase.
+PARAPHRASES = {
+    "cat": "Remind me what my feline companion goes by.",
+    "door": "Which digits unlock the machine room?",
+    "codename": "What did we decide to label the effort internally?",
+    "billing": "Which part of the code base am I not allowed to touch?",
+    "port": "Where is our datastore listening?",
+    "deadline": "By what date must we ship?",
+    "recent": "How do I refer to my bike?",
+}
 
 
 def filler(rng, needles):
@@ -147,33 +158,6 @@ class Gateway:
         self.process.wait(timeout=60)
 
 
-def retrieved(old, recent, question, count):
-    """The messages of `old` whose words best match the question (BM25), kept as they were, then the recent ones."""
-    import math
-    import re
-    stop = set("what is the of my our which did i you say must never on does a an do when to in and for".split())
-    words = lambda text: re.findall(r"[a-z0-9]+", text.lower())
-    documents = [words(content) for _, content in old]
-    terms = [word for word in words(question) if word not in stop]
-    average = sum(len(document) for document in documents) / max(1, len(documents))
-    scores = []
-    for index, document in enumerate(documents):
-        score = 0.0
-        for term in terms:
-            frequency = document.count(term)
-            if frequency:
-                containing = sum(1 for other in documents if term in other)
-                idf = math.log(1 + (len(documents) - containing + 0.5) / (containing + 0.5))
-                score += idf * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * len(document) / average))
-        scores.append((score, index))
-    best = sorted((index for score, index in sorted(scores, reverse=True)[:count] if score > 0))
-    if not best:
-        return list(recent)
-    text = "\n\n".join("[%s]\n%s" % old[index] for index in best)
-    return [("system", "Earlier messages of this conversation that may be relevant (as they were said):\n" + text),
-            *recent]
-
-
 def ledger_messages(old, limit, prior=None):
     """A request that keeps every stated detail, as a comparison with the compaction prompt."""
     serialized = compaction._serialize(old)
@@ -212,8 +196,14 @@ def main():
     parser.add_argument("--repeat", type=int, default=2, help="asks per fact and condition")
     parser.add_argument("--no-full", action="store_true", help="skip replaying the whole conversation")
     parser.add_argument("--retrieve", type=int, default=0, metavar="K",
-                        help="also try: the K earlier messages that best match the question (word match),\n"
-                             "kept as they were, with the last messages and the question")
+                        help="also try: the K earlier messages that best match the question, as they were")
+    parser.add_argument("--retrieve-mode", action="append", choices=("lexical", "semantic", "hybrid"),
+                        help="how to match (repeatable; default hybrid); semantic needs the MiniLM files\n"
+                             "under --prefix")
+    parser.add_argument("--prefix", default="~/.moirae", help="where MiniLM is installed")
+    parser.add_argument("--paraphrase", action="store_true",
+                        help="ask each question in other words (PARAPHRASES), which share none of the\n"
+                             "planted sentence's key words")
     parser.add_argument("--summary-chars", type=int, default=20000,
                         help="the compaction summary_max_chars: run size and reply limit")
     parser.add_argument("--count-tokenizer",
@@ -246,6 +236,13 @@ def main():
     for n, messages in conversations.items():
         print("conversation of %d tokens requested: %d messages, %d tokens counted"
               % (n, len(messages), sum(counter(content) for _, content in messages)), flush=True)
+    embedder, indexes = None, {}
+    if args.retrieve and set(args.retrieve_mode or ["hybrid"]) - {"lexical"}:
+        from moirai.history_native import NativeEmbedder
+        prefix = os.path.expanduser(args.prefix)
+        embedder = NativeEmbedder(os.path.join(prefix, "models", "all-MiniLM-L6-v2"),
+                                  os.path.join(prefix, "bin", "minilm", "minilm"),
+                                  os.path.join(prefix, "weights", "all-MiniLM-L6-v2.aot"))
     gateway = Gateway(args.gateway_config, args.env)
     rows, summaries, saved = [], {}, {}
     if args.reuse_summaries:
@@ -279,17 +276,20 @@ def main():
             if not args.no_full:
                 conditions.append(("full", messages))
             conditions += [(name, summaries[name, n][0]) for name in summarizers]
-            if args.retrieve:
-                conditions.append(("retrieve", lambda question, o=old_messages, r=recent_messages:
-                                   retrieved(o, r, question, args.retrieve)))
+            for mode in (args.retrieve_mode or ["hybrid"]) if args.retrieve else []:
+                index = indexes[n] = indexes.get(n) or retrieval.MessageIndex(embedder, old_messages)
+                conditions.append(("retrieve:" + mode, lambda question, i=index, m=mode, r=recent_messages:
+                                   retrieval.relevant_messages(i.search(question, args.retrieve, m)) + r))
             for condition, context in conditions:
                 for key, _, question, words, _ in FACTS:
+                    if args.paraphrase:
+                        question = PARAPHRASES[key]
                     for attempt in range(args.repeat):
                         asked = context(question) if callable(context) else context
                         reply, seconds, error = gateway.ask(args.target, asked + [("user", question)])
                         row = {"target": args.target, "tokens": n, "condition": condition, "fact": key,
                                "attempt": attempt, "seconds": round(seconds, 1), "error": error,
-                               "in_recent": key in in_window,
+                               "in_recent": key in in_window, "paraphrase": args.paraphrase,
                                "recalled": error is None and all(word in head(reply).lower() for word in words),
                                "reply": reply[:300]}
                         rows.append(row)
@@ -301,6 +301,8 @@ def main():
                             seconds, reply[:60].replace("\n", " ")), flush=True)
     finally:
         gateway.close()
+        if embedder is not None:
+            embedder.close()
 
     report(rows)
     return 0
@@ -325,7 +327,7 @@ def report(rows):
         if row["condition"] not in order:
             order.append(row["condition"])
     order.sort(key=lambda name: ("none", "full").index(name) if name in ("none", "full")
-               else (99 if name == "retrieve" else 50))
+               else (99 if name.startswith("retrieve") else 50))
     for n in sorted({row["tokens"] for row in rows}):
         for condition in order:
             subset = [r for r in rows if r["tokens"] == n and r["condition"] == condition]

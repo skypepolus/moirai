@@ -61,10 +61,32 @@ What this shows, and what it does not:
 - Retrieval of exact messages recalled everything on Mamba and 4 to 6 facts on RWKV, in about two
   seconds. It can mislead: asked for a bicycle's name, Mamba answered with the cat's name, because the
   word "called" retrieved the cat message (the control, 0 of 2 on Mamba).
-- The questions share words with the planted sentences, which favours word-match retrieval; paraphrased
-  questions would need an embedding model. The facts are trivia on purpose, so this says nothing about
-  how well summaries keep goals and decisions. One conversation per size, two replies per question and
-  sampling at the models' defaults, so differences of one or two facts are noise.
+- Retrieval of exact messages recalled everything on Mamba and 4 to 6 facts on RWKV, in about two
+  seconds. It can mislead: asked for a bicycle's name, Mamba answered with the cat's name, because the
+  word "called" retrieved the cat message (the control, 0 of 2 on Mamba).
+- The questions above share words with the planted sentences, which favours word matching. A second run
+  (`recall-transfer-retrieval-*.jsonl`) used `moirai/retrieval.py`: it embeds sentence-sized chunks with
+  MiniLM (indexing 62K tokens takes 4 s) and offers the two best messages with 300 characters of context.
+  Each mode on Mamba-Codestral, facts recalled:
+
+  | Tokens | questions | words (BM25) | meaning (MiniLM) | both (rank fusion) |
+  | ---: | --- | ---: | ---: | ---: |
+  | 5K | as planted | 10 of 10 | 10 of 10 | 10 of 10 |
+  | 5K | paraphrased | 2 | 6 | 6 |
+  | 10K | paraphrased | 0 | 4 | 4 |
+  | 32K | paraphrased | 2 of 12 | 6 | 6 |
+  | 62K | paraphrased | 2 of 12 | 6 | 6 |
+
+  (As planted, every mode recalled every fact at every size.) A paraphrase shares none of the planted
+  sentence's key words ("Which digits unlock the machine room?" for "the door code for the server
+  room is 7391"). Offline, the MiniLM search put the right message in the top two for 4 of 6 facts and
+  missed "project codename" against "label the effort" and "never modify the billing module" against "part
+  of the code base I am not allowed to touch", so about half is the limit of a 22M-parameter embedder.
+  The embedder's own 64-token windows from the start of a message scored 4 of 6 even for the planted
+  wording, because they mix a one-line remark with the text after it; sentence-sized chunks scored 6 of 6.
+- The facts are trivia on purpose, so this says nothing about how well summaries keep goals and
+  decisions. One conversation per size, two replies per question and sampling at the models' defaults, so
+  differences of one or two facts are noise.
 
 ## Experimental alternate allocator
 
