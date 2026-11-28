@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added (Devstral 2 123B)
+
+- **`devstral-2-123b-instruct-2512`** is in both registries (Python `model_registry.py`, C
+  `registry.c`) as a Q4_K_M model on the `devstral_*` programs, with a new `devstral` template style:
+  `<s>`, the template's default coding-agent system prompt unless the conversation opens with a
+  system message (a later one is its own `[SYSTEM_PROMPT]` block), `[INST]…[/INST]` user turns with
+  consecutive same-role messages joined by a blank line, `</s>` after assistant turns and
+  `[TOOL_RESULTS]` blocks for tool messages. The Python and C renderers agree byte for byte (parity
+  test with repeated roles) and match the model's own Jinja template for the default system, repeated
+  roles and tool turns. Client tools and MCP orchestration are not offered for it yet (it uses
+  Mistral's `[TOOL_CALLS]` form, which the gateways do not parse).
+
 ### Fixed (rolling compaction survives a restart)
 
 - **A restarted gateway summarized the whole chat again.** The rolling summary (what it covers, a digest

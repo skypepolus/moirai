@@ -263,13 +263,14 @@ class WireTests(unittest.TestCase):
             "granite-4.2-8b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
             "granite-4.2-30b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
             "rwkv7-1.5b-20260805": "MOIRAE_CHAT_TEMPLATE_RWKV7",
+            "devstral-2-123b-instruct-2512": "MOIRAE_CHAT_TEMPLATE_DEVSTRAL",
         }
         self.assertEqual(set(CATALOG), set(model_macros))
 
         supported_styles = {
             "chatml", "chatml_empty_system", "chatml_no_system", "deepseek",
             "deepseek_v2", "granite_h", "falcon", "bitnet", "base", "mistral",
-            "rwkv",
+            "rwkv", "devstral",
         }
         for model, spec in CATALOG.items():
             macro = model_macros[model]

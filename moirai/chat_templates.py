@@ -199,6 +199,34 @@ def _render_marked(model, messages):
                 parts.append("%s%s%s" % (_control("[INST]"), content, _control("[/INST]")))
         return "".join(parts)
 
+    if style == "devstral":
+        # Devstral 2: the template's default system prompt unless the conversation opens with one,
+        # consecutive user or assistant messages joined by a blank line, and no generation prompt.
+        messages = _roles(messages)
+        parts = [_control("<s>")]
+        if default_system and (not messages or messages[0][0] != "system"):
+            parts.append(_control("[SYSTEM_PROMPT]") + default_system + _control("[/SYSTEM_PROMPT]"))
+        index = 0
+        while index < len(messages):
+            role, content = messages[index]
+            index += 1
+            if role == "system":
+                parts.append(_control("[SYSTEM_PROMPT]") + content + _control("[/SYSTEM_PROMPT]"))
+            elif role == "tool":
+                parts.append(_control("[TOOL_RESULTS]") + content + _control("[/TOOL_RESULTS]"))
+            elif role in ("user", "assistant"):
+                texts = [content] if content else []
+                while index < len(messages) and messages[index][0] == role:
+                    if messages[index][1]:
+                        texts.append(messages[index][1])
+                    index += 1
+                text = "\n\n".join(texts)
+                if role == "user":
+                    parts.append(_control("[INST]") + text + _control("[/INST]"))
+                else:
+                    parts.append(text + _control("</s>"))
+        return "".join(parts)
+
     return None
 
 

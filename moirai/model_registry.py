@@ -48,6 +48,10 @@ MODELS = (
     _spec("deepseek-r1-distill-llama-70b", "deepseek-r1-distill-llama-70b",
           "r1_llama", "deepseek-r1-distill-llama-70b", "r1_llama_backend",
           "qwen_weights_aot.bin", "granite_kernels.metallib", ("q8_0", "q4_k_m")),
+    # 123B: only Q4_K_M fits in memory.
+    _spec("devstral-2-123b-instruct-2512", "devstral-2-123b-instruct-2512",
+          "devstral", "devstral-2-123b-instruct-2512", "devstral_backend",
+          "qwen_weights_aot.bin", "granite_kernels.metallib", ("q4_k_m",)),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
           "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),

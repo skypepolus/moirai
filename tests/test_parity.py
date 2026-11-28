@@ -426,6 +426,8 @@ class ParityTests(unittest.TestCase):
             "system": [("system", "Be brief."), ("user", "one")],
             "history": [("system", "Be brief."), ("user", "one"),
                         ("assistant", "ans"), ("user", "two")],
+            "repeated roles": [("user", "one"), ("user", "more"), ("assistant", "ans"),
+                               ("assistant", "again"), ("user", "two")],
         }
         for template in CATALOG:
             for name, conversation in conversations.items():

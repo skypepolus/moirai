@@ -5,6 +5,7 @@ When the model directories are installed under ~/.moirae/models, the same
 conversations are also rendered through those templates and compared.
 """
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -56,9 +57,12 @@ CASES = {
         "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
         "<|im_start|>assistant\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
         "<|im_start|>assistant\n",
+    "devstral-2-123b-instruct-2512":
+        "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]one[/INST]ans</s>[INST]two[/INST]",
 }
 
 MODEL_DIRECTORIES = {
+    "devstral-2-123b-instruct-2512": "devstral-2-123b-instruct-2512",
     "qwen2.5-32b": "qwen2.5-32b-instruct",
     "qwen2.5-72b": "qwen2.5-72b-instruct",
     "deepseek-r1-distill-qwen-32b": "deepseek-r1-distill-qwen-32b",
@@ -154,6 +158,8 @@ class OfficialTemplateTests(unittest.TestCase):
                     else config.get("chat_template"))
         if not isinstance(template, str):
             self.skipTest("no chat template installed for " + directory)
+        # Hugging Face's {% generation %} marks the assistant text for training masks; it prints nothing.
+        template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", template)
 
         def token(key):
             value = config.get(key)
@@ -188,6 +194,21 @@ class OfficialTemplateTests(unittest.TestCase):
                     checked += 1
         if not checked:
             self.skipTest("no installed model directories matched")
+
+    def test_devstral_default_system_and_joined_turns_match(self):
+        model = "devstral-2-123b-instruct-2512"
+        if not (self.root / model).is_dir():
+            self.skipTest("Devstral is not installed")
+        conversations = [
+            [("user", "one")],
+            [("user", "one"), ("user", "more"), ("assistant", "ans"), ("assistant", "again"),
+             ("user", "two")],
+            [("system", "Be brief."), ("user", "one"), ("assistant", "ans"), ("tool", "result"),
+             ("assistant", "fin"), ("user", "two")],
+        ]
+        for conversation in conversations:
+            with self.subTest(conversation=conversation):
+                self.assertEqual(render(model, conversation), self.official(model, conversation))
 
 
 if __name__ == "__main__":

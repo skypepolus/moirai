@@ -819,6 +819,44 @@ static int render_text_style(const Model* model, ChatMessage* messages,
         buf_free(&system);
         return 1;
     }
+    if (!strcmp(style, "devstral")) {
+        /* Devstral 2: the template's default system prompt unless the conversation opens with one,
+         * consecutive user or assistant messages joined by a blank line, and no generation prompt. */
+        CTL(p, "<s>");
+        if ((!n || !is_system_role(&messages[0])) && model->default_system) {
+            CTL(p, "[SYSTEM_PROMPT]");
+            buf_puts(p, model->default_system);
+            CTL(p, "[/SYSTEM_PROMPT]");
+        }
+        for (size_t i = 0; i < n;) {
+            if (is_system_role(&messages[i])) {
+                CTL(p, "[SYSTEM_PROMPT]");
+                put_content(p, &messages[i]);
+                CTL(p, "[/SYSTEM_PROMPT]");
+                i++;
+            } else if (role_is(&messages[i], "tool")) {
+                CTL(p, "[TOOL_RESULTS]");
+                put_content(p, &messages[i]);
+                CTL(p, "[/TOOL_RESULTS]");
+                i++;
+            } else if (!role_is(&messages[i], "user") && !role_is(&messages[i], "assistant")) {
+                i++; /* the template refuses other roles; there is nothing to render for them */
+            } else {
+                int assistant = role_is(&messages[i], "assistant");
+                int joined = 0;
+                if (!assistant) CTL(p, "[INST]");
+                for (; i < n && (assistant ? role_is(&messages[i], "assistant") : role_is(&messages[i], "user")); i++) {
+                    if (!messages[i].content_n) continue;
+                    if (joined) buf_puts(p, "\n\n");
+                    put_content(p, &messages[i]);
+                    joined = 1;
+                }
+                if (assistant) CTL(p, "</s>");
+                else CTL(p, "[/INST]");
+            }
+        }
+        return 1;
+    }
     if (!strcmp(style, "base")) {
         CTL(p, "<|startoftext|>");
         if (n && role_is(&messages[n - 1], "user")) put_content(p, &messages[n - 1]);
