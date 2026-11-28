@@ -16,6 +16,7 @@ BATCH = 64
 CONTEXT_CHARS = 300  # text kept either side of the best chunk of a message
 PACK_TOKENS = 32     # sentences are packed into chunks of about this many embedding tokens
 WHOLE_CHARS = 1500   # most of a message kept when no chunk is known (a words-only match)
+QUERY_CHARS = 400    # a longer question (a pasted file, say) is cut here: the embedder takes about 250 tokens
 
 
 def _words(text):
@@ -121,6 +122,7 @@ class MessageIndex:
         """
         if self.embedder is None and mode != "lexical":
             raise ValueError("searching by meaning needs an embedder")
+        query = query[:QUERY_CHARS]
         ranked = self.semantic(query) if mode != "lexical" else []
         meaning = [item for item in ranked if item[1] >= min_score]
         words = lexical(self.messages, query) if mode != "semantic" else []

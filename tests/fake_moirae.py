@@ -194,13 +194,14 @@ elif role == "output":
             if os.environ.get("FAKE_MOIRAE_SUMMARY") is not None and "<earlier_conversation>" in text:
                 # A summarization request gets a short fixed answer instead of an echo of the whole prompt.
                 # FAKE_MOIRAE_SUMMARY_FAIL=1 ends it with CAN every time, "once" only the first time.
+                # FAKE_MOIRAE_SUMMARY_CUT=1 ends it with ETB, as the engine's generation cap does.
                 mode = os.environ.get("FAKE_MOIRAE_SUMMARY_FAIL")
                 marker = os.path.join(root, "summary_failed")
                 failing = mode == "1" or (mode == "once" and not os.path.exists(marker))
                 if failing:
                     open(marker, "w").close()
                 out.write(b"\x02\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
-                          (b"\x18" if failing else b"\x03"))
+                          (b"\x18" if failing else b"\x17" if os.environ.get("FAKE_MOIRAE_SUMMARY_CUT") else b"\x03"))
                 out.flush()
                 continue
             if os.environ.get("FAKE_MOIRAE_BROKEN_CHARACTER"):

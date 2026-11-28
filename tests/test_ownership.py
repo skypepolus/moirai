@@ -428,6 +428,48 @@ class OwnershipTests(unittest.TestCase):
         prompt = self.switch_after_compaction(100000, target_template="mamba-codestral-7b")
         self.assertTrue(prompt.startswith("<s>[INST]cobalt cobalt"), prompt[:60])
 
+    def live_turns(self, per_turn):
+        """Compacts a conversation on one model, then asks about an early fact in the live session."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        path = self.root / "tokenizer.json"
+        tokenizer.save(str(path))
+        self.env["FAKE_MOIRAE_SUMMARY"] = "The user keeps a pet."  # the fake engine answers a summary request with this
+        retrieval = {"model_dir": "unused", "mode": "lexical", "per_turn": per_turn}
+        config = json.loads(self.config.read_text())
+        config["models"]["fake"] = dict(config["models"]["fake"], compaction={
+            "tokenizer": str(path), "context_tokens": 1200, "reserve_tokens": 128, "recent_messages": 2,
+            "summary_max_chars": 100000, "retrieval": retrieval})
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        filler = " ".join(["cobalt"] * 250)
+        with self.completion("new", "My cat is called Biscuit.\n\n" + filler) as response:
+            sid = json.load(response)["moirai_session_id"]
+        for text in (filler, "short one", "What is my cat called?"):
+            with self.completion(sid, text) as response:
+                self.assertEqual(response.status, 200)
+        self.assertTrue((self.ownership / sid / "compaction.json").exists(), "the conversation was compacted")
+        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
+            engine = json.load(response)["session"]["engine_session_id"]
+        log = (self.sessions / engine / "log").read_text()
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+        return log
+
+    def test_a_live_session_gets_the_earlier_message_that_matches_each_question_when_asked_to(self):
+        log = self.live_turns(True)
+        self.assertIn("Earlier messages that may be relevant to the question below", log, log[-600:])
+        last = log[log.rindex("Earlier messages that may be relevant to the question below"):]
+        self.assertIn("[user]\nMy cat is called Biscuit.", last)
+        self.assertTrue(last.rstrip().endswith("The question:\nWhat is my cat called?"), last[-120:])
+
+    def test_a_live_session_gets_no_per_turn_excerpts_unless_asked(self):
+        self.assertNotIn("below (as they were said", self.live_turns(False))
+
     def test_a_switch_without_a_matching_message_carries_no_excerpts(self):
         prompt = self.switch_after_compaction(512, {"model_dir": "unused", "mode": "lexical"},
                                               question="zebra crossing?")

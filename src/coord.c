@@ -1183,9 +1183,10 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         int done = -1, stop = 0;
         if (temporary && session_send(temporary, &prompt, raw, err, errlen) == 0 &&
             session_reply(c, temporary, collect_summary, &reply, &stop, err, errlen) == 0) {
-            if (stop != 0x03)
+            /* ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept. */
+            if (stop != 0x03 && stop != 0x17)
                 snprintf(err, errlen, "compaction summary did not complete normally");
-            else if (compaction_summary_text(model->compaction, reply.p ? reply.p : "", reply.n, &text) != 0)
+            else if (compaction_summary_text(model->compaction, reply.p ? reply.p : "", reply.n, stop == 0x17, &text) != 0)
                 snprintf(err, errlen, "compaction summary is empty or too large");
             else
                 done = 0;

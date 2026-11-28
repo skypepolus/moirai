@@ -143,6 +143,27 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in discard.call_args_list],
                          ["0000000000000002", "0000000000000001"])
 
+    def summarize_with(self, events):
+        coordinator = Coordinator({"model": {"session_create": "c", "backend": "b", "input_frontend": "i",
+                                             "output_frontend": "o", "shutdown": "s"}})
+        session = mock.Mock(id="0000000000000002")
+        session.events.return_value = iter(events)
+        session.close.return_value = True
+        with mock.patch("moirai.coordinator.Session", return_value=session), \
+                mock.patch("moirai.coordinator._frame_prompt", return_value=(b"x", True)):
+            return coordinator._summarize("model", [("user", "q")], self.config)
+
+    def test_a_summary_the_generation_cap_cut_off_is_kept_up_to_its_last_whole_sentence(self):
+        self.assertEqual(self.summarize_with([("text", "Goal: ship. Use port 5433. The deadline is the 14"),
+                                              ("end", "ETB")]), "Goal: ship. Use port 5433.")
+        self.assertEqual(self.summarize_with([("text", "- one\n- two\n- thr"), ("end", "ETB")]), "- one\n- two")
+        self.assertEqual(self.summarize_with([("text", "Complete."), ("end", "ETX")]), "Complete.")
+        self.assertEqual(self.summarize_with([("text", "no sentence end"), ("end", "ETX")]), "no sentence end")
+        for events in ([("text", "no end of any sentence"), ("end", "ETB")], [("end", "ETB")],
+                       [("text", "Done."), ("end", "CAN")]):
+            with self.subTest(events=events), self.assertRaises(EngineError):
+                self.summarize_with(events)
+
     def test_long_prefixes_are_summarized_in_runs_after_the_summary_before_them(self):
         messages = [("user", "x" * 100)] * 7  # each serializes to 107 characters
         runs = compaction.chunks(messages, 500)
@@ -314,6 +335,25 @@ class CompactionTests(unittest.TestCase):
         self.assertIn("Biscuit", prompt[0][1])
         self.assertEqual(prompt[1:], messages[-1:], "split leaves no assistant message first")
 
+    def test_per_turn_excerpts_go_before_the_question_of_a_live_session_that_holds_the_summary(self):
+        coordinator, messages, config = self.retrieval_state(reuse_live=True)
+        per_turn = dict(config, retrieval=dict(config["retrieval"], per_turn=True))
+        preface = coordinator._live_excerpts("target", per_turn, messages)
+        self.assertIn("[user]\nMy cat is called Biscuit.", preface)
+        self.assertNotIn("March", preface)
+        self.assertTrue(preface.endswith("\n\nThe question:\n"))
+        self.assertEqual(coordinator._live_excerpts("target", config, messages), "", "opt-in")
+        self.assertEqual(coordinator._live_excerpts("target", per_turn, messages[:4] + [("user", "zebra?")]), "")
+        other, _, _ = self.retrieval_state(reuse_live=False)
+        self.assertEqual(other._live_excerpts("target", per_turn, messages), "", "the summary is in another session")
+        with self.assertRaises(ValueError):
+            compaction.validate_retrieval({"mode": "lexical", "per_turn": "yes"})
+
+    def test_the_excerpts_lead_the_new_message_a_live_session_is_sent(self):
+        from moirai.coordinator import _frame_prompt
+        self.assertEqual(_frame_prompt("t", [("user", "q")], True, "ctx\n"), (b"\x02\x1ectx\nq\x1a\x03", False))
+        self.assertEqual(_frame_prompt("t", [("user", "q")], True), (b"\x02\x1eq\x1a\x03", False))
+
     def test_a_live_session_that_holds_the_summary_gets_no_excerpts(self):
         coordinator, messages, config = self.retrieval_state(reuse_live=True)
         with mock.patch.object(compaction, "needed", return_value=False):
@@ -429,7 +469,7 @@ class CompactionTests(unittest.TestCase):
         old = mock.Mock(id="0000000000000001")
         old.close.return_value = True
         summary = mock.Mock(id="0000000000000002")
-        summary.events.return_value = iter([("end", "ETB")])
+        summary.events.return_value = iter([("end", "CAN")])
         summary.close.return_value = True
         coordinator._session = old
         coordinator._conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)

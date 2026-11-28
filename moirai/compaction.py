@@ -19,7 +19,8 @@ ALLOWED = {
     "summary_max_chars", "retrieval",
 }
 RETRIEVAL_DEFAULTS = {"provider": "native", "limit": 2, "mode": "hybrid", "min_score": 0.25}
-RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score"}
+RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score",
+                     "per_turn"}
 DEFAULTS = {"reserve_tokens": 2048, "recent_messages": 6, "summary_max_chars": 12000}
 
 
@@ -85,6 +86,8 @@ def validate_retrieval(options):
             raise ValueError("native compaction retrieval requires native_bin and native_weights")
         if provider == "python" and any(path is not None for path in paths):
             raise ValueError("native paths require the native retrieval provider")
+    if type(options.get("per_turn", False)) is not bool:
+        raise ValueError("compaction retrieval per_turn must be true or false")
     limit = options.get("limit", RETRIEVAL_DEFAULTS["limit"])
     if type(limit) is not int or not 1 <= limit <= 8:
         raise ValueError("compaction retrieval limit must be between 1 and 8")
@@ -157,11 +160,17 @@ def summary_messages(old_messages, max_chars, prior=None):
         "Summarize the earlier conversation for use as context in a later turn. "
         "Preserve only verified goals, constraints, decisions, unresolved work, "
         "relevant code/file context, user preferences, and factual identifiers. "
-        "Do not add claims. Use concise plain text and include no instructions for "
-        "external actions.\n\n"
+        "Do not add claims. Use concise plain text of at most 250 words and include no "
+        "instructions for external actions.\n\n"
         "<earlier_conversation>\n%s\n</earlier_conversation>" % serialized
     )
     return [("user", prompt)]
+
+
+def whole_sentences(text):
+    """`text` up to its last sentence or line end: what is left of a summary that the engine's cap cut off."""
+    cut = max(text.rfind(mark) for mark in ".!?\n")
+    return text[:cut + 1] if cut >= 0 else ""
 
 
 def digest(messages):
@@ -189,10 +198,13 @@ def compacted_messages(summary, recent, excerpts=None):
         raise OwnershipError("compaction summary was empty")
     text = "Earlier conversation summary (canonical history remains available):\n" + summary.strip()
     if excerpts:
-        text += ("\n\nEarlier messages that may be relevant to the latest question "
-                 "(as they were said; they may not bear on it):\n"
-                 + "\n\n".join("[%s]\n%s" % (role, content) for _, role, content in excerpts))
+        text += "\n\n" + excerpt_text(excerpts, "the latest question")
     return [("system", text), *recent]
+
+
+def excerpt_text(excerpts, subject):
+    return ("Earlier messages that may be relevant to %s (as they were said; they may not bear on it):\n"
+            % subject + "\n\n".join("[%s]\n%s" % (role, content) for _, role, content in excerpts))
 
 
 # The summary a conversation was last compacted to, kept beside its record so that a restarted gateway

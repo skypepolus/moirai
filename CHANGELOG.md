@@ -20,7 +20,16 @@
   summary whose engine session is not linked to the conversation counts as made by another model, so
   the whole conversation is replayed when it fits.
 - The C gateway accepts `compaction.retrieval` and ignores it, with a notice at startup.
+- **`retrieval.per_turn`** gives a live session that holds the rolling summary the earlier messages that
+  match each new message, ahead of the question and not stored. Python gateway only.
 
+### Fixed (a summary that hit the generation cap)
+
+- A compaction summary that the engine's 512-token generation cap cut off (ETB) used to fail the
+  compaction, so a long conversation could never be summarized. It is now kept up to its last complete
+  sentence (both gateways), and the summary prompt asks for at most 250 words. A cut summary with no
+  complete sentence still fails (502 in the C gateway). A question longer than 400 characters is cut
+  before retrieval embeds it, so it can no longer make every excerpt fail.
 ### Changed (switching models keeps the conversation, and fits it to the new model)
 
 - **A conversation can move between more kinds of model.** Replay used to need both models to use a

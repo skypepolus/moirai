@@ -84,9 +84,10 @@ def _format_messages(model, messages):
             "user message.\n\n" + transcript)
 
 
-def _frame_prompt(template, messages, reuse):
+def _frame_prompt(template, messages, reuse, preface=""):
+    """The prompt for the engine. `preface` is text put before the new user message of a live session."""
     if reuse:
-        return wire.encode_message(messages[-1][1]), False
+        return wire.encode_message(preface + messages[-1][1]), False
     segments = render_segments(template, messages)
     if segments is not None:
         return wire.encode_segments(segments), True
@@ -496,6 +497,7 @@ class Coordinator:
             template = self.models[model].get("chat_template", model)
             canonical_messages = self._canonical_messages(template, messages, reuse, session_id)
             prompt_messages = canonical_messages if session_id is not None else messages
+            preface = ""
             prompt_messages, reuse, summary, compacted = self._maybe_compact(
                 model, template, prompt_messages, reuse, compaction or transfer,
                 keep_live=compaction is None)
@@ -503,6 +505,9 @@ class Coordinator:
                 session = self._session
                 yield ("warning", "conversation context compacted; canonical history "
                                  "remains unchanged")
+            if (reuse and session_id is not None and (compaction or transfer) is not None and memory is None
+                    and orchestration is None and client_tools is None):
+                preface = self._live_excerpts(model, compaction or transfer, canonical_messages)
             tool_catalog = None
             if orchestration is not None and not reuse:
                 from . import mcp_orchestration
@@ -511,7 +516,7 @@ class Coordinator:
                 self._orchestration_tools = {tool["name"] for tool in tool_catalog}
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, messages[-1][1], reuse, memory, summary,
-                tool_catalog, client_tools)
+                tool_catalog, client_tools, preface)
             input_bytes = len(message)
             self.note_metric_bytes("model_input", input_bytes)
             yield from self._run_turn(session, conversation, template, messages,
@@ -569,6 +574,23 @@ class Coordinator:
         excerpts = self._excerpts(model, config, prompt_messages[:covers], prompt_messages[-1][1])
         return compaction.compacted_messages(summary, recent, excerpts), False, summary, True
 
+    def _live_excerpts(self, model, config, canonical):
+        """Text to put before the new user message of a live session, or "".
+
+        With `retrieval.per_turn`, a live session that holds the conversation's rolling summary is also
+        given, for each question, the earlier messages the summary replaced that bear on it. It costs an
+        embedder start and an index of those messages every turn, so it is opt-in.
+        """
+        from . import compaction
+        options = config.get("retrieval")
+        if not options or not options.get("per_turn") or self._session is None:
+            return ""
+        state = self._rolling_summary(canonical)
+        if state is None or state["engine"] != self._session.id:
+            return ""
+        excerpts = self._excerpts(model, config, canonical[:state["covers"]], canonical[-1][1])
+        return compaction.excerpt_text(excerpts, "the question below") + "\n\nThe question:\n" if excerpts else ""
+
     def _excerpts(self, model, config, summarized, question):
         """Messages of `summarized` that bear on `question`, as (position, role, text), or [] without retrieval.
 
@@ -577,8 +599,11 @@ class Coordinator:
         excerpts, not the turn.
         """
         options = config.get("retrieval")
-        if not options or self.models[model].get("history_memory") is not None:
-            return []  # history search is the model's own tool where it has one
+        if not options:
+            return []
+        settings = self.models[model]
+        if settings.get("history_memory") is not None or settings.get("mcp_orchestration") is not None:
+            return []  # history search is the model's own tool where it has one; orchestration prompts carry the bare summary
         from . import compaction, history_vectors, retrieval
         mode = options.get("mode", compaction.RETRIEVAL_DEFAULTS["mode"])
         messages = [(role, content) for role, content in summarized if role != "system"]
@@ -612,7 +637,7 @@ class Coordinator:
         return state
 
     def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary,
-                     tools=None, client_tools=None):
+                     tools=None, client_tools=None, preface=""):
         if client_tools is not None:
             from . import mcp_orchestration
             if reuse:
@@ -643,7 +668,7 @@ class Coordinator:
                     user, catalog, CATALOG.get(template, {}).get("style"),
                     summary, recent, history=memory is not None)), True
         if memory is None:
-            return _frame_prompt(template, prompt_messages, reuse)
+            return _frame_prompt(template, prompt_messages, reuse, preface)
         from . import history_memory
         recent = prompt_messages[1:-1] if summary else ()
         prompt = (history_memory.user_prompt(user) if reuse else
@@ -670,9 +695,13 @@ class Coordinator:
                     reason = event[1]
                 elif event[0] == "text":
                     text.append(event[1])
-            if reason != "ETX":
+            # ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept.
+            if reason not in ("ETX", "ETB"):
                 raise EngineError("compaction summary did not complete normally")
-            summary = "".join(text).strip()
+            summary = "".join(text)
+            if reason == "ETB":
+                summary = compaction.whole_sentences(summary)
+            summary = summary.strip()
             if not summary or len(summary) > compaction.option(config, "summary_max_chars"):
                 raise EngineError("compaction summary is empty or too large")
             return summary

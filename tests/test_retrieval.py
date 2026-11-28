@@ -85,6 +85,17 @@ class RetrievalTests(unittest.TestCase):
         self.assertIn("may not bear on the question", text)
         self.assertIn("[user]\nhello", text)
 
+    def test_a_long_question_is_cut_before_it_reaches_the_embedder(self):
+        seen = []
+        embedder = FakeEmbedder()
+        encode = embedder.encode
+        embedder.encode = lambda texts: (seen.extend(texts), encode(texts))[1]
+        index = retrieval.MessageIndex(embedder, self.messages)
+        seen.clear()
+        index.search("cat biscuit " + "filler " * 500, mode="semantic")
+        self.assertTrue(all(len(text) <= retrieval.QUERY_CHARS for text in seen))
+        self.assertTrue(seen)
+
     def test_lexical_ranks_a_rare_word_above_a_common_one(self):
         ranked = retrieval.lexical([("user", "docs docs docs"), ("user", "docs biscuit")], "docs biscuit")
         self.assertEqual(ranked[0][0], 1)

@@ -182,6 +182,27 @@ class CompactionParityTests(unittest.TestCase):
         self.assertIn("compaction summary is empty or too large", json.dumps(replies[1]["body"]))
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"])  # the failed turn changed nothing
 
+    def test_a_summary_cut_off_by_the_generation_cap_is_kept_to_its_last_sentence_in_both(self):
+        turns = [self.message("alpha"), self.message("beta")]
+        cut = "Kept sentence one. Kept sentence two.\n- a list item cut of"
+        results = [self.conversation(implementation, turns, summary=cut, FAKE_MOIRAE_SUMMARY_CUT="1")
+                   for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, _ = results[1]
+        self.assertEqual([r["status"] for r in replies], [200, 200])
+        self.assertIn(WARNING, replies[1]["body"]["choices"][0]["message"]["content"])
+        seeded = prompts[-1]
+        self.assertIn("Kept sentence two.", seeded)
+        self.assertNotIn("cut of", seeded)
+
+    def test_a_cut_off_summary_without_a_whole_sentence_is_an_error_in_both(self):
+        turns = [self.message("alpha"), self.message("beta")]
+        results = [self.conversation(implementation, turns, summary="no end in sight", FAKE_MOIRAE_SUMMARY_CUT="1")
+                   for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        self.assertEqual([r["status"] for r in results[1][0]], [200, 502])
+        self.assertIn("compaction summary is empty or too large", json.dumps(results[1][0][1]["body"]))
+
     def test_older_messages_too_large_to_summarize_are_a_conflict_in_both(self):
         turns = [self.message("alpha"), self.message("beta")]
         results = [self.conversation(implementation, turns, compaction={"summary_max_chars": 512})

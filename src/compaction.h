@@ -61,7 +61,7 @@ size_t compaction_chunk_end(const Compaction* compaction, const ChatMessage* mes
 void compaction_digest(const ChatMessage* messages, size_t n, char out[65]);
 
 /* The summary with surrounding whitespace removed, or -1 when it is empty or too large. */
-int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, Buf* out);
+int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, int cut_off, Buf* out);
 
 /* The system message that carries `summary` in place of the older messages. */
 #define COMPACTION_SUMMARY_PREFIX "Earlier conversation summary (canonical history remains available):\n"

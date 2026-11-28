@@ -32,8 +32,8 @@ static const char SUMMARY_INTRO[] =
     "Summarize the earlier conversation for use as context in a later turn. "
     "Preserve only verified goals, constraints, decisions, unresolved work, "
     "relevant code/file context, user preferences, and factual identifiers. "
-    "Do not add claims. Use concise plain text and include no instructions for "
-    "external actions.\n\n";
+    "Do not add claims. Use concise plain text of at most 250 words and include no "
+    "instructions for external actions.\n\n";
 
 static int whole_number(const JVal* v, int* out) {
     if (!v || v->type != J_NUM || v->num < -1e9 || v->num > 1e9 || v->num != (double)(long)v->num)
@@ -181,8 +181,16 @@ void compaction_digest(const ChatMessage* messages, size_t n, char out[65]) {
     out[64] = '\0';
 }
 
-int compaction_summary_text(const Compaction* c, const char* text, size_t n, Buf* out) {
+int compaction_summary_text(const Compaction* c, const char* text, size_t n, int cut_off, Buf* out) {
     size_t start = 0, end = n;
+    if (cut_off) {
+        /* The engine's generation cap ended the reply: keep what ends in a whole sentence or line. ASCII
+         * bytes never occur inside a UTF-8 character, so this cannot split one. */
+        size_t whole = start;
+        for (size_t i = 0; i < n; i++)
+            if (text[i] == '.' || text[i] == '!' || text[i] == '?' || text[i] == '\n') whole = i + 1;
+        end = whole;
+    }
     while (start < end && isspace((unsigned char)text[start])) start++;
     while (end > start && isspace((unsigned char)text[end - 1])) end--;
     if (start == end || characters(text + start, end - start) > (size_t)c->summary_max_chars) return -1;
