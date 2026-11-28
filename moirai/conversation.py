@@ -158,6 +158,12 @@ class Conversation:
                      if link["identity"] == identity and link["revision"] == revision
                      and link["digest"] == digest), None)
 
+    def made_for_other_model(self, session_id, model, cfg, session_root):
+        """Whether the engine session `session_id` is linked here as a different model than `model`."""
+        identity = _identity(model, cfg, session_root)
+        return any(link["id"] == session_id and link["identity"] != identity
+                   for link in self.data["links"])
+
     def _digest(self):
         payload = json.dumps(self.data["messages"], sort_keys=True, ensure_ascii=True,
                              separators=(",", ":")).encode()

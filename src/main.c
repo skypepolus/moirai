@@ -1054,7 +1054,8 @@ static Capabilities model_capabilities(const Model* model) {
         granite_h || rwkv,
         !strcmp(style, "granite_h") || !strcmp(style, "rwkv"),
         granite_h,
-        !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h"),
+        !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
+            !strcmp(style, "devstral"),
     };
     return caps;
 }

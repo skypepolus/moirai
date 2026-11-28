@@ -263,6 +263,11 @@ def render_segments(model, messages):
 # Templates whose tool-call syntax Moirai can both prompt for and parse.
 CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
 
+# Styles that render every message from its role and text alone, with no hidden state of the
+# model (reasoning it left out, a state checkpoint). A conversation in one of them can be replayed
+# into another model of one and summarized for it, which is what a model switch needs.
+REPLAY_STYLES = ("chatml", "chatml_no_system", "granite_h", "devstral")
+
 
 def capabilities(template):
     """What the gateway can offer for a model with this chat template."""
@@ -271,5 +276,5 @@ def capabilities(template):
         "client_tools": template in CLIENT_TOOL_TEMPLATES,
         "mcp_orchestration": style in ("granite_h", "rwkv"),
         "history_memory": template == "granite-4.0-h-small",
-        "compaction": style in ("chatml", "chatml_no_system", "granite_h"),
+        "compaction": style in REPLAY_STYLES,
     }

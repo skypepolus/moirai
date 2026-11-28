@@ -167,6 +167,72 @@ class CompactionTests(unittest.TestCase):
         coordinator._conversation = mock.Mock(id="FEDCBA0987654321", directory=self.conversation_directory)
         self.assertIsNone(coordinator._rolling_summary(messages))
 
+    def switch_state(self, other_model):
+        coordinator = Coordinator({})
+        coordinator.models["target"] = {"chat_template": "devstral-2-123b-instruct-2512"}
+        conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
+        conversation.made_for_other_model.return_value = other_model
+        coordinator._conversation = conversation
+        messages = [("user", "one"), ("assistant", "two"), ("user", "three")]
+        coordinator._rolling = {"conversation": "1234567890ABCDEF", "covers": 2,
+                                "digest": compaction.digest(messages[:2]), "summary": "s",
+                                "engine": "ABCDEF1234567890"}
+        return coordinator, conversation, messages
+
+    def test_a_switch_replays_the_whole_conversation_when_it_fits_the_new_model(self):
+        coordinator, conversation, messages = self.switch_state(True)
+        with mock.patch.object(compaction, "needed", return_value=False):
+            result = coordinator._maybe_compact(
+                "target", "devstral-2-123b-instruct-2512", messages, False, self.config)
+        self.assertEqual(result, (messages, False, None, False), "the summary is left unused")
+        conversation.made_for_other_model.assert_called_once_with(
+            "ABCDEF1234567890", "target", coordinator.models["target"], coordinator.session_root)
+        self.assertEqual(coordinator._rolling["summary"], "s", "and kept for later")
+
+    def test_a_switch_uses_the_summary_when_the_whole_conversation_does_not_fit(self):
+        coordinator, _, messages = self.switch_state(True)
+        # The whole conversation is too long; the summary and what follows it are not.
+        with mock.patch.object(compaction, "needed", side_effect=[True, False]):
+            prompt, reuse, summary, compacted = coordinator._maybe_compact(
+                "target", "devstral-2-123b-instruct-2512", messages, False, self.config)
+        self.assertEqual(summary, "s")
+        self.assertEqual((reuse, compacted), (False, False))
+        self.assertEqual([role for role, _ in prompt], ["system", "user"])
+        self.assertIn("s", prompt[0][1])
+        self.assertEqual(prompt[1], ("user", "three"))
+
+    def test_a_summary_made_for_the_same_model_is_used_even_when_the_conversation_fits(self):
+        coordinator, _, messages = self.switch_state(False)
+        with mock.patch.object(compaction, "needed", return_value=False) as needed:
+            prompt, _, summary, _ = coordinator._maybe_compact(
+                "target", "devstral-2-123b-instruct-2512", messages, False, self.config)
+        self.assertEqual(summary, "s")
+        self.assertEqual(prompt[1:], [("user", "three")])
+        self.assertEqual(needed.call_count, 1, "only the summarized prompt is measured")
+
+    def test_a_link_is_for_another_model_only_when_it_names_one(self):
+        from types import SimpleNamespace
+        from moirai.conversation import Conversation
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root) / "ownership"
+            root.mkdir(mode=0o700)
+            (root / "1234567890ABCDEF").mkdir(mode=0o700)
+            conversation = Conversation(str(root), "1234567890ABCDEF", create=True)
+            try:
+                small, large = {"chat_template": "qwen2.5-32b"}, {"chat_template": "devstral-2-123b-instruct-2512"}
+                conversation.add_link(SimpleNamespace(id="AAAAAAAAAAAAAAAA", model="small", cfg=small),
+                                      self.directory.name, None)
+                check = conversation.made_for_other_model
+                self.assertFalse(check("AAAAAAAAAAAAAAAA", "small", small, self.directory.name))
+                self.assertTrue(check("AAAAAAAAAAAAAAAA", "large", large, self.directory.name))
+                self.assertTrue(check("AAAAAAAAAAAAAAAA", "small", dict(small, x=1), self.directory.name),
+                                "the same name with another configuration is another model")
+                self.assertFalse(check("BBBBBBBBBBBBBBBB", "large", large, self.directory.name),
+                                 "an engine session that is not linked says nothing")
+            finally:
+                conversation.close()
+
     def test_a_saved_summary_is_read_back_only_when_it_is_private_and_well_formed(self):
         directory = self.conversation_directory
         state = {"covers": 4, "digest": compaction.digest([("user", "a")]), "summary": "s \u00e9",

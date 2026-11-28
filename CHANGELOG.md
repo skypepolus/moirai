@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed (switching models keeps the conversation, and fits it to the new model)
+
+- **A conversation can move between more kinds of model.** Replay used to need both models to use a
+  plain ChatML template. It now works for every style the gateway can render from role and text alone
+  and also compact (`REPLAY_STYLES`: `chatml`, `chatml_no_system`, `granite_h`, `devstral`), so a
+  conversation can go between Qwen, Kanana, Zamba2, Granite H and Devstral. Conversations with
+  model-specific control tokens or tool events are still refused, and Mamba-Codestral and RWKV-7
+  (which do not compact) are still not targets.
+- **A switch is checked against the new model's context.** When the target has `compaction`
+  configured and the conversation already has a summary that was made while it was on another model,
+  the whole conversation is replayed if it fits the target (a larger model has the room that made the
+  summary necessary elsewhere); if it does not, the target continues from the summary and the messages
+  after it, and summarizes the rest itself. The summary is kept either way, because the digest rule
+  that decides when it applies is unchanged. A target without `compaction` is not checked, as before.
+- Compaction is now available for Devstral in both gateways (`devstral` joins the supported styles of
+  the C gateway as well, so that `/v1/models` reports the same capabilities from each).
+
 ### Added (Devstral 2 123B)
 
 - **`devstral-2-123b-instruct-2512`** is in both registries (Python `model_registry.py`, C

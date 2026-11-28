@@ -439,7 +439,7 @@ class CompactionParityTests(unittest.TestCase):
                     status, stderr = self.check_config(implementation, {"chat_template": template,
                                                                          "compaction": valid})
                     self.assertNotEqual(status, 0)
-                    self.assertIn("compaction requires a replayable ChatML-style or granite_h template", stderr)
+                    self.assertIn("compaction requires a replayable ChatML-style, granite_h or devstral template", stderr)
 
     def test_each_gateway_needs_its_own_tokenizer(self):
         without_vocabulary = {key: value for key, value in self.compaction.items() if key != "aot_vocabulary"}

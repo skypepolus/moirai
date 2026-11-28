@@ -202,7 +202,7 @@ class CommandLineTests(unittest.TestCase):
             install(prefix, spec_for("zamba2-7b-instruct"), "fp16")
             code, out, err = self.run_main("--list-models", "--prefix", prefix)
             self.assertEqual(code, 0)
-            self.assertIn("1 of 36 models installed", err)
+            self.assertIn("1 of 37 models installed", err)
             lines = {line.split()[0]: line for line in out.splitlines()}
             self.assertIn("installed", lines["zamba2-7b-instruct-fp16"])
             self.assertIn("missing", lines["zamba2-7b-instruct-q8_0"])

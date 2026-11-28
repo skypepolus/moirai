@@ -37,7 +37,7 @@ def validate_config(config, template):
                                        or not config["aot_vocabulary"]):
         raise ValueError("compaction aot_vocabulary must be a file path")
     if not capabilities(template)["compaction"]:
-        raise ValueError("compaction requires a replayable ChatML-style or granite_h template")
+        raise ValueError("compaction requires a replayable ChatML-style, granite_h or devstral template")
     context = config.get("context_tokens")
     reserve = option(config, "reserve_tokens")
     recent = option(config, "recent_messages")

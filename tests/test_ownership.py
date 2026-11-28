@@ -291,6 +291,99 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((record_path.parent / "conversation.lock").stat().st_mode),
                          0o600)
 
+    def replay_into(self, template, marker):
+        config = json.loads(self.config.read_text())
+        config["models"]["other"] = dict(config["models"]["other"], chat_template=template)
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        with self.completion("new", "remember cobalt") as response:
+            first = json.load(response)
+        sid = first["moirai_session_id"]
+        answer = first["choices"][0]["message"]["content"]
+        with self.completion(sid, "what did I say?", model="other") as response:
+            self.assertEqual(json.load(response)["moirai_session_id"], sid)
+        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
+            target = json.load(response)["session"]["engine_session_id"]
+        prompt = (self.sessions / target / "log").read_text()
+        for text in ("remember cobalt", answer, "what did I say?", marker):
+            self.assertIn(text, prompt)
+        with self.completion(sid, "and now?", model="fake") as response:
+            self.assertEqual(json.load(response)["moirai_session_id"], sid)
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+
+    def test_a_conversation_can_move_to_a_devstral_model(self):
+        self.replay_into("devstral-2-123b-instruct-2512", "[INST]what did I say?[/INST]")
+
+    def test_a_conversation_can_move_to_a_granite_h_model(self):
+        self.replay_into("granite-4.0-h-small", "<|start_of_role|>user<|end_of_role|>what did I say?")
+
+    def test_a_conversation_can_move_to_a_chatml_without_system_model(self):
+        self.replay_into("kanana-2-30b-a3b-instruct", "remember cobalt")
+
+    def test_a_devstral_conversation_can_move_to_a_chatml_model(self):
+        config = json.loads(self.config.read_text())
+        config["models"]["fake"] = dict(config["models"]["fake"],
+                                        chat_template="devstral-2-123b-instruct-2512")
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        with self.completion("new", "remember cobalt") as response:
+            sid = json.load(response)["moirai_session_id"]
+        record = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertTrue(record["replayable"])
+        with self.completion(sid, "what did I say?", model="other") as response:
+            self.assertEqual(response.status, 200)
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+
+    def switch_after_compaction(self, target_context):
+        """Compacts on a small model, then moves on to one with `target_context` tokens of room."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        path = self.root / "tokenizer.json"
+        tokenizer.save(str(path))
+
+        def compaction(context):
+            return {"tokenizer": str(path), "context_tokens": context, "reserve_tokens": 128,
+                    "recent_messages": 2, "summary_max_chars": 100000}
+
+        config = json.loads(self.config.read_text())
+        config["models"]["fake"] = dict(config["models"]["fake"], compaction=compaction(512))
+        config["models"]["other"] = dict(config["models"]["other"], compaction=compaction(target_context))
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        text = " ".join(["cobalt"] * 150)
+        with self.completion("new", text) as response:
+            sid = json.load(response)["moirai_session_id"]
+        with self.completion(sid, text) as response:
+            self.assertEqual(response.status, 200)
+        self.assertTrue((self.ownership / sid / "compaction.json").exists(),
+                        "the small model had to summarize")
+        with self.completion(sid, "what did I say?", model="other") as response:
+            self.assertEqual(response.status, 200)
+        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
+            target = json.load(response)["session"]["engine_session_id"]
+        prompt = (self.sessions / target / "log").read_text()
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+        return prompt
+
+    def test_a_switch_replays_everything_when_the_new_model_has_room(self):
+        prompt = self.switch_after_compaction(100000)
+        self.assertTrue(prompt.startswith("<|im_start|>system\nYou are a helpful assistant.<|im_end|>"), prompt[:200])
+        # The fake model echoes its prompt, so its earlier replies hold the long messages too.
+        self.assertGreaterEqual(prompt.count("cobalt"), 450, "both long messages were replayed in full")
+
+    def test_a_switch_continues_from_the_summary_when_the_new_model_has_no_room(self):
+        prompt = self.switch_after_compaction(512)
+        self.assertTrue(prompt.startswith("<|im_start|>system\nEarlier conversation summary"), prompt[:200])
+        self.assertTrue(prompt.rstrip().endswith("what did I say?<|im_end|>\n<|im_start|>assistant"),
+                        prompt[-120:])
+
     def test_interrupted_turn_is_not_resumed(self):
         self.env["FAKE_MOIRAE_HOLD_REPLY"] = "1"
         terminal, sid = self.start_terminal()
@@ -339,7 +432,7 @@ class OwnershipTests(unittest.TestCase):
     def test_unsupported_target_template_does_not_stop_source(self):
         config = json.loads(self.config.read_text())
         config["models"]["other"] = dict(config["models"]["other"],
-                                          chat_template="kanana-2-30b-a3b-instruct")
+                                          chat_template="deepseek-v2-lite-chat")
         self.config.write_text(json.dumps(config))
         self.start_gateway()
         with self.completion("new", "hello") as response:

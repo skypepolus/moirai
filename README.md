@@ -204,11 +204,19 @@ attached code. Do not delete lock files to force an unlock.
 
 A matching link is reused only when its model, configuration, engine root, and
 conversation content match. A stale link is left untouched and a new engine
-session is created. Replay currently requires both source and target to use a
-supported ChatML template and rejects conversations containing model-specific
-output control tokens. Model state is not copied: the target receives a
-rendered transcript and rebuilds its own context. There is no token-budget
-preflight; oversized prompts are rejected by the engine, and a replay ending
+session is created. Replay requires both source and target to use a template whose
+conversations the gateway can render from role and text alone: ChatML,
+ChatML without a system turn, Granite H and Devstral (`REPLAY_STYLES`; these are also the styles
+compaction supports). It rejects conversations containing model-specific
+output control tokens or tool events. Model state is not copied: the target receives a
+rendered transcript and rebuilds its own context. A conversation that began on a ChatML
+model carries that model's default system message with it, so the target uses it instead of its own.
+When the target model has `compaction` configured, a switch is checked against its context: the
+whole conversation is replayed if it fits, as it was said, even if a summary exists (made while the
+conversation was on a smaller model; it is kept for later). If it does not fit, the target continues
+from that summary and the messages after it, and summarizes the rest itself when those do not fit
+either. Without `compaction` on the target there is no token-budget preflight; oversized prompts are
+rejected by the engine, and a replay ending
 with `ETB` is conservatively treated as incomplete. XML import/export is not
 implemented.
 
@@ -752,7 +760,7 @@ is ignored and costs one new summary, in runs.
 If summarization or replacement fails, Moirai attempts to resume the original
 clean engine session and reports the error; it does not silently discard the
 pending turn or delete canonical messages. Compaction currently supports the
-catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana) and `granite_h` templates.
+catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h` and `devstral` templates.
 `reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
 and take the values shown above when left out. The tokenizer and configured
 limits are preflighted at startup.

@@ -13,7 +13,7 @@ import threading
 import time
 
 from . import wire
-from .chat_templates import (CATALOG, capabilities, render as render_chat_template,
+from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, render as render_chat_template,
                              render_segments)
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
@@ -523,6 +523,12 @@ class Coordinator:
             return prompt_messages, reuse, None, False
         from . import compaction
         state = self._rolling_summary(prompt_messages)
+        if (state is not None and self._conversation.made_for_other_model(
+                state["engine"], model, self.models[model], self.session_root)
+                and not compaction.needed(config, template, prompt_messages)):
+            # The summary was made for another model (this is a switch). The whole conversation fits
+            # here, so replay it as it was said; the summary stays for when it stops fitting.
+            return prompt_messages, reuse, None, False
         raw = prompt_messages[state["covers"]:] if state else prompt_messages
         effective = compaction.compacted_messages(state["summary"], raw) if state else raw
         # A reply cut off by the end of the context leaves the session full; the estimate need not see it
@@ -685,7 +691,7 @@ class Coordinator:
         assistant, controls, segments, tool_events = [], [], [], []
         reason = None
         try:
-            conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") == "chatml")
+            conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") in REPLAY_STYLES)
             try:
                 session.send(message, raw=raw_template)
             except ContextLengthError:
@@ -999,7 +1005,7 @@ class Coordinator:
                for message in conversation.data["messages"]):
             raise OwnershipError("conversation contains model-specific control tokens or tool events "
                                  "and cannot be migrated")
-        if CATALOG.get(template, {}).get("style") != "chatml":
+        if CATALOG.get(template, {}).get("style") not in REPLAY_STYLES:
             raise OwnershipError("target model does not have a supported lossless replay template")
 
     def open_managed(self, model, session_id="new"):
