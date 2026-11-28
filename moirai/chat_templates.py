@@ -265,8 +265,13 @@ CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
 
 # Styles that render every message from its role and text alone, with no hidden state of the
 # model (reasoning it left out, a state checkpoint). A conversation in one of them can be replayed
-# into another model of one and summarized for it, which is what a model switch needs.
-REPLAY_STYLES = ("chatml", "chatml_no_system", "granite_h", "devstral")
+# into another model of one, which is what a model switch needs.
+COMPACTION_STYLES = ("chatml", "chatml_no_system", "granite_h", "devstral")
+# Mamba-Codestral and RWKV-7 keep a fixed-size state that already covers their whole history, so they
+# never compact a live session; but a conversation can still be moved into or out of them (replayed, or
+# seeded from a summary and the messages that match the question: the `transfer` option).
+TRANSFER_ONLY_STYLES = ("mistral", "rwkv")
+REPLAY_STYLES = COMPACTION_STYLES + TRANSFER_ONLY_STYLES
 
 
 def capabilities(template):
@@ -276,5 +281,5 @@ def capabilities(template):
         "client_tools": template in CLIENT_TOOL_TEMPLATES,
         "mcp_orchestration": style in ("granite_h", "rwkv"),
         "history_memory": template == "granite-4.0-h-small",
-        "compaction": style in REPLAY_STYLES,
+        "compaction": style in COMPACTION_STYLES,
     }

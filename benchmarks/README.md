@@ -88,6 +88,32 @@ What this shows, and what it does not:
   decisions. One conversation per size, two replies per question and sampling at the models' defaults, so
   differences of one or two facts are noise.
 
+### The same through the gateway: Qwen 2.5 32B to Mamba-Codestral
+
+`tests/e2e_switch_transfer.py` does it for real: a managed conversation on Qwen 2.5 32B Q4_K_M, whose
+`compaction` summarizes it as it grows, then paraphrased questions to Mamba-Codestral-7B FP16 as
+`transfer`, going back to Qwen between questions so that each one seeds a fresh Mamba session. The
+target's budget is smaller than the conversation, so it gets the stored summary and the messages after it,
+with or without `retrieval` (hybrid, two messages). Facts recalled, of six:
+
+| Conversation | summary only | summary and retrieval |
+| --- | ---: | ---: |
+| about 5K tokens (11 turns) | 5 | 5 |
+| about 32K tokens (62 turns) | 0 of 3 asked | 4 |
+
+At 5K tokens the source's incremental summaries kept most facts on their own, so retrieval added nothing;
+at 32K they kept none of the three asked (it answered "Quillon", a fact from the last messages, for the cat) and
+the fourth question's reply was cut off at the engine's limit, which ends a run (a rebuilt session whose
+reply is cut off counts as failed, and the conversation then has an incomplete turn). With retrieval the
+misses were the two facts the MiniLM search also misses offline (codename, billing). One run of each, so
+this shows that the path works end to end and the direction of the difference, not its size.
+
+Two limits came out of getting these runs through. A summary reply that reaches the engine's 512-token
+generation cap fails the turn ("compaction summary did not complete normally"); it happened twice in
+the runs that were discarded to get these, once for Qwen and once for Mamba. And a target with a small budget
+summarizes the rest itself, which Mamba-Codestral did badly. Give a `transfer` target a budget that holds
+the summary and the messages after it.
+
 ## Experimental alternate allocator
 
 On macOS, set `MOIRAI_C_ALLOCATOR=/absolute/path/to/libproteus-mt3.dylib`

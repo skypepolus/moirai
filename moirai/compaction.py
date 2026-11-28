@@ -10,14 +10,16 @@ import tempfile
 
 from tokenizers import Tokenizer
 
-from .chat_templates import CATALOG, capabilities, render as render_chat_template
+from .chat_templates import CATALOG, REPLAY_STYLES, capabilities, render as render_chat_template
 from .ownership import OwnershipError
 
 
 ALLOWED = {
     "tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens", "recent_messages",
-    "summary_max_chars",
+    "summary_max_chars", "retrieval",
 }
+RETRIEVAL_DEFAULTS = {"provider": "native", "limit": 2, "mode": "hybrid", "min_score": 0.25}
+RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score"}
 DEFAULTS = {"reserve_tokens": 2048, "recent_messages": 6, "summary_max_chars": 12000}
 
 
@@ -26,7 +28,8 @@ def option(config, name):
     return config.get(name, DEFAULTS[name])
 
 
-def validate_config(config, template):
+def validate_config(config, template, transfer=False):
+    """`transfer`: the options for seeding a model that never compacts a live session (see coordinator)."""
     if not isinstance(config, dict) or set(config) - ALLOWED:
         raise ValueError("compaction must be an object with supported fields")
     tokenizer = config.get("tokenizer")
@@ -36,7 +39,10 @@ def validate_config(config, template):
     if "aot_vocabulary" in config and (not isinstance(config["aot_vocabulary"], str)
                                        or not config["aot_vocabulary"]):
         raise ValueError("compaction aot_vocabulary must be a file path")
-    if not capabilities(template)["compaction"]:
+    if transfer:
+        if CATALOG.get(template, {}).get("style") not in REPLAY_STYLES:
+            raise ValueError("transfer requires a replayable template")
+    elif not capabilities(template)["compaction"]:
         raise ValueError("compaction requires a replayable ChatML-style, granite_h or devstral template")
     context = config.get("context_tokens")
     reserve = option(config, "reserve_tokens")
@@ -50,6 +56,8 @@ def validate_config(config, template):
         raise ValueError("compaction recent_messages must be between 2 and 50")
     if type(summary_chars) is not int or not 512 <= summary_chars <= 100000:
         raise ValueError("compaction summary_max_chars must be between 512 and 100000")
+    if "retrieval" in config:
+        validate_retrieval(config["retrieval"])
     path = os.path.abspath(os.path.expanduser(tokenizer))
     if not os.path.isfile(path):
         raise ValueError("compaction tokenizer must be an existing file")
@@ -57,6 +65,32 @@ def validate_config(config, template):
         tokenizer_instance(path)
     except Exception as exc:
         raise ValueError("compaction tokenizer is invalid: %s" % exc) from exc
+
+
+def validate_retrieval(options):
+    """Checks the `retrieval` object of a compaction configuration (see moirai/retrieval.py)."""
+    if not isinstance(options, dict) or set(options) - RETRIEVAL_ALLOWED:
+        raise ValueError("compaction retrieval must be an object with supported fields")
+    mode = options.get("mode", RETRIEVAL_DEFAULTS["mode"])
+    if mode not in ("lexical", "semantic", "hybrid"):
+        raise ValueError("compaction retrieval mode must be lexical, semantic or hybrid")
+    provider = options.get("provider", RETRIEVAL_DEFAULTS["provider"])
+    if provider not in ("native", "python"):
+        raise ValueError("compaction retrieval provider must be native or python")
+    if mode != "lexical":  # matching by words needs no embedder
+        if not isinstance(options.get("model_dir"), str) or not options["model_dir"]:
+            raise ValueError("compaction retrieval requires a local MiniLM model_dir")
+        paths = (options.get("native_bin"), options.get("native_weights"))
+        if provider == "native" and not all(isinstance(path, str) and path for path in paths):
+            raise ValueError("native compaction retrieval requires native_bin and native_weights")
+        if provider == "python" and any(path is not None for path in paths):
+            raise ValueError("native paths require the native retrieval provider")
+    limit = options.get("limit", RETRIEVAL_DEFAULTS["limit"])
+    if type(limit) is not int or not 1 <= limit <= 8:
+        raise ValueError("compaction retrieval limit must be between 1 and 8")
+    score = options.get("min_score", RETRIEVAL_DEFAULTS["min_score"])
+    if type(score) not in (int, float) or isinstance(score, bool) or not 0 <= score <= 1:
+        raise ValueError("compaction retrieval min_score must be between 0 and 1")
 
 
 def tokenizer_instance(path):
@@ -145,11 +179,20 @@ def digest(messages):
     return hasher.hexdigest()
 
 
-def compacted_messages(summary, recent):
+def compacted_messages(summary, recent, excerpts=None):
+    """The summary as the system message that leads the messages kept as they were.
+
+    `excerpts` are earlier messages (as (position, role, text)) that bear on the question; they go into the
+    same message, because a template keeps only one system message.
+    """
     if not isinstance(summary, str) or not summary.strip():
         raise OwnershipError("compaction summary was empty")
-    return [("system", "Earlier conversation summary (canonical history remains available):\n"
-             + summary.strip()), *recent]
+    text = "Earlier conversation summary (canonical history remains available):\n" + summary.strip()
+    if excerpts:
+        text += ("\n\nEarlier messages that may be relevant to the latest question "
+                 "(as they were said; they may not bear on it):\n"
+                 + "\n\n".join("[%s]\n%s" % (role, content) for _, role, content in excerpts))
+    return [("system", text), *recent]
 
 
 # The summary a conversation was last compacted to, kept beside its record so that a restarted gateway

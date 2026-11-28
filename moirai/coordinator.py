@@ -318,6 +318,11 @@ class Coordinator:
             if "compaction" in config:
                 from .compaction import validate_config
                 validate_config(config["compaction"], config.get("chat_template", model))
+            if "transfer" in config:
+                from .compaction import validate_config
+                if "compaction" in config:
+                    raise ValueError("model %s has compaction, which already covers a transfer" % model)
+                validate_config(config["transfer"], config.get("chat_template", model), transfer=True)
             if "pressure_suspend" in config:
                 from .pressure import validate_config
                 validate_config(config["pressure_suspend"])
@@ -474,7 +479,8 @@ class Coordinator:
         if orchestration is not None and session_id is None:
             raise EngineError("MCP orchestration requires a managed conversation")
         compaction = self.models[model].get("compaction")
-        if compaction is not None and session_id is None:
+        transfer = self.models[model].get("transfer")
+        if (compaction is not None or transfer is not None) and session_id is None:
             raise EngineError("compaction requires a managed conversation")
         if client_tools and not capabilities(
                 self.models[model].get("chat_template", model))["client_tools"]:
@@ -491,7 +497,8 @@ class Coordinator:
             canonical_messages = self._canonical_messages(template, messages, reuse, session_id)
             prompt_messages = canonical_messages if session_id is not None else messages
             prompt_messages, reuse, summary, compacted = self._maybe_compact(
-                model, template, prompt_messages, reuse, compaction)
+                model, template, prompt_messages, reuse, compaction or transfer,
+                keep_live=compaction is None)
             if compacted:
                 session = self._session
                 yield ("warning", "conversation context compacted; canonical history "
@@ -512,14 +519,15 @@ class Coordinator:
                                       session_id is not None, memory, orchestration,
                                       client_tools)
 
-    def _maybe_compact(self, model, template, prompt_messages, reuse, config):
+    def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False):
         """Applies the conversation's summary and, when the result outgrows the budget, refreshes it.
 
         The summary covers the first `covers` canonical messages. Later turns send it with the
         messages after it, so the model is asked to summarize again only when that prompt no
         longer fits, and then only for what the summary does not cover yet.
         """
-        if config is None:
+        if config is None or (keep_live and reuse):
+            # A model that keeps its own state (`transfer`) is never compacted while its session lives.
             return prompt_messages, reuse, None, False
         from . import compaction
         state = self._rolling_summary(prompt_messages)
@@ -539,7 +547,13 @@ class Coordinator:
             if state is None:
                 return prompt_messages, reuse, None, False
             live = self._session is not None and self._session.id == state["engine"]
-            return effective, reuse and live, state["summary"], False
+            if reuse and live:
+                return effective, True, state["summary"], False
+            # A fresh engine session is seeded from the summary, so give it the exact messages the
+            # summary replaced that bear on the question too.
+            excerpts = self._excerpts(model, config, prompt_messages[:state["covers"]], prompt_messages[-1][1])
+            return (compaction.compacted_messages(state["summary"], raw, excerpts), False,
+                    state["summary"], False)
         old, recent = compaction.split(config, raw)
         if not old:
             raise EngineError("conversation cannot be compacted while preserving recent messages")
@@ -552,7 +566,37 @@ class Coordinator:
             compaction.save_state(self._conversation.directory, self._rolling)
         except (OSError, ValueError) as exc:
             print("moirai: could not save the compaction summary: %s" % exc, file=sys.stderr)
-        return compaction.compacted_messages(summary, recent), False, summary, True
+        excerpts = self._excerpts(model, config, prompt_messages[:covers], prompt_messages[-1][1])
+        return compaction.compacted_messages(summary, recent, excerpts), False, summary, True
+
+    def _excerpts(self, model, config, summarized, question):
+        """Messages of `summarized` that bear on `question`, as (position, role, text), or [] without retrieval.
+
+        The embedder is started and stopped here: this runs only when an engine session is seeded from a
+        summary, and indexing takes seconds even for a very long conversation. A failure costs the
+        excerpts, not the turn.
+        """
+        options = config.get("retrieval")
+        if not options or self.models[model].get("history_memory") is not None:
+            return []  # history search is the model's own tool where it has one
+        from . import compaction, history_vectors, retrieval
+        mode = options.get("mode", compaction.RETRIEVAL_DEFAULTS["mode"])
+        messages = [(role, content) for role, content in summarized if role != "system"]
+        try:
+            if mode == "lexical":
+                return retrieval.MessageIndex(None, messages).search(
+                    question, options.get("limit", compaction.RETRIEVAL_DEFAULTS["limit"]), mode)
+            with history_vectors._embedding(
+                    os.path.expanduser(options["model_dir"]),
+                    options.get("provider", compaction.RETRIEVAL_DEFAULTS["provider"]),
+                    options.get("native_bin") and os.path.expanduser(options["native_bin"]),
+                    options.get("native_weights") and os.path.expanduser(options["native_weights"])) as embedder:
+                index = retrieval.MessageIndex(embedder, messages)
+                return index.search(question, options.get("limit", compaction.RETRIEVAL_DEFAULTS["limit"]),
+                                    mode, options.get("min_score", compaction.RETRIEVAL_DEFAULTS["min_score"]))
+        except (OwnershipError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print("moirai: could not find earlier messages for the turn: %s" % exc, file=sys.stderr)
+            return []
 
     def _rolling_summary(self, messages):
         from . import compaction

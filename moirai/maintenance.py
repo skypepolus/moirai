@@ -252,6 +252,11 @@ def fork(ownership_root, conversation_id):
                     target.data["title"] = source.data["title"]
                     target.data["status"] = "clean"
                     target.save()
+                    # The summary applies to the same messages, whichever conversation holds them.
+                    from . import compaction
+                    saved = compaction.load_state(source.directory)
+                    if saved:
+                        compaction.save_state(target.directory, saved)
                 finally:
                     target.close()
             except BaseException:

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added (carrying a conversation to another model: `transfer` and `retrieval`)
+
+- **A summary loses details, so a model that takes over a long conversation can also be given the
+  original messages that match its question.** `compaction` (and the new `transfer`) take a
+  `retrieval` option: when an engine session is seeded from a summary (after compacting, or on a
+  switch), the earlier messages that bear on the latest question, found by meaning (MiniLM over
+  sentence-sized chunks), by words (BM25) or both, are added to the summary's system message as they
+  were said. `moirai/retrieval.py` holds the search; a failure costs the excerpts and not the turn.
+  The measurements are in `benchmarks/README.md` (`tests/e2e_recall_transfer.py`,
+  `tests/e2e_switch_transfer.py`).
+- **Mamba-Codestral and RWKV-7 can be moved to and from.** They are in `REPLAY_STYLES`, so a
+  conversation replays into and out of them. Their live sessions are still never compacted: they take
+  `transfer` (the fields of `compaction`), which is used only when a fresh session is seeded. A model has
+  `compaction` or `transfer`, not both. Python gateway only.
+- A fork now carries the summary with the messages it copies (it is valid for the same messages), and a
+  summary whose engine session is not linked to the conversation counts as made by another model, so
+  the whole conversation is replayed when it fits.
+- The C gateway accepts `compaction.retrieval` and ignores it, with a notice at startup.
+
 ### Changed (switching models keeps the conversation, and fits it to the new model)
 
 - **A conversation can move between more kinds of model.** Replay used to need both models to use a

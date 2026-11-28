@@ -159,10 +159,14 @@ class Conversation:
                      and link["digest"] == digest), None)
 
     def made_for_other_model(self, session_id, model, cfg, session_root):
-        """Whether the engine session `session_id` is linked here as a different model than `model`."""
+        """Whether the summary of engine session `session_id` was not made by `model` with this configuration.
+
+        An engine session that is not linked here (a forked conversation, a link that was replaced) is
+        of unknown origin, which counts as another model: the conversation is replayed whole if it fits.
+        """
         identity = _identity(model, cfg, session_root)
-        return any(link["id"] == session_id and link["identity"] != identity
-                   for link in self.data["links"])
+        return not any(link["id"] == session_id and link["identity"] == identity
+                       for link in self.data["links"])
 
     def _digest(self):
         payload = json.dumps(self.data["messages"], sort_keys=True, ensure_ascii=True,

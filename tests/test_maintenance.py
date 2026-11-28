@@ -103,6 +103,16 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("unfinished", log)
         self.assertEqual(source.read_bytes(), before)
 
+    def test_fork_carries_the_summary_of_the_messages_it_copies(self):
+        from moirai import compaction
+        self.source()
+        state = {"covers": 2, "digest": compaction.digest([("user", "first"), ("assistant", "answer")]),
+                 "summary": "The user said first.", "engine": ENGINE}
+        compaction.save_state(str(self.owners / SOURCE), state)
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            fork_id = maintenance.fork(str(self.owners), SOURCE)["conversation_id"]
+        self.assertEqual(compaction.load_state(str(self.owners / fork_id)), state)
+
     def test_fork_refuses_active_or_uncertain_engines(self):
         self.source()
         lock_path = self.engines / ENGINE / "backend.lock"

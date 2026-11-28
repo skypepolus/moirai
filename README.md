@@ -206,8 +206,9 @@ A matching link is reused only when its model, configuration, engine root, and
 conversation content match. A stale link is left untouched and a new engine
 session is created. Replay requires both source and target to use a template whose
 conversations the gateway can render from role and text alone: ChatML,
-ChatML without a system turn, Granite H and Devstral (`REPLAY_STYLES`; these are also the styles
-compaction supports). It rejects conversations containing model-specific
+ChatML without a system turn, Granite H, Devstral, Mamba-Codestral (Mistral layout) and RWKV-7
+(`REPLAY_STYLES`; the first four also support compaction, and the last two take `transfer` instead,
+see below). It rejects conversations containing model-specific
 output control tokens or tool events. Model state is not copied: the target receives a
 rendered transcript and rebuilds its own context. A conversation that began on a ChatML
 model carries that model's default system message with it, so the target uses it instead of its own.
@@ -764,6 +765,44 @@ catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h` and `devstr
 `reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
 and take the values shown above when left out. The tokenizer and configured
 limits are preflighted at startup.
+
+#### Moving a conversation to another model: `transfer` and `retrieval`
+
+A conversation can be moved to another model (the switch is described under session ownership above).
+The target gets the whole conversation when it fits its `compaction` budget, and otherwise the
+rolling summary with the messages after it. Two further options matter for that move:
+
+- **`transfer`** takes the same fields as `compaction` and is for the models that keep a fixed-size
+  state that already covers their whole history, Mamba-Codestral and RWKV-7. They never compact a
+  live session (a summary would only throw their state away), so `compaction` is refused for them;
+  `transfer` is used only when a fresh engine session is seeded, after a switch or a restart, and
+  never on later turns of a live one. A model has `compaction` or `transfer`, not both. Python
+  gateway only; the C gateway has no managed-session switching.
+- **`retrieval`**, a field of `compaction` or `transfer`, also gives a session that is seeded from a
+  summary the earlier messages that match the question, as they were said, in the same system message:
+
+```json
+"retrieval": {
+  "model_dir": "~/.moirae/models/all-MiniLM-L6-v2",
+  "native_bin": "~/.moirae/bin/minilm/minilm",
+  "native_weights": "~/.moirae/weights/all-MiniLM-L6-v2.aot",
+  "mode": "hybrid", "limit": 2, "min_score": 0.25
+}
+```
+
+`mode` is `semantic` (MiniLM over sentence-sized chunks), `lexical` (BM25, which needs no embedder
+files) or `hybrid` (both rankings fused; the default). `limit` is how many messages (1-8) and
+`min_score` the least cosine similarity that counts as a match, so that a question the conversation never
+touched gets nothing. The embedder starts and stops with each seeding and indexing a conversation takes
+seconds (4 s for 62K tokens); a failure costs the excerpts and not the turn, and a model with its own
+`history_memory` tool is not given them. The excerpts add up to a few thousand characters beyond the budget
+that `reserve_tokens` has to cover. The C gateway accepts the field and ignores it, with a notice at startup.
+Why this exists, and how much it helps, is in `benchmarks/README.md`: a summary kept at most one of
+seven planted facts from 10K tokens up, while retrieval found most of them in two seconds.
+
+Conversations on Mamba-Codestral and RWKV-7 can be replayed to and from other models like any other
+(`REPLAY_STYLES` in `moirai/chat_templates.py`); RWKV-7's build takes at most 16,384 tokens per prompt, so
+a longer conversation needs `transfer`.
 
 ## How it works
 

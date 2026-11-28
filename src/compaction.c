@@ -212,7 +212,7 @@ static int style_supports_compaction(const char* style) {
 
 static int has_supported_fields_only(const JVal* object) {
     static const char* const allowed[] = {"tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens",
-                                          "recent_messages", "summary_max_chars"};
+                                          "recent_messages", "summary_max_chars", "retrieval"};
     for (size_t i = 0; i < object->count; i++) {
         int found = 0;
         for (size_t j = 0; j < sizeof allowed / sizeof allowed[0]; j++)
@@ -265,6 +265,14 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
         snprintf(err, errlen, "compaction requires a replayable ChatML-style, granite_h or devstral template");
         return -1;
     }
+    const JVal* retrieval = json_get(object, "retrieval");
+    if (retrieval && retrieval->type != J_OBJ) {
+        snprintf(err, errlen, "compaction retrieval must be an object with supported fields");
+        return -1;
+    }
+    if (retrieval)
+        fprintf(stderr, "moirai: compaction retrieval is not implemented in the C gateway yet; "
+                        "it will summarize without the earlier messages that match the question\n");
     Compaction* c = calloc(1, sizeof *c);
     c->reserve_tokens = 2048;
     c->recent_messages = 6;

@@ -44,6 +44,7 @@ test: build/moirai build/test_mcp_client
 	python3 -m unittest discover -s tests -p test_history_vectors.py
 	python3 -m unittest discover -s tests -p test_history_evidence.py
 	python3 -m unittest discover -s tests -p test_compaction.py
+	python3 -m unittest discover -s tests -p test_retrieval.py
 	python3 -m unittest discover -s tests -p test_history_mcp.py
 	python3 -m unittest discover -s tests -p test_history_memory.py
 	python3 -m unittest discover -s tests -p test_mcp.py

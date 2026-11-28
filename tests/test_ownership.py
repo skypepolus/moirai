@@ -312,6 +312,26 @@ class OwnershipTests(unittest.TestCase):
         with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
             pass
 
+    def test_a_conversation_can_move_into_a_mamba_model(self):
+        self.replay_into("mamba-codestral-7b", "what did I say?[/INST]")
+
+    def test_a_conversation_can_move_into_an_rwkv_model(self):
+        self.replay_into("rwkv7-1.5b-20260805", "User: what did I say?")
+
+    def test_a_conversation_can_move_out_of_a_mamba_model(self):
+        config = json.loads(self.config.read_text())
+        config["models"]["fake"] = dict(config["models"]["fake"], chat_template="mamba-codestral-7b")
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        with self.completion("new", "remember cobalt") as response:
+            sid = json.load(response)["moirai_session_id"]
+        record = json.loads((self.ownership / sid / "conversation.json").read_text())
+        self.assertTrue(record["replayable"])
+        with self.completion(sid, "what did I say?", model="other") as response:
+            self.assertEqual(response.status, 200)
+        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
+            pass
+
     def test_a_conversation_can_move_to_a_devstral_model(self):
         self.replay_into("devstral-2-123b-instruct-2512", "[INST]what did I say?[/INST]")
 
@@ -336,7 +356,8 @@ class OwnershipTests(unittest.TestCase):
         with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
             pass
 
-    def switch_after_compaction(self, target_context):
+    def switch_after_compaction(self, target_context, retrieval=None, opening="", question="what did I say?",
+                                target_template=None):
         """Compacts on a small model, then moves on to one with `target_context` tokens of room."""
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
@@ -353,17 +374,22 @@ class OwnershipTests(unittest.TestCase):
 
         config = json.loads(self.config.read_text())
         config["models"]["fake"] = dict(config["models"]["fake"], compaction=compaction(512))
-        config["models"]["other"] = dict(config["models"]["other"], compaction=compaction(target_context))
+        options = dict(compaction(target_context), **({"retrieval": retrieval} if retrieval else {}))
+        if target_template:  # a model that never compacts a live session is given `transfer` instead
+            config["models"]["other"] = dict(config["models"]["other"], chat_template=target_template,
+                                             transfer=options)
+        else:
+            config["models"]["other"] = dict(config["models"]["other"], compaction=options)
         self.config.write_text(json.dumps(config))
         self.start_gateway()
         text = " ".join(["cobalt"] * 150)
-        with self.completion("new", text) as response:
+        with self.completion("new", opening + text) as response:
             sid = json.load(response)["moirai_session_id"]
         with self.completion(sid, text) as response:
             self.assertEqual(response.status, 200)
         self.assertTrue((self.ownership / sid / "compaction.json").exists(),
                         "the small model had to summarize")
-        with self.completion(sid, "what did I say?", model="other") as response:
+        with self.completion(sid, question, model="other") as response:
             self.assertEqual(response.status, 200)
         with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
             target = json.load(response)["session"]["engine_session_id"]
@@ -377,6 +403,35 @@ class OwnershipTests(unittest.TestCase):
         self.assertTrue(prompt.startswith("<|im_start|>system\nYou are a helpful assistant.<|im_end|>"), prompt[:200])
         # The fake model echoes its prompt, so its earlier replies hold the long messages too.
         self.assertGreaterEqual(prompt.count("cobalt"), 450, "both long messages were replayed in full")
+
+    def test_a_switch_with_retrieval_also_carries_the_earlier_message_that_matches_the_question(self):
+        prompt = self.switch_after_compaction(
+            512, {"model_dir": "unused", "mode": "lexical"},
+            opening="My cat is called Biscuit.\n\n", question="What is my cat called?")
+        self.assertTrue(prompt.startswith("<|im_start|>system\nEarlier conversation summary"), prompt[:120])
+        self.assertIn("Earlier messages that may be relevant to the latest question", prompt)
+        self.assertIn("[user]\nMy cat is called Biscuit.", prompt)
+        after_excerpts = prompt[prompt.index("Earlier messages that may be relevant"):]
+        self.assertIn("[user]\nMy cat is called Biscuit.", after_excerpts)
+        self.assertTrue(prompt.rstrip().endswith("What is my cat called?<|im_end|>\n<|im_start|>assistant"),
+                        prompt[-100:])
+
+    def test_a_switch_into_mamba_continues_from_the_summary_and_the_matching_message(self):
+        prompt = self.switch_after_compaction(
+            512, {"model_dir": "unused", "mode": "lexical"}, opening="My cat is called Biscuit.\n\n",
+            question="What is my cat called?", target_template="mamba-codestral-7b")
+        self.assertTrue(prompt.startswith("<s>[INST]Earlier conversation summary"), prompt[:80])
+        self.assertIn("[user]\nMy cat is called Biscuit.", prompt[prompt.index("may be relevant"):])
+        self.assertTrue(prompt.rstrip().endswith("What is my cat called?[/INST]"), prompt[-80:])
+
+    def test_a_switch_into_mamba_that_fits_replays_the_conversation(self):
+        prompt = self.switch_after_compaction(100000, target_template="mamba-codestral-7b")
+        self.assertTrue(prompt.startswith("<s>[INST]cobalt cobalt"), prompt[:60])
+
+    def test_a_switch_without_a_matching_message_carries_no_excerpts(self):
+        prompt = self.switch_after_compaction(512, {"model_dir": "unused", "mode": "lexical"},
+                                              question="zebra crossing?")
+        self.assertNotIn("may be relevant", prompt)
 
     def test_a_switch_continues_from_the_summary_when_the_new_model_has_no_room(self):
         prompt = self.switch_after_compaction(512)

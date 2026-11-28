@@ -228,10 +228,112 @@ class CompactionTests(unittest.TestCase):
                 self.assertTrue(check("AAAAAAAAAAAAAAAA", "large", large, self.directory.name))
                 self.assertTrue(check("AAAAAAAAAAAAAAAA", "small", dict(small, x=1), self.directory.name),
                                 "the same name with another configuration is another model")
-                self.assertFalse(check("BBBBBBBBBBBBBBBB", "large", large, self.directory.name),
-                                 "an engine session that is not linked says nothing")
+                self.assertTrue(check("BBBBBBBBBBBBBBBB", "large", large, self.directory.name),
+                                "an engine session that is not linked is of unknown origin")
             finally:
                 conversation.close()
+
+    def test_retrieval_options_are_validated(self):
+        template = "devstral-2-123b-instruct-2512"
+        good = {"model_dir": "~/m", "native_bin": "b", "native_weights": "w"}
+        compaction.validate_config(dict(self.config, retrieval=good), template)
+        compaction.validate_config(dict(self.config, retrieval={"mode": "lexical"}), template)
+        for broken in ([], {}, dict(good, extra=1), dict(good, mode="fuzzy"), dict(good, limit=0),
+                       dict(good, limit=9), dict(good, limit=True), dict(good, min_score=2),
+                       dict(good, provider="remote"), {"model_dir": "m"},
+                       {"model_dir": "m", "provider": "python", "native_bin": "b"}):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                compaction.validate_config(dict(self.config, retrieval=broken), template)
+
+    def test_transfer_options_are_for_models_that_never_compact_a_live_session(self):
+        for template in ("mamba-codestral-7b", "rwkv7-1.5b-20260805", "devstral-2-123b-instruct-2512"):
+            compaction.validate_config(dict(self.config), template, transfer=True)
+        for template in ("bitnet-b1.58-2b-4t", "deepseek-v2-lite-chat", "jamba-v0.1"):
+            with self.assertRaisesRegex(ValueError, "replayable"):
+                compaction.validate_config(dict(self.config), template, transfer=True)
+        with self.assertRaisesRegex(ValueError, "compaction requires"):
+            compaction.validate_config(dict(self.config), "mamba-codestral-7b")
+        with self.assertRaisesRegex(ValueError, "already covers a transfer"):
+            Coordinator({"m": {"chat_template": "devstral-2-123b-instruct-2512",
+                               "compaction": self.config, "transfer": self.config}})
+        Coordinator({"m": {"chat_template": "mamba-codestral-7b", "transfer": self.config}})
+
+    def test_a_live_transfer_session_is_never_compacted_but_a_new_one_is_seeded(self):
+        coordinator, messages, config = self.retrieval_state()
+        with mock.patch.object(compaction, "needed", return_value=True), \
+                mock.patch.object(coordinator, "_compact") as compact:
+            result = coordinator._maybe_compact("target", "mamba-codestral-7b", messages, True, config,
+                                                keep_live=True)
+            compact.assert_not_called()
+        self.assertEqual(result, (messages, True, None, False))
+        with mock.patch.object(compaction, "needed", return_value=False):
+            prompt, reuse, summary, _ = coordinator._maybe_compact(
+                "target", "mamba-codestral-7b", messages, False, config, keep_live=True)
+        self.assertEqual((reuse, summary), (False, "A summary."))
+        self.assertIn("Biscuit", prompt[0][1])
+
+    def retrieval_state(self, mode="lexical", reuse_live=False):
+        coordinator = Coordinator({})
+        coordinator.models["target"] = {"chat_template": "devstral-2-123b-instruct-2512"}
+        conversation = mock.Mock(id="1234567890ABCDEF", directory=self.conversation_directory)
+        conversation.made_for_other_model.return_value = False
+        coordinator._conversation = conversation
+        coordinator._session = mock.Mock(id="ABCDEF1234567890")
+        messages = [("user", "My cat is called Biscuit."), ("assistant", "Noted."),
+                    ("user", "The deadline is the 14th of March."), ("assistant", "Noted."),
+                    ("user", "filler one"), ("assistant", "filler two"), ("user", "filler three"),
+                    ("assistant", "filler four"), ("user", "What is my cat called?")]
+        coordinator._rolling = {"conversation": conversation.id, "covers": 4,
+                                "digest": compaction.digest(messages[:4]), "summary": "A summary.",
+                                "engine": coordinator._session.id if reuse_live else "0000000000000000"}
+        return coordinator, messages, dict(self.config, retrieval={"model_dir": "m", "mode": mode})
+
+    def test_a_session_seeded_from_a_summary_also_gets_the_messages_that_match_the_question(self):
+        coordinator, messages, config = self.retrieval_state()
+        with mock.patch.object(compaction, "needed", return_value=False):
+            prompt, reuse, summary, compacted = coordinator._maybe_compact(
+                "target", "devstral-2-123b-instruct-2512", messages, False, config)
+        self.assertEqual((reuse, summary, compacted), (False, "A summary.", False))
+        self.assertEqual(prompt[0][0], "system")
+        self.assertIn("A summary.", prompt[0][1])
+        self.assertIn("[user]\nMy cat is called Biscuit.", prompt[0][1])
+        self.assertNotIn("March", prompt[0][1], "only what bears on the question")
+        self.assertEqual(prompt[1:], messages[4:], "the messages after the summary follow as they were")
+        self.assertEqual(len([role for role, _ in prompt if role == "system"]), 1)
+
+    def test_compacting_now_also_offers_the_messages_that_match(self):
+        coordinator, messages, config = self.retrieval_state()
+        coordinator._rolling = None
+        with mock.patch.object(compaction, "needed", return_value=True), \
+                mock.patch.object(coordinator, "_compact", return_value="Fresh summary."):
+            prompt, _, summary, compacted = coordinator._maybe_compact(
+                "target", "devstral-2-123b-instruct-2512", messages, False,
+                dict(config, recent_messages=2))
+        self.assertTrue(compacted)
+        self.assertIn("Fresh summary.", prompt[0][1])
+        self.assertIn("Biscuit", prompt[0][1])
+        self.assertEqual(prompt[1:], messages[-1:], "split leaves no assistant message first")
+
+    def test_a_live_session_that_holds_the_summary_gets_no_excerpts(self):
+        coordinator, messages, config = self.retrieval_state(reuse_live=True)
+        with mock.patch.object(compaction, "needed", return_value=False):
+            prompt, reuse, _, _ = coordinator._maybe_compact(
+                "target", "devstral-2-123b-instruct-2512", messages, True, config)
+        self.assertTrue(reuse)
+        self.assertNotIn("Biscuit", prompt[0][1])
+
+    def test_nothing_is_offered_without_a_match_or_when_the_model_has_its_own_history_tool(self):
+        coordinator, messages, config = self.retrieval_state()
+        self.assertEqual(coordinator._excerpts("target", config, messages[:4], "zebra crossing"), [])
+        coordinator.models["target"]["history_memory"] = {}
+        self.assertEqual(coordinator._excerpts("target", config, messages[:4], "my cat"), [])
+        coordinator.models["target"].pop("history_memory")
+        self.assertEqual(coordinator._excerpts("target", dict(self.config), messages[:4], "my cat"), [])
+
+    def test_a_retrieval_failure_costs_the_excerpts_and_not_the_turn(self):
+        coordinator, messages, config = self.retrieval_state(mode="semantic")
+        with mock.patch("moirai.history_vectors._embedding", side_effect=OwnershipError("no embedder")):
+            self.assertEqual(coordinator._excerpts("target", config, messages[:4], "my cat"), [])
 
     def test_a_saved_summary_is_read_back_only_when_it_is_private_and_well_formed(self):
         directory = self.conversation_directory

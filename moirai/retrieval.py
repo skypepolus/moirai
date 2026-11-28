@@ -83,14 +83,17 @@ def pieces(embedder, text):
 
 
 class MessageIndex:
-    """Embeddings of the chunks of some messages, in memory, for any number of questions."""
+    """Embeddings of the chunks of some messages, in memory, for any number of questions.
+
+    Without an embedder (None) only the lexical mode can be searched.
+    """
 
     def __init__(self, embedder, messages):
         self.embedder = embedder
         self.messages = list(messages)
         self.chunks = []  # (position, start, end)
         texts = []
-        for position, (_, content) in enumerate(self.messages):
+        for position, (_, content) in enumerate(self.messages if embedder is not None else ()):
             for start, end in pieces(embedder, content):
                 self.chunks.append((position, start, end))
                 texts.append(content[start:end])
@@ -116,6 +119,8 @@ class MessageIndex:
         message is not offered, so a question the conversation never touched gets nothing rather than the
         least bad message. A message the words match is offered whatever the embedding thinks.
         """
+        if self.embedder is None and mode != "lexical":
+            raise ValueError("searching by meaning needs an embedder")
         ranked = self.semantic(query) if mode != "lexical" else []
         meaning = [item for item in ranked if item[1] >= min_score]
         words = lexical(self.messages, query) if mode != "semantic" else []
