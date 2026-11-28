@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed (the Python gateway no longer rehashes the embedding models' files)
+
+- The native MiniLM and evidence (TinyRoBERTa) adapters hashed their weights, executable and model
+  directory every time one was built and again on every `check_model()`: about 450 MB for one MiniLM
+  search, and a pass over the 312 MB TinyRoBERTa weights for each verification. `moirai/filehash.py` now
+  remembers each hash against the file's stat key (device, inode, size, mtime, ctime) as `src/history.c`
+  does, and never trusts a file modified within two seconds. After the first use the same search hashes
+  nothing, and the first use reads the MiniLM weights once instead of three times. The values are
+  unchanged, so existing vector indexes stay valid. Message, conversation and compaction digests stay
+  content hashes: they are not of files, and the two gateways exchange them.
+
 ### Added (carrying a conversation to another model: `transfer` and `retrieval`)
 
 - **A summary loses details, so a model that takes over a long conversation can also be given the

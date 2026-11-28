@@ -1,7 +1,6 @@
 """Moirai adapter for Moirae's local MiniLM Metal embedding process."""
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -12,17 +11,14 @@ import subprocess
 import tempfile
 import time
 
+from . import filehash
 from .history_vectors import LocalEmbedder, _fingerprint, _normalize
 from .ownership import OwnershipError
 from .processes import ProcessRegistry
 
 
 def _sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return filehash.sha256_file(path)
 
 
 def _source_model_sha(model_dir):
@@ -49,16 +45,12 @@ class NativeEmbedder(LocalEmbedder):
         self.executable = os.path.abspath(os.path.expanduser(executable))
         self.weights = os.path.abspath(os.path.expanduser(weights))
         self.library = str(Path(self.executable).with_name("minilm.metallib"))
-        with open(self.weights, "rb") as source:
-            header = source.read(64)
-            payload_digest = hashlib.sha256()
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                payload_digest.update(block)
+        header, payload_digest, weights_sha = filehash.weights_digests(self.weights)
         model_sha = _source_model_sha(self.path)
         if (len(header) != 64 or header[:8] != b"MINILM01" or
                 header[8:16] != struct.pack("<II", 2, 0) or
                 header[16:48].hex() != model_sha or
-                header[48:] != payload_digest.digest()[:16]):
+                header[48:] != payload_digest):
             raise OwnershipError("native weights are corrupt or do not match the selected MiniLM model")
         def config(name):
             with open(os.path.join(self.path, name), encoding="utf-8") as source:
@@ -115,7 +107,7 @@ class NativeEmbedder(LocalEmbedder):
             "model_sha256": fingerprint,
             "executable_sha256": _sha256(self.executable),
             "library_sha256": _sha256(self.library),
-            "weights_sha256": _sha256(self.weights),
+            "weights_sha256": weights_sha,
             "transformers": importlib.metadata.version("transformers"),
             "tokenizers": importlib.metadata.version("tokenizers"),
             "dimensions": self.dimensions,
@@ -141,7 +133,7 @@ class NativeEmbedder(LocalEmbedder):
         if (_fingerprint(self.path)[1] != self.identity["model_sha256"] or
                 _sha256(self.executable) != self.identity["executable_sha256"] or
                 _sha256(self.library) != self.identity["library_sha256"] or
-                _sha256(self.weights) != self.identity["weights_sha256"]):
+                filehash.weights_digests(self.weights)[2] != self.identity["weights_sha256"]):
             raise OwnershipError("native embedding model or runtime changed; rebuild the vector index")
 
     def _error(self, message):

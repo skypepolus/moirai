@@ -12,7 +12,7 @@ import sqlite3
 import struct
 import tempfile
 
-from . import history
+from . import filehash, history
 from .ownership import OwnershipError
 
 
@@ -26,7 +26,6 @@ def _fingerprint(model_dir):
     root = os.path.abspath(os.path.expanduser(model_dir))
     if not os.path.isdir(root):
         raise OwnershipError("embedding model must be an existing local directory")
-    digest = hashlib.sha256()
     files = []
     for directory, subdirs, names in os.walk(root):
         subdirs[:] = sorted(name for name in subdirs if name != ".cache")
@@ -39,17 +38,17 @@ def _fingerprint(model_dir):
             files.append((os.path.relpath(path, root), path))
     if not files:
         raise OwnershipError("embedding model directory is empty")
-    for name, path in sorted(files):
-        digest.update(name.encode("utf-8"))
-        digest.update(b"\0")
-        with open(path, "rb") as source:
-            while True:
-                block = source.read(1024 * 1024)
-                if not block:
-                    break
-                digest.update(block)
-        digest.update(b"\0")
-    return root, digest.hexdigest()
+    ordered = sorted(files)
+
+    def compute():
+        digest = hashlib.sha256()
+        for name, path in ordered:
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            filehash.update_from(digest, path)
+            digest.update(b"\0")
+        return digest.hexdigest()
+    return root, filehash.remembered(("tree", root), [path for _, path in ordered], compute)
 
 
 class LocalEmbedder:

@@ -1,7 +1,6 @@
 """Local extractive answer support for scoped conversation history."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from . import history
+from . import filehash, history
 from .ownership import OwnershipError
 from .processes import ProcessRegistry
 
@@ -22,11 +21,7 @@ DEFAULT_NULL_MARGIN = 1.0
 
 
 def _sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return filehash.sha256_file(path)
 
 
 def _source_model_sha(model_dir):
@@ -78,16 +73,12 @@ class ExtractiveEvidence:
         self.executable = os.path.abspath(os.path.expanduser(executable))
         self.weights = os.path.abspath(os.path.expanduser(weights))
         self.library = str(Path(self.executable).with_name("tinyroberta.metallib"))
-        with open(self.weights, "rb") as source:
-            header = source.read(64)
-            payload_digest = hashlib.sha256()
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                payload_digest.update(block)
+        header, payload_digest, _ = filehash.weights_digests(self.weights)
         model_sha = _source_model_sha(self.model_dir)
         if (len(header) != 64 or header[:8] != b"TINYQA01"
                 or header[8:16] != struct.pack("<II", 1, 0)
                 or header[16:48].hex() != model_sha
-                or header[48:] != payload_digest.digest()[:16]):
+                or header[48:] != payload_digest):
             raise OwnershipError("native evidence weights are corrupt or do not match the model")
         self.tokenizer = _load_tokenizer(self.model_dir)
         self.stderr = tempfile.TemporaryFile()
