@@ -20,6 +20,7 @@
 #include "buf.h"
 #include "compaction.h"
 #include "json.h"
+#include "retrieval.h"
 #include "wire.h"
 
 struct Session {
@@ -1350,6 +1351,35 @@ static int over_budget(const Model* model, ChatMessage* messages, size_t n, char
     return compaction_needed(model->compaction, tokens);
 }
 
+/*
+ * The earlier messages of `summarized` that bear on the last message, as they were said, or nothing. A
+ * model with its own history search or MCP orchestration is not given them, and a failure only costs
+ * the excerpts.
+ */
+static void find_excerpts(const Model* model, const ChatMessage* summarized, size_t n, const ChatMessage* last,
+                          const char* subject, Buf* out) {
+    const Retrieval* retrieval = model->compaction ? model->compaction->retrieval : NULL;
+    if (!retrieval || model->history_json || model->mcp.nselected) return;
+    char err[512];
+    if (retrieval_excerpts(retrieval, summarized, n, last->content, last->content_n, subject, out, err,
+                           sizeof err) != 0) {
+        fprintf(stderr, "moirai: could not find earlier messages for the turn: %s\n", err);
+        out->n = 0;
+    }
+}
+
+/* Adds the excerpts for the last message to the system message that carries the summary. */
+static void seed_excerpts(const Model* model, const ChatMessage* summarized, size_t n, const ChatMessage* last,
+                          Buf* summary_message) {
+    Buf block = {0};
+    find_excerpts(model, summarized, n, last, "the latest question", &block);
+    if (block.n) {
+        buf_puts(summary_message, "\n\n");
+        buf_put(summary_message, block.p, block.n);
+    }
+    buf_free(&block);
+}
+
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, CoordEmit emit,
                             void* ctx, int* end, char* err,
@@ -1379,7 +1409,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     ChatMessage* prompt_messages = effective;
     size_t prompt_n = effective_n;
     ChatMessage* compacted = NULL;
-    Buf summary = {0}, summary_message = {0};
+    Buf summary = {0}, summary_message = {0}, turn = {0};
     char retired[sizeof c->cur->id] = ""; /* the session compaction replaced, removed after a good turn */
     int compaction_failed = 0, did_compact = 0, conflict = 0;
     if (model->compaction) {
@@ -1425,6 +1455,26 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                     prompt_messages = compacted;
                     prompt_n = measured_n;
                     reuse = reuse && c->cur && !strcmp(c->cur->id, c->rolling.engine);
+                    const ChatMessage* last = &effective[effective_n - 1];
+                    const Retrieval* retrieval = model->compaction->retrieval;
+                    if (!reuse) {
+                        /* A fresh engine session is seeded from the summary, so give it the exact messages
+                         * the summary replaced that bear on the question too. */
+                        seed_excerpts(model, effective, covers, last, &summary_message);
+                        compacted[0].content = summary_message.p;
+                        compacted[0].content_n = summary_message.n;
+                    } else if (retrieval && retrieval->per_turn && !ntools) {
+                        Buf block = {0};
+                        find_excerpts(model, effective, covers, last, "the question below", &block);
+                        if (block.n) {
+                            buf_put(&turn, block.p, block.n);
+                            buf_puts(&turn, "\n\nThe question:\n");
+                            buf_put(&turn, last->content, last->content_n);
+                            compacted[measured_n - 1].content = turn.p;
+                            compacted[measured_n - 1].content_n = turn.n;
+                        }
+                        buf_free(&block);
+                    }
                 }
             } else {
                 size_t nold = compaction_split(model->compaction, raw, raw_n);
@@ -1442,6 +1492,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                     buf_free(&summary_message);
                     summary_message = (Buf){0};
                     compaction_summary_message(&fresh, &summary_message);
+                    seed_excerpts(model, effective, covers + nold, &effective[effective_n - 1], &summary_message);
                     size_t recent = raw_n - nold;
                     compacted = calloc(1 + recent, sizeof *compacted);
                     compacted[0] = (ChatMessage){system_role, summary_message.p, sizeof system_role - 1,
@@ -1504,6 +1555,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     buf_free(&collector.text);
     buf_free(&summary);
     buf_free(&summary_message);
+    buf_free(&turn);
     free(compacted);
     if (effective != messages) {
         for (size_t i = 0; i < effective_n; i++) {

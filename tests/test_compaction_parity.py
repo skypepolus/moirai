@@ -462,6 +462,83 @@ class CompactionParityTests(unittest.TestCase):
                     self.assertNotEqual(status, 0)
                     self.assertIn("compaction requires a replayable ChatML-style, granite_h or devstral template", stderr)
 
+    def test_retrieval_configuration_is_checked_the_same_way(self):
+        lexical = {"mode": "lexical"}
+        cases = [
+            ([], "compaction retrieval must be an object with supported fields"),
+            ({"surprise": 1}, "compaction retrieval must be an object with supported fields"),
+            ({"mode": "fuzzy"}, "compaction retrieval mode must be lexical, semantic or hybrid"),
+            (dict(lexical, provider="gpu"), "compaction retrieval provider must be native or python"),
+            ({}, "compaction retrieval requires a local MiniLM model_dir"),
+            ({"model_dir": "/models/minilm"}, "native compaction retrieval requires native_bin and native_weights"),
+            (dict(lexical, per_turn="yes"), "compaction retrieval per_turn must be true or false"),
+            (dict(lexical, limit=9), "compaction retrieval limit must be between 1 and 8"),
+            (dict(lexical, min_score=2), "compaction retrieval min_score must be between 0 and 1"),
+        ]
+        model = {"chat_template": "granite-4.0-h-small"}
+        for implementation in ("python", "c"):
+            valid = dict(lexical, limit=3, min_score=0.5, per_turn=True)
+            self.assertEqual(self.check_config(implementation, dict(
+                model, compaction=dict(self.compaction, retrieval=valid)))[0], 0, implementation)
+            for retrieval, message in cases:
+                with self.subTest(implementation=implementation, expected=message):
+                    status, stderr = self.check_config(implementation, dict(
+                        model, compaction=dict(self.compaction, retrieval=retrieval)))
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(message, stderr)
+        # The embedder only exists natively in the C gateway.
+        python_embedder = {"mode": "semantic", "provider": "python", "model_dir": "/models/minilm"}
+        status, stderr = self.check_config("c", dict(
+            model, compaction=dict(self.compaction, retrieval=python_embedder)))
+        self.assertNotEqual(status, 0)
+        self.assertIn("provider python is not available in the C gateway", stderr)
+        self.assertEqual(self.check_config("python", dict(
+            model, compaction=dict(self.compaction, retrieval=python_embedder)))[0], 0)
+
+    def test_a_session_seeded_from_a_summary_gets_the_messages_that_match_the_question_in_both(self):
+        turns = ["remember that the zebra password is marmalade. " + self.message("alpha"),
+                 self.message("beta"), self.message("gamma"),
+                 "what is the zebra password? " + self.message("delta")]
+        retrieval = {"mode": "lexical", "limit": 1}
+        results = [self.conversation(implementation, turns, compaction={"retrieval": retrieval})
+                   for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, canonical = results[1]
+        self.assertEqual([r["status"] for r in replies], [200] * 4)
+        seeded = [prompt for prompt in prompts if prompt.startswith(
+            "<|start_of_role|>system<|end_of_role|>Earlier conversation summary")]
+        self.assertEqual(len(seeded), 3)
+        self.assertNotIn("zebra", seeded[1], "the second seeding is for a question that has nothing to do with it")
+        self.assertIn("Earlier messages that may be relevant to the latest question (as they were said; "
+                      "they may not bear on it):\n[user]\nremember that the zebra password is marmalade.",
+                      seeded[2])
+        self.assertTrue(all("Earlier messages that may be relevant" not in content
+                            for role, content in canonical if role == "user"))
+
+    def test_each_question_of_a_live_session_gets_its_matching_messages_in_both_when_asked_to(self):
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 6 + ("amber" if number == 2 else "")
+                 for number in range(12)]
+        turns[9] = "note 9: what was amber? " + "lorem ipsum dolor " * 6
+        asked = {"mode": "lexical", "limit": 1, "per_turn": True}
+        # A budget well away from the point where the gateways' token counts of an echoed prompt (which holds
+        # template markers) could part, so that the two compact at the same turns.
+        results = {per_turn: [self.conversation(implementation, turns, compaction={
+            "summary_max_chars": 2000, "context_tokens": 1500, "retrieval": dict(asked, per_turn=per_turn)})
+            for implementation in ("python", "c")] for per_turn in (True, False)}
+        for per_turn, (python, c) in results.items():
+            self.assertEqual(c, python, per_turn)
+        prompts = results[True][1][1]
+        marked = [prompt for prompt in prompts if prompt.startswith("Earlier messages that may be relevant to the "
+                                                                     "question below")]
+        self.assertTrue(marked, "a live turn is given the earlier messages")
+        self.assertTrue(all("\n\nThe question:\nnote " in prompt for prompt in marked))
+        self.assertTrue(any("[user]\nnote 2: " in prompt and "\n\nThe question:\nnote 9: what was amber?" in prompt
+                            for prompt in marked), "the question about amber is given the message that has it")
+        self.assertFalse([prompt for prompt in results[False][1][1]
+                          if prompt.startswith("Earlier messages that may be relevant to the question below")])
+        self.assertTrue(all("The question:" not in content for role, content in results[True][1][2]
+                            if role == "user"))
+
     def test_each_gateway_needs_its_own_tokenizer(self):
         without_vocabulary = {key: value for key, value in self.compaction.items() if key != "aot_vocabulary"}
         without_tokenizer = {key: value for key, value in self.compaction.items() if key != "tokenizer"}

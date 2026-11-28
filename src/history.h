@@ -29,4 +29,21 @@ int history_search(const char* ownership_root, const char* conversation_id,
 unsigned long long history_hashed_bytes(void);
 unsigned long history_vocab_loads(void);
 
+/* The best chunk of one message for a query: its message, cosine similarity and code point span. */
+typedef struct {
+    size_t position;
+    double score;
+    size_t start, end;
+} SemanticHit;
+
+/*
+ * Compaction retrieval: embeds the sentence-sized chunks of texts[0..count) (UTF-8 of sizes[i] bytes) and
+ * scores them against query, in memory, with a MiniLM process that is started and stopped here. On success
+ * *hits holds one entry for each message that has a chunk, best score first (the lower position wins a
+ * tie); the caller frees it. Returns 0, or -1 with a message in err.
+ */
+int history_semantic(const char* model_dir, const char* native_bin, const char* native_weights,
+                     const char* const* texts, const size_t* sizes, size_t count, const char* query,
+                     size_t query_size, SemanticHit** hits, size_t* nhits, char* err, size_t errlen);
+
 #endif

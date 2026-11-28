@@ -1,5 +1,7 @@
 #include "compaction.h"
 
+#include "retrieval.h"
+
 #include <ananke_tokenizer.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
@@ -274,14 +276,10 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
         return -1;
     }
     const JVal* retrieval = json_get(object, "retrieval");
-    if (retrieval && retrieval->type != J_OBJ) {
-        snprintf(err, errlen, "compaction retrieval must be an object with supported fields");
-        return -1;
-    }
-    if (retrieval)
-        fprintf(stderr, "moirai: compaction retrieval is not implemented in the C gateway yet; "
-                        "it will summarize without the earlier messages that match the question\n");
+    Retrieval* options = NULL;
+    if (retrieval && retrieval_parse(retrieval, &options, err, errlen) != 0) return -1;
     Compaction* c = calloc(1, sizeof *c);
+    c->retrieval = options;
     c->reserve_tokens = 2048;
     c->recent_messages = 6;
     c->summary_max_chars = 12000;
@@ -311,5 +309,6 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
 void compaction_free(Compaction* c) {
     if (!c) return;
     if (c->vocabulary) munmap(c->vocabulary, c->vocabulary_size);
+    retrieval_free(c->retrieval);
     free(c);
 }

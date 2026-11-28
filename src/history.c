@@ -975,14 +975,15 @@ static int string_field(const JVal* config, const char* key) {
     return is_str(v) && v->len > 0;
 }
 
-static Embedder* embedder_open(Hx* h, const JVal* config) {
+static Embedder* embedder_open_paths(Hx* h, const char* model_path, const char* executable_path,
+                                     const char* weights_path) {
     Embedder* e = calloc(1, sizeof *e);
     e->pid = -1;
     e->in_fd = e->out_fd = -1;
-    char* model_dir = absolute_path(json_get(config, "model_dir")->str);
+    char* model_dir = absolute_path(model_path);
     e->model_dir = model_dir;
-    e->executable = absolute_path(json_get(config, "native_bin")->str);
-    e->weights = absolute_path(json_get(config, "native_weights")->str);
+    e->executable = absolute_path(executable_path);
+    e->weights = absolute_path(weights_path);
     const char* slash = strrchr(e->executable, '/');
     size_t directory = slash ? (size_t)(slash - e->executable) : 0;
     e->library = malloc(directory + 24);
@@ -1023,6 +1024,11 @@ static Embedder* embedder_open(Hx* h, const JVal* config) {
     }
     build_identity(e);
     return e;
+}
+
+static Embedder* embedder_open(Hx* h, const JVal* config) {
+    return embedder_open_paths(h, json_get(config, "model_dir")->str, json_get(config, "native_bin")->str,
+                               json_get(config, "native_weights")->str);
 }
 
 static int embedder_check(Hx* h, const Embedder* e) {
@@ -1250,12 +1256,32 @@ static int count_tokens(Hx* h, const Embedder* e, const uint32_t* text, size_t l
     return 0;
 }
 
-/* Cuts one message into overlapping windows of at most WINDOW tokens. */
-static int chunk_message(Appender* a, sqlite3* db, const Snapshot* snapshot, size_t position) {
-    const uint32_t* text = snapshot->points[position];
-    size_t length = snapshot->lengths[position];
+typedef struct {
+    size_t* from;
+    size_t* to;
+    size_t count, cap;
+} Spans;
+
+static void spans_free(Spans* spans) {
+    free(spans->from);
+    free(spans->to);
+    *spans = (Spans){0};
+}
+
+static void spans_add(Spans* spans, size_t from, size_t to) {
+    if (spans->count == spans->cap) {
+        spans->cap = spans->cap ? spans->cap * 2 : 16;
+        spans->from = realloc(spans->from, spans->cap * sizeof *spans->from);
+        spans->to = realloc(spans->to, spans->cap * sizeof *spans->to);
+    }
+    spans->from[spans->count] = from;
+    spans->to[spans->count++] = to;
+}
+
+/* Cuts a text into overlapping windows of at most WINDOW tokens, as spans of code points. */
+static int window_spans(Hx* h, const Embedder* e, const uint32_t* text, size_t length, Spans* out) {
     WordPieceTokens offsets;
-    if (wordpiece_encode(a->embedder->tokenizer, text, length, 0, &offsets)) return fail(a->h, "out of memory");
+    if (wordpiece_encode(e->tokenizer, text, length, 0, &offsets)) return fail(h, "out of memory");
     int rc = 0;
     size_t start = 0;
     while (rc == 0 && start < offsets.count) {
@@ -1264,21 +1290,31 @@ static int chunk_message(Appender* a, sqlite3* db, const Snapshot* snapshot, siz
         size_t to = end == offsets.count ? length : offsets.ends[end - 1];
         for (;;) {
             size_t tokens;
-            if ((rc = count_tokens(a->h, a->embedder, text + from, to - from, &tokens))) break;
+            if ((rc = count_tokens(h, e, text + from, to - from, &tokens))) break;
             if (tokens <= WINDOW) break;
             if (--end <= start) {
-                rc = fail(a->h, "could not fit a text chunk into the embedding model");
+                rc = fail(h, "could not fit a text chunk into the embedding model");
                 break;
             }
             to = offsets.ends[end - 1];
         }
         if (rc == 0 && !(from < to && to <= length))
-            rc = fail(a->h, "embedding tokenizer returned invalid text offsets");
-        if (rc == 0) rc = add_chunk(a, db, snapshot, position, from, to);
+            rc = fail(h, "embedding tokenizer returned invalid text offsets");
+        if (rc == 0) spans_add(out, from, to);
         if (rc == 0 && end == offsets.count) break;
         if (rc == 0) start = end - OVERLAP > start + 1 ? end - OVERLAP : start + 1;
     }
     wordpiece_tokens_free(&offsets);
+    return rc;
+}
+
+/* Cuts one message into overlapping windows of at most WINDOW tokens. */
+static int chunk_message(Appender* a, sqlite3* db, const Snapshot* snapshot, size_t position) {
+    Spans spans = {0};
+    int rc = window_spans(a->h, a->embedder, snapshot->points[position], snapshot->lengths[position], &spans);
+    for (size_t i = 0; rc == 0 && i < spans.count; i++)
+        rc = add_chunk(a, db, snapshot, position, spans.from[i], spans.to[i]);
+    spans_free(&spans);
     return rc;
 }
 
@@ -1698,6 +1734,196 @@ int history_check_config(const JVal* config, char* err, size_t errlen) {
         return -1;
     }
     return 0;
+}
+
+/* ---- in-memory search over a conversation's messages, for compaction retrieval ---- */
+
+static int is_space_cp(uint32_t c) {
+    return (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f ||
+           c == 0x3000;
+}
+
+#define PACK_TOKENS 32
+
+/*
+ * Cuts a text into chunks of whole sentences: runs of sentences of about PACK_TOKENS tokens, never
+ * across a line break. A sentence longer than WINDOW tokens is cut into the embedder's windows.
+ * moirai/retrieval.py pieces() is the reference.
+ */
+static int sentence_spans(Hx* h, const Embedder* e, const uint32_t* text, size_t length, Spans* out) {
+    int rc = 0, packing = 0;
+    size_t chunk_from = 0, chunk_to = 0, chunk_tokens = 0, position = 0, scan = 0;
+    for (int last = 0; rc == 0 && !last;) {
+        size_t match_start = length, match_end = length;
+        for (; scan < length; scan++) {
+            size_t run = scan;
+            if (scan > 0 && (text[scan - 1] == '.' || text[scan - 1] == '!' || text[scan - 1] == '?') &&
+                is_space_cp(text[scan])) {
+                while (run < length && is_space_cp(text[run])) run++;
+            } else if (text[scan] == '\n') {
+                while (run < length && text[run] == '\n') run++;
+            }
+            if (run > scan) {
+                match_start = scan;
+                match_end = run;
+                break;
+            }
+        }
+        last = scan >= length;
+        size_t from = position, to = last ? length : match_start;
+        position = last ? length : match_end;
+        scan = match_end;
+        while (from < to && is_space_cp(text[from])) from++;
+        if (from >= to) continue;
+        size_t tokens;
+        if ((rc = count_tokens(h, e, text + from, to - from, &tokens))) break;
+        if (tokens > WINDOW) {
+            if (packing) spans_add(out, chunk_from, chunk_to);
+            packing = 0;
+            Spans windows = {0};
+            rc = window_spans(h, e, text + from, to - from, &windows);
+            for (size_t i = 0; rc == 0 && i < windows.count; i++)
+                spans_add(out, from + windows.from[i], from + windows.to[i]);
+            spans_free(&windows);
+            continue;
+        }
+        int broken = 0;
+        for (size_t k = chunk_to; packing && k < from; k++) broken = broken || text[k] == '\n';
+        if (packing && chunk_tokens + tokens <= PACK_TOKENS && !broken) {
+            chunk_to = to;
+            chunk_tokens += tokens;
+        } else {
+            if (packing) spans_add(out, chunk_from, chunk_to);
+            chunk_from = from;
+            chunk_to = to;
+            chunk_tokens = tokens;
+            packing = 1;
+        }
+    }
+    if (rc == 0 && packing) spans_add(out, chunk_from, chunk_to);
+    return rc;
+}
+
+typedef struct {
+    Hx* h;
+    Embedder* embedder;
+    const double* query;
+    SemanticHit* hits;
+    unsigned char* seen;
+    WordPieceTokens tokens[BATCH_SIZE];
+    size_t position[BATCH_SIZE], from[BATCH_SIZE], to[BATCH_SIZE];
+    size_t pending;
+} Scorer;
+
+static int scorer_flush(Scorer* s) {
+    if (!s->pending) return 0;
+    Sequence sequences[BATCH_SIZE];
+    for (size_t i = 0; i < s->pending; i++) {
+        sequences[i].ids = s->tokens[i].ids;
+        sequences[i].count = s->tokens[i].count;
+    }
+    double* vectors = malloc(s->pending * DIMENSIONS * sizeof *vectors);
+    int rc = embedder_exchange(s->h, s->embedder, sequences, s->pending, vectors);
+    for (size_t i = 0; rc == 0 && i < s->pending; i++) {
+        double score = 0;
+        for (int k = 0; k < DIMENSIONS; k++) score += s->query[k] * vectors[i * DIMENSIONS + k];
+        SemanticHit* hit = &s->hits[s->position[i]];
+        if (!s->seen[s->position[i]] || score > hit->score) {
+            s->seen[s->position[i]] = 1;
+            hit->score = score;
+            hit->start = s->from[i];
+            hit->end = s->to[i];
+        }
+    }
+    for (size_t i = 0; i < s->pending; i++) wordpiece_tokens_free(&s->tokens[i]);
+    s->pending = 0;
+    free(vectors);
+    return rc;
+}
+
+static int hit_order(const void* a, const void* b) {
+    const SemanticHit* x = a;
+    const SemanticHit* y = b;
+    if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    return x->position < y->position ? -1 : x->position > y->position;
+}
+
+int history_semantic(const char* model_dir, const char* native_bin, const char* native_weights,
+                     const char* const* texts, const size_t* sizes, size_t count, const char* query,
+                     size_t query_size, SemanticHit** hits, size_t* nhits, char* err, size_t errlen) {
+    Hx h = {{0}, 0};
+    h.deadline = now_seconds() + 300;
+    *hits = NULL;
+    *nhits = 0;
+    Embedder* embedder = embedder_open_paths(&h, model_dir, native_bin, native_weights);
+    int rc = embedder ? 0 : -1;
+    uint32_t* question = NULL;
+    size_t question_length = 0;
+    double query_vector[DIMENSIONS];
+    Scorer s = {0};
+    if (rc == 0 && utf8_decode(query, query_size, &question, &question_length))
+        rc = fail(&h, "query must be valid UTF-8");
+    if (rc == 0) {
+        WordPieceTokens tokens;
+        Sequence sequence;
+        if ((rc = encode_text(&h, embedder, question, question_length, &tokens)) == 0) {
+            sequence.ids = tokens.ids;
+            sequence.count = tokens.count;
+            rc = embedder_exchange(&h, embedder, &sequence, 1, query_vector);
+            wordpiece_tokens_free(&tokens);
+        }
+    }
+    s.h = &h;
+    s.embedder = embedder;
+    s.query = query_vector;
+    s.hits = calloc(count ? count : 1, sizeof *s.hits);
+    s.seen = calloc(count ? count : 1, 1);
+    for (size_t i = 0; i < count; i++) s.hits[i].position = i;
+    for (size_t i = 0; rc == 0 && i < count; i++) {
+        uint32_t* points;
+        size_t length;
+        if (utf8_decode(texts[i], sizes[i], &points, &length)) {
+            rc = fail(&h, "message must be valid UTF-8");
+            break;
+        }
+        Spans spans = {0};
+        rc = sentence_spans(&h, embedder, points, length, &spans);
+        for (size_t k = 0; rc == 0 && k < spans.count; k++) {
+            size_t at = s.pending;
+            if ((rc = encode_text(&h, embedder, points + spans.from[k], spans.to[k] - spans.from[k], &s.tokens[at])))
+                break;
+            s.position[at] = i;
+            s.from[at] = spans.from[k];
+            s.to[at] = spans.to[k];
+            s.pending++;
+            if (s.pending == BATCH_SIZE) rc = scorer_flush(&s);
+        }
+        spans_free(&spans);
+        free(points);
+    }
+    if (rc == 0) rc = scorer_flush(&s);
+    for (size_t i = 0; i < s.pending; i++) wordpiece_tokens_free(&s.tokens[i]);
+    if (rc == 0) {
+        size_t kept = 0;
+        for (size_t i = 0; i < count; i++)
+            if (s.seen[i]) s.hits[kept++] = s.hits[i];
+        qsort(s.hits, kept, sizeof *s.hits, hit_order);
+        *hits = s.hits;
+        *nhits = kept;
+        s.hits = NULL;
+    }
+    if (embedder) {
+        Hx cleanup = {{0}, 0};
+        embedder->failed = 1;
+        embedder_stop(&cleanup, embedder);
+        embedder_free(embedder);
+    }
+    free(s.hits);
+    free(s.seen);
+    free(question);
+    if (rc) snprintf(err, errlen, "%s", h.err);
+    return rc ? -1 : 0;
 }
 
 int history_search(const char* ownership_root, const char* conversation_id, const JVal* config,

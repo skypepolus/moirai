@@ -21,6 +21,7 @@ typedef struct Compaction {
     int context_tokens, reserve_tokens, recent_messages, summary_max_chars;
     void* vocabulary; /* read-only mapping of the AOT vocabulary */
     size_t vocabulary_size;
+    struct Retrieval* retrieval; /* the earlier messages that match the question; NULL when not configured */
 } Compaction;
 
 /* The visible notice that precedes a reply whose conversation was compacted. */

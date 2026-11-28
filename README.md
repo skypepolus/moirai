@@ -800,7 +800,9 @@ touched gets nothing. A question longer than 400 characters is cut to that befor
 embedder starts and stops with each seeding and indexing a conversation takes
 seconds (4 s for 62K tokens); a failure costs the excerpts and not the turn, and a model with its own
 `history_memory` tool or with `mcp_orchestration` is not given them. The excerpts add up to a few thousand characters beyond the budget
-that `reserve_tokens` has to cover. The C gateway accepts the field and ignores it, with a notice at startup.
+that `reserve_tokens` has to cover. The C gateway does the same in C (`src/retrieval.c`, with the same
+MiniLM process as its history search), except for `provider: "python"`, which it refuses at startup;
+`tests/e2e_retrieval_parity.py` checks on the real MiniLM that both gateways pick the same excerpts.
 Why this exists, and how much it helps, is in `benchmarks/README.md`: a summary kept at most one of
 seven planted facts from 10K tokens up, while retrieval found most of them in two seconds.
 
@@ -808,7 +810,7 @@ seven planted facts from 10K tokens up, while retrieval found most of them in tw
 rolling summary: each new message is sent with the earlier messages that match it, ahead of the
 question and marked as such. That costs one search per turn (the embedder starts and stops each time),
 so it is off by default; it does nothing for a model with tools, memory or orchestration. The
-retrieved text is not stored in the conversation. Python gateway only.
+retrieved text is not stored in the conversation.
 
 Conversations on Mamba-Codestral and RWKV-7 can be replayed to and from other models like any other
 (`REPLAY_STYLES` in `moirai/chat_templates.py`); RWKV-7's build takes at most 16,384 tokens per prompt, so

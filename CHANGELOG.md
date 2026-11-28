@@ -19,9 +19,14 @@
 - A fork now carries the summary with the messages it copies (it is valid for the same messages), and a
   summary whose engine session is not linked to the conversation counts as made by another model, so
   the whole conversation is replayed when it fits.
-- The C gateway accepts `compaction.retrieval` and ignores it, with a notice at startup.
+- **The C gateway does retrieval too** (`src/retrieval.c`, `history_semantic` in `src/history.c`): the same
+  sentence chunks, BM25 and fusion, with excerpts for a session seeded from a summary and, with
+  `per_turn`, for each question of a live one. `provider: "python"` is refused at startup. A parity test
+  (lexical, with the fake engine) and `tests/e2e_retrieval_parity.py` (real MiniLM, 48 questions, no
+  differences) hold it to the Python output. The only known divergence is that BM25 lowercases ASCII
+  only.
 - **`retrieval.per_turn`** gives a live session that holds the rolling summary the earlier messages that
-  match each new message, ahead of the question and not stored. Python gateway only.
+  match each new message, ahead of the question and not stored.
 
 ### Fixed (a summary that hit the generation cap)
 
