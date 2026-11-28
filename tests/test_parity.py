@@ -448,6 +448,41 @@ class ParityTests(unittest.TestCase):
                     self.assertTrue(frames["python"][0]["input_frames"])
                     self.assertEqual(frames["python"][0]["input_modes"], ["raw"])
 
+    def test_qwen3_5_reasoning_trimming_and_tool_runs_render_identically(self):
+        sys.path.insert(0, str(ROOT))
+        calls = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                 {"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{}"}}]
+        conversations = {
+            "padding": [{"role": "system", "content": "  Be brief.  \n"},
+                        {"role": "user", "content": "\n one \n"},
+                        {"role": "assistant", "content": "  ans "}, {"role": "user", "content": "two"}],
+            "reasoning kept": [{"role": "user", "content": "one"},
+                               {"role": "assistant", "content": "<think>\nlet me see\n</think>\n\nans"},
+                               {"role": "user", "content": "two"}],
+            "reasoning bare": [{"role": "user", "content": "one"},
+                               {"role": "assistant", "content": "step by step\n</think>\n\nans"},
+                               {"role": "user", "content": "two"}],
+            "tool run": [{"role": "user", "content": "q"},
+                         {"role": "assistant", "content": "calling", "tool_calls": calls},
+                         {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+                         {"role": "tool", "tool_call_id": "c2", "content": "r2"},
+                         {"role": "assistant", "content": "done"}, {"role": "user", "content": "next"}],
+            "blank system": [{"role": "system", "content": "   "}, {"role": "user", "content": "x"}],
+        }
+        for name, messages in conversations.items():
+            payload = {"messages": messages}
+            frames = {}
+            for implementation in ("python", "c"):
+                fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+                try:
+                    self.assertEqual(fixture.run(payload)["status"], 200)
+                    frames[implementation] = fixture.state()
+                finally:
+                    fixture.close()
+            with self.subTest(conversation=name):
+                self.assertEqual(frames["c"], frames["python"])
+                self.assertTrue(frames["python"][0]["input_frames"])
+
     def test_message_text_never_becomes_a_control_token(self):
         """A message that spells a special token is text, so only the template's own tokens are controls."""
         sys.path.insert(0, str(ROOT))

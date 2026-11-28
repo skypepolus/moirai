@@ -18,6 +18,11 @@ from moirai.chat_templates import CATALOG, render  # noqa: E402
 CONVERSATION = [("system", "Be brief."), ("user", "one"),
                 ("assistant", "ans"), ("user", "two")]
 
+# The line Qwen3.8's template adds to the system turn while thinking is on (effort xhigh, the default).
+EFFORT_XHIGH = ("Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
+                "assumptions, consider plausible alternatives, and prioritize correctness, consistency, "
+                "and clarity in the final answer.")
+
 CASES = {
     "deepseek-r1-distill-qwen-32b":
         "<｜begin▁of▁sentence｜>Be brief.<｜User｜>one<｜Assistant｜>ans"
@@ -59,9 +64,14 @@ CASES = {
         "<|im_start|>assistant\n",
     "devstral-2-123b-instruct-2512":
         "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]one[/INST]ans</s>[INST]two[/INST]",
+    "qwen3.8-27b":
+        "<|im_start|>system\n" + EFFORT_XHIGH + "\n\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n",
 }
 
 MODEL_DIRECTORIES = {
+    "qwen3.8-27b": "qwen3.8-27b",
     "devstral-2-123b-instruct-2512": "devstral-2-123b-instruct-2512",
     "qwen2.5-32b": "qwen2.5-32b-instruct",
     "qwen2.5-72b": "qwen2.5-72b-instruct",
@@ -149,7 +159,7 @@ class OfficialTemplateTests(unittest.TestCase):
         if not cls.root.is_dir():
             raise unittest.SkipTest("no installed model directories")
 
-    def official(self, directory, conversation):
+    def official(self, directory, conversation, split_reasoning=False):
         folder = self.root / directory
         config_path = folder / "tokenizer_config.json"
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
@@ -172,8 +182,18 @@ class OfficialTemplateTests(unittest.TestCase):
             value, ensure_ascii=False)
         environment.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(
             self.jinja2.TemplateError(message))
+        def message(role, content):
+            if split_reasoning and role == "assistant" and "</think>" in content:
+                # The template takes the reasoning as a field of its own; Moirai splits a reply at "</think>".
+                reasoning, _, answer = content.rpartition("</think>")
+                reasoning = reasoning.strip()
+                if reasoning.startswith("<think>"):
+                    reasoning = reasoning[len("<think>"):].strip()
+                return {"role": role, "content": answer.strip(), "reasoning_content": reasoning}
+            return {"role": role, "content": content}
+
         return environment.from_string(template).render(
-            messages=[{"role": r, "content": c} for r, c in conversation],
+            messages=[message(r, c) for r, c in conversation],
             add_generation_prompt=True, bos_token=token("bos_token"),
             eos_token=token("eos_token"), tools=None, documents=None)
 
@@ -194,6 +214,24 @@ class OfficialTemplateTests(unittest.TestCase):
                     checked += 1
         if not checked:
             self.skipTest("no installed model directories matched")
+
+    def test_qwen3_5_keeps_reasoning_trims_text_and_merges_tool_results(self):
+        model = "qwen3.8-27b"
+        if not (self.root / model).is_dir():
+            self.skipTest("Qwen3.8 is not installed")
+        conversations = [
+            [("user", "hi")],
+            [("system", "  Be brief.  \n"), ("user", "\n one \n"), ("assistant", "  ans "), ("user", "two")],
+            [("user", "one"), ("assistant", "<think>\nlet me see\n</think>\n\nans"), ("user", "two")],
+            [("user", "one"), ("assistant", "step by step\n</think>\n\nans"), ("user", "two")],
+            [("user", "q"), ("assistant", "calling"), ("tool", "r1"), ("tool", "r2"),
+             ("assistant", "done"), ("user", "next")],
+            [("system", "   "), ("user", "x")],
+        ]
+        for conversation in conversations:
+            with self.subTest(conversation=conversation):
+                self.assertEqual(render(model, conversation),
+                                 self.official(model, conversation, split_reasoning=True))
 
     def test_devstral_default_system_and_joined_turns_match(self):
         model = "devstral-2-123b-instruct-2512"

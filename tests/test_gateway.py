@@ -264,13 +264,14 @@ class WireTests(unittest.TestCase):
             "granite-4.2-30b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
             "rwkv7-1.5b-20260805": "MOIRAE_CHAT_TEMPLATE_RWKV7",
             "devstral-2-123b-instruct-2512": "MOIRAE_CHAT_TEMPLATE_DEVSTRAL",
+            "qwen3.8-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",
         }
         self.assertEqual(set(CATALOG), set(model_macros))
 
         supported_styles = {
             "chatml", "chatml_empty_system", "chatml_no_system", "deepseek",
             "deepseek_v2", "granite_h", "falcon", "bitnet", "base", "mistral",
-            "rwkv", "devstral",
+            "rwkv", "devstral", "qwen3_5",
         }
         for model, spec in CATALOG.items():
             macro = model_macros[model]
@@ -283,6 +284,22 @@ class WireTests(unittest.TestCase):
         self.assertIn("You are a helpful assistant.", header)
         self.assertIn("You are a helpful assistant. Please ensure responses are professional",
                       header)
+
+    def test_qwen3_5_reasoning_effort_lines_match_the_frontend_header(self):
+        import re
+
+        from moirai.chat_templates import QWEN3_5_EFFORT
+
+        header = (ROOT.parent / "ananke" / "include" / "moirae_chat_templates.h").read_text()
+        coord = (ROOT / "src" / "coord.c").read_text()
+        for name, effort, source in (("XHIGH", "xhigh", header), ("LOW", "low", header),
+                                     ("XHIGH", "xhigh", coord)):
+            prefix = "MOIRAE_QWEN3_5_EFFORT_" if source is header else "QWEN3_5_EFFORT_"
+            block = re.search(r"#define %s%s((?:\s*\\\n\s*\"(?:[^\"\\]|\\.)*\")+|\s+\"(?:[^\"\\]|\\.)*\")"
+                              % (prefix, name), source)
+            self.assertIsNotNone(block, prefix + name)
+            text = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', block.group(1)))
+            self.assertEqual(text, QWEN3_5_EFFORT[effort], prefix + name)
 
     def test_encode_escapes_non_text(self):
         self.assertEqual(wire.encode_message("hi\n\x03é"),

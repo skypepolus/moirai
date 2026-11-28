@@ -58,6 +58,59 @@ def _control(token):
     return _OPEN + token + _CLOSE
 
 
+# The line Qwen3.8's chat template puts at the start of the system turn while thinking is on, by
+# reasoning effort. "medium" adds nothing. The same text is in ananke/include/moirae_chat_templates.h
+# and moirai/src/coord.c.
+QWEN3_5_EFFORT = {
+    "xhigh": "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
+             "assumptions, consider plausible alternatives, and prioritize correctness, consistency, "
+             "and clarity in the final answer.",
+    "medium": "",
+    "low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
+           "the conclusion without unnecessary elaboration.",
+}
+
+
+def _render_qwen3_5(messages, thinking=True, effort="xhigh"):
+    """Qwen3.8's chat template for plain role and text messages (no tools, no images).
+
+    An earlier reply that holds a "</think>" is split there: what comes before is its reasoning, which
+    the template keeps (preserved thinking), and what follows is the reply. Consecutive tool results
+    share one user turn.
+    """
+    start, end = _control("<|im_start|>"), _control("<|im_end|>")
+    open_think, close_think = _control("<think>"), _control("</think>")
+    instructions = QWEN3_5_EFFORT[effort] if thinking else ""
+    messages = _roles(messages)
+    system = messages[0][1].strip() if messages and messages[0][0] == "system" else ""
+    parts = []
+    if system:
+        parts.append("%ssystem\n%s%s%s\n" % (start, instructions + "\n\n" if instructions else "", system, end))
+    elif instructions:
+        parts.append("%ssystem\n%s%s\n" % (start, instructions, end))
+    for index, (role, content) in enumerate(messages):
+        text = content.strip()
+        if role == "user":
+            parts.append("%suser\n%s%s\n" % (start, text, end))
+        elif role == "assistant":
+            reasoning, marker, answer = text.rpartition("</think>")
+            if marker:
+                reasoning = reasoning.strip()
+                if reasoning.startswith("<think>"):
+                    reasoning = reasoning[len("<think>"):].strip()
+                text = answer.strip()
+            parts.append("%sassistant\n%s\n%s\n%s\n\n%s%s\n" % (
+                start, open_think, reasoning, close_think, text, end))
+        elif role == "tool":
+            if index == 0 or messages[index - 1][0] != "tool":
+                parts.append(start + "user")
+            parts.append("\n<tool_response>\n%s\n</tool_response>" % text)
+            if index + 1 == len(messages) or messages[index + 1][0] != "tool":
+                parts.append(end + "\n")
+    parts.append(start + "assistant\n" + open_think + ("\n" if thinking else "\n\n" + close_think + "\n\n"))
+    return "".join(parts)
+
+
 def _plain(text):
     return text.replace(_OPEN, "").replace(_CLOSE, "")
 
@@ -198,6 +251,9 @@ def _render_marked(model, messages):
                     content = system + "\n\n" + content
                 parts.append("%s%s%s" % (_control("[INST]"), content, _control("[/INST]")))
         return "".join(parts)
+
+    if style == "qwen3_5":
+        return _render_qwen3_5(messages, thinking=bool(spec.get("thinking", True)))
 
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,

@@ -660,6 +660,115 @@ static void put_after_reasoning(Buf* out, const ChatMessage* m) {
     wire_put_text(out, m->content + from, m->content_n - from);
 }
 
+/* The text of [*text, *text + *n) without surrounding whitespace. */
+static void trim_span(const char** text, size_t* n) {
+    while (*n && isspace((unsigned char)**text)) {
+        (*text)++;
+        (*n)--;
+    }
+    while (*n && isspace((unsigned char)(*text)[*n - 1])) (*n)--;
+}
+
+/* Qwen3.8's reasoning-effort line (xhigh), as in QWEN3_5_EFFORT of moirai/chat_templates.py. */
+#define QWEN3_5_EFFORT_XHIGH \
+    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key " \
+    "assumptions, consider plausible alternatives, and prioritize correctness, consistency, " \
+    "and clarity in the final answer."
+
+/* _render_qwen3_5 of moirai/chat_templates.py. */
+static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, Buf* p) {
+    int thinking = model->thinking;
+    const char* instructions = thinking ? QWEN3_5_EFFORT_XHIGH : "";
+    const char* text;
+    size_t length = 0;
+    const char* system = "";
+    size_t system_n = 0;
+    if (n && is_system_role(&messages[0])) {
+        system = messages[0].content;
+        system_n = messages[0].content_n;
+        trim_span(&system, &system_n);
+    }
+    if (system_n || *instructions) {
+        CTL(p, "<|im_start|>");
+        buf_puts(p, "system\n");
+        buf_puts(p, instructions);
+        if (system_n && *instructions) buf_puts(p, "\n\n");
+        wire_put_text(p, system, system_n);
+        CTL(p, "<|im_end|>");
+        buf_putc(p, '\n');
+    }
+    for (size_t i = 0; i < n; i++) {
+        text = messages[i].content;
+        length = messages[i].content_n;
+        trim_span(&text, &length);
+        if (role_is(&messages[i], "user")) {
+            CTL(p, "<|im_start|>");
+            buf_puts(p, "user\n");
+            wire_put_text(p, text, length);
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
+        } else if (role_is(&messages[i], "assistant")) {
+            static const char marker[] = "</think>", opener[] = "<think>";
+            const char* reasoning = text;
+            size_t reasoning_n = 0, cut = 0;
+            int found = 0;
+            for (size_t k = 0; k + sizeof marker - 1 <= length; k++) {
+                if (!memcmp(text + k, marker, sizeof marker - 1)) {
+                    cut = k;
+                    found = 1;
+                }
+            }
+            const char* answer = text;
+            size_t answer_n = length;
+            if (found) {
+                reasoning_n = cut;
+                answer = text + cut + sizeof marker - 1;
+                answer_n = length - cut - (sizeof marker - 1);
+                trim_span(&reasoning, &reasoning_n);
+                if (reasoning_n >= sizeof opener - 1 && !memcmp(reasoning, opener, sizeof opener - 1)) {
+                    reasoning += sizeof opener - 1;
+                    reasoning_n -= sizeof opener - 1;
+                    trim_span(&reasoning, &reasoning_n);
+                }
+                trim_span(&answer, &answer_n);
+            }
+            CTL(p, "<|im_start|>");
+            buf_puts(p, "assistant\n");
+            CTL(p, "<think>");
+            buf_putc(p, '\n');
+            wire_put_text(p, reasoning, reasoning_n);
+            buf_putc(p, '\n');
+            CTL(p, "</think>");
+            buf_puts(p, "\n\n");
+            wire_put_text(p, answer, answer_n);
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
+        } else if (role_is(&messages[i], "tool")) {
+            if (i == 0 || !role_is(&messages[i - 1], "tool")) {
+                CTL(p, "<|im_start|>");
+                buf_puts(p, "user");
+            }
+            buf_puts(p, "\n<tool_response>\n");
+            wire_put_text(p, text, length);
+            buf_puts(p, "\n</tool_response>");
+            if (i + 1 == n || !role_is(&messages[i + 1], "tool")) {
+                CTL(p, "<|im_end|>");
+                buf_putc(p, '\n');
+            }
+        }
+    }
+    CTL(p, "<|im_start|>");
+    buf_puts(p, "assistant\n");
+    CTL(p, "<think>");
+    if (thinking) {
+        buf_putc(p, '\n');
+    } else {
+        buf_puts(p, "\n\n");
+        CTL(p, "</think>");
+        buf_puts(p, "\n\n");
+    }
+}
+
 /*
  * Plain-text layouts for the remaining catalog styles. Each mirrors the
  * Python renderer in moirai/chat_templates.py, which follows the model's
@@ -818,6 +927,10 @@ static int render_text_style(const Model* model, ChatMessage* messages,
             }
         }
         buf_free(&system);
+        return 1;
+    }
+    if (!strcmp(style, "qwen3_5")) {
+        render_qwen3_5(model, messages, n, p);
         return 1;
     }
     if (!strcmp(style, "devstral")) {

@@ -50,6 +50,8 @@ static const ModelSpec MODELS[] = {
     FAMILY("devstral-2-123b-instruct-2512", "devstral-2-123b-instruct-2512", "devstral",
            "devstral-2-123b-instruct-2512", "devstral_backend", "qwen_weights_aot.bin",
            "granite_kernels.metallib", Q4_K_M, 0),
+    FAMILY("qwen3.8-27b", "qwen3.8-27b", "qwen3_5", "qwen3.8-27b", "qwen3_5_backend",
+           "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib", ALL, 0),
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
