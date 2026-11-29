@@ -90,6 +90,22 @@ benchmark:
 clean:
 	rm -rf build
 
+# ---- installing under $MOIRAI_PATH ----------------------------------------------
+# Copies what is already built (it never builds) to $(PREFIX)/bin: the gateway and its MCP servers.
+# PREFIX is $MOIRAI_PATH when that is set (an absolute path; empty means the default), else ~/.moirai.
+PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(HOME)/.moirai)
+INSTALLED = moirai moirai-reflection moirai-timers moirai-clock
+
+.PHONY: install uninstall
+install:
+	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
+	@for f in $(INSTALLED); do test -x "build/$$f" || { echo "build/$$f is not built: run make all"; exit 1; }; done
+	@mkdir -p "$(PREFIX)/bin"
+	@for f in $(INSTALLED); do install -m 755 "build/$$f" "$(PREFIX)/bin/$$f" && echo "installed $(PREFIX)/bin/$$f"; done
+
+# Removes only the files `make install` writes.
+uninstall:
+	@for f in $(INSTALLED); do rm -f "$(PREFIX)/bin/$$f"; done
 # ---- continuous integration ---------------------------------------------------
 # ci-fast needs no model weights: tests that need them skip themselves.
 # live needs real weights and is run by hand or on a self-hosted runner.

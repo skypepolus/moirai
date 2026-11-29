@@ -190,6 +190,11 @@ static int load_config(const char* path, char** host, int* port) {
             out->default_system = system ? strdup(system) : NULL;
             const JVal* thinking = json_get(spec, "thinking");
             out->thinking = thinking && thinking->type == J_BOOL && thinking->boolean;
+            /* Both default to on: only a template that says otherwise (Qwen3.5) lacks them. */
+            const JVal* effort_line = json_get(spec, "reasoning_effort");
+            out->reasoning_effort = !(effort_line && effort_line->type == J_BOOL && !effort_line->boolean);
+            const JVal* preserve = json_get(spec, "preserve_thinking");
+            out->preserve_thinking = !(preserve && preserve->type == J_BOOL && !preserve->boolean);
         }
         if (!load_cmd(json_get(m, "session_create"), &out->create) ||
             !load_cmd(json_get(m, "backend"), &out->backend) ||
@@ -1305,6 +1310,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         json_free(req);
         return;
     }
+    if (!model->reasoning_effort) reasoning.effort = -1; /* a template without the line ignores the effort */
     if (tools_value && tools_value->type == J_ARR && tools_value->count) {
         client_tools = calloc(tools_value->count, sizeof *client_tools);
         for (size_t i = 0; i < tools_value->count; i++) {

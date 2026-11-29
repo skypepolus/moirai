@@ -68,10 +68,16 @@ CASES = {
         "<|im_start|>system\n" + EFFORT_XHIGH + "\n\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n\n</think>\n\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n",
+    # Qwen3.5: no effort line, and a reply before the last user message loses its (empty) reasoning block.
+    "qwen3.5-27b":
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\nans<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n",
 }
 
 MODEL_DIRECTORIES = {
     "qwen3.8-27b": "qwen3.8-27b",
+    "qwen3.5-27b": "qwen3.5-27b",
     "devstral-2-123b-instruct-2512": "devstral-2-123b-instruct-2512",
     "qwen2.5-32b": "qwen2.5-32b-instruct",
     "qwen2.5-72b": "qwen2.5-72b-instruct",
@@ -271,6 +277,30 @@ class OfficialTemplateTests(unittest.TestCase):
             with self.subTest(conversation=conversation):
                 self.assertEqual(render(model, conversation),
                                  self.official(model, conversation, split_reasoning=True))
+
+    def test_qwen3_5_27b_drops_old_reasoning_and_has_no_effort_like_the_official_template(self):
+        model = "qwen3.5-27b"
+        if not (self.root / model).is_dir():
+            self.skipTest("Qwen3.5-27B is not installed")
+        conversations = [
+            [("user", "hi")],
+            [("system", "  Be brief.  \n"), ("user", "\n one \n"), ("assistant", "  ans "), ("user", "two")],
+            # The reasoning of a reply before the last user message is not kept; one after it is.
+            [("user", "one"), ("assistant", "<think>\nlet me see\n</think>\n\nans"), ("user", "two")],
+            [("user", "one"), ("assistant", "step by step\n</think>\n\nans"), ("user", "two")],
+            [("user", "q"), ("assistant", "<think>\nplan\n</think>\n\ncalling"), ("tool", "r1"), ("tool", "r2")],
+            [("user", "q"), ("assistant", "calling"), ("tool", "r1"), ("tool", "r2"),
+             ("assistant", "done"), ("user", "next")],
+            [("system", "   "), ("user", "x")],
+        ]
+        for conversation in conversations:
+            for thinking in (True, False):
+                with self.subTest(conversation=conversation, thinking=thinking):
+                    self.assertEqual(render(model, conversation, thinking=thinking),
+                                     self.official(model, conversation, split_reasoning=True,
+                                                   enable_thinking=thinking))
+        # The effort is a value its template ignores.
+        self.assertEqual(render(model, conversations[0], effort="low"), render(model, conversations[0]))
 
     def test_qwen3_5_thinking_and_effort_match_the_official_template(self):
         model = "qwen3.8-27b"

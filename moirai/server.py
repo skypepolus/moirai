@@ -20,7 +20,7 @@ from .coordinator import (
     BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
 from . import images, model_registry
-from .chat_templates import QWEN3_5_EFFORT, capabilities
+from .chat_templates import CATALOG, QWEN3_5_EFFORT, capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
@@ -350,11 +350,14 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._error(400, str(exc))
         thinking = effort = None
-        if capabilities(self.coordinator.models[model].get("chat_template", model))["reasoning_control"]:
+        template = self.coordinator.models[model].get("chat_template", model)
+        if capabilities(template)["reasoning_control"]:
             try:
                 thinking, effort = reasoning_options(body)
             except ValueError as exc:
                 return self._error(400, "bad request: %s" % exc)
+            if not CATALOG[template].get("reasoning_effort", True):
+                effort = None  # the template has no reasoning effort: it is a value like any other it ignores
         return self._generate_response(body, model, messages, session_id, tools, thinking, effort)
 
     def _model(self, body):

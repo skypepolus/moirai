@@ -520,17 +520,18 @@ class ParityTests(unittest.TestCase):
                          {"role": "assistant", "content": "done"}, {"role": "user", "content": "next"}],
             "blank system": [{"role": "system", "content": "   "}, {"role": "user", "content": "x"}],
         }
-        for name, messages in conversations.items():
+        for template, (name, messages) in ((t, item) for t in ("qwen3.8-27b", "qwen3.5-27b")
+                                           for item in conversations.items()):
             payload = {"messages": messages}
             frames = {}
             for implementation in ("python", "c"):
-                fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+                fixture = GatewayFixture(implementation, chat_template=template)
                 try:
                     self.assertEqual(fixture.run(payload)["status"], 200)
                     frames[implementation] = fixture.state()
                 finally:
                     fixture.close()
-            with self.subTest(conversation=name):
+            with self.subTest(template=template, conversation=name):
                 self.assertEqual(frames["c"], frames["python"])
                 self.assertTrue(frames["python"][0]["input_frames"])
 
@@ -547,17 +548,20 @@ class ParityTests(unittest.TestCase):
         messages = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "ans"},
                     {"role": "user", "content": "two"}]
         frames = {}
-        for name, extra in dict(default={}, **options).items():
-            for implementation in ("python", "c"):
-                fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
-                try:
-                    self.assertEqual(fixture.run(dict(messages=messages, **extra))["status"], 200, name)
-                    frames[name, implementation] = fixture.state()
-                finally:
-                    fixture.close()
-            with self.subTest(options=name):
-                self.assertEqual(frames[name, "c"], frames[name, "python"])
-                self.assertEqual(frames[name, "python"] == frames["default", "python"], name in ("default", "null"))
+        for template in ("qwen3.8-27b", "qwen3.5-27b"):
+            for name, extra in dict(default={}, **options).items():
+                for implementation in ("python", "c"):
+                    fixture = GatewayFixture(implementation, chat_template=template)
+                    try:
+                        self.assertEqual(fixture.run(dict(messages=messages, **extra))["status"], 200, name)
+                        frames[name, implementation] = fixture.state()
+                    finally:
+                        fixture.close()
+                with self.subTest(template=template, options=name):
+                    self.assertEqual(frames[name, "c"], frames[name, "python"])
+                    # Qwen3.5's template has no reasoning effort, so choosing one changes nothing.
+                    same = ("default", "null") + (("low", "medium") if template == "qwen3.5-27b" else ())
+                    self.assertEqual(frames[name, "python"] == frames["default", "python"], name in same)
 
     def test_qwen3_5_refuses_bad_reasoning_options_and_other_models_ignore_them(self):
         bad = ({"reasoning_effort": "high"}, {"reasoning_effort": 3}, {"reasoning_effort": ["low"]},

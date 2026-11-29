@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added (`make install` for Moirai)
+
+- **`make install` and `make uninstall`** copy the built `moirai`, `moirai-reflection`, `moirai-timers` and
+  `moirai-clock` to `$PREFIX/bin`; `PREFIX` is `$MOIRAI_PATH` when set (an absolute path; empty means the default),
+  else `~/.moirai`, like Moirae's install with `MOIRAE_PATH`. It never builds, and refuses a relative prefix or a
+  program that is not built.
+
+### Added (Qwen3.5-27B)
+
+- **The `qwen3.5-27b` chat template** in both gateways (`ananke/chat_templates.json`, `"reasoning_effort": false,
+  "preserve_thinking": false`): Qwen3.8's renderer without the reasoning-effort line, and with the reasoning of an
+  earlier reply kept only after the last user message, as the official template does (compared with it in
+  `tests/test_chat_template_oracle.py`, and between the gateways in `tests/test_parity.py`). `reasoning_effort` is
+  validated and ignored for it. The model registry lists `qwen3.5-27b-<precision>` (43 models in all). The engine runs
+  it unchanged: all seven oracle cases match Hugging Face, and a live request through each gateway (a follow-up in the
+  live session, a video) answers correctly.
+- `make test` also runs `tests/test_model_registry.py` (its capabilities test had not known `vision`) and
+  `tests/test_chat_template_oracle.py`.
+
 ### Added (Qwen3.8-27B reads videos through the gateways)
 
 - **`video_url` content parts in user messages** (base64 `data:video/...` URLs holding an MP4 or QuickTime movie; 20 MiB

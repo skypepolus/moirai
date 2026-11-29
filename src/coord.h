@@ -25,6 +25,8 @@ typedef struct {
     char* template_style;
     char* default_system;
     int thinking;
+    int reasoning_effort; /* the template has the reasoning-effort line (Qwen3.8 does, Qwen3.5 does not) */
+    int preserve_thinking; /* the template keeps the reasoning of every earlier reply, not only the last turn's */
     Cmd create, backend, input, output, shutdown;
     MCPConfig mcp;
     int pressure_enabled;

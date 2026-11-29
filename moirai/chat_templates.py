@@ -72,23 +72,28 @@ QWEN3_5_EFFORT = {
 }
 
 
-def _render_qwen3_5(messages, thinking=True, effort="xhigh"):
-    """Qwen3.8's chat template for plain role and text messages (no tools, no images).
+def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, preserve_thinking=True):
+    """Qwen3.8's (or, without `effort_line` and `preserve_thinking`, Qwen3.5's) chat template for plain role and
+    text messages (no tools, no images).
 
-    An earlier reply that holds a "</think>" is split there: what comes before is its reasoning, which
-    the template keeps (preserved thinking), and what follows is the reply. Consecutive tool results
-    share one user turn.
+    An earlier reply that holds a "</think>" is split there: what comes before is its reasoning, and what
+    follows is the reply. Qwen3.8's template keeps the reasoning of every reply (preserved thinking); Qwen3.5's
+    keeps it only for replies after the last user message, and has no reasoning-effort line. Consecutive tool
+    results share one user turn.
     """
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
     open_think, close_think = _control("<think>"), _control("</think>")
-    instructions = QWEN3_5_EFFORT[effort] if thinking else ""
+    instructions = QWEN3_5_EFFORT[effort] if thinking and effort_line else ""
     messages = _roles(messages)
+    last_query = max((i for i, (role, _) in enumerate(messages) if role == "user"), default=-1)
     system = messages[0][1].strip() if messages and messages[0][0] == "system" else ""
     parts = []
     if system:
         parts.append("%ssystem\n%s%s%s\n" % (start, instructions + "\n\n" if instructions else "", system, end))
     elif instructions:
         parts.append("%ssystem\n%s%s\n" % (start, instructions, end))
+    elif not effort_line and messages and messages[0][0] == "system":
+        parts.append("%ssystem\n%s\n" % (start, end))  # Qwen3.5 writes an empty system turn for a blank message
     for index, (role, content) in enumerate(messages):
         text = content.strip()
         if role == "user":
@@ -100,8 +105,11 @@ def _render_qwen3_5(messages, thinking=True, effort="xhigh"):
                 if reasoning.startswith("<think>"):
                     reasoning = reasoning[len("<think>"):].strip()
                 text = answer.strip()
-            parts.append("%sassistant\n%s\n%s\n%s\n\n%s%s\n" % (
-                start, open_think, reasoning, close_think, text, end))
+            if preserve_thinking or index > last_query:
+                parts.append("%sassistant\n%s\n%s\n%s\n\n%s%s\n" % (
+                    start, open_think, reasoning, close_think, text, end))
+            else:
+                parts.append("%sassistant\n%s%s\n" % (start, text, end))
         elif role == "tool":
             if index == 0 or messages[index - 1][0] != "tool":
                 parts.append(start + "user")
@@ -260,7 +268,8 @@ def _render_marked(model, messages, thinking=None, effort=None):
 
     if style == "qwen3_5":
         return _render_qwen3_5(messages, thinking=bool(spec.get("thinking", True)) if thinking is None else thinking,
-                               effort=effort or "xhigh")
+                               effort=effort or "xhigh", effort_line=spec.get("reasoning_effort", True),
+                               preserve_thinking=spec.get("preserve_thinking", True))
 
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,

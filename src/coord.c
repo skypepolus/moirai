@@ -713,9 +713,17 @@ static int reasoning_effort(const Reasoning* r) {
 static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, const Reasoning* reasoning,
                            Buf* p) {
     int thinking = reasoning_thinking(model, reasoning);
-    const char* instructions = thinking ? QWEN3_5_EFFORT_TEXT[reasoning_effort(reasoning)] : "";
+    const char* instructions = thinking && model->reasoning_effort ? QWEN3_5_EFFORT_TEXT[reasoning_effort(reasoning)] : "";
     const char* text;
     size_t length = 0;
+    /* Qwen3.5's template keeps an earlier reply's reasoning only after the last user message. */
+    size_t last_query = 0;
+    int have_query = 0;
+    for (size_t i = 0; i < n; i++)
+        if (role_is(&messages[i], "user")) {
+            last_query = i;
+            have_query = 1;
+        }
     const char* system = "";
     size_t system_n = 0;
     if (n && is_system_role(&messages[0])) {
@@ -723,7 +731,7 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
         system_n = messages[0].content_n;
         trim_span(&system, &system_n);
     }
-    if (system_n || *instructions) {
+    if (system_n || *instructions || (!model->reasoning_effort && n && is_system_role(&messages[0]))) {
         CTL(p, "<|im_start|>");
         buf_puts(p, "system\n");
         buf_puts(p, instructions);
@@ -769,6 +777,12 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
             }
             CTL(p, "<|im_start|>");
             buf_puts(p, "assistant\n");
+            if (!model->preserve_thinking && have_query && i < last_query) {
+                wire_put_text(p, answer, answer_n);
+                CTL(p, "<|im_end|>");
+                buf_putc(p, '\n');
+                continue;
+            }
             CTL(p, "<think>");
             buf_putc(p, '\n');
             wire_put_text(p, reasoning, reasoning_n);

@@ -265,6 +265,7 @@ class WireTests(unittest.TestCase):
             "rwkv7-1.5b-20260805": "MOIRAE_CHAT_TEMPLATE_RWKV7",
             "devstral-2-123b-instruct-2512": "MOIRAE_CHAT_TEMPLATE_DEVSTRAL",
             "qwen3.8-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",
+            "qwen3.5-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5_V35",
         }
         self.assertEqual(set(CATALOG), set(model_macros))
 

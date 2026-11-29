@@ -67,6 +67,12 @@ a live session too (a later turn goes to it as a continuation of the history, no
 part of the system turn that opens a conversation, so another effort starts a new engine session, and a
 managed conversation keeps the effort of its first turn.
 
+**Qwen3.5-27B** (catalog `qwen3.5-27b`, the engine's `make qwen3_5_v35_all`) takes the same requests, pictures and videos,
+with its own chat template (checked against the official Jinja one): no reasoning-effort line, so `reasoning_effort` is
+checked but changes nothing; and an earlier reply keeps its reasoning only after the last user message. A live
+session still holds the reasoning of its earlier replies (it is not re-read), so a conversation that is replayed into a
+new session, by a restart, a compaction or a model switch, renders without it, as the template does.
+
 **Qwen3.8-27B reads pictures and videos.** A model with `vision` takes `image_url` parts in user messages, as OpenAI
 clients send them: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` (or the URL as a
 string), mixed with text parts in the order they should be read. Only base64 `data:` URLs are taken (PNG, JPEG, GIF,
@@ -1028,5 +1034,11 @@ make test                 # runs the test suite against the Python and the C gat
 On macOS, if the default `cc` cannot find system headers and Xcode's macOS
 SDK is available, use `make CC='xcrun --sdk macosx clang'` and pass the same
 `CC` setting to `make test`.
+
+`make install` copies what is built (it never builds) — `moirai`, `moirai-reflection`, `moirai-timers` and
+`moirai-clock` — to `$PREFIX/bin`, where `PREFIX` is `$MOIRAI_PATH` when that is set and `~/.moirai` otherwise
+(`make install PREFIX=/some/dir` overrides both). An empty `MOIRAI_PATH` means the default; one that is not
+absolute is an error. `make uninstall` removes only those files. Moirae's `make install` does the same for the
+engines, under `$MOIRAE_PATH`.
 
 Chunked request bodies are refused with HTTP 411; send a `Content-Length`.
