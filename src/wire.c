@@ -1,5 +1,7 @@
 #include "wire.h"
 
+#include "images.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -7,6 +9,7 @@
 #include "moirae_wire.h"
 
 #define WIRE_GS 0x1D
+#define WIRE_FS 0x1C
 #define STX 0x02
 #define ETX 0x03
 #define EOT 0x04
@@ -48,12 +51,16 @@ void wire_encode_marked(Buf* out, const char* prompt, size_t n) {
     size_t i = 0;
     while (i < n) {
         size_t run = i;
-        while (run < n && (unsigned char)prompt[run] != (unsigned char)WIRE_MARK_OPEN) run++;
+        while (run < n && (unsigned char)prompt[run] != (unsigned char)WIRE_MARK_OPEN &&
+               (unsigned char)prompt[run] != (unsigned char)WIRE_PICTURE_OPEN)
+            run++;
         put_text_segments(out, prompt + i, run - i);
         if (run == n) break;
+        int picture = (unsigned char)prompt[run] == (unsigned char)WIRE_PICTURE_OPEN;
+        char close = picture ? WIRE_PICTURE_CLOSE : WIRE_MARK_CLOSE;
         size_t name = run + 1, end = name;
-        while (end < n && (unsigned char)prompt[end] != (unsigned char)WIRE_MARK_CLOSE) end++;
-        buf_putc(out, WIRE_GS);
+        while (end < n && (unsigned char)prompt[end] != (unsigned char)close) end++;
+        buf_putc(out, picture ? WIRE_FS : WIRE_GS);
         buf_put(out, prompt + name, end - name);
         buf_putc(out, MOIRAE_WIRE_SUB);
         i = end < n ? end + 1 : n;
@@ -61,17 +68,40 @@ void wire_encode_marked(Buf* out, const char* prompt, size_t n) {
     buf_putc(out, ETX);
 }
 
-void wire_put_text(Buf* out, const char* text, size_t n) {
+/* Appends text, replacing each byte a rendered prompt uses as a marker, and dropping the characters a
+ * picture marker is made of unless `pictures`, which turns the markers into the prompt's own. */
+static void put_text(Buf* out, const char* text, size_t n, int pictures) {
     size_t from = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < n;) {
         unsigned char c = (unsigned char)text[i];
-        if (c != (unsigned char)WIRE_MARK_OPEN && c != (unsigned char)WIRE_MARK_CLOSE) continue;
-        buf_put(out, text + from, i - from);
-        buf_puts(out, "\xEF\xBF\xBD");
-        from = i + 1;
+        char name[PICTURE_NAME_N + 1];
+        if (pictures && picture_marker_at(text, n, i, name)) {
+            buf_put(out, text + from, i - from);
+            buf_putc(out, WIRE_PICTURE_OPEN);
+            buf_put(out, name, PICTURE_NAME_N);
+            buf_putc(out, WIRE_PICTURE_CLOSE);
+            i += PICTURE_MARKER_N;
+            from = i;
+        } else if (n - i >= 3 && c == 0xEE && (!memcmp(text + i, PICTURE_OPEN, 3) || !memcmp(text + i, PICTURE_CLOSE, 3))) {
+            buf_put(out, text + from, i - from);
+            i += 3;
+            from = i;
+        } else if (c == (unsigned char)WIRE_MARK_OPEN || c == (unsigned char)WIRE_MARK_CLOSE ||
+                   c == (unsigned char)WIRE_PICTURE_OPEN || c == (unsigned char)WIRE_PICTURE_CLOSE) {
+            buf_put(out, text + from, i - from);
+            buf_puts(out, "\xEF\xBF\xBD");
+            i++;
+            from = i;
+        } else {
+            i++;
+        }
     }
     buf_put(out, text + from, n - from);
 }
+
+void wire_put_text(Buf* out, const char* text, size_t n) { put_text(out, text, n, 0); }
+
+void wire_put_user_text(Buf* out, const char* text, size_t n) { put_text(out, text, n, 1); }
 
 void wire_encode_segment(Buf* out, int started, int control,
                          const char* text, size_t n) {

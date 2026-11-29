@@ -1,6 +1,7 @@
 #include "compaction.h"
 
 #include "retrieval.h"
+#include "images.h"
 
 #include <ananke_tokenizer.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -19,6 +20,7 @@
 #define FRAME_STX 0x02
 #define FRAME_ETX 0x03
 #define FRAME_SUB 0x1A
+#define FRAME_FS 0x1C
 #define FRAME_GS 0x1D
 #define FRAME_RS 0x1E
 #define FRAME_US 0x1F
@@ -89,7 +91,7 @@ long compaction_wire_tokens(const Compaction* c, const char* wire, size_t n) {
             i++;
             continue;
         }
-        if (kind != FRAME_RS && kind != FRAME_GS && kind != FRAME_US) {
+        if (kind != FRAME_RS && kind != FRAME_GS && kind != FRAME_US && kind != FRAME_FS) {
             i++;
             continue;
         }
@@ -98,6 +100,8 @@ long compaction_wire_tokens(const Compaction* c, const char* wire, size_t n) {
         if (kind == FRAME_RS) {
             long pieces = text_tokens(c, wire + i + 1, end - i - 1);
             total = pieces < 0 ? -1 : total + pieces;
+        } else if (kind == FRAME_FS) {
+            total += PICTURE_TOKENS; /* a picture costs a window as much as it can */
         } else {
             total++; /* a control token, or one escaped byte */
         }
@@ -126,7 +130,7 @@ int compaction_summary_request(const Compaction* c, const ChatMessage* messages,
         buf_putc(&serialized, '[');
         buf_put(&serialized, messages[i].role, messages[i].role_n);
         buf_puts(&serialized, "]\n");
-        buf_put(&serialized, messages[i].content, messages[i].content_n);
+        picture_placeholder(&serialized, messages[i].content, messages[i].content_n);  /* the summarizer cannot see them */
     }
     int too_large = characters(serialized.p ? serialized.p : "", serialized.n) > (size_t)c->summary_max_chars;
     if (!too_large) {
@@ -146,7 +150,9 @@ int compaction_summary_request(const Compaction* c, const ChatMessage* messages,
 
 /* The characters of one message as it appears in a summary request: "[role]\n" and its content. */
 static size_t serialized_chars(const ChatMessage* message) {
-    return characters(message->role, message->role_n) + 3 + characters(message->content, message->content_n);
+    /* A marker is 34 characters, "[picture]" 9. */
+    return characters(message->role, message->role_n) + 3 + characters(message->content, message->content_n) -
+           25 * picture_count(message->content, message->content_n);
 }
 
 size_t compaction_chunk_end(const Compaction* c, const ChatMessage* messages, size_t from, size_t n) {

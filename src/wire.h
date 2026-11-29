@@ -18,9 +18,14 @@ void wire_encode(Buf* out, const char* text, size_t n);
  */
 #define WIRE_MARK_OPEN '\xFF'
 #define WIRE_MARK_CLOSE '\xFE'
+/* A picture of a user message sits between these two, the same way: wire_encode_marked frames it as FS name SUB. */
+#define WIRE_PICTURE_OPEN '\xFD'
+#define WIRE_PICTURE_CLOSE '\xFC'
 void wire_encode_marked(Buf* out, const char* prompt, size_t n);
-/* Appends message text with any marker byte replaced by U+FFFD. */
+/* Appends message text with any marker byte replaced by U+FFFD and the characters of a picture marker dropped. */
 void wire_put_text(Buf* out, const char* text, size_t n);
+/* The same for a user message, whose picture markers (images.h) become the prompt's picture markers. */
+void wire_put_user_text(Buf* out, const char* text, size_t n);
 void wire_encode_segment(Buf* out, int started, int control,
                          const char* text, size_t n);
 void wire_finish(Buf* out);

@@ -21,7 +21,7 @@ try:
 except ImportError:  # optional: see requirements-test.txt
     raise unittest.SkipTest("the tokenizers package is not installed")
 
-from tests.test_parity import C_GATEWAY, FAKE, ROOT, GatewayFixture
+from tests.test_parity import C_GATEWAY, FAKE, ROOT, GatewayFixture, _data_url, _png
 
 CONVERTER = ROOT.parent / "ananke" / "tools" / "qwen_export" / "convert_vocab_aot.py"
 SPECIAL = ["<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>"]
@@ -126,6 +126,25 @@ class CompactionParityTests(unittest.TestCase):
         # Compaction does not change the canonical conversation.
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
         self.assertIn("tell me about alpha", canonical[0][1])
+
+    def test_a_picture_costs_its_tokens_and_is_a_placeholder_in_the_summary_in_both(self):
+        """The summarizer cannot see a picture, so it is told there was one; the window is charged for it."""
+        picture = _data_url(_png(32, 32, (9, 99, 199)))
+        first = [{"type": "image_url", "image_url": {"url": picture}},
+                 {"type": "text", "text": "here is my picture " + self.message("alpha")}]
+        turns = [first, self.message("beta"), self.message("gamma")]
+        settings = {"context_tokens": 2600}
+        python = self.conversation("python", turns, settings, template="qwen3.8-27b")
+        c = self.conversation("c", turns, settings, template="qwen3.8-27b")
+        self.assertEqual(c, python)
+        replies, prompts, canonical = c
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        summary_requests = [prompt for prompt in prompts if "<earlier_conversation>" in prompt]
+        self.assertTrue(summary_requests, prompts)
+        for request in summary_requests:
+            self.assertIn("[picture]", request)
+            self.assertNotIn("\ue002", request)
+        self.assertIn("\ue002", canonical[0][1])  # the record holds the marker, not the bytes
 
     def smallest_message_over_budget(self, implementation):
         """The shortest first message that is over the budget (a one-message conversation cannot be compacted)."""

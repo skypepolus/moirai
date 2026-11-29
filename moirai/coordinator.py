@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-from . import paths, wire
+from . import images, paths, wire
 from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, continuation_segments,
                              render as render_chat_template, render_segments)
 from .conversation import Conversation
@@ -147,6 +147,7 @@ class Session:
         self.processes = ProcessRegistry()
         self.maintenance_fd = maintenance_lock(ownership_root)
         self.id = None
+        self.directory = None  # the engine session's directory under the session root
         activated = False
         try:
             if session_id is not None:
@@ -164,6 +165,7 @@ class Session:
                          os.path.join(os.path.expanduser(session_root), self.id))
             self.ownership.save("active", self.turns)
             activated = True
+            self.directory = directory
             self.processes.set_label("session:%s" % self.id)
             self._start(directory, ready_timeout)
             self.healthy = True
@@ -216,6 +218,12 @@ class Session:
                 time.sleep(0.1)
 
     def send(self, message, raw=False):
+        if raw:
+            for name in wire.image_names(message):
+                try:
+                    images.stage(self.directory, name)
+                except images.ImageError as exc:
+                    raise EngineError(str(exc)) from exc
         was_healthy, self.healthy = self.healthy, False
         args = _expand(self.cfg["input_frontend"]) + ["--session-id", self.id]
         if raw:
@@ -500,6 +508,9 @@ class Coordinator:
             raise EngineError("client-owned tools require Granite-H or RWKV-7")
         if not capabilities(self.models[model].get("chat_template", model))["reasoning_control"]:
             thinking = effort = None
+        if not capabilities(self.models[model].get("chat_template", model))["vision"] and any(
+                images.names(content) for _, content in messages):
+            raise EngineError("model %s cannot take pictures" % model)
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
             session, reuse = self._select_session(model, messages, session_id, effort)
@@ -622,7 +633,7 @@ class Coordinator:
             return []  # history search is the model's own tool where it has one; orchestration prompts carry the bare summary
         from . import compaction, history_vectors, retrieval
         mode = options.get("mode", compaction.RETRIEVAL_DEFAULTS["mode"])
-        messages = [(role, content) for role, content in summarized if role != "system"]
+        messages = [(role, images.placeholder(content)) for role, content in summarized if role != "system"]
         try:
             if mode == "lexical":
                 return retrieval.MessageIndex(None, messages).search(
@@ -1093,6 +1104,9 @@ class Coordinator:
             raise OwnershipError("source template does not support safe conversation replay")
         # Qwen3.8's template reads a reply's reasoning from the <think> markers in its text.
         ignored = ("think", "/think") if CATALOG.get(template, {}).get("style") == "qwen3_5" else ()
+        if not capabilities(template)["vision"] and any(
+                images.names(message["content"]) for message in conversation.data["messages"]):
+            raise OwnershipError("conversation contains pictures and the target model cannot take them")
         if any([c for c in message.get("controls") or () if c not in ignored] or message.get("tool_events")
                for message in conversation.data["messages"]):
             raise OwnershipError("conversation contains model-specific control tokens or tool events "

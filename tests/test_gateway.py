@@ -422,7 +422,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(models["data"][0]["id"], "fake")
         self.assertEqual(
             set(models["data"][0]["moirai"]["capabilities"]),
-            {"client_tools", "mcp_orchestration", "history_memory", "compaction", "reasoning_control"})
+            {"client_tools", "mcp_orchestration", "history_memory", "compaction", "reasoning_control", "vision"})
         reply = json.loads(self.post([{"role": "user", "content": "hello"}]))
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
@@ -805,14 +805,14 @@ class GatewayTests(unittest.TestCase):
                 b"POST /v1/chat/completions HTTP/1.1\r\n"
                 b"Host: 127.0.0.1\r\n"
                 b"Content-Type: application/json\r\n"
-                b"Content-Length: 1048577\r\n\r\n")
+                b"Content-Length: 33554433\r\n\r\n")
             client.shutdown(socket.SHUT_WR)
             chunks = []
             while chunk := client.recv(4096):
                 chunks.append(chunk)
             response = b"".join(chunks)
         self.assertIn(b" 400 ", response)
-        self.assertIn(b"1 MiB", response)
+        self.assertIn(b"32 MiB", response)
         self.assertEqual(self.active(), [])
 
     def test_stream_disconnect_drains_all_generation_events(self):

@@ -19,6 +19,7 @@
 
 #include "buf.h"
 #include "compaction.h"
+#include "images.h"
 #include "json.h"
 #include "retrieval.h"
 #include "wire.h"
@@ -371,10 +372,30 @@ static int prompt_too_long(const char* err) {
             strstr(err, "it is too long"));
 }
 
-static int session_send(Session* s, const Buf* msg, int raw,
+/* Leaves each picture of a raw prompt (FS name SUB) where the input frontend reads it. Returns 0, or -1 with
+ * the reason in err. */
+static int stage_pictures(Coord* c, const Session* s, const Buf* msg, char* err, size_t errlen) {
+    char directory[1024];
+    snprintf(directory, sizeof directory, "%s/%s", c->root, s->id);
+    for (size_t i = 0; i < msg->n; i++) {
+        if ((unsigned char)msg->p[i] != 0x1C) continue;
+        char name[PICTURE_NAME_N + 1];
+        size_t end = i + 1;
+        while (end < msg->n && (unsigned char)msg->p[end] != 0x1A) end++;
+        if (end - i - 1 != PICTURE_NAME_N) continue;
+        memcpy(name, msg->p + i + 1, PICTURE_NAME_N);
+        name[PICTURE_NAME_N] = '\0';
+        if (picture_stage(directory, name, err, errlen) != 0) return -1;
+        i = end;
+    }
+    return 0;
+}
+
+static int session_send(Coord* c, Session* s, const Buf* msg, int raw,
                         char* err, size_t errlen) {
     int result = -1;
     const char* raw_arg[] = {"--raw", NULL};
+    if (raw && stage_pictures(c, s, msg, err, errlen) != 0) return -1;
     for (int attempt = 0; attempt < 200; attempt++) {
         Buf out = {0}, e = {0};
         int rc = run_extra(&s->model->input, s->id, raw ? raw_arg : NULL,
@@ -718,7 +739,7 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
         if (role_is(&messages[i], "user")) {
             CTL(p, "<|im_start|>");
             buf_puts(p, "user\n");
-            wire_put_text(p, text, length);
+            wire_put_user_text(p, text, length);
             CTL(p, "<|im_end|>");
             buf_putc(p, '\n');
         } else if (role_is(&messages[i], "assistant")) {
@@ -792,7 +813,7 @@ static void render_qwen3_5_turn(const Model* model, const char* text, size_t len
     buf_putc(p, '\n');
     CTL(p, "<|im_start|>");
     buf_puts(p, "user\n");
-    wire_put_text(p, text, length);
+    wire_put_user_text(p, text, length);
     CTL(p, "<|im_end|>");
     buf_putc(p, '\n');
     CTL(p, "<|im_start|>");
@@ -1342,7 +1363,7 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 1, &prompt);
         Session* temporary = session_open(c, model, err, errlen);
         int done = -1, stop = 0;
-        if (temporary && session_send(temporary, &prompt, raw, err, errlen) == 0 &&
+        if (temporary && session_send(c, temporary, &prompt, raw, err, errlen) == 0 &&
             session_reply(c, temporary, collect_summary, &reply, &stop, err, errlen) == 0) {
             /* ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept. */
             if (stop != 0x03 && stop != 0x17)
@@ -1521,8 +1542,25 @@ static void find_excerpts(const Model* model, const ChatMessage* summarized, siz
     const Retrieval* retrieval = model->compaction ? model->compaction->retrieval : NULL;
     if (!retrieval || model->history_json || model->mcp.nselected) return;
     char err[512];
-    if (retrieval_excerpts(retrieval, summarized, n, last->content, last->content_n, subject, out, err,
-                           sizeof err) != 0) {
+    /* The search sees "[picture]" where a message had a picture. */
+    ChatMessage* seen = calloc(n ? n : 1, sizeof *seen);
+    if (!seen) return;
+    for (size_t i = 0; i < n; i++) {
+        Buf text = {0};
+        picture_placeholder(&text, summarized[i].content, summarized[i].content_n);
+        seen[i] = summarized[i];
+        if (text.n != summarized[i].content_n) {
+            seen[i].content = text.p;
+            seen[i].content_n = text.n;
+        } else {
+            buf_free(&text);
+        }
+    }
+    int rc = retrieval_excerpts(retrieval, seen, n, last->content, last->content_n, subject, out, err, sizeof err);
+    for (size_t i = 0; i < n; i++)
+        if (seen[i].content != summarized[i].content) free(seen[i].content);
+    free(seen);
+    if (rc != 0) {
         fprintf(stderr, "moirai: could not find earlier messages for the turn: %s\n", err);
         out->n = 0;
     }
@@ -1697,7 +1735,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                                 !reuse, &prompt);
         if (did_compact) emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
         if (s) {
-            int sent = session_send(s, &prompt, raw, err, errlen);
+            int sent = session_send(c, s, &prompt, raw, err, errlen);
             if (sent == 0 && session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
                 rc = 0;
             /* The engine took none of a prompt it refused for its size, so a session in use stays good. */
@@ -1753,7 +1791,7 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
         snprintf(err, errlen, "no active model session for tool follow-up");
         return -1;
     }
-    int rc = session_send(c->cur, prompt, 1, err, errlen);
+    int rc = session_send(c, c->cur, prompt, 1, err, errlen);
     if (rc == 0)
         rc = session_reply(c, c->cur, emit, ctx, end, err, errlen);
     else if (prompt_too_long(err))

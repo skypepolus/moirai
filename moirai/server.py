@@ -18,28 +18,40 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .coordinator import (
     BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
-from . import model_registry
+from . import images, model_registry
 from .chat_templates import QWEN3_5_EFFORT, capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
 
 _THINK = re.compile(r"^</?think>$")
-MAX_REQUEST_BYTES = 1024 * 1024
+MAX_REQUEST_BYTES = 32 * 1024 * 1024  # room for a few base64 pictures (images.MAX_IMAGES, MAX_IMAGE_BYTES)
 
 
-def message_text(content):
+def message_text(content, pictures=False):
+    """A message's text. With `pictures`, an `image_url` part (a base64 data URL) is a marker (images.py)."""
     if isinstance(content, str):
-        return content
+        return images.clean(content)
     if isinstance(content, list):
         parts = []
         for part in content:
-            if not isinstance(part, dict) or part.get("type") != "text":
-                raise ValueError("only text message content is supported")
+            if not isinstance(part, dict):
+                raise ValueError("only text and image_url message content is supported")
+            if part.get("type") == "image_url" and pictures:
+                url = part.get("image_url")
+                url = url.get("url") if isinstance(url, dict) else url
+                try:
+                    parts.append(images.add(images.decode_url(url)))
+                except images.ImageError as exc:
+                    raise ValueError(str(exc)) from exc
+                continue
+            if part.get("type") != "text":
+                raise ValueError("pictures are only accepted in user messages" if part.get("type") == "image_url"
+                                 else "only text and image_url message content is supported")
             text = part.get("text")
             if not isinstance(text, str):
                 raise ValueError("text content parts must contain a string")
-            parts.append(text)
+            parts.append(images.clean(text))
         return "".join(parts)
     raise ValueError("message content must be a string or an array of text parts")
 
@@ -58,7 +70,7 @@ def chat_messages(messages):
         if role == "assistant" and message.get("tool_calls") is not None:
             if content is not None and not isinstance(content, str):
                 raise ValueError("assistant tool-call content must be a string or null")
-            result.append(("assistant", content or ""))
+            result.append(("assistant", images.clean(content or "")))
         elif role == "tool":
             tool_id = message.get("tool_call_id")
             if not isinstance(tool_id, str) or not tool_id:
@@ -71,9 +83,11 @@ def chat_messages(messages):
                 raise ValueError("tool result exceeds 256 KiB")
             result.append(("user", payload))
         else:
-            result.append((role, message_text(content)))
+            result.append((role, message_text(content, role == "user")))
     if result[-1][0] != "user":
         raise ValueError("the last message must come from the user or a tool")
+    if sum(len(images.names(content)) for _, content in result) > images.MAX_IMAGES:
+        raise ValueError("a request takes at most %d pictures" % images.MAX_IMAGES)
     return result
 
 
@@ -274,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", 0))
             if length <= 0 or length > MAX_REQUEST_BYTES:
-                raise ValueError("request body must be between 1 byte and 1 MiB")
+                raise ValueError("request body must be between 1 byte and 32 MiB")
             body = json.loads(self.rfile.read(length))
             messages = chat_messages(body.get("messages"))
             tools = client_tools(body)
@@ -285,6 +299,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tools and not capabilities(self.coordinator.models[model].get("chat_template", model))["client_tools"]:
             return self._error(400, "client-owned tools are not supported by model " + model)
+        if (not capabilities(self.coordinator.models[model].get("chat_template", model))["vision"]
+                and any(images.names(content) for _, content in messages)):
+            return self._error(400, "model %s does not take pictures" % model)
         try:
             session_id = self._session_id(body, model, messages)
         except ValueError as exc:

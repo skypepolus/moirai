@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from . import images
 
 def catalog_path():
     configured = os.environ.get("ANANKE_CHAT_TEMPLATES")
@@ -111,13 +112,18 @@ def _render_qwen3_5(messages, thinking=True, effort="xhigh"):
     return "".join(parts)
 
 
-def _plain(text):
-    return text.replace(_OPEN, "").replace(_CLOSE, "")
+def _plain(text, pictures=False):
+    """The text without the template's control markers, and without picture markers unless `pictures`."""
+    text = text.replace(_OPEN, "").replace(_CLOSE, "")
+    return text if pictures else images.clean(text)
 
 
 def _roles(messages):
-    """Messages with the developer role folded into system and no control markers in the text."""
-    return [("system" if role == "developer" else role, _plain(content))
+    """Messages with the developer role folded into system and no control markers in the text.
+
+    Only a user message keeps its pictures: a reply of the model or a tool result cannot make a marker.
+    """
+    return [("system" if role == "developer" else role, _plain(content, role == "user"))
             for role, content in messages]
 
 
@@ -293,17 +299,23 @@ def render(model, messages, thinking=None, effort=None):
     `thinking` and `effort` (see QWEN3_5_EFFORT) override the template's defaults where it has them.
     """
     rendered = _render_marked(model, messages, thinking, effort)
-    return None if rendered is None else _plain(rendered)
+    return None if rendered is None else _plain(rendered, True)
 
 
 def _segments(rendered, leading=()):
+    """Segments of a rendering: ("control", token), ("image", name) and ("text", text)."""
     segments = list(leading)
     for index, piece in enumerate(rendered.split(_OPEN)):
         if index:
             token, piece = piece.split(_CLOSE, 1)
             segments.append(("control", token))
         if piece:
-            segments.append(("text", piece))
+            parts = images.MARKER.split(piece)  # text, name, text, name, ..., text
+            for number, part in enumerate(parts):
+                if number % 2:
+                    segments.append(("image", part))
+                elif part:
+                    segments.append(("text", part))
     return segments
 
 
@@ -335,7 +347,7 @@ def continuation_segments(model, text, thinking=None):
     thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
     return _segments("%s\n%suser\n%s%s\n%sassistant\n%s%s" % (
-        end, start, _plain(text).strip(), end, start, _control("<think>"),
+        end, start, _plain(text, True).strip(), end, start, _control("<think>"),
         "\n" if thinking else "\n\n" + _control("</think>") + "\n\n"))
 
 
@@ -362,4 +374,5 @@ def capabilities(template):
         "history_memory": template == "granite-4.0-h-small",
         "compaction": style in COMPACTION_STYLES,
         "reasoning_control": style == "qwen3_5",
+        "vision": style == "qwen3_5",
     }

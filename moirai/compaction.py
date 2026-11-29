@@ -10,6 +10,7 @@ import tempfile
 
 from tokenizers import Tokenizer
 
+from . import images
 from .chat_templates import CATALOG, REPLAY_STYLES, capabilities, render as render_chat_template
 from .ownership import OwnershipError
 
@@ -104,8 +105,9 @@ def estimate_tokens(config, template, messages):
     rendered = render_chat_template(template, messages)
     if rendered is None:
         rendered = "\n".join("[%s]\n%s" % item for item in messages)
+    rendered, pictures = images.without_pictures(rendered)
     tokenizer = tokenizer_instance(config["tokenizer"])
-    return len(tokenizer.encode(rendered, add_special_tokens=False).ids)
+    return len(tokenizer.encode(rendered, add_special_tokens=False).ids) + pictures * images.IMAGE_TOKENS
 
 
 def needed(config, template, messages):
@@ -126,7 +128,8 @@ def split(config, messages):
 
 
 def _serialize(messages):
-    return "\n\n".join("[%s]\n%s" % (role, content) for role, content in messages)
+    # The summarizer cannot see a picture; it is told that there was one.
+    return "\n\n".join("[%s]\n%s" % (role, images.placeholder(content)) for role, content in messages)
 
 
 def chunks(old_messages, max_chars):

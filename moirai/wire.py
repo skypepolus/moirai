@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import codecs
+import re
 
 SOH, STX, ETX, EOT = 0x01, 0x02, 0x03, 0x04
 ACK, NAK, ETB, CAN = 0x06, 0x15, 0x17, 0x18
-SUB, GS, RS, US = 0x1A, 0x1D, 0x1E, 0x1F
+SUB, FS, GS, RS, US = 0x1A, 0x1C, 0x1D, 0x1E, 0x1F
 
 
 def _is_text_byte(c: int) -> bool:
@@ -51,10 +52,21 @@ def encode_segments(segments) -> bytes:
             out.append(GS)
             out.extend(name)
             out.append(SUB)
+        elif kind == "image":
+            if not re.fullmatch(r"[0-9a-f]{32}", value):
+                raise ValueError("invalid picture name")
+            out.append(FS)
+            out.extend(value.encode("ascii"))
+            out.append(SUB)
         else:
             raise ValueError("unsupported segment kind: %s" % kind)
     out.append(ETX)
     return bytes(out)
+
+
+def image_names(frame: bytes):
+    """The picture names (FS name SUB) of a framed message."""
+    return [part.split(bytes([SUB]), 1)[0].decode("ascii") for part in frame.split(bytes([FS]))[1:]]
 
 
 class ReplyParser:

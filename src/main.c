@@ -22,6 +22,7 @@
 #include "compaction.h"
 #include "coord.h"
 #include "engine_gc.h"
+#include "images.h"
 #include "mcp.h"
 #include "proc.h"
 #include "history.h"
@@ -30,7 +31,7 @@
 #include "wire.h"
 
 #define MAX_HEADER 65536
-#define MAX_BODY (1u << 20)
+#define MAX_BODY (32u << 20) /* room for a few base64 pictures (images.h) */
 
 static Coord coord;
 static const Model* default_model;
@@ -968,37 +969,85 @@ static int token_equal(const char* a, const char* b) {
     return diff == 0;
 }
 
-/* Returns the text of one message's content: a string, or the text parts. */
-static char* message_text(const JVal* content, size_t* length) {
+/* Returns the text of one message's content: a string, or its parts (message_text of moirai/server.py).
+ * With `pictures`, an image_url part (a base64 data URL) is a marker (images.h). NULL, with the reason in
+ * *why, when a part is not allowed. */
+static char* message_text(const JVal* content, int pictures, size_t* length, const char** why) {
     Buf b = {0};
     if (content && content->type == J_STR) {
-        buf_put(&b, content->str, content->len);
+        picture_clean(&b, content->str, content->len);
     } else if (content && content->type == J_ARR) {
         for (size_t i = 0; i < content->count; i++) {
             const JVal* part = content->items[i];
-            const char* type = json_str(json_get(part, "type"));
+            const char* type = part && part->type == J_OBJ ? json_str(json_get(part, "type")) : NULL;
+            if (type && !strcmp(type, "image_url") && pictures) {
+                const JVal* url = json_get(part, "image_url");
+                if (url && url->type == J_OBJ) url = json_get(url, "url");
+                if (!url || url->type != J_STR) {
+                    *why = "image_url must hold a string url";
+                    buf_free(&b);
+                    return NULL;
+                }
+                size_t size = 0;
+                uint8_t* data = picture_decode_url(url->str, url->len, &size, why);
+                if (!data) {
+                    buf_free(&b);
+                    return NULL;
+                }
+                picture_add(&b, data, size);
+                free(data);
+                continue;
+            }
             const JVal* text = json_get(part, "text");
-            if (type && strcmp(type, "text") == 0 && text && text->type == J_STR)
-                buf_put(&b, text->str, text->len);
+            if (!type || strcmp(type, "text")) {
+                *why = type && !strcmp(type, "image_url") ? "pictures are only accepted in user messages"
+                                                          : "only text and image_url message content is supported";
+                buf_free(&b);
+                return NULL;
+            }
+            if (!text || text->type != J_STR) {
+                *why = "text content parts must contain a string";
+                buf_free(&b);
+                return NULL;
+            }
+            picture_clean(&b, text->str, text->len);
         }
-
+    } else if (content && content->type != J_NULL) {
+        *why = "message content must be a string or an array of text parts";
+        return NULL;
     }
     *length = b.n;
     return b.p ? b.p : str_dup_n(LIT(""));
 }
 
-static int load_messages(const JVal* messages, ChatMessage* out) {
+static void free_messages(ChatMessage* messages, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(messages[i].role);
+        free(messages[i].content);
+    }
+}
+
+static int load_messages(const JVal* messages, ChatMessage* out, const char** why) {
+    size_t pictures = 0;
     for (size_t i = 0; i < messages->count; i++) {
         const JVal* role_value = json_get(messages->items[i], "role");
         const char* role = json_str(role_value);
         size_t role_n = role ? role_value->len : 0;
         size_t content_n;
-        char* content = message_text(json_get(messages->items[i], "content"), &content_n);
-        if (role && role_n == sizeof "tool" - 1 && !memcmp(role, "tool", role_n)) {
+        int is_tool = role && role_n == sizeof "tool" - 1 && !memcmp(role, "tool", role_n);
+        int is_user = role && role_n == sizeof "user" - 1 && !memcmp(role, "user", role_n);
+        char* content = message_text(json_get(messages->items[i], "content"), is_user, &content_n, why);
+        if (!content) {
+            free_messages(out, i);
+            return 0;
+        }
+        if (is_tool) {
             const JVal* call_id_value = json_get(messages->items[i], "tool_call_id");
             const char* call_id = json_str(call_id_value);
             if (!call_id) {
                 free(content);
+                free_messages(out, i);
+                *why = "invalid message";
                 return 0;
             }
             Buf framed = {0};
@@ -1014,17 +1063,21 @@ static int load_messages(const JVal* messages, ChatMessage* out) {
             role_n = sizeof "user" - 1;
         }
         if (!role || !content) {
-            for (size_t j = 0; j < i; j++) {
-                free(out[j].role);
-                free(out[j].content);
-            }
+            free_messages(out, i);
             free(content);
+            *why = "invalid message";
             return 0;
         }
+        pictures += picture_count(content, content_n);
         out[i].role = str_dup_n(role, role_n);
         out[i].content = content;
         out[i].role_n = role_n;
         out[i].content_n = content_n;
+    }
+    if (pictures > PICTURE_MAX_COUNT) {
+        free_messages(out, messages->count);
+        *why = "a request takes at most 16 pictures";
+        return 0;
     }
     return 1;
 }
@@ -1069,7 +1122,7 @@ static int valid_tools(const JVal* req) {
 }
 
 typedef struct {
-    int client_tools, mcp_orchestration, history_memory, compaction, reasoning_control;
+    int client_tools, mcp_orchestration, history_memory, compaction, reasoning_control, vision;
 } Capabilities;
 
 /* What this gateway offers for a model; the Python gateway reports the same fields. */
@@ -1084,6 +1137,7 @@ static Capabilities model_capabilities(const Model* model) {
         granite_h,
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
             !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"),
+        !strcmp(style, "qwen3_5"),
         !strcmp(style, "qwen3_5"),
     };
     return caps;
@@ -1144,9 +1198,14 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         return;
     }
     ChatMessage* conversation = calloc(messages->count, sizeof *conversation);
-    if (!load_messages(messages, conversation)) {
+    const char* why = "invalid message";
+    if (!load_messages(messages, conversation, &why)) {
         free(conversation);
-        respond_error(c, 400, "Bad Request", "bad request: invalid message");
+        Buf message = {0};
+        buf_puts(&message, "bad request: ");
+        buf_puts(&message, why);
+        respond_error(c, 400, "Bad Request", message.p);
+        buf_free(&message);
         json_free(req);
         return;
     }
@@ -1181,6 +1240,23 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                 free(conversation[i].role);
                 free(conversation[i].content);
             }
+            free(conversation);
+            json_free(req);
+            return;
+        }
+    }
+    if (!model_capabilities(model).vision) {
+        size_t pictures = 0;
+        for (size_t i = 0; i < messages->count; i++)
+            pictures += picture_count(conversation[i].content, conversation[i].content_n);
+        if (pictures) {
+            Buf message = {0};
+            buf_puts(&message, "model ");
+            buf_put(&message, model->name, model->name_n);
+            buf_puts(&message, " does not take pictures");
+            respond_error(c, 400, "Bad Request", message.p);
+            buf_free(&message);
+            free_messages(conversation, messages->count);
             free(conversation);
             json_free(req);
             return;
@@ -1579,10 +1655,11 @@ static void handle_models(Conn* c) {
         json_put_string(&b, coord.models[i].name, coord.models[i].name_n);
         buf_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"moirae\","
                        "\"moirai\":{\"capabilities\":{\"client_tools\":%s,\"mcp_orchestration\":%s,"
-                       "\"history_memory\":%s,\"compaction\":%s,\"reasoning_control\":%s}}}",
+                       "\"history_memory\":%s,\"compaction\":%s,\"reasoning_control\":%s,\"vision\":%s}}}",
                    (long)time(NULL), caps.client_tools ? "true" : "false",
                    caps.mcp_orchestration ? "true" : "false", caps.history_memory ? "true" : "false",
-                   caps.compaction ? "true" : "false", caps.reasoning_control ? "true" : "false");
+                   caps.compaction ? "true" : "false", caps.reasoning_control ? "true" : "false",
+                   caps.vision ? "true" : "false");
     }
 
     buf_puts(&b, "]}");

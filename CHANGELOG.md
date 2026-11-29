@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added (Qwen3.8-27B reads pictures through the gateways)
+
+- **`image_url` content parts in user messages** (base64 `data:image/...` URLs only; PNG, JPEG, GIF, WebP, BMP, TIFF;
+  16 MiB each, 16 per request) for models with the new `vision` capability, in both gateways. The request body
+  limit is now 32 MiB (was 1 MiB). The bytes live in a bounded in-memory store under their SHA-256 (`moirai/images.py`,
+  `src/images.c`); messages and conversation records hold a marker (U+E002, 32 hex digits, U+E003), which text from a
+  client or a reply can never make. The prompt carries the picture as `FS name SUB`; the gateway leaves the file in
+  `<session>/images/incoming/<name>` first. Summaries and history searches see "[picture]", and the window is
+  charged 1,282 tokens a picture. Pictures in other roles, for a model without `vision`, malformed or too many are
+  HTTP 400 with the same message in both. The C gateway now also rejects content parts that are not text or
+  pictures (it used to drop them), as the Python gateway did.
+
 ### Added (`MOIRAE_PATH` and `MOIRAI_PATH`: move the trees for debugging, sandboxing and tests)
 
 - **`MOIRAI_PATH` (default `~/.moirai`) and `MOIRAE_PATH` (default `~/.moirae`) set where the gateways keep

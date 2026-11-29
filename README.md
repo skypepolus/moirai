@@ -51,7 +51,7 @@ RWKV-7 selects FP16 or Q8_0 from its weights file (`MOIRAE_RWKV7_WEIGHTS`), so
 discovery lists the FP16 file under `~/.moirae/weights`.
 
 `GET /v1/models` reports what each model supports under `moirai.capabilities`
-(`client_tools`, `mcp_orchestration`, `history_memory`, `compaction` and `reasoning_control`), in both
+(`client_tools`, `mcp_orchestration`, `history_memory`, `compaction`, `reasoning_control` and `vision`), in both
 gateways. Client-owned tools and MCP orchestration are available for Granite 4.0 H
 Small and for RWKV-7, in both gateways (history search is Granite's alone). A request with tools for any other model is refused
 with HTTP 400 (before, the C gateway ignored the tools and the Python gateway
@@ -66,6 +66,18 @@ reply holds the reasoning, then `</think>`, then the answer. The thinking choice
 a live session too (a later turn goes to it as a continuation of the history, not a new prompt). The effort is
 part of the system turn that opens a conversation, so another effort starts a new engine session, and a
 managed conversation keeps the effort of its first turn.
+
+**Qwen3.8-27B reads pictures.** A model with `vision` takes `image_url` parts in user messages, as OpenAI
+clients send them: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` (or the URL as a
+string), mixed with text parts in the order they should be read. Only base64 `data:` URLs are taken (PNG, JPEG, GIF,
+WebP, BMP or TIFF; the gateway never fetches a URL), at most 16 MiB each and 16 to a request; a request may be up
+to 32 MiB. The gateway keeps the bytes in a bounded in-memory store under their SHA-256, leaves the picture in the
+engine session when it sends the prompt, and the engine's input frontend turns it into the model's picture tokens
+(`FS name SUB`, see `ananke/docs/PROTOCOL.md`). Conversation records hold a short marker, never the bytes. A picture
+in any other role, a request with pictures for a model without `vision`, and anything else that is not allowed is an
+HTTP 400. Summaries and searches see "[picture]" where a message had one, and the window is charged up to 1,282 tokens
+a picture; a conversation whose pictures the gateway no longer holds (after a restart) cannot be replayed into a new
+engine session, and the client sends them again.
 
 `/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
 active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
@@ -855,7 +867,7 @@ a longer conversation needs `transfer`.
 
 ## Limits
 
-- Image/multimodal content and sampling parameters are not supported. Tool
+- Video input and sampling parameters are not supported; pictures are (Qwen3.8 only, see above). Tool
   messages are accepted only for Granite-H client-owned tool continuation; the
   Python gateway rejects unsupported message content instead of silently
   dropping it.

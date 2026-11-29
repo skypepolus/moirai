@@ -71,7 +71,7 @@ elif role == "input":
                 f.write(meta)
         with open(frames_path, "ab") as f:
             f.write(data)
-        segments = []
+        segments, taken = [], []
         index = 1
         while index < len(data) - 1:
             kind = data[index]
@@ -79,8 +79,22 @@ elif role == "input":
             segment = data[index + 1:end]
             if kind == 0x1f:
                 segment = bytes([int(segment[2:], 16)])
+            elif kind == 0x1c:
+                # A picture: the gateway must have left it where the frontend reads it. Like the frontend, the
+                # fake takes the files away once the whole message is read, notes the pictures, and the prompt
+                # shows "<picture NAME>".
+                incoming = os.path.join(d, "images", "incoming", segment.decode())
+                with open(incoming, "rb") as picture:
+                    size = len(picture.read())
+                taken.append(incoming)
+                with open(os.path.join(d, "pictures"), "a") as f:
+                    f.write("%s %d\n" % (segment.decode(), size))
+                segment = b"<picture " + segment + b">"
             segments.append(segment)
             index = end + 1
+        for incoming in taken:
+            if os.path.exists(incoming):
+                os.remove(incoming)
         text = b"".join(segments).decode("utf-8", "replace")
         limit = os.environ.get("FAKE_MOIRAE_MAX_PROMPT")
         reject = os.environ.get("FAKE_MOIRAE_REJECT")
