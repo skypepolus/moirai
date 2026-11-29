@@ -460,6 +460,36 @@ down; other requests cannot replace it. Release an ordinary active gateway sessi
 before starting a managed one. Standard OpenAI-compatible requests retain
 their existing transcript-based behavior when no managed session is active.
 
+### Settings from the ananke dashboard (environment)
+
+The [ananke dashboard](../ananke/docs/DASHBOARD.md) keeps a default system prompt and a built-in MCP selection for
+each installation and passes them to a gateway in its environment. Both gateways read them the same way
+(`moirai/settings.py`, `src/settings.c`; `tests/test_settings_parity.py` keeps them equal), and neither needs the
+dashboard: any launcher can set them.
+
+- **`MOIRAI_DEFAULT_SYSTEM_FILE`** names a UTF-8 text file (at most 64 KiB; leading and trailing space and newlines
+  are trimmed). Its content becomes the system message of every **new managed conversation** (`moirai_session_id`
+  `new`) that has none, and replaces the catalog's `default_system` there. The message is copied into the
+  conversation record, so editing the file never changes a conversation that exists, and a gateway reads the file for
+  each new conversation, so an edit applies without a restart. A missing, empty, oversized or non-UTF-8 file means no
+  prompt (the last two are reported on stderr). Plain requests, with no `moirai_session_id`, are not given it, and a
+  template that has no system turn ignores it as it would a client's system message.
+- **`MOIRAI_BUILTIN_MCP`** lists, comma-separated, the built-in MCP servers that are on: `clock`, `timers`,
+  `reflection`. Unset leaves the configuration file alone. When set (an empty value means none), exactly those
+  servers are on: each listed server is added to `mcp_servers` as the program `moirai-<name>` in `$MOIRAI_PATH/bin`
+  (`make install`; a missing program stops the gateway with a message), its tools are added to the
+  `mcp_orchestration` of every model that can orchestrate (and `wakeups` is added for `timers`), and the servers that
+  are not listed are removed with their tools and, for `timers`, `wakeups`. The reflection scratchpad keeps its state
+  in `$MOIRAI_PATH/reflection/scratchpad.json`. The C gateway has no wake-ups yet, so `timers` stops it with a message.
+- **`--print-config`** prints the configuration, with `MOIRAI_BUILTIN_MCP` applied, as canonical JSON and exits (both
+  gateways), which is how to see what a selection does.
+
+The dashboard can also change the system prompt of a conversation that no gateway has open: it takes the same
+`conversation.lock` a gateway takes, rewrites the first message and clears the engine links' revision and digest, so
+the next turn replays the conversation into a new engine session (`tests/test_gateway.py` checks both gateways accept
+and replay such an edit). It refuses a conversation that cannot be replayed (tool calls, model-specific control
+tokens, an unfinished turn).
+
 ## Local MCP tools
 
 The optional Python MCP CLI starts one configured local stdio server per

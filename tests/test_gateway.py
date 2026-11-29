@@ -343,7 +343,8 @@ class WireTests(unittest.TestCase):
                 self.assertIn("<|im_start|>system\nrule<|im_end|>", rendered)
 
 
-class GatewayTests(unittest.TestCase):
+class GatewayHarness(unittest.TestCase):
+    """Starts the Python gateway in this process, or the C binary when MOIRAI_BIN names it."""
     def active(self):
         return sorted(d for d in os.listdir(self.tmp.name)
                       if not os.path.exists(os.path.join(self.tmp.name, d, "stop")))
@@ -418,6 +419,18 @@ class GatewayTests(unittest.TestCase):
                                      {"Content-Type": "application/json"})
         return urllib.request.urlopen(req, timeout=30).read().decode()
 
+    def converse(self, text, session_id="new"):
+        """One managed turn, then the conversation is released; returns its ID and its messages."""
+        reply = json.loads(self.post([{"role": "user", "content": text}], moirai_session_id=session_id))
+        session_id = reply["moirai_session_id"]
+        request = urllib.request.Request(self.url + "/v1/moirai/sessions/" + session_id + "/release",
+                                         b"{}", {"Content-Type": "application/json"})
+        urllib.request.urlopen(request).close()
+        record = json.loads((Path(self.ownership.name) / session_id / "conversation.json").read_text())
+        return session_id, [(m["role"], m["content"]) for m in record["messages"]]
+
+
+class GatewayTests(GatewayHarness):
     def test_models_and_completion(self):
         models = json.load(urllib.request.urlopen(self.url + "/v1/models"))
         self.assertEqual(models["data"][0]["id"], "fake")
@@ -1293,6 +1306,93 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post([{"role": "assistant", "content": "hi"}])
         self.assertEqual(ctx.exception.code, 400)
+
+
+class DefaultSystemTests(GatewayHarness):
+    """MOIRAI_DEFAULT_SYSTEM_FILE, which the ananke dashboard sets, opens each new managed conversation."""
+
+    def setUp(self):
+        self.prompts = tempfile.TemporaryDirectory()
+        self.addCleanup(self.prompts.cleanup)
+        self.prompt = Path(self.prompts.name) / "system.txt"
+        patcher = mock.patch.dict(os.environ, {"MOIRAI_DEFAULT_SYSTEM_FILE": str(self.prompt)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def test_the_prompt_is_copied_into_a_new_conversation_only(self):
+        self.prompt.write_text("  Answer in one word.\n\n", encoding="utf-8")
+        first, messages = self.converse("one")
+        self.assertEqual(messages[:2], [("system", "Answer in one word."), ("user", "one")])
+        self.assertIn("[system]\nanswer in one word.\n\n[user]\none", messages[2][1].lower())    # the engine got it
+        self.prompt.write_text("Answer in French.", encoding="utf-8")
+        _, other = self.converse("two")
+        self.assertEqual(other[0], ("system", "Answer in French."))
+        _, again = self.converse("three", first)
+        self.assertEqual(again[0], ("system", "Answer in one word."))     # a conversation keeps its own
+        self.assertEqual(len(again), 5)
+
+    def test_no_prompt_changes_nothing(self):
+        for content in (None, "", " \n\t "):
+            if content is None:
+                self.prompt.unlink(missing_ok=True)
+            else:
+                self.prompt.write_text(content)
+            self.assertEqual(self.converse("hello")[1][0], ("user", "hello"))
+
+    def test_unusable_prompt_is_ignored(self):
+        self.prompt.write_bytes(b"\xff\xfe not utf-8")
+        self.assertEqual(self.converse("hello")[1][0], ("user", "hello"))
+        self.prompt.write_bytes(b"x" * (64 * 1024 + 1))
+        self.assertEqual(self.converse("hello")[1][0], ("user", "hello"))
+        self.prompt.write_bytes(b"x" * (64 * 1024))
+        self.assertEqual(len(self.converse("hello")[1][0][1]), 64 * 1024)
+
+    def test_a_plain_request_is_not_given_the_prompt(self):
+        self.prompt.write_text("Answer in one word.")
+        reply = json.loads(self.post([{"role": "user", "content": "plain"}]))
+        self.assertEqual(reply["choices"][0]["message"]["content"], "echo: plain")
+        self.assertNotIn("moirai_session_id", reply)
+
+
+class DashboardEditTests(GatewayHarness):
+    """The ananke dashboard edits the system prompt of a conversation that no gateway has open."""
+
+    def test_an_edited_conversation_is_replayed_with_the_new_prompt(self):
+        sys.path.insert(0, str(ROOT.parent / "ananke" / "tools"))
+        from dashboard import sessions
+        from moirai.conversation import Conversation
+        tree = tempfile.TemporaryDirectory()
+        self.addCleanup(tree.cleanup)
+        os.symlink(self.ownership.name, os.path.join(tree.name, "session"))   # <moirai tree>/session
+        if not self.proc:    # the Python gateway replays only the templates it can reproduce
+            self.coordinator.models["fake"]["chat_template"] = "qwen2.5-32b"
+        first, _ = self.converse("one")
+        self.assertTrue(sessions.set_system(tree.name, first, "Reply in Latin."))
+        conversation = Conversation(self.ownership.name, first)    # the gateway's own validation accepts it
+        try:
+            self.assertEqual(conversation.messages()[0], ("system", "Reply in Latin."))
+            self.assertEqual(conversation.data["links"][0]["digest"], None)
+        finally:
+            conversation.close()
+        _, after = self.converse("two", first)
+        self.assertEqual([role for role, _ in after], ["system", "user", "assistant", "user", "assistant"])
+        self.assertEqual(after[0], ("system", "Reply in Latin."))
+        # the engine was given the whole conversation, the new prompt in it, not just the new question
+        self.assertIn("reply in latin.", after[4][1].lower())
+        self.assertIn("one", after[4][1])
+
+    def test_a_conversation_that_is_open_cannot_be_edited(self):
+        sys.path.insert(0, str(ROOT.parent / "ananke" / "tools"))
+        from dashboard import sessions
+        tree = tempfile.TemporaryDirectory()
+        self.addCleanup(tree.cleanup)
+        os.symlink(self.ownership.name, os.path.join(tree.name, "session"))
+        reply = json.loads(self.post([{"role": "user", "content": "open"}], moirai_session_id="new"))
+        with self.assertRaises(sessions.SessionError):
+            sessions.set_system(tree.name, reply["moirai_session_id"], "Too late.")
+        listed = sessions.conversations(tree.name)
+        self.assertEqual([(c["active"], c["editable"]) for c in listed], [(True, False)])
 
 
 if __name__ == "__main__":

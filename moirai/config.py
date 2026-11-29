@@ -7,6 +7,7 @@ import os
 import shutil
 
 from . import paths
+from .settings import apply_builtin_mcp
 from .coordinator import Coordinator
 from .mcp_cli import MCPCommandError
 from .mcp_registry import MCPRegistry
@@ -20,6 +21,8 @@ MODEL_COMMANDS = (
 def load(path):
     with open(path, encoding="utf-8") as source:
         config = json.load(source)
+    if isinstance(config, dict) and isinstance(config.get("models"), dict):
+        apply_builtin_mcp(config)    # MOIRAI_BUILTIN_MCP, set by the dashboard; validated like the rest
     validate(config)
     return config
 

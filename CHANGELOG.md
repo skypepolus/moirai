@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added (settings from the ananke dashboard)
+
+- **`MOIRAI_DEFAULT_SYSTEM_FILE`**: the file's text opens every new managed conversation that has no system message,
+  replacing the catalog's default; it is copied into the conversation and read for each new one. In both gateways
+  (`moirai/settings.py`, `src/settings.c`; the C gateway now writes it into its conversation record too).
+- **`MOIRAI_BUILTIN_MCP`**: the built-in MCP servers that are on (`clock`, `timers`, `reflection`), applied to the
+  configuration at load: servers added or removed, their tools added to or removed from every model that can
+  orchestrate, `wakeups` for `timers`. The C gateway refuses `timers` (it has no wake-ups). **`--print-config`** in
+  both gateways prints the result. `tests/test_settings.py`, `tests/test_settings_parity.py` and
+  `DefaultSystemTests` / `DashboardEditTests` in `tests/test_gateway.py` (run against both gateways) cover them.
+- `tests/test_gateway.py`'s `GatewayHarness` holds what `GatewayTests` shared with the new test classes.
+
 ### Added (`make install` for Moirai)
 
 - **`make install` and `make uninstall`** copy the built `moirai`, `moirai-reflection`, `moirai-timers` and

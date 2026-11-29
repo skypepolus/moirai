@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .coordinator import (
     BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
-from . import images, model_registry
+from . import images, model_registry, settings
 from .chat_templates import CATALOG, QWEN3_5_EFFORT, capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
@@ -562,6 +562,8 @@ def main(argv=None):
                         help="show every supported model and what is installed")
     parser.add_argument("--discover", action="store_true",
                         help="print a configuration for the installed models and exit")
+    parser.add_argument("--print-config", action="store_true",
+                        help="print the configuration with MOIRAI_BUILTIN_MCP applied, as canonical JSON, and exit")
     args = parser.parse_args(argv)
     if args.list_models or args.discover:
         try:
@@ -571,6 +573,16 @@ def main(argv=None):
         return _list_models(prefix) if args.list_models else _discover(prefix)
     if not args.config:
         parser.error("--config is required to run the gateway")
+    if args.print_config:
+        try:
+            with open(args.config, encoding="utf-8") as source:
+                config = json.load(source)
+            if isinstance(config, dict) and isinstance(config.get("models"), dict):
+                settings.apply_builtin_mcp(config)
+        except (OSError, ValueError) as exc:
+            parser.error("invalid configuration: %s" % exc)
+        print(json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+        return 0
     try:
         config = load_config(args.config)
     except (OSError, ValueError, TypeError, KeyError) as exc:

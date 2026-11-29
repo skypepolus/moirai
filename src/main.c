@@ -28,6 +28,7 @@
 #include "history.h"
 #include "registry.h"
 #include "json.h"
+#include "settings.h"
 #include "wire.h"
 
 #define MAX_HEADER 65536
@@ -135,26 +136,72 @@ static JVal* load_catalog(void) {
     return catalog;
 }
 
-static int load_config(const char* path, char** host, int* port) {
-    config_path = strdup(path);
+/* The configuration file's text with MOIRAI_BUILTIN_MCP applied (see settings.h). 0, or -1 with a message printed. */
+static int config_text(const char* path, const JVal* catalog, Buf* text) {
     FILE* f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "moirai: cannot open %s: %s\n", path, strerror(errno));
         return -1;
     }
-    Buf text = {0};
     char tmp[4096];
     size_t n;
-    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) buf_put(&text, tmp, n);
+    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) buf_put(text, tmp, n);
     fclose(f);
+    Buf applied = {0};
+    char why[512];
+    int rc = settings_apply_builtin_mcp(catalog, text->p ? text->p : "", text->n, &applied, why, sizeof why);
+    if (rc < 0) {
+        fprintf(stderr, "moirai: %s\n", why);
+        buf_free(&applied);
+        return -1;
+    }
+    if (rc > 0) {
+        buf_free(text);
+        *text = applied;
+    }
+    return 0;
+}
+
+static int print_config(const char* path) {
+    JVal* catalog = load_catalog();
+    Buf text = {0};
+    if (config_text(path, catalog, &text) != 0) {
+        json_free(catalog);
+        return 1;
+    }
+    JVal* root = json_parse(text.p ? text.p : "", text.n);
+    if (!root) {
+        fprintf(stderr, "moirai: %s: not valid JSON\n", path);
+        buf_free(&text);
+        json_free(catalog);
+        return 1;
+    }
+    Buf canonical = {0};
+    json_put_canonical(&canonical, root);
+    printf("%s\n", canonical.p ? canonical.p : "");
+    buf_free(&canonical);
+    json_free(root);
+    buf_free(&text);
+    json_free(catalog);
+    return 0;
+}
+
+static int load_config(const char* path, char** host, int* port) {
+    config_path = strdup(path);
+    JVal* catalog = load_catalog();
+    Buf text = {0};
+    if (config_text(path, catalog, &text) != 0) {
+        json_free(catalog);
+        return -1;
+    }
     JVal* root = json_parse(text.p ? text.p : "", text.n);
     buf_free(&text);
     const JVal* models = json_get(root, "models");
     if (!root || !models || models->type != J_OBJ || models->count == 0) {
         fprintf(stderr, "moirai: %s: expected an object with a non-empty \"models\"\n", path);
+        json_free(catalog);
         return -1;
     }
-    JVal* catalog = load_catalog();
     {
         char registry_error[256];
         if (mcp_registry_load(root, &mcp_registry, registry_error, sizeof registry_error) != 0) {
@@ -1901,13 +1948,13 @@ static void on_signal(int sig) {
 }
 
 #define GATEWAY_USAGE \
-    "usage: %s --config FILE [--host ADDR] [--port N] [--check-config]\n" \
+    "usage: %s --config FILE [--host ADDR] [--port N] [--check-config|--print-config]\n" \
     "       %s --list-models|--discover [--prefix DIR]\n" \
     "       %s --config FILE --gc-sessions [--delete] [--min-age-days N] [--other-ownership-root DIR]\n"
 
 int main(int argc, char** argv) {
     const char* config = NULL;
-    int check_config = 0;
+    int check_config = 0, show_config = 0;
     char* host = NULL;
     int port = 0;
     const char* prefix = NULL;
@@ -1927,6 +1974,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = strdup(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--check-config")) check_config = 1;
+        else if (!strcmp(argv[i], "--print-config")) show_config = 1;
         else {
             fprintf(stderr, GATEWAY_USAGE, argv[0], argv[0], argv[0]);
             return 2;
@@ -1945,6 +1993,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, GATEWAY_USAGE, argv[0], argv[0], argv[0]);
         return 2;
     }
+    if (show_config) return print_config(config);
     pthread_mutex_init(&coord.lock, NULL);
     pthread_mutex_init(&coord.admission, NULL);
     pthread_cond_init(&coord.admission_cond, NULL);

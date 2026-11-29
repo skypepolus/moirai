@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include "coord.h"
+#include "settings.h"
 #include "engine_gc.h"
 #include "proc.h"
 
@@ -529,6 +530,34 @@ static void write_managed_conversation(Coord* c, ChatMessage* messages,
     buf_free(&out);
 }
 
+/* A new managed conversation opens with the dashboard's default system prompt (settings.h), unless the messages
+ * already hold a system message. Returns `incoming` itself when there is nothing to add. */
+static ChatMessage* with_default_system(ChatMessage* incoming, size_t n, size_t* total) {
+    *total = n;
+    size_t length = 0;
+    char* system = settings_default_system(&length);
+    if (!system) return incoming;
+    for (size_t i = 0; i < n; i++) {
+        if (incoming[i].role_n == 6 && !memcmp(incoming[i].role, "system", 6)) {
+            free(system);
+            return incoming;
+        }
+    }
+    ChatMessage* combined = calloc(n + 1, sizeof *combined);
+    combined[0].role = str_dup_n("system", 6);
+    combined[0].role_n = 6;
+    combined[0].content = system;
+    combined[0].content_n = length;
+    for (size_t i = 0; i < n; i++) {
+        combined[i + 1].role = str_dup_n(incoming[i].role, incoming[i].role_n);
+        combined[i + 1].content = str_dup_n(incoming[i].content, incoming[i].content_n);
+        combined[i + 1].role_n = incoming[i].role_n;
+        combined[i + 1].content_n = incoming[i].content_n;
+    }
+    *total = n + 1;
+    return combined;
+}
+
 static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
                                      size_t* total) {
     if (c->managed && c->cur && c->cur->nmessages) {
@@ -563,10 +592,7 @@ static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              c->ownership_root, c->managed_id);
     FILE* file = fopen(path, "rb");
-    if (!file) {
-        *total = n;
-        return incoming;
-    }
+    if (!file) return with_default_system(incoming, n, total);   /* a new conversation */
     Buf text = {0};
     char tmp[4096];
     size_t bytes;
@@ -575,6 +601,11 @@ static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
     fclose(file);
     JVal* root = json_parse(text.p ? text.p : "", text.n);
     const JVal* messages = json_get(root, "messages");
+    if (messages && messages->type == J_ARR && messages->count == 0) {
+        json_free(root);
+        buf_free(&text);
+        return with_default_system(incoming, n, total);
+    }
     if (!messages || messages->type != J_ARR) {
         json_free(root);
         buf_free(&text);

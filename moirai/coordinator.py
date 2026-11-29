@@ -13,6 +13,7 @@ import threading
 import time
 
 from . import images, paths, wire
+from .settings import default_system
 from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, continuation_segments,
                              render as render_chat_template, render_segments)
 from .conversation import Conversation
@@ -786,9 +787,14 @@ class Coordinator:
             canonical = list(messages)
         spec = CATALOG.get(template, {})
         if (not conversation.data["messages"] and not reuse
-                and spec.get("style") == "chatml" and spec.get("default_system")
                 and not any(role == "system" for role, _ in canonical)):
-            canonical.insert(0, ("system", spec["default_system"]))
+            # The dashboard's default prompt is copied into a new managed conversation; the catalog's default
+            # is written down only for ChatML, whose other styles add theirs when they render.
+            system = default_system() if session_id is not None else None
+            if system is None and spec.get("style") == "chatml":
+                system = spec.get("default_system")
+            if system:
+                canonical.insert(0, ("system", system))
         return canonical
 
     def _run_turn(self, session, conversation, template, messages, canonical,
