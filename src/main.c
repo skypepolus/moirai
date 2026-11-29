@@ -22,6 +22,7 @@
 #include "compaction.h"
 #include "coord.h"
 #include "engine_gc.h"
+#include "events.h"
 #include "images.h"
 #include "mcp.h"
 #include "proc.h"
@@ -833,6 +834,78 @@ static int discover_mcp_tools(const Model* model, ClientTool* tools) {
         return found == model->mcp.nselected ? (int)found : -1;
     }
 
+/* ---- tool-call events (GET /v1/moirai/events) ---- */
+
+static double seconds_since(const struct timespec* start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)(now.tv_sec - start->tv_sec) + (double)(now.tv_nsec - start->tv_nsec) / 1e9;
+}
+
+static void put_event_common(Buf* fields, unsigned long call, const char* conversation, const Model* model,
+                             const char* tool) {
+    buf_printf(fields, "\"call\":%lu,\"conversation\":", call);
+    json_put_string(fields, conversation, strlen(conversation));
+    buf_puts(fields, ",\"model\":");
+    json_put_string(fields, model->name, model->name_n);
+    buf_puts(fields, ",\"tool\":");
+    json_put_string(fields, tool, strlen(tool));
+}
+
+/* `key`: the text (cut to what an event carries) and whether it was cut. */
+static void put_event_text(Buf* fields, const char* key, const char* text, size_t n) {
+    size_t kept = events_clip(text, n);
+    buf_printf(fields, ",\"%s\":", key);
+    json_put_string(fields, text, kept);
+    buf_puts(fields, kept < n ? ",\"truncated\":true" : ",\"truncated\":false");
+}
+
+/* `arguments` as compact JSON when it parses (as python's json.dumps writes it), else as it came. */
+static void publish_tool_call(const Model* model, const char* conversation, unsigned long call, const char* tool,
+                              const char* arguments, size_t arguments_n) {
+    Buf fields = {0}, compact = {0};
+    JVal* parsed = json_parse(arguments, arguments_n);
+    if (parsed) json_put_value(&compact, parsed);
+    else buf_put(&compact, arguments, arguments_n);
+    json_free(parsed);
+    put_event_common(&fields, call, conversation, model, tool);
+    put_event_text(&fields, "arguments", compact.p ? compact.p : "", compact.n);
+    events_publish("tool_call", conversation, fields.p);
+    buf_free(&fields);
+    buf_free(&compact);
+}
+
+static void publish_tool_result(const Model* model, const char* conversation, unsigned long call, const char* tool,
+                                int ok, const struct timespec* started, const char* text, size_t text_n) {
+    Buf fields = {0};
+    put_event_common(&fields, call, conversation, model, tool);
+    buf_printf(&fields, ",\"ok\":%s,\"seconds\":%.3f", ok ? "true" : "false", seconds_since(started));
+    put_event_text(&fields, "result", text, text_n);
+    events_publish("tool_result", conversation, fields.p);
+    buf_free(&fields);
+}
+
+/* What an MCP call returned, as the event shows it: the "result" of the helper's answer as compact JSON, and whether
+ * it says the tool succeeded (no "isError": true). */
+static void tool_result_text(const Buf* raw, Buf* shown, int* ok) {
+    JVal* parsed = json_parse(raw->p ? raw->p : "", raw->n);
+    const JVal* result = json_get(parsed, "result");
+    if (!result) result = parsed;
+    if (result) json_put_value(shown, result);
+    else buf_put(shown, raw->p ? raw->p : "", raw->n);
+    const JVal* flag = json_get(result, "isError");
+    *ok = !(flag && flag->type == J_BOOL && flag->boolean);
+    json_free(parsed);
+}
+
+/* Whether a JSON object has the member `key` (a history search that failed reports {"error": ...}). */
+static int json_has_key(const char* text, size_t n, const char* key) {
+    JVal* parsed = json_parse(text, n);
+    int has = json_get(parsed, key) != NULL;
+    json_free(parsed);
+    return has;
+}
+
 static int execute_mcp_tool(const char* qualified, const char* arguments,
                                 Buf* result, char* err, size_t errlen) {
         char server_name[256];
@@ -1530,6 +1603,10 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))
             fprintf(stderr, "moirai: tool call %s %.*s\n", r.call_name, (int)r.call_arguments_n, r.call_arguments);
         Buf helper_result = {0}, followup = {0};
+        unsigned long call_number = events_next_call();
+        struct timespec call_started;
+        clock_gettime(CLOCK_MONOTONIC, &call_started);
+        const char* conversation = managed ? managed : "";
         char suspended_id[64] = "";
         int suspended = should_suspend_model(model) &&
                         coord_suspend(&coord, suspended_id, sizeof suspended_id,
@@ -1537,6 +1614,12 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (is_history) {
             JVal* args = json_parse(r.call_arguments, r.call_arguments_n);
             const char* query = json_str(json_get(args, "query"));
+            Buf shown = {0};
+            buf_puts(&shown, "{\"query\":");
+            json_put_string(&shown, query ? query : "", query ? strlen(query) : 0);
+            buf_putc(&shown, '}');
+            publish_tool_call(model, conversation, call_number, HISTORY_TOOL, shown.p, shown.n);
+            buf_free(&shown);
             JVal* history_config = json_parse(model->history_json, model->history_json_n);
             char history_error[512] = "";
             int history_rc;
@@ -1553,15 +1636,30 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             json_free(history_config);
             if (history_rc != 0) {
                 rc = -1;
-                buf_free(&helper_result);
                 snprintf(err, sizeof err, "history retrieval failed: %s", history_error);
+                publish_tool_result(model, conversation, call_number, HISTORY_TOOL, 0, &call_started, err,
+                                    strlen(err));
+                buf_free(&helper_result);
                 break;
             }
-        } else if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result,
-                                    err, sizeof err) != 0) {
-            rc = -1;
-            buf_free(&helper_result);
-            break;
+            publish_tool_result(model, conversation, call_number, HISTORY_TOOL,
+                                !json_has_key(helper_result.p ? helper_result.p : "", helper_result.n, "error"),
+                                &call_started, helper_result.p ? helper_result.p : "", helper_result.n);
+        } else {
+            publish_tool_call(model, conversation, call_number, r.call_name, r.call_arguments, r.call_arguments_n);
+            if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result, err, sizeof err) != 0) {
+                publish_tool_result(model, conversation, call_number, r.call_name, 0, &call_started, err,
+                                    strlen(err));
+                rc = -1;
+                buf_free(&helper_result);
+                break;
+            }
+            Buf shown_result = {0};
+            int tool_ok;
+            tool_result_text(&helper_result, &shown_result, &tool_ok);
+            publish_tool_result(model, conversation, call_number, r.call_name, tool_ok, &call_started,
+                                shown_result.p ? shown_result.p : "", shown_result.n);
+            buf_free(&shown_result);
         }
         if (suspended &&
             coord_resume(&coord, model, suspended_id, err, sizeof err) != 0) {
@@ -1789,6 +1887,52 @@ static int read_request(int fd, char* method, size_t mlen, char* path, size_t pl
     return 0;
 }
 
+/* GET /v1/moirai/events: server-sent events; ?conversation=ID follows one conversation (see events.h). `request_line`
+ * is the request's first line ("GET /v1/moirai/events?conversation=ID HTTP/1.1"), which keeps the query. */
+static void handle_events(Conn* c, const char* request_line) {
+    char wanted[SESSION_ID_LEN + 1] = "";
+    int filtered = 0;
+    const char* query = strchr(request_line, '?');
+    const char* given = query ? strstr(query, "conversation=") : NULL;
+    if (given) {
+        given += strlen("conversation=");
+        size_t n = strcspn(given, "& ");
+        int valid = n == SESSION_ID_LEN;
+        for (size_t i = 0; valid && i < n; i++) valid = isxdigit((unsigned char)given[i]) != 0;
+        if (!valid) {
+            respond_error(c, 400, "Bad Request", "conversation must be a 16-digit session ID");
+            return;
+        }
+        for (size_t i = 0; i < n; i++) wanted[i] = (char)toupper((unsigned char)given[i]);
+        filtered = 1;
+    }
+    Buf head = {0};
+    buf_puts(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                    "Connection: close\r\n");
+    buf_puts(&head, CORS);
+    buf_puts(&head, "\r\n: moirai events\n\n");
+    write_all(c, head.p, head.n);
+    buf_free(&head);
+    unsigned long cursor = events_newest();
+    int idle = 0;
+    while (!stop_requested && c->alive) {
+        Event event;
+        if (events_next(&cursor, filtered ? wanted : NULL, 1000, &event)) {
+            Buf frame = {0};
+            buf_printf(&frame, "id: %lu\nevent: %s\ndata: ", event.sequence, event.type);
+            buf_puts(&frame, event.json);
+            buf_puts(&frame, "\n\n");
+            write_all(c, frame.p, frame.n);
+            buf_free(&frame);
+            events_free(&event);
+            idle = 0;
+        } else if (++idle >= 15) {
+            write_all(c, LIT(": keepalive\n\n")); /* also how a closed connection is noticed */
+            idle = 0;
+        }
+    }
+}
+
 static void* serve(void* arg) {
     Conn c = {(int)(intptr_t)arg, 1, NULL};
     Buf in = {0};
@@ -1890,6 +2034,8 @@ static void* serve(void* arg) {
             buf_free(&b);
         } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
             handle_models(&c);
+        } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/events")) {
+            handle_events(&c, in.p);
         } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/session")) {
             Buf b = {0};
             const char* sid = coord_managed_id(&coord);

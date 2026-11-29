@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -353,6 +354,8 @@ class Coordinator:
         self.mcp_servers = mcp_servers or {}
         self.wakeups = wakeups  # the validated `wakeups` section (wakeups.validate_config), or None
         self._wake_turn = False  # a wake-up's turn is running: its tool calls may not arm another
+        self.events = None  # the EventBus of GET /v1/moirai/events, set by the server
+        self._tool_calls = itertools.count(1)
         self._lock = threading.Lock()
         self._admission = threading.Condition()
         self._queue_limit = queue_limit
@@ -901,6 +904,7 @@ class Coordinator:
         from . import history_memory
 
         evidence["attempted"] = True
+        started = self._tool_started(session, history_memory.TOOL_NAME, {"query": query})
         session, suspended = self._suspend_for_memory_pressure(session)
         try:
             history_memory.update_index(self.ownership_root, conversation.id, memory)
@@ -927,6 +931,7 @@ class Coordinator:
                         evidence["best"] = found
                 except (OSError, ValueError, RuntimeError) as exc:
                     yield ("warning", "history evidence verification failed: %s" % exc)
+        self._tool_finished(session, started, history_memory.TOOL_NAME, "error" not in result, result)
         tool_events.append({"name": history_memory.TOOL_NAME,
                             "arguments": {"query": query}, "result": result})
         if suspended:
@@ -1008,12 +1013,48 @@ class Coordinator:
             raise EngineError("the backend failed while generating")
         return {"text": "".join(text), "finish": finish}
 
+    EVENT_TEXT_BYTES = 2000
+
+    @staticmethod
+    def _event_text(value):
+        """`value` as compact JSON (or the text itself), cut to EVENT_TEXT_BYTES bytes: (text, was_cut)."""
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        data = text.encode("utf-8")
+        if len(data) <= Coordinator.EVENT_TEXT_BYTES:
+            return text, False
+        return data[:Coordinator.EVENT_TEXT_BYTES].decode("utf-8", "ignore"), True
+
+    def _tool_started(self, session, name, arguments):
+        """Publishes a model's tool call as it starts; returns what `_tool_finished` needs."""
+        call = next(self._tool_calls)
+        if self.events is not None:
+            text, cut = self._event_text(arguments)
+            self.events.publish({"type": "tool_call", "call": call, "conversation": self._conversation_id(),
+                                 "model": session.model, "tool": name, "arguments": text, "truncated": cut})
+        return call, time.monotonic()
+
+    def _tool_finished(self, session, started, name, ok, result):
+        """Publishes how a tool call ended: `ok`, and the result (or the error) as text."""
+        if self.events is None:
+            return
+        call, began = started
+        text, cut = self._event_text(result)
+        self.events.publish({"type": "tool_result", "call": call, "conversation": self._conversation_id(),
+                             "model": session.model, "tool": name, "ok": bool(ok),
+                             "seconds": round(time.monotonic() - began, 3), "result": text, "truncated": cut})
+
+    def _conversation_id(self):
+        return self._conversation.id if self._conversation is not None else ""
+
     def _mcp_round(self, session, registry, allowed, events, tool_events):
         """Runs the MCP tool a reply asked for and sends its result to the model."""
         from . import mcp_orchestration
 
+        started = None
+        name = None
         try:
             name, arguments = mcp_orchestration.parse_call(events, allowed)
+            started = self._tool_started(session, name, arguments)
             tool_started = time.monotonic()
             try:
                 result = mcp_orchestration.call(registry, name, arguments, self._wake_env(name))
@@ -1024,7 +1065,10 @@ class Coordinator:
             }, CATALOG.get(self.models.get(session.model, {}).get(
                 "chat_template", session.model), {}).get("style"))
         except (ValueError, OSError, RuntimeError) as exc:
+            if started is not None:
+                self._tool_finished(session, started, name, False, str(exc))
             raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+        self._tool_finished(session, started, name, not result["result"].get("isError"), result["result"])
         tool_events.append({"name": name, "arguments": arguments,
                             "result": result["result"]})
         session.send(wire.encode_segments(framed), raw=True)

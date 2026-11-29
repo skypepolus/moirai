@@ -690,8 +690,18 @@ named in the wake-up when it is armed, and that model answers. This needs a mana
 `GET /v1/moirai/events` is a server-sent event stream (`?conversation=ID` follows one conversation). Each event
 has `type` `wakeup` (`id`, `kind`, `conversation`, `model`, `note`, `due`, the model's `reply` and its `finish`)
 or `wakeup_failed` (the same and an `error`), and a `sequence` number; a comment line every 15 seconds keeps the
-connection open. A client that is not connected misses the event but the reply is in the conversation. The
-Python gateway has this; the C gateway does not yet.
+connection open. A client that is not connected misses the event but the reply is in the conversation. Only the
+Python gateway has wake-ups; both publish tool calls (below).
+
+**Tool calls.** Whenever a model calls an MCP tool or searches the conversation history, both gateways publish two
+events, sharing a `call` number: `tool_call` (`conversation`, `model`, `tool` as `server/tool` or
+`history_semantic_search`, `arguments` as compact JSON text, `truncated`) as the call starts, and `tool_result`
+(the same, `ok`, `seconds`, and `result` as text) as it ends. `ok` is false when the call could not be made or the
+tool reported `isError`. `arguments` and `result` are cut to 2,000 bytes (never inside a UTF-8 character), with
+`truncated` set. A gateway publishes to whoever is connected and keeps nothing; the events are in the stream only
+while a client reads it, and the full record is in the conversation (`tool_events`). The stream carries tool
+arguments and results, so with `auth_token_env` it needs the same bearer token as everything else.
+`tests/test_tool_events.py` runs both gateways against a real MCP server and compares the events.
 
 ### Read-only conversation history MCP server
 

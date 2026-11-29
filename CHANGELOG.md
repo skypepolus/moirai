@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added (tool calls on the event stream)
+
+- **`tool_call` and `tool_result` events** on `GET /v1/moirai/events` in both gateways, for every MCP tool call and
+  history search (`call` pairs them; `arguments` and `result` are cut to 2,000 bytes). The Python gateway always
+  has the stream now (it needed `wakeups` before); the C gateway gains the endpoint (`src/events.c`: a 256-event
+  ring, `?conversation=` filtering, a keepalive every 15 s) but still has no wake-ups. `tests/test_tool_events.py`.
+
 ### Added (settings from the ananke dashboard)
 
 - **`MOIRAI_DEFAULT_SYSTEM_FILE`**: the file's text opens every new managed conversation that has no system message,

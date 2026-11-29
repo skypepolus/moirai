@@ -4,7 +4,7 @@ CFLAGS ?= -O2
 CFLAGS += -std=c99 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -I$(ANANKE)/include
 LDLIBS = -lpthread -lsqlite3
 C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
-SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c $(TOKENIZER_SRC)
+SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c $(TOKENIZER_SRC)
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
@@ -63,7 +63,7 @@ test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	python3 -m unittest tests.test_registry_parity tests.test_wordpiece_parity tests.test_history_native
 	python3 -m unittest tests.test_reflection_mcp tests.test_timers_mcp tests.test_clock_mcp tests.test_wakeups tests.test_images
 	python3 -m unittest tests.test_model_registry tests.test_chat_template_oracle
-	python3 -m unittest tests.test_settings tests.test_settings_parity
+	python3 -m unittest tests.test_settings tests.test_settings_parity tests.test_tool_events
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config
 	python3 -m unittest tests.test_gateway.GatewayTests.test_non_loopback_config_requires_authentication_and_origins

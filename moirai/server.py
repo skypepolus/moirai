@@ -168,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
     default_model = None
     allowed_origins = None
     auth_token_env = None
-    events = None  # the EventBus of wake-ups, when `wakeups` is configured
+    events = None  # the EventBus of GET /v1/moirai/events: wake-ups and tool calls
     def log_message(self, fmt, *args):
         sys.stderr.write("moirai: " + fmt % args + "\n")
 
@@ -267,9 +267,10 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _events(self):
-        """Server-sent events of the gateway: a model's wake-up and what it answered (?conversation=ID filters)."""
+        """Server-sent events of the gateway: a model's wake-up and what it answered, and each tool call and its
+        result (?conversation=ID filters)."""
         if self.events is None:
-            return self._error(404, "wake-ups are not configured")
+            return self._error(404, "events are not available")
         wanted = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("conversation", [None])[0]
         if wanted is not None and not re.fullmatch(r"[0-9A-Fa-f]{16}", wanted):
             return self._error(400, "conversation must be a 16-digit session ID")
@@ -597,10 +598,12 @@ def main(argv=None):
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30), config.get("wakeups"))
     Handler.coordinator = coordinator
+    from .wakeups import EventBus
+    Handler.events = EventBus()    # wake-ups and tool calls are published on GET /v1/moirai/events
+    coordinator.events = Handler.events
     scheduler = None
     if config.get("wakeups"):
-        from .wakeups import EventBus, WakeScheduler
-        Handler.events = EventBus()
+        from .wakeups import WakeScheduler
         scheduler = WakeScheduler(coordinator, config["wakeups"], Handler.events)
     Handler.default_model = config.get("default_model") or next(iter(config["models"]))
     Handler.allowed_origins = config.get("allowed_origins")
