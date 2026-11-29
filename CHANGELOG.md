@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added (`MOIRAE_PATH` and `MOIRAI_PATH`: move the trees for debugging, sandboxing and tests)
+
+- **`MOIRAI_PATH` (default `~/.moirai`) and `MOIRAE_PATH` (default `~/.moirae`) set where the gateways keep
+  their files.** The default `ownership_root` is `$MOIRAI_PATH/session` and the default `session_root`
+  `$MOIRAE_PATH/session`; `--discover` and `--list-models` look under `$MOIRAE_PATH` (a generated
+  configuration keeps `~/.moirae` with its tilde when the variable is unset). An explicit `session_root`
+  or `ownership_root` in the configuration still wins. The Python (`moirai/paths.py`) and C gateways read
+  them alike, and the engines they start inherit them. A value that is not absolute is a configuration
+  error and is never replaced by the real tree; an empty one is the default. The C gateway now also
+  creates the missing parents of its ownership root, as the Python gateway did. The Python
+  `config validate` used `~/.moirae/session` as the default `ownership_root` too, and now checks the
+  right one.
+- **`MOIRAE_TMP` (default `/tmp`) moves the backends' KV-cache file** (`moirae-kv-<session>-<random>`, gigabytes),
+  the one scratch file that was outside both trees. Moirai needs no such variable: its atomic-write temporaries
+  sit next to their targets and the rest follow `TMPDIR`. `make models_all` now includes the Qwen3.8 engine,
+  which it had left out.
+
 ### Added (Qwen3.8-27B in the gateways: thinking, effort and compaction)
 
 - **A request chooses whether Qwen3.8 thinks and how hard.** `enable_thinking` and `reasoning_effort`

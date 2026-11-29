@@ -43,6 +43,7 @@ test: build/moirai build/test_mcp_client
 	python3 -m unittest discover -s tests -p test_history.py
 	python3 -m unittest discover -s tests -p test_history_vectors.py
 	python3 -m unittest discover -s tests -p test_filehash.py
+	python3 -m unittest discover -s tests -p test_paths.py
 	python3 -m unittest discover -s tests -p test_history_evidence.py
 	python3 -m unittest discover -s tests -p test_compaction.py
 	python3 -m unittest discover -s tests -p test_retrieval.py

@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 
+from . import paths
 from .conversation import Conversation
 from .ownership import OwnershipError, _private_directory
 
@@ -156,7 +157,7 @@ def main(argv=None):
             config = json.load(source)
         if not isinstance(config, dict):
             raise OwnershipError("configuration must be a JSON object")
-        root = config.get("ownership_root", "~/.moirai/session")
+        root = config.get("ownership_root") or paths.ownership_session_root()
         if not isinstance(root, str) or not root:
             raise OwnershipError("ownership_root must be a non-empty path")
         if args.command == "rebuild":

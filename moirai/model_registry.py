@@ -9,9 +9,16 @@ from __future__ import annotations
 
 import os
 
+from . import paths
 from .chat_templates import CATALOG, capabilities
 
 DEFAULT_PREFIX = "~/.moirae"
+
+
+def default_prefix():
+    """The install prefix: ~/.moirae (kept with its tilde, so a generated configuration is portable),
+    or $MOIRAE_PATH."""
+    return paths.moirae_path() if os.environ.get("MOIRAE_PATH") else DEFAULT_PREFIX
 PRECISION_ORDER = ("q4_k_m", "q8_0", "fp16")
 ALL_PRECISIONS = ("fp16", "q8_0", "q4_k_m")
 
@@ -134,8 +141,9 @@ def _paths(spec, precision, prefix):
     return files, [weights, kernels]
 
 
-def model_config(spec, precision, prefix=DEFAULT_PREFIX):
+def model_config(spec, precision, prefix=None):
     """Gateway configuration for one model at one precision."""
+    prefix = prefix or default_prefix()
     files, _ = _paths(spec, precision, prefix)
     config = {"chat_template": spec["template"]}
     for role in ("session_create", "backend", "shutdown"):
@@ -159,8 +167,9 @@ def _precision_label(spec, precision):
     return "ternary" if spec.get("single_precision") else precision
 
 
-def status(prefix=DEFAULT_PREFIX):
+def status(prefix=None):
     """Every supported model and precision with the files it still needs."""
+    prefix = prefix or default_prefix()
     entries = []
     for spec in MODELS:
         precisions = sorted(spec["precisions"], key=PRECISION_ORDER.index)
@@ -183,7 +192,7 @@ def status(prefix=DEFAULT_PREFIX):
     return entries
 
 
-def discover(prefix=DEFAULT_PREFIX):
+def discover(prefix=None):
     """Configurations for the models whose files are all installed.
 
     Models keep the registry order, and each model's smaller precisions come

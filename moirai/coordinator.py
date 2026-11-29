@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-from . import wire
+from . import paths, wire
 from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, continuation_segments,
                              render as render_chat_template, render_segments)
 from .conversation import Conversation
@@ -132,7 +132,8 @@ def _resume_directory(session_root, session_id):
 
 class Session:
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
-                 ownership_root="~/.moirai/session", conversation_id=None):
+                 ownership_root=None, conversation_id=None):
+        ownership_root = ownership_root or paths.ownership_session_root()
         self.model = model
         self.cfg = cfg
         self.messages = []
@@ -309,8 +310,8 @@ class Coordinator:
     new session with the role-labeled history serialized as user text.
     """
 
-    def __init__(self, models, session_root="~/.moirae/session", ready_timeout=900,
-                 reply_timeout=600, ownership_root="~/.moirai/session", mcp_servers=None,
+    def __init__(self, models, session_root=None, ready_timeout=900,
+                 reply_timeout=600, ownership_root=None, mcp_servers=None,
                  queue_limit=2, queue_wait=30):
         for model, config in models.items():
             if "chat_template" in config:
@@ -336,10 +337,10 @@ class Coordinator:
                 validate_config(config["mcp_orchestration"],
                                 config.get("chat_template", model), mcp_servers or {})
         self.models = models
-        self.session_root = session_root
+        self.session_root = session_root or paths.engine_session_root()
         self.ready_timeout = ready_timeout
         self.reply_timeout = reply_timeout
-        self.ownership_root = ownership_root
+        self.ownership_root = ownership_root or paths.ownership_session_root()
         self.mcp_servers = mcp_servers or {}
         self._lock = threading.Lock()
         self._admission = threading.Condition()

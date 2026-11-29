@@ -185,9 +185,9 @@ def main(argv=None):
             previous[sig] = signal.signal(sig, stop)
         with open(args.config) as f:
             config = json.load(f)
-        coordinator = Coordinator(config["models"], config.get("session_root", "~/.moirae/session"),
+        coordinator = Coordinator(config["models"], config.get("session_root"),
                                   config.get("ready_timeout", 900), config.get("reply_timeout", 600),
-                                  config.get("ownership_root", "~/.moirai/session"),
+                                  config.get("ownership_root"),
                                   config.get("mcp_servers", {}))
         model = args.model or config.get("default_model") or next(iter(coordinator.models))
         if model not in coordinator.models:

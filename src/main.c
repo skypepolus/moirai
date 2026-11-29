@@ -54,6 +54,32 @@ static char* expand(const char* s) {
     return strdup(s);
 }
 
+/* The directory of $MOIRAE_PATH or $MOIRAI_PATH (what python's moirai/paths.py reads): an absolute path, else
+ * `fallback` under HOME. NULL, with the reason on stderr, for a value that is not absolute; it is never
+ * replaced by the default, which would leave a sandbox without one. */
+static char* tree_root(const char* variable, const char* fallback) {
+    const char* set = getenv(variable);
+    if (!set || !*set) return expand(fallback);
+    if (set[0] != '/') {
+        fprintf(stderr, "moirai: %s must be an absolute path, not \"%s\"\n", variable, set);
+        return NULL;
+    }
+    char* root = strdup(set);
+    size_t n = strlen(root);
+    while (n > 1 && root[n - 1] == '/') root[--n] = '\0';
+    return root;
+}
+
+/* "<tree>/session" of a tree_root. */
+static char* default_session_root(const char* variable, const char* fallback) {
+    char* root = tree_root(variable, fallback);
+    if (!root) return NULL;
+    size_t n = strlen(root);
+    char* session = realloc(root, n + sizeof "/session");
+    memcpy(session + n, "/session", sizeof "/session");
+    return session;
+}
+
 static int load_cmd(const JVal* v, Cmd* cmd) {
     if (!v) return 0;
     if (v->type == J_STR) {
@@ -270,13 +296,15 @@ static int load_config(const char* path, char** host, int* port) {
         default_model = &coord.models[0];
     }
     const char* v = json_str(json_get(root, "session_root"));
-    coord.root = expand(v ? v : "~/.moirae/session");
+    coord.root = v ? expand(v) : default_session_root("MOIRAE_PATH", "~/.moirae");
+    if (!coord.root) return -1;
     const JVal* t = json_get(root, "ready_timeout");
     coord.ready_ms = (t && t->type == J_NUM ? (int)t->num : 900) * 1000;
     t = json_get(root, "reply_timeout");
     coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 600) * 1000;
     v = json_str(json_get(root, "ownership_root"));
-    coord.ownership_root = v ? expand(v) : expand("~/.moirai/session");
+    coord.ownership_root = v ? expand(v) : default_session_root("MOIRAI_PATH", "~/.moirai");
+    if (!coord.ownership_root) return -1;
     t = json_get(root, "queue_limit");
     coord.queue_limit = t && t->type == J_NUM ? (int)t->num : 2;
     t = json_get(root, "queue_wait");
@@ -1791,7 +1819,7 @@ int main(int argc, char** argv) {
     int check_config = 0;
     char* host = NULL;
     int port = 0;
-    const char* prefix = "~/.moirae";
+    const char* prefix = NULL;
     int list_models = 0, discover = 0, gc_sessions = 0, gc_remove = 0, min_age_days = 1;
     const char* gc_roots[9];
     size_t ngc_roots = 1; /* [0] is the configured ownership_root */
@@ -1813,8 +1841,15 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (list_models) return registry_list(prefix);
-    if (discover) return registry_discover(prefix);
+    if (list_models || discover) {
+        /* Like python's default_prefix: ~/.moirae, kept with its tilde, unless MOIRAE_PATH moves it. */
+        if (!prefix) {
+            const char* moved = getenv("MOIRAE_PATH");
+            prefix = moved && *moved ? tree_root("MOIRAE_PATH", "~/.moirae") : "~/.moirae";
+            if (!prefix) return 2;
+        }
+        return list_models ? registry_list(prefix) : registry_discover(prefix);
+    }
     if (!config) {
         fprintf(stderr, GATEWAY_USAGE, argv[0], argv[0], argv[0]);
         return 2;

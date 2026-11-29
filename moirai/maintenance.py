@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 
+from . import paths
 from .conversation import Conversation
 from .coordinator import _expand
 from .ownership import OwnershipError, SessionOwnership, _identity, _private_directory, maintenance_lock
@@ -464,8 +465,8 @@ def main(argv=None):
     try:
         with open(args.config, encoding="utf-8") as source:
             config = json.load(source)
-        root = config.get("ownership_root", "~/.moirai/session")
-        engine_root = config.get("session_root", "~/.moirae/session")
+        root = config.get("ownership_root") or paths.ownership_session_root()
+        engine_root = config.get("session_root") or paths.engine_session_root()
         if args.command == "inspect":
             result = inspect(root, args.conversation_id, args.show_pending)
         elif args.command == "fork":

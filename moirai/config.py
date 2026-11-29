@@ -6,6 +6,7 @@ import ipaddress
 import os
 import shutil
 
+from . import paths
 from .coordinator import Coordinator
 from .mcp_cli import MCPCommandError
 from .mcp_registry import MCPRegistry
@@ -28,14 +29,14 @@ def validate(config):
     models = config["models"]
     for model, model_config in models.items():
         _validate_model(model, model_config)
-    for key in ("session_root", "ownership_root"):
-        _validate_root(key, os.path.expanduser(
-            config.get(key, "~/.moirae/session")))
+    for key, default in (("session_root", paths.engine_session_root),
+                         ("ownership_root", paths.ownership_session_root)):
+        _validate_root(key, os.path.expanduser(config.get(key) or default()))
     _validate_mcp_servers(config)
     Coordinator(
-        models, config.get("session_root", "~/.moirae/session"),
+        models, config.get("session_root"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),
-        config.get("ownership_root", "~/.moirai/session"),
+        config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30))
     return config

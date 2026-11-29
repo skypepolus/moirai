@@ -1892,13 +1892,29 @@ const char* coord_managed_id(Coord* c) {
     return c->managed ? c->managed_id : NULL;
 }
 
+/* `mkdir -p` with mode 0700: $MOIRAI_PATH may be anywhere, so the root's parents may not exist. */
+static int make_private_tree(const char* path) {
+    char partial[1024];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof partial) return -1;
+    memcpy(partial, path, n + 1);
+    for (size_t i = 1; i <= n; i++) {
+        if (partial[i] != '/' && partial[i] != '\0') continue;
+        char saved = partial[i];
+        partial[i] = '\0';
+        if (mkdir(partial, 0700) != 0 && errno != EEXIST) return -1;
+        partial[i] = saved;
+    }
+    return 0;
+}
+
 int coord_set_managed(Coord* c, const char* session_id, int create) {
     pthread_mutex_lock(&c->lock);
     if (c->managed && strcmp(c->managed_id, session_id))
         goto conflict;
     if (!c->managed && c->ownership_root) {
         char directory[1024], path[1024];
-        if (mkdir(c->ownership_root, 0700) != 0 && errno != EEXIST)
+        if (make_private_tree(c->ownership_root) != 0)
             goto conflict;
         chmod(c->ownership_root, 0700);
         snprintf(directory, sizeof directory, "%s/%s",

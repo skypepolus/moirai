@@ -492,17 +492,20 @@ def main(argv=None):
     parser.add_argument("--port", type=int)
     parser.add_argument("--check-config", action="store_true",
                         help="validate configuration without starting a model or server")
-    parser.add_argument("--prefix", default=model_registry.DEFAULT_PREFIX,
-                        help="Moirae install prefix used by --list-models and --discover")
+    parser.add_argument("--prefix",
+                        help="Moirae install prefix used by --list-models and --discover "
+                             "(default: $MOIRAE_PATH, else ~/.moirae)")
     parser.add_argument("--list-models", action="store_true",
                         help="show every supported model and what is installed")
     parser.add_argument("--discover", action="store_true",
                         help="print a configuration for the installed models and exit")
     args = parser.parse_args(argv)
-    if args.list_models:
-        return _list_models(args.prefix)
-    if args.discover:
-        return _discover(args.prefix)
+    if args.list_models or args.discover:
+        try:
+            prefix = args.prefix or model_registry.default_prefix()
+        except ValueError as exc:
+            parser.error(str(exc))
+        return _list_models(prefix) if args.list_models else _discover(prefix)
     if not args.config:
         parser.error("--config is required to run the gateway")
     try:
@@ -513,9 +516,9 @@ def main(argv=None):
         print("configuration is valid: %s" % args.config)
         return 0
     coordinator = Coordinator(
-        config["models"], config.get("session_root", "~/.moirae/session"),
+        config["models"], config.get("session_root"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),
-        config.get("ownership_root", "~/.moirai/session"),
+        config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30))
     Handler.coordinator = coordinator

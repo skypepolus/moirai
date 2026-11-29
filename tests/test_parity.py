@@ -50,7 +50,9 @@ SCENARIOS = [
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
                  session_root=None, compaction=None, templates=(), mcp_tools=("echo",),
-                 compaction_template=None):
+                 compaction_template=None, roots=True):
+        """`roots=False` leaves session_root and ownership_root out of the configuration, so the gateway
+        takes them from MOIRAE_PATH and MOIRAI_PATH (and the fake engine from FAKE_MOIRAE_ROOT, as given)."""
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -58,7 +60,8 @@ class GatewayFixture:
         self.root = Path(self.directory.name)
         sessions = self.root / "sessions"
         sessions.mkdir(mode=0o700)
-        self.env["FAKE_MOIRAE_ROOT"] = str(sessions)
+        if roots:
+            self.env["FAKE_MOIRAE_ROOT"] = str(sessions)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -76,12 +79,13 @@ class GatewayFixture:
                 "granite": dict(model, chat_template="granite-4.0-h-small"),
                 "rwkv": dict(model, chat_template="rwkv7-1.5b-20260805"),
             },
-            "session_root": str(session_root or sessions),
-            "ownership_root": str(self.root / "ownership"),
             "ready_timeout": 20,
             "reply_timeout": 20,
             "queue_limit": 0,
         }
+        if roots:
+            config["session_root"] = str(session_root or sessions)
+            config["ownership_root"] = str(self.root / "ownership")
         if mcp:
             config["mcp_servers"] = {
                 "local": {
@@ -129,7 +133,14 @@ class GatewayFixture:
         self.config_path = config_path
         self.port = port
         self.url = "http://127.0.0.1:%d" % port
-        self._wait_ready()
+        try:
+            self._wait_ready()
+        except AssertionError:
+            self.process.terminate()
+            self.process.stderr.close()
+            self.process.wait(timeout=30)
+            self.directory.cleanup()
+            raise
 
     def _wait_ready(self):
         for _ in range(100):
@@ -564,6 +575,44 @@ class ParityTests(unittest.TestCase):
         # The second turn went to the same session as a raw continuation; the new effort got a session of its own.
         self.assertEqual([state["input_modes"] for state in live], [["raw", "raw"]])
         self.assertEqual([state["input_modes"] for state in restarted], [["raw"]])
+
+    def test_the_roots_default_to_moirae_path_and_moirai_path_in_both(self):
+        for implementation in ("python", "c"):
+            with tempfile.TemporaryDirectory(prefix="moirai-paths-", dir="/tmp") as directory:
+                moirae, moirai = Path(directory) / "moirae", Path(directory) / "nested" / "moirai"
+                (moirae / "session").mkdir(parents=True, mode=0o700)  # the engines' side; moirai makes its own
+                env = {"MOIRAE_PATH": str(moirae), "MOIRAI_PATH": str(moirai),
+                       "FAKE_MOIRAE_ROOT": str(moirae / "session")}
+                request = {"moirai_session_id": "new", "messages": [{"role": "user", "content": "hi"}]}
+                fixture = GatewayFixture(implementation, env, roots=False)
+                try:
+                    result = fixture.run(request)
+                    with self.subTest(implementation=implementation):
+                        self.assertEqual(result["status"], 200)
+                        self.assertTrue((moirai / "session" / result["body"]["moirai_session_id"]
+                                         / "conversation.json").is_file())
+                        self.assertTrue(any((moirae / "session").iterdir()))
+                finally:
+                    fixture.close()
+                # A root in the configuration still wins.
+                before = sorted((moirai / "session").iterdir())
+                explicit = GatewayFixture(implementation, dict(env, FAKE_MOIRAE_ROOT=""))
+                try:
+                    result = explicit.run(request)
+                    with self.subTest(implementation=implementation, root="explicit"):
+                        self.assertEqual(result["status"], 200)
+                        self.assertTrue((explicit.root / "ownership" / result["body"]["moirai_session_id"]
+                                         / "conversation.json").is_file())
+                        self.assertEqual(sorted((moirai / "session").iterdir()), before)
+                finally:
+                    explicit.close()
+
+    def test_a_moirae_path_or_moirai_path_that_is_not_absolute_is_refused_in_both(self):
+        for implementation in ("python", "c"):
+            for variable in ("MOIRAE_PATH", "MOIRAI_PATH"):
+                with self.subTest(implementation=implementation, variable=variable):
+                    with self.assertRaisesRegex(AssertionError, variable + " must be an absolute path"):
+                        GatewayFixture(implementation, {variable: "relative/tree"}, roots=False)
 
     def test_message_text_never_becomes_a_control_token(self):
         """A message that spells a special token is text, so only the template's own tokens are controls."""
