@@ -1975,6 +1975,20 @@ const char* coord_managed_id(Coord* c) {
     return c->managed ? c->managed_id : NULL;
 }
 
+int coord_wake_ready(Coord* c, const char* conversation, char* why, size_t whylen) {
+    if (pthread_mutex_trylock(&c->lock) != 0) {
+        snprintf(why, whylen, "a request is running");
+        return 1;
+    }
+    int other = c->managed ? strcmp(c->managed_id, conversation) != 0 : c->cur != NULL;
+    pthread_mutex_unlock(&c->lock);
+    if (other) {
+        snprintf(why, whylen, "another session is active in the gateway");
+        return 1;
+    }
+    return 0;
+}
+
 /* `mkdir -p` with mode 0700: $MOIRAI_PATH may be anywhere, so the root's parents may not exist. */
 static int make_private_tree(const char* path) {
     char partial[1024];

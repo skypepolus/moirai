@@ -30,6 +30,7 @@
 #include "registry.h"
 #include "json.h"
 #include "settings.h"
+#include "wakeups.h"
 #include "wire.h"
 
 #define MAX_HEADER 65536
@@ -42,6 +43,8 @@ static char* allowed_origin;
 static char* auth_token;
 static char* config_path;
 static McpRegistry mcp_registry;
+static WakeConfig wake_config;
+static int wake_enabled;
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -369,6 +372,17 @@ static int load_config(const char* path, char** host, int* port) {
         return -1;
     }
     const JVal* origins = json_get(root, "allowed_origins");
+    const JVal* wakeups = json_get(root, "wakeups");
+    if (wakeups) {
+        size_t orchestrating = 0;
+        for (size_t i = 0; i < coord.nmodels; i++) orchestrating += coord.models[i].mcp.nselected > 0;
+        char wake_error[256];
+        if (wake_config_parse(wakeups, &mcp_registry, orchestrating, &wake_config, wake_error, sizeof wake_error)) {
+            fprintf(stderr, "moirai: %s\n", wake_error);
+            return -1;
+        }
+        wake_enabled = 1;
+    }
     if (origins) {
         if (origins->type != J_ARR || origins->count != 1 ||
             origins->items[0]->type != J_STR) {
@@ -401,9 +415,17 @@ typedef struct {
     int fd;
     int alive;
     const char* origin;
+    Buf* capture;              /* the response goes here instead of to fd (a wake-up has no client) */
+    void (*on_start)(void*);   /* called when the turn is certain to run */
+    void* on_start_context;
+    int wake;                  /* the turn is a wake-up's: it may not arm another */
 } Conn;
 
 static void write_all(Conn* c, const char* p, size_t n) {
+    if (c->capture) {
+        buf_put(c->capture, p, n);
+        return;
+    }
     while (c->alive && n > 0) {
         ssize_t w = write(c->fd, p, n);
         if (w < 0 && errno == EINTR) continue;
@@ -906,8 +928,10 @@ static int json_has_key(const char* text, size_t n, const char* key) {
     return has;
 }
 
-static int execute_mcp_tool(const char* qualified, const char* arguments,
-                                Buf* result, char* err, size_t errlen) {
+/* An MCP call. The server that holds the wake-up schedule is told which conversation and model are calling (and
+ * whether the model is answering a wake-up), in its environment, as python's Coordinator._wake_env does. */
+static int execute_mcp_tool(const char* qualified, const char* arguments, const char* conversation,
+                            const Model* model, int wake_turn, Buf* result, char* err, size_t errlen) {
         char server_name[256];
         snprintf(server_name, sizeof server_name, "%s", qualified);
         char* slash = strchr(server_name, '/');
@@ -918,8 +942,44 @@ static int execute_mcp_tool(const char* qualified, const char* arguments,
             snprintf(err, errlen, "MCP tool call failed");
             return -1;
         }
+        McpServer with_wake = *server;
+        char* keys[5], *values[5];
+        size_t extra = 0;
+        char per_day[16];
+        if (wake_enabled && !strcmp(server_name, wake_config.server) && conversation && *conversation) {
+            snprintf(per_day, sizeof per_day, "%d", wake_config.max_per_day);
+            char* names[] = {"MOIRAI_WAKE_STATE", "MOIRAI_WAKE_CONVERSATION", "MOIRAI_WAKE_MAX_PER_DAY",
+                             "MOIRAI_WAKE_MODEL", "MOIRAI_WAKE_TURN"};
+            char* given[] = {wake_config.state_file, (char*)conversation, per_day, (char*)model->name, "1"};
+            for (size_t i = 0; i < 5; i++) {
+                if (i == 4 && !wake_turn) continue;
+                keys[extra] = names[i];
+                values[extra++] = given[i];
+            }
+            /* The wake-up variables win over the configuration's own, as they do in python. */
+            with_wake.env_keys = calloc(server->nenv + extra + 1, sizeof *with_wake.env_keys);
+            with_wake.env_values = calloc(server->nenv + extra + 1, sizeof *with_wake.env_values);
+            with_wake.nenv = 0;
+            for (size_t k = 0; k < server->nenv; k++) {
+                int replaced = 0;
+                for (size_t j = 0; j < extra; j++) replaced |= !strcmp(server->env_keys[k], keys[j]);
+                if (replaced) continue;
+                with_wake.env_keys[with_wake.nenv] = server->env_keys[k];
+                with_wake.env_values[with_wake.nenv++] = server->env_values[k];
+            }
+            for (size_t j = 0; j < extra; j++) {
+                with_wake.env_keys[with_wake.nenv] = keys[j];
+                with_wake.env_values[with_wake.nenv++] = values[j];
+            }
+            server = &with_wake;
+        }
         char detail[256];
-        if (mcp_call_tool(server, slash + 1, arguments, result, detail, sizeof detail) != 0) {
+        int called = mcp_call_tool(server, slash + 1, arguments, result, detail, sizeof detail);
+        if (extra) {
+            free(with_wake.env_keys);
+            free(with_wake.env_values);
+        }
+        if (called != 0) {
             fprintf(stderr, "moirai: MCP tool call failed: %s\n", detail);
             snprintf(err, errlen, "MCP tool call failed");
             return -1;
@@ -1585,6 +1645,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_free(&head);
         sse_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
     }
+    if (c->on_start) c->on_start(c->on_start_context);
     int rc = coord_generate_admitted(
         &coord, model, conversation, messages->count,
         client_tools, n_client_tools, reasoning, on_piece, &r, &end, err,
@@ -1647,7 +1708,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                                 &call_started, helper_result.p ? helper_result.p : "", helper_result.n);
         } else {
             publish_tool_call(model, conversation, call_number, r.call_name, r.call_arguments, r.call_arguments_n);
-            if (execute_mcp_tool(r.call_name, r.call_arguments, &helper_result, err, sizeof err) != 0) {
+            if (execute_mcp_tool(r.call_name, r.call_arguments, managed, model, c->wake, &helper_result, err,
+                                 sizeof err) != 0) {
                 publish_tool_result(model, conversation, call_number, r.call_name, 0, &call_started, err,
                                     strlen(err));
                 rc = -1;
@@ -1887,6 +1949,58 @@ static int read_request(int fd, char* method, size_t mlen, char* path, size_t pl
     return 0;
 }
 
+/* ---- wake-ups ---- */
+
+static void wake_turn_started(void* context) {
+    wake_started((WakeOutcome*)context);
+}
+
+/* The turn of a wake-up, run as the chat request a client would make (so tools, the conversation record and the
+ * events are all the ones of an ordinary turn); its response is captured instead of written to a client.
+ * The Python gateway's Coordinator.wake is the same thing, and tests/test_wakeups.py checks both. */
+static int deliver_wake(void* context, const WakeEntry* entry, const char* message, WakeOutcome* outcome) {
+    (void)context;
+    const Model* model = NULL;
+    for (size_t i = 0; entry->model[0] && i < coord.nmodels; i++)
+        if (!strcmp(coord.models[i].name, entry->model)) model = &coord.models[i];
+    if (!model) {
+        snprintf(outcome->reason, sizeof outcome->reason, "the model of the wake-up is not configured: %s",
+                 entry->model[0] ? entry->model : "None");
+        return WAKE_FAILED;
+    }
+    if (coord_wake_ready(&coord, entry->conversation, outcome->reason, sizeof outcome->reason)) return WAKE_DEFERRED;
+    Buf body = {0}, response = {0};
+    buf_puts(&body, "{\"model\":");
+    json_put_string(&body, model->name, model->name_n);
+    buf_printf(&body, ",\"moirai_session_id\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":", entry->conversation);
+    json_put_string(&body, message, strlen(message));
+    buf_puts(&body, "}]}");
+    Conn conn = {-1, 1, NULL, &response, wake_turn_started, outcome, 1};
+    handle_chat(&conn, body.p, body.n);
+    buf_free(&body);
+    int status = response.p && !strncmp(response.p, "HTTP/1.1 ", 9) ? atoi(response.p + 9) : 0;
+    const char* payload = response.p ? strstr(response.p, "\r\n\r\n") : NULL;
+    payload = payload ? payload + 4 : "";
+    JVal* parsed = json_parse(payload, strlen(payload));
+    int rc = WAKE_FAILED;
+    if (status == 200) {
+        const JVal* choices = json_get(parsed, "choices");
+        const JVal* first = choices && choices->type == J_ARR && choices->count ? choices->items[0] : NULL;
+        const char* text = json_str(json_get(json_get(first, "message"), "content"));
+        const char* finish = json_str(json_get(first, "finish_reason"));
+        if (text) buf_put(&outcome->reply, text, strlen(text));
+        snprintf(outcome->finish, sizeof outcome->finish, "%s", finish && !strcmp(finish, "length") ? "ETB" : "ETX");
+        rc = WAKE_DELIVERED;
+    } else {
+        const char* why = json_str(json_get(json_get(parsed, "error"), "message"));
+        snprintf(outcome->reason, sizeof outcome->reason, "%s", why ? why : "the gateway could not run the turn");
+        if (!outcome->started && (status == 409 || status == 429 || status == 503)) rc = WAKE_DEFERRED;
+    }
+    json_free(parsed);
+    buf_free(&response);
+    return rc;
+}
+
 /* GET /v1/moirai/events: server-sent events; ?conversation=ID follows one conversation (see events.h). `request_line`
  * is the request's first line ("GET /v1/moirai/events?conversation=ID HTTP/1.1"), which keeps the query. */
 static void handle_events(Conn* c, const char* request_line) {
@@ -1934,7 +2048,7 @@ static void handle_events(Conn* c, const char* request_line) {
 }
 
 static void* serve(void* arg) {
-    Conn c = {(int)(intptr_t)arg, 1, NULL};
+    Conn c = {(int)(intptr_t)arg, 1, NULL, NULL, NULL, NULL, 0};
     Buf in = {0};
     char method[16] = "", path[1024] = "";
     size_t at = 0, len = 0;
@@ -2180,6 +2294,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     fprintf(stderr, "moirai: listening on http://%s:%d/v1\n", host, port);
+    if (wake_enabled && !wake_scheduler_start(&wake_config, deliver_wake, NULL, &stop_requested))
+        fprintf(stderr, "moirai: cannot start the wake-up scheduler\n");
 
     while (!stop_requested) {
         struct pollfd pfd = {ls, POLLIN, 0};

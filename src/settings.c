@@ -103,7 +103,7 @@ static int in_list(const char* const* list, const char* s) {
 }
 
 /* The root of $MOIRAI_PATH, or "~/.moirai" expanded; NULL with err set when the variable is not absolute. */
-static char* moirai_root(char* err, size_t errlen) {
+char* settings_moirai_root(char* err, size_t errlen) {
     const char* set = getenv("MOIRAI_PATH");
     if (set && *set) {
         if (set[0] != '/') {
@@ -151,7 +151,7 @@ static int orchestrates(const JVal* catalog, const JVal* model) {
 }
 
 /* One model's object, with its mcp_orchestration adjusted. */
-static void put_model(Buf* out, const JVal* catalog, const JVal* model, const int enabled[]) {
+static void put_model(Buf* out, const JVal* catalog, const JVal* model, const int enabled[], int* offered) {
     const JVal* orchestration = json_get(model, "mcp_orchestration");
     int has = orchestration && orchestration->type == J_OBJ;
     int any_chosen = 0;
@@ -204,6 +204,7 @@ static void put_model(Buf* out, const JVal* catalog, const JVal* model, const in
         buf_puts(&block, "\"tools\":[");
         buf_put(&block, tools.p, tools.n);
         buf_puts(&block, "]}");
+        *offered = 1;
     }
     buf_putc(out, '{');
     int first = 1, wrote = 0;
@@ -258,10 +259,6 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
         }
         p = end ? end + 1 : p + strlen(p);
     }
-    if (enabled[1]) {
-        snprintf(err, errlen, "MOIRAI_BUILTIN_MCP: timers needs wake-ups, which the C gateway does not have yet");
-        return -1;
-    }
     JVal* root = json_parse(text, n);
     const JVal* models = json_get(root, "models");
     const JVal* servers = json_get(root, "mcp_servers");
@@ -269,7 +266,7 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
         json_free(root);
         return 0;
     }
-    char* moirai = moirai_root(err, errlen);
+    char* moirai = settings_moirai_root(err, errlen);
     if (!moirai) {
         json_free(root);
         return -1;
@@ -296,7 +293,7 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
     int drop_wakeups = !enabled[1] && wakeups && wakeups->type == J_OBJ && wakeup_server &&
                        !strcmp(wakeup_server, "timers");
 
-    int first = 1, wrote_servers = 0;
+    int first = 1, wrote_servers = 0, offered = 0;
     buf_putc(out, '{');
     for (size_t i = 0; i < root->count; i++) {
         const char* key = root->keys[i];
@@ -330,7 +327,7 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
                 comma(out, &inner);
                 json_put_string(out, models->keys[k], strlen(models->keys[k]));
                 buf_putc(out, ':');
-                if (models->items[k]->type == J_OBJ) put_model(out, catalog, models->items[k], enabled);
+                if (models->items[k]->type == J_OBJ) put_model(out, catalog, models->items[k], enabled, &offered);
                 else json_put_value(out, models->items[k]);
             }
             buf_putc(out, '}');
@@ -350,6 +347,10 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
             put_server(out, s, moirai);
         }
         buf_putc(out, '}');
+    }
+    if (enabled[1] && !wakeups && offered) {    /* timers need the gateway's wake-up scheduler */
+        comma(out, &first);
+        buf_puts(out, "\"wakeups\":{\"max_per_day\":20,\"server\":\"timers\"}");
     }
     buf_putc(out, '}');
     free(moirai);

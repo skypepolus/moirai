@@ -137,6 +137,10 @@ int coord_readiness(Coord* c, const char* model);
 const char* coord_current_model(Coord* c);
 const char* coord_current_engine(Coord* c);
 const char* coord_managed_id(Coord* c);
+
+/* Whether a wake-up of `conversation` can run now: 0, or 1 with why set. It cannot while a request runs, or while
+ * another session (an ordinary one, or another conversation) is the gateway's. */
+int coord_wake_ready(Coord* c, const char* conversation, char* why, size_t whylen);
 int coord_set_managed(Coord* c, const char* session_id, int create);
 int coord_release(Coord* c, const char* session_id);
 int coord_set_title(Coord* c, const char* session_id, const char* title);

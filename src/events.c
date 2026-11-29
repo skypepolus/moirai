@@ -1,5 +1,6 @@
 #include "events.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,15 +15,19 @@ static pthread_cond_t arrived = PTHREAD_COND_INITIALIZER;
 static Event ring[EVENTS_KEEP];
 static unsigned long sequence, calls;
 
-static void local_time(char* out, size_t size) {
-    time_t now = time(NULL);
+void events_local_time(double seconds, char* out, size_t size) {
+    time_t whole = (time_t)floor(seconds);
     struct tm parts;
     char zone[8];
-    localtime_r(&now, &parts);
+    localtime_r(&whole, &parts);
     strftime(out, size, "%Y-%m-%dT%H:%M:%S", &parts);
     strftime(zone, sizeof zone, "%z", &parts); /* +hhmm; ISO 8601 wants +hh:mm */
     size_t n = strlen(out);
     if (strlen(zone) == 5 && n + 7 <= size) snprintf(out + n, size - n, "%.3s:%.2s", zone, zone + 3);
+}
+
+static void local_time(char* out, size_t size) {
+    events_local_time((double)time(NULL), out, size);
 }
 
 void events_publish(const char* type, const char* conversation, const char* fields) {

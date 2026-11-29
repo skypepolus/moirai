@@ -480,7 +480,7 @@ dashboard: any launcher can set them.
   (`make install`; a missing program stops the gateway with a message), its tools are added to the
   `mcp_orchestration` of every model that can orchestrate (and `wakeups` is added for `timers`), and the servers that
   are not listed are removed with their tools and, for `timers`, `wakeups`. The reflection scratchpad keeps its state
-  in `$MOIRAI_PATH/reflection/scratchpad.json`. The C gateway has no wake-ups yet, so `timers` stops it with a message.
+  in `$MOIRAI_PATH/reflection/scratchpad.json`. `timers` brings the `wakeups` section with it (both gateways).
 - **`--print-config`** prints the configuration, with `MOIRAI_BUILTIN_MCP` applied, as canonical JSON and exits (both
   gateways), which is how to see what a selection does.
 
@@ -690,8 +690,8 @@ named in the wake-up when it is armed, and that model answers. This needs a mana
 `GET /v1/moirai/events` is a server-sent event stream (`?conversation=ID` follows one conversation). Each event
 has `type` `wakeup` (`id`, `kind`, `conversation`, `model`, `note`, `due`, the model's `reply` and its `finish`)
 or `wakeup_failed` (the same and an `error`), and a `sequence` number; a comment line every 15 seconds keeps the
-connection open. A client that is not connected misses the event but the reply is in the conversation. Only the
-Python gateway has wake-ups; both publish tool calls (below).
+connection open. A client that is not connected misses the event but the reply is in the conversation. Both
+gateways have wake-ups and publish tool calls (below).
 
 **Tool calls.** Whenever a model calls an MCP tool or searches the conversation history, both gateways publish two
 events, sharing a `call` number: `tool_call` (`conversation`, `model`, `tool` as `server/tool` or

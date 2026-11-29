@@ -31,7 +31,10 @@ unsigned long events_next_call(void);
 int events_next(unsigned long* cursor, const char* conversation, int timeout_ms, Event* out);
 void events_free(Event* event);
 
-/* `text` of `n` bytes, cut to at most EVENTS_TEXT_BYTES without splitting a UTF-8 sequence; the length is returned. */
+/* `size_t n` bytes of `text`, cut to at most EVENTS_TEXT_BYTES without splitting a UTF-8 sequence; the length is returned. */
 size_t events_clip(const char* text, size_t n);
+
+/* The ISO 8601 local time of an epoch time, to the second, as python's isoformat(timespec="seconds") writes it. */
+void events_local_time(double seconds, char* out, size_t size);
 
 #endif

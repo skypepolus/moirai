@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 FAKE = ROOT / "tests" / "fake_moirae.py"
 TIMERS = ROOT / "build" / "moirai-timers"
+C_GATEWAY = ROOT / (os.environ.get("MOIRAI_BIN") or "build/moirai")
 OTHER = "FEDCBA9876543210"
 
 
@@ -227,9 +228,13 @@ class Stream:
 
 @unittest.skipUnless(TIMERS.exists(), "run `make build/moirai-timers` first")
 class GatewayCase(unittest.TestCase):
-    """A gateway over the fake engine whose model arms a timer of `seconds` when it is told to."""
+    """A gateway over the fake engine whose model arms a timer of `seconds` when it is told to.
+
+    `implementation` is the Python gateway or, in the subclasses that say "c", build/moirai: both run every scenario.
+    """
 
     seconds = 2
+    implementation = "python"
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="wake-", dir="/tmp")
@@ -258,8 +263,14 @@ class GatewayCase(unittest.TestCase):
                    FAKE_MOIRAE_MCP_NAME="timers/timer", FAKE_MOIRAE_MCP_TRIGGER="set a timer|timer fired|<tool_response>",
                    FAKE_MOIRAE_MCP_ARGS=json.dumps({"operation": "set", "seconds": self.seconds,
                                                     "note": "check the build"}))
+        if self.implementation == "c":
+            if not C_GATEWAY.exists():
+                self.skipTest("build/moirai is not built")
+            launch = [str(C_GATEWAY)]
+        else:
+            launch = [sys.executable, "-m", "moirai"]
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "moirai", "--config", str(self.root / "config.json"), "--port", str(self.port)],
+            launch + ["--config", str(self.root / "config.json"), "--port", str(self.port)],
             cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.stop)
         for _ in range(150):
@@ -323,9 +334,10 @@ class GatewayWakeupTests(GatewayCase):
         self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
         self.assertIn("[Your timer fired]", messages[2]["content"])
         self.assertIn("check the build", messages[2]["content"])
-        refused = messages[3]["tool_events"][0]["result"]
-        self.assertTrue(refused["isError"])
-        self.assertIn("being answered", json.dumps(refused))
+        if self.implementation == "python":    # only the Python gateway keeps tool events in the record
+            refused = messages[3]["tool_events"][0]["result"]
+            self.assertTrue(refused["isError"])
+            self.assertIn("being answered", json.dumps(refused))
 
     def test_a_conversation_that_was_released_is_reopened_for_its_wakeup(self):
         stream = Stream(self.port)
@@ -365,6 +377,137 @@ class DeferralTests(GatewayCase):
         event = stream.wait("wakeup", seconds=20)
         self.assertIsNotNone(event, "the wake-up was not delivered once the gateway was free")
         self.assertEqual(event["conversation"], first)
+
+
+class ScheduleScenarioTests(GatewayCase):
+    """What the scheduler does with entries written into the schedule, whichever gateway reads them."""
+
+    def write_schedule(self, *items):
+        self.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = self.state.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"version": 1, "entries": list(items)}))
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, self.state)
+
+    def state_of(self, identifier):
+        return {item["id"]: item["state"] for item in self.entries()}[identifier]
+
+    def wait_for_state(self, identifier, state, seconds=15):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if self.state_of(identifier) == state:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_the_daily_limit_drops_a_wakeup_without_waking_anyone(self):
+        stream = Stream(self.port)
+        self.addCleanup(stream.close)
+        now = time.time()
+        woken = [entry("f%d" % i, state="fired", finished=now - 60, created=now - 100) for i in range(5)]
+        self.write_schedule(*woken, entry("w1"))
+        event = stream.wait("wakeup_failed")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["id"], event["conversation"], event["model"]), ("w1", OTHER, "granite"))
+        self.assertIn("dropped: the limit of 5 wake-ups in 24 hours is used up", event["error"])
+        self.assertEqual(self.state_of("w1"), "dropped")
+
+    def test_a_wakeup_that_is_too_late_is_dropped(self):
+        stream = Stream(self.port)
+        self.addCleanup(stream.close)
+        self.write_schedule(entry("w1", due=time.time() - 120))    # the grace time is 30 seconds
+        event = stream.wait("wakeup_failed")
+        self.assertIsNotNone(event)
+        self.assertEqual(event["error"], "dropped: it could not be delivered for 30 seconds")
+        self.assertEqual(self.state_of("w1"), "dropped")
+
+    def test_a_model_that_is_not_configured_drops_the_wakeup(self):
+        stream = Stream(self.port)
+        self.addCleanup(stream.close)
+        self.write_schedule(entry("w1", model="nobody"))
+        event = stream.wait("wakeup_failed")
+        self.assertIsNotNone(event)
+        self.assertEqual(event["error"], "dropped: the model of the wake-up is not configured: nobody")
+        self.assertEqual(self.state_of("w1"), "dropped")
+
+    def test_a_cancelled_or_future_wakeup_is_left_alone(self):
+        stream = Stream(self.port)
+        self.addCleanup(stream.close)
+        self.write_schedule(entry("w1", state="cancelled", finished=time.time()), entry("w2", due=time.time() + 3600))
+        time.sleep(1.5)
+        self.assertEqual(stream.events, [])
+        self.assertEqual({item["id"]: item["state"] for item in self.entries()},
+                         {"w1": "cancelled", "w2": "pending"})
+
+    def test_a_schedule_that_is_not_private_does_not_stop_the_gateway(self):
+        self.write_schedule(entry("w1", due=time.time() + 3600))
+        os.chmod(self.state, 0o644)
+        time.sleep(0.5)
+        self.assertEqual(self.request("GET", "/health")[0], 200)
+        os.chmod(self.state, 0o600)
+        stream = Stream(self.port)
+        self.addCleanup(stream.close)
+        self.write_schedule(entry("w2", model="nobody"))
+        self.assertIsNotNone(stream.wait("wakeup_failed"))    # it is read again once it is private
+
+
+class CGatewayWakeupTests(GatewayWakeupTests):
+    implementation = "c"
+
+
+class CDeferralTests(DeferralTests):
+    implementation = "c"
+
+
+class CScheduleScenarioTests(ScheduleScenarioTests):
+    implementation = "c"
+
+
+class ConfigurationTests(unittest.TestCase):
+    """--check-config accepts and refuses the same `wakeups` sections in both gateways."""
+
+    MODEL = {role: "/bin/echo" for role in ("session_create", "backend", "input_frontend", "output_frontend",
+                                            "shutdown")}
+
+    def config(self, directory, wakeups, orchestrating=True):
+        model = dict(self.MODEL, chat_template="granite-4.0-h-small")
+        if orchestrating:
+            model["mcp_orchestration"] = {"tools": ["timers/timer"]}
+        path = Path(directory) / "config.json"
+        path.write_text(json.dumps({
+            "models": {"granite": model}, "session_root": directory + "/engines",
+            "ownership_root": directory + "/sessions",
+            "mcp_servers": {"timers": {"command": "/bin/echo", "allowed_tools": ["timer"]}}, "wakeups": wakeups}))
+        return path
+
+    def check(self, implementation, path):
+        launch = [sys.executable, "-m", "moirai"] if implementation == "python" else [str(C_GATEWAY)]
+        done = subprocess.run(launch + ["--config", str(path), "--check-config"], cwd=ROOT, capture_output=True,
+                              text=True, env=dict(os.environ, MOIRAI_PATH="/tmp/moirai-wake-check"))
+        return done.returncode, done.stderr
+
+    def test_both_accept_and_refuse_the_same_sections(self):
+        good = ({}, {"server": "timers", "max_per_day": 3, "poll_seconds": 0.5, "grace_seconds": 60,
+                     "retry_seconds": 1, "state_file": "/tmp/moirai-wake-check/schedule.json"})
+        bad = ({"server": "nope"}, {"max_per_day": 0}, {"max_per_day": 1001}, {"poll_seconds": 0},
+               {"poll_seconds": 61}, {"grace_seconds": 1}, {"retry_seconds": 4000}, {"state_file": "relative.json"},
+               {"state_file": "/tmp/dir/"}, {"surprise": 1}, {"server": 3})
+        for implementation in ("python", "c"):
+            if implementation == "c" and not C_GATEWAY.exists():
+                continue
+            with tempfile.TemporaryDirectory() as directory:
+                for section in good:
+                    with self.subTest(implementation=implementation, section=section):
+                        self.assertEqual(self.check(implementation, self.config(directory, section))[0], 0)
+                for section in bad:
+                    with self.subTest(implementation=implementation, section=section):
+                        code, error = self.check(implementation, self.config(directory, section))
+                        self.assertNotEqual(code, 0)
+                        self.assertIn("wakeups", error)
+                with self.subTest(implementation=implementation, section="no model arms one"):
+                    code, error = self.check(implementation, self.config(directory, {}, orchestrating=False))
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("mcp_orchestration", error)
 
 
 @unittest.skipUnless(TIMERS.exists(), "run `make build/moirai-timers` first")

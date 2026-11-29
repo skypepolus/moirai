@@ -33,7 +33,8 @@ CONFIGS = {
     "other settings": {"models": {"granite-4.0-h-small": model("granite-4.0-h-small")},
                        "host": "127.0.0.1", "port": 8080, "queue_limit": 3, "default_model": "granite-4.0-h-small"},
 }
-SELECTIONS = ("", "clock", "reflection", "clock,reflection", " reflection , clock ,", "reflection,reflection")
+SELECTIONS = ("", "clock", "reflection", "clock,reflection", " reflection , clock ,", "reflection,reflection",
+              "timers", "clock,timers,reflection")
 
 
 @unittest.skipUnless(BINARY.exists(), "build/moirai is not built")
@@ -90,11 +91,6 @@ class BuiltinMcpParity(unittest.TestCase):
         self.assertNotEqual(native.returncode, 0)
         self.assertIn("reflection is not installed", python.stderr)
         self.assertIn("reflection is not installed", native.stderr)
-
-    def test_the_c_gateway_has_no_wakeups_for_timers(self):
-        _, native = self.run_both(CONFIGS["plain"], "timers")
-        self.assertNotEqual(native.returncode, 0)
-        self.assertIn("wake-ups", native.stderr)
 
 
 if __name__ == "__main__":

@@ -2,12 +2,26 @@
 
 ## Unreleased
 
+### Added (wake-ups and timers in the C gateway)
+
+- **The C gateway runs wake-ups** (`src/wakeups.c`), so `moirai-timers` works with both gateways: the `wakeups`
+  section (same keys, defaults and checks as the Python gateway's), a scheduler thread that reads the same schedule
+  file under the same lock, the same message, limits (daily limit, retry, grace) and `wakeup` / `wakeup_failed` events
+  on `GET /v1/moirai/events`, and the calling conversation, model and limits passed to the timers server in its
+  environment (`MOIRAI_WAKE_*`). A wake-up's turn is the chat request a client would make, with its response captured
+  instead of written, so tools, the conversation record and tool-call events are an ordinary turn's. It waits while a
+  request runs or another session is active. `MOIRAI_BUILTIN_MCP=timers` no longer stops the C gateway, and
+  `--print-config` gives the same configuration from both. `tests/test_wakeups.py` runs every gateway scenario
+  against both gateways, plus `--check-config` of good and bad `wakeups` sections.
+  One difference: an engine that fails to start for a wake-up leaves the entry `fired` in the C gateway (the turn had
+  been admitted) where the Python gateway drops it; either way it is not run again and an event says why.
+
 ### Added (tool calls on the event stream)
 
 - **`tool_call` and `tool_result` events** on `GET /v1/moirai/events` in both gateways, for every MCP tool call and
   history search (`call` pairs them; `arguments` and `result` are cut to 2,000 bytes). The Python gateway always
   has the stream now (it needed `wakeups` before); the C gateway gains the endpoint (`src/events.c`: a 256-event
-  ring, `?conversation=` filtering, a keepalive every 15 s) but still has no wake-ups. `tests/test_tool_events.py`.
+  ring, `?conversation=` filtering, a keepalive every 15 s). `tests/test_tool_events.py`.
 
 ### Added (settings from the ananke dashboard)
 
@@ -16,7 +30,7 @@
   (`moirai/settings.py`, `src/settings.c`; the C gateway now writes it into its conversation record too).
 - **`MOIRAI_BUILTIN_MCP`**: the built-in MCP servers that are on (`clock`, `timers`, `reflection`), applied to the
   configuration at load: servers added or removed, their tools added to or removed from every model that can
-  orchestrate, `wakeups` for `timers`. The C gateway refuses `timers` (it has no wake-ups). **`--print-config`** in
+  orchestrate, `wakeups` for `timers`; `--print-config` in
   both gateways prints the result. `tests/test_settings.py`, `tests/test_settings_parity.py` and
   `DefaultSystemTests` / `DashboardEditTests` in `tests/test_gateway.py` (run against both gateways) cover them.
 - `tests/test_gateway.py`'s `GatewayHarness` holds what `GatewayTests` shared with the new test classes.
@@ -64,7 +78,7 @@
   a wake-up waits while a request runs or another conversation is active, and is dropped, with an event, after
   `grace_seconds`. The gateway passes the calling conversation, its model and the limits to the server in its
   environment (`mcp_orchestration.call(..., extra_env)`); `Coordinator.admission` can refuse at once (`immediate`).
-  The C gateway does not run wake-ups yet.
+  The C gateway has them too now (see below).
 
 ### Added (Qwen3.8-27B reads pictures through the gateways)
 

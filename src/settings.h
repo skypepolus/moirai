@@ -10,12 +10,15 @@
  *
  * MOIRAI_DEFAULT_SYSTEM_FILE names a UTF-8 text file (at most SETTINGS_MAX_SYSTEM bytes) whose trimmed content opens
  * every new managed conversation that has no system message. MOIRAI_BUILTIN_MCP lists, comma-separated, the built-in
- * MCP servers (clock, reflection) that are on; the others are off. Unset leaves the configuration alone. */
+ * MCP servers (clock, timers, reflection) that are on; the others are off. Unset leaves the configuration alone. */
 #define SETTINGS_MAX_SYSTEM (64 * 1024)
 
 /* The trimmed default system prompt as a malloc'd string (length in *n), or NULL when there is none or it cannot be
  * used (the reason is reported on stderr). Read on every call, so an edit applies to the next conversation. */
 char* settings_default_system(size_t* n);
+
+/* The directory of $MOIRAI_PATH (or ~/.moirai) as a malloc'd string; NULL with err set when the variable is not absolute. */
+char* settings_moirai_root(char* err, size_t errlen);
 
 /* Applies MOIRAI_BUILTIN_MCP to a configuration's text. Returns 0 when it is unset or the text is not a gateway
  * configuration (*out untouched), 1 with the new text in *out, or -1 with the reason in err. `catalog` is the chat
