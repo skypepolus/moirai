@@ -146,6 +146,26 @@ class CompactionParityTests(unittest.TestCase):
             self.assertNotIn("\ue002", request)
         self.assertIn("\ue002", canonical[0][1])  # the record holds the marker, not the bytes
 
+    def test_a_video_costs_its_tokens_and_is_a_placeholder_in_the_summary_in_both(self):
+        """The summarizer cannot see a video either; the window is charged for a typical clip."""
+        from tests.test_parity import _mp4, _video_url
+
+        first = [{"type": "video_url", "video_url": {"url": _video_url(_mp4(3))}},
+                 {"type": "text", "text": "here is my clip " + self.message("alpha")}]
+        turns = [first, self.message("beta"), self.message("gamma")]
+        settings = {"context_tokens": 9400}
+        python = self.conversation("python", turns, settings, template="qwen3.8-27b")
+        c = self.conversation("c", turns, settings, template="qwen3.8-27b")
+        self.assertEqual(c, python)
+        replies, prompts, canonical = c
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        summary_requests = [prompt for prompt in prompts if "<earlier_conversation>" in prompt]
+        self.assertTrue(summary_requests, prompts)
+        for request in summary_requests:
+            self.assertIn("[video]", request)
+            self.assertNotIn("\ue002", request)
+        self.assertIn("\ue002v", canonical[0][1])  # the record holds the marker, not the bytes
+
     def smallest_message_over_budget(self, implementation):
         """The shortest first message that is over the budget (a one-message conversation cannot be compacted)."""
         low, high = 100, 1100  # characters: one fits, the other does not

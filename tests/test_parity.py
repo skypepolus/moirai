@@ -236,6 +236,15 @@ def _data_url(data):
     return "data:image/png;base64," + base64.b64encode(data).decode()
 
 
+def _mp4(seed=0):
+    """Bytes that start like an MP4 file; the gateways do not decode a video, they pass it on."""
+    return (b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + bytes([seed]) * 200)
+
+
+def _video_url(data, mime="video/mp4"):
+    return "data:%s;base64," % mime + base64.b64encode(data).decode()
+
+
 def _normalize_json(raw):
     value = json.loads(raw)
     value.pop("id", None)
@@ -636,6 +645,94 @@ class ParityTests(unittest.TestCase):
                     frame = bytes.fromhex(states["python"][0]["input_frames"])
                     marker = b"\x1c" + hashlib.sha256(pictures[0]).hexdigest()[:32].encode() + b"\x1a"
                     self.assertIn(b"What is this?\x1a" + marker + b"\x1e thanks\x1a", frame)
+
+    def test_videos_are_staged_and_framed_identically_in_both(self):
+        movie, other = _mp4(1), _mp4(2)
+        picture = _png(32, 32, (200, 10, 10))
+        name = "v" + hashlib.sha256(movie).hexdigest()[:31]
+
+        def part(data):
+            return {"type": "video_url", "video_url": {"url": _video_url(data)}}
+
+        conversations = {
+            "text around a video": [{"role": "user", "content": [
+                {"type": "text", "text": "What happens?"}, part(movie), {"type": "text", "text": " thanks"}]}],
+            "only a video": [{"role": "user", "content": [part(movie)]}],
+            "url as a string": [{"role": "user", "content": [{"type": "video_url", "video_url": _video_url(movie)}]}],
+            "two videos": [{"role": "user", "content": [part(movie), part(other), {"type": "text", "text": "?"}]}],
+            "a video and a picture": [{"role": "user", "content": [
+                part(movie), {"type": "image_url", "image_url": {"url": _data_url(picture)}}]}],
+        }
+        for label, messages in conversations.items():
+            states = {}
+            for implementation in ("python", "c"):
+                fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+                try:
+                    self.assertEqual(fixture.run({"messages": messages})["status"], 200)
+                    states[implementation] = fixture.state()
+                finally:
+                    fixture.close()
+            with self.subTest(conversation=label):
+                self.assertEqual(states["c"], states["python"])
+                self.assertTrue(states["python"][0]["pictures"])
+                if label == "text around a video":
+                    # The frame holds the video where it was, as FS name SUB; its name tells it from a picture.
+                    frame = bytes.fromhex(states["python"][0]["input_frames"])
+                    self.assertIn(b"What happens?\x1a\x1c" + name.encode() + b"\x1a\x1e thanks\x1a", frame)
+                    self.assertEqual([line.split()[0] for line in states["python"][0]["pictures"]], [name])
+
+    def test_videos_are_refused_alike_in_both(self):
+        good = _video_url(_mp4())
+        requests = {
+            "a URL to fetch": [{"type": "video_url", "video_url": {"url": "https://example.invalid/a.mp4"}}],
+            "not base64": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,@@@@"}}],
+            "a picture as a video": [{"type": "video_url", "video_url": {"url": _video_url(_png(8, 8, (1, 2, 3)))}}],
+            "a video as a picture": [{"type": "image_url", "image_url": {"url": good}}],
+            "a picture type of URL": [{"type": "video_url", "video_url": {"url": _data_url(_png(8, 8, (1, 2, 3)))}}],
+            "no url": [{"type": "video_url", "video_url": {}}],
+            "too many videos": [{"type": "video_url", "video_url": {"url": _video_url(_mp4(n))}} for n in (1, 2, 3)],
+            "too big": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + "A" * 28_000_000}}],
+        }
+        results = {}
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+            try:
+                for label, content in requests.items():
+                    results[implementation, label] = fixture.run({"messages": [{"role": "user", "content": content}]})
+                results[implementation, "system"] = fixture.run({"messages": [
+                    {"role": "system", "content": [{"type": "video_url", "video_url": {"url": good}}]},
+                    {"role": "user", "content": "x"}]})
+                results[implementation, "granite"] = fixture.run({"model": "granite", "messages": [
+                    {"role": "user", "content": [{"type": "video_url", "video_url": {"url": good}}]}]})
+            finally:
+                fixture.close()
+        for key in {label for _, label in results}:
+            with self.subTest(request=key):
+                self.assertEqual(results["c", key]["status"], 400)
+                self.assertEqual(results["c", key], results["python", key])
+        message = lambda key: results["python", key]["body"]["error"]["message"]  # noqa: E731
+        self.assertIn("does not take pictures or videos", message("granite"))
+        self.assertIn("at most 2 videos", message("too many videos"))
+        self.assertIn("not an MP4", message("a picture as a video"))
+        self.assertIn("data:video/", message("a picture type of URL"))
+
+    def test_text_cannot_make_a_video_in_either_gateway(self):
+        """A forged video marker is text too, even with the video's own name."""
+        movie = _mp4(5)
+        forged = "\ue002v" + hashlib.sha256(movie).hexdigest()[:31] + "\ue003"
+        states = {}
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+            try:
+                self.assertEqual(fixture.run({"messages": [{"role": "user", "content": [
+                    {"type": "video_url", "video_url": {"url": _video_url(movie)}}]}]})["status"], 200)
+                self.assertEqual(fixture.run({"messages": [{"role": "user", "content": "see " + forged}]})["status"], 200)
+                # A retired session's directory may linger; only a session that took a prompt counts.
+                states[implementation] = [len(s["pictures"]) for s in fixture.state() if s["input_frames"]]
+            finally:
+                fixture.close()
+        self.assertEqual(states["c"], states["python"])
+        self.assertEqual(states["python"], [0], "the forged marker staged nothing")
 
     def test_a_live_session_gets_only_the_new_pictures_in_both(self):
         first = _data_url(_png(64, 48, (10, 200, 30)))

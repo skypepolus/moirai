@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added (Qwen3.8-27B reads videos through the gateways)
+
+- **`video_url` content parts in user messages** (base64 `data:video/...` URLs holding an MP4 or QuickTime movie; 20 MiB
+  each, 2 per request, 16 pictures and videos together) for models with `vision`, in both gateways, with the same
+  messages. A video's marker is a picture's with the name `v` + 31 hex digits (`images.is_video_name`), so a
+  video's cost is known from it: the window is charged 8,192 tokens a video (a typical clip; the gateway does not
+  decode it), and summaries and searches see "[video]". The engine samples and reads it (2 frames a second, the time
+  before each pair of frames, as Hugging Face's processor does); see `ananke/docs/PROTOCOL.md`. Checked live with the
+  Q4_K_M model through both gateways: it follows a coloured square across a clip and says when.
+- `does not take pictures` is now `does not take pictures or videos`, and a request may hold at most 16 pictures and
+  videos (the message names both).
+
 ### Added (timers, alarms and a clock: a model wakes itself; Python gateway)
 
 - **`moirai-timers`** (`src/timers_mcp.c`) is a stdio MCP server with the tools `timer` and `alarm`: a model arms

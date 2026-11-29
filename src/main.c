@@ -980,28 +980,30 @@ static char* message_text(const JVal* content, int pictures, size_t* length, con
         for (size_t i = 0; i < content->count; i++) {
             const JVal* part = content->items[i];
             const char* type = part && part->type == J_OBJ ? json_str(json_get(part, "type")) : NULL;
-            if (type && !strcmp(type, "image_url") && pictures) {
-                const JVal* url = json_get(part, "image_url");
+            const int is_image = type && !strcmp(type, "image_url"), is_video = type && !strcmp(type, "video_url");
+            if ((is_image || is_video) && pictures) {
+                const JVal* url = json_get(part, type);
                 if (url && url->type == J_OBJ) url = json_get(url, "url");
                 if (!url || url->type != J_STR) {
-                    *why = "image_url must hold a string url";
+                    *why = is_image ? "image_url must hold a string url" : "video_url must hold a string url";
                     buf_free(&b);
                     return NULL;
                 }
                 size_t size = 0;
-                uint8_t* data = picture_decode_url(url->str, url->len, &size, why);
+                uint8_t* data = is_image ? picture_decode_url(url->str, url->len, &size, why)
+                                         : video_decode_url(url->str, url->len, &size, why);
                 if (!data) {
                     buf_free(&b);
                     return NULL;
                 }
-                picture_add(&b, data, size);
+                picture_add(&b, data, size, is_video);
                 free(data);
                 continue;
             }
             const JVal* text = json_get(part, "text");
             if (!type || strcmp(type, "text")) {
-                *why = type && !strcmp(type, "image_url") ? "pictures are only accepted in user messages"
-                                                          : "only text and image_url message content is supported";
+                *why = is_image || is_video ? "pictures and videos are only accepted in user messages"
+                                            : "only text, image_url and video_url message content is supported";
                 buf_free(&b);
                 return NULL;
             }
@@ -1028,7 +1030,7 @@ static void free_messages(ChatMessage* messages, size_t n) {
 }
 
 static int load_messages(const JVal* messages, ChatMessage* out, const char** why) {
-    size_t pictures = 0;
+    size_t pictures = 0, videos = 0;
     for (size_t i = 0; i < messages->count; i++) {
         const JVal* role_value = json_get(messages->items[i], "role");
         const char* role = json_str(role_value);
@@ -1069,6 +1071,7 @@ static int load_messages(const JVal* messages, ChatMessage* out, const char** wh
             return 0;
         }
         pictures += picture_count(content, content_n);
+        videos += video_count(content, content_n);
         out[i].role = str_dup_n(role, role_n);
         out[i].content = content;
         out[i].role_n = role_n;
@@ -1076,7 +1079,12 @@ static int load_messages(const JVal* messages, ChatMessage* out, const char** wh
     }
     if (pictures > PICTURE_MAX_COUNT) {
         free_messages(out, messages->count);
-        *why = "a request takes at most 16 pictures";
+        *why = "a request takes at most 16 pictures and videos";
+        return 0;
+    }
+    if (videos > VIDEO_MAX_COUNT) {
+        free_messages(out, messages->count);
+        *why = "a request takes at most 2 videos";
         return 0;
     }
     return 1;
@@ -1253,7 +1261,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             Buf message = {0};
             buf_puts(&message, "model ");
             buf_put(&message, model->name, model->name_n);
-            buf_puts(&message, " does not take pictures");
+            buf_puts(&message, " does not take pictures or videos");
             respond_error(c, 400, "Bad Request", message.p);
             buf_free(&message);
             free_messages(conversation, messages->count);

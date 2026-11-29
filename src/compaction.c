@@ -101,7 +101,8 @@ long compaction_wire_tokens(const Compaction* c, const char* wire, size_t n) {
             long pieces = text_tokens(c, wire + i + 1, end - i - 1);
             total = pieces < 0 ? -1 : total + pieces;
         } else if (kind == FRAME_FS) {
-            total += PICTURE_TOKENS; /* a picture costs a window as much as it can */
+            /* a picture costs a window as much as it can; a video is counted as a typical clip */
+            total += end > i + 1 && wire[i + 1] == 'v' ? VIDEO_TOKENS : PICTURE_TOKENS;
         } else {
             total++; /* a control token, or one escaped byte */
         }
@@ -150,9 +151,10 @@ int compaction_summary_request(const Compaction* c, const ChatMessage* messages,
 
 /* The characters of one message as it appears in a summary request: "[role]\n" and its content. */
 static size_t serialized_chars(const ChatMessage* message) {
-    /* A marker is 34 characters, "[picture]" 9. */
+    /* A marker is 34 characters, "[picture]" 9 and "[video]" 7. */
     return characters(message->role, message->role_n) + 3 + characters(message->content, message->content_n) -
-           25 * picture_count(message->content, message->content_n);
+           25 * picture_count(message->content, message->content_n) -
+           2 * video_count(message->content, message->content_n);
 }
 
 size_t compaction_chunk_end(const Compaction* c, const ChatMessage* messages, size_t from, size_t n) {

@@ -30,25 +30,31 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024  # room for a few base64 pictures (images.M
 
 
 def message_text(content, pictures=False):
-    """A message's text. With `pictures`, an `image_url` part (a base64 data URL) is a marker (images.py)."""
+    """A message's text. With `pictures`, an `image_url` or `video_url` part (a base64 data URL) is a marker
+    (images.py)."""
     if isinstance(content, str):
         return images.clean(content)
     if isinstance(content, list):
         parts = []
         for part in content:
             if not isinstance(part, dict):
-                raise ValueError("only text and image_url message content is supported")
-            if part.get("type") == "image_url" and pictures:
-                url = part.get("image_url")
+                raise ValueError("only text, image_url and video_url message content is supported")
+            kind = part.get("type")
+            if kind in ("image_url", "video_url") and pictures:
+                url = part.get(kind)
                 url = url.get("url") if isinstance(url, dict) else url
                 try:
-                    parts.append(images.add(images.decode_url(url)))
+                    if kind == "image_url":
+                        parts.append(images.add(images.decode_url(url)))
+                    else:
+                        parts.append(images.add(images.decode_video_url(url), video=True))
                 except images.ImageError as exc:
                     raise ValueError(str(exc)) from exc
                 continue
-            if part.get("type") != "text":
-                raise ValueError("pictures are only accepted in user messages" if part.get("type") == "image_url"
-                                 else "only text and image_url message content is supported")
+            if kind != "text":
+                raise ValueError("pictures and videos are only accepted in user messages"
+                                 if kind in ("image_url", "video_url")
+                                 else "only text, image_url and video_url message content is supported")
             text = part.get("text")
             if not isinstance(text, str):
                 raise ValueError("text content parts must contain a string")
@@ -87,8 +93,11 @@ def chat_messages(messages):
             result.append((role, message_text(content, role == "user")))
     if result[-1][0] != "user":
         raise ValueError("the last message must come from the user or a tool")
-    if sum(len(images.names(content)) for _, content in result) > images.MAX_IMAGES:
-        raise ValueError("a request takes at most %d pictures" % images.MAX_IMAGES)
+    names = [name for _, content in result for name in images.names(content)]
+    if len(names) > images.MAX_IMAGES:
+        raise ValueError("a request takes at most %d pictures and videos" % images.MAX_IMAGES)
+    if sum(images.is_video_name(name) for name in names) > images.MAX_VIDEOS:
+        raise ValueError("a request takes at most %d videos" % images.MAX_VIDEOS)
     return result
 
 
@@ -335,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "client-owned tools are not supported by model " + model)
         if (not capabilities(self.coordinator.models[model].get("chat_template", model))["vision"]
                 and any(images.names(content) for _, content in messages)):
-            return self._error(400, "model %s does not take pictures" % model)
+            return self._error(400, "model %s does not take pictures or videos" % model)
         try:
             session_id = self._session_id(body, model, messages)
         except ValueError as exc:

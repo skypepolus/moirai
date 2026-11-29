@@ -105,9 +105,9 @@ def estimate_tokens(config, template, messages):
     rendered = render_chat_template(template, messages)
     if rendered is None:
         rendered = "\n".join("[%s]\n%s" % item for item in messages)
-    rendered, pictures = images.without_pictures(rendered)
+    rendered, media_tokens = images.without_pictures(rendered)
     tokenizer = tokenizer_instance(config["tokenizer"])
-    return len(tokenizer.encode(rendered, add_special_tokens=False).ids) + pictures * images.IMAGE_TOKENS
+    return len(tokenizer.encode(rendered, add_special_tokens=False).ids) + media_tokens
 
 
 def needed(config, template, messages):

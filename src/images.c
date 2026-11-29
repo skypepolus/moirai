@@ -88,34 +88,73 @@ static int picture_kind(const uint8_t* d, size_t n) {
     return 0;
 }
 
-uint8_t* picture_decode_url(const char* url, size_t n, size_t* size, const char** why) {
+/* True when the bytes start like an MP4 or QuickTime movie (images.is_video). */
+static int video_kind(const uint8_t* d, size_t n) {
+    static const char* const atoms[] = {"ftyp", "moov", "mdat", "wide", "free", "skip"};
+    if (n <= 12) return 0;
+    for (size_t i = 0; i < sizeof atoms / sizeof *atoms; i++)
+        if (!memcmp(d + 4, atoms[i], 4)) return 1;
+    return 0;
+}
+
+/* images._decode_data_url: what is said of a base64 data URL of one kind of file. */
+typedef struct {
+    const char* prefix;  /* "data:image/" */
+    size_t limit;
+    const char *bad_url, *too_big, *bad_base64, *empty_or_big;
+} DataKind;
+
+static const DataKind picture_data = {"data:image/", PICTURE_MAX_BYTES, "only base64 data:image/... URLs are supported for pictures",
+                                      "a picture exceeds 16 MiB", "a picture is not valid base64",
+                                      "a picture is empty or exceeds 16 MiB"};
+static const DataKind video_data = {"data:video/", VIDEO_MAX_BYTES, "only base64 data:video/... URLs are supported for videos",
+                                    "a video exceeds 20 MiB", "a video is not valid base64",
+                                    "a video is empty or exceeds 20 MiB"};
+
+static uint8_t* decode_data_url(const char* url, size_t n, const DataKind* kind, size_t* size, const char** why) {
     const char* comma = memchr(url, ',', n);
-    static const char prefix[] = "data:image/", suffix[] = ";base64";
+    static const char suffix[] = ";base64";
+    const size_t prefix_n = strlen(kind->prefix);
     size_t head = comma ? (size_t)(comma - url) : 0;
-    if (!comma || head < sizeof prefix - 1 + sizeof suffix - 1 || memcmp(url, prefix, sizeof prefix - 1) ||
+    if (!comma || head < prefix_n + sizeof suffix - 1 || memcmp(url, kind->prefix, prefix_n) ||
         memcmp(url + head - (sizeof suffix - 1), suffix, sizeof suffix - 1)) {
-        *why = "only base64 data:image/... URLs are supported for pictures";
+        *why = kind->bad_url;
         return NULL;
     }
     const char* payload = comma + 1;
     size_t payload_n = n - head - 1;
-    if (payload_n > (size_t)PICTURE_MAX_BYTES * 4 / 3 + 4) {
-        *why = "a picture exceeds 16 MiB";
+    if (payload_n > kind->limit * 4 / 3 + 4) {
+        *why = kind->too_big;
         return NULL;
     }
     uint8_t* data = base64_decode(payload, payload_n, size);
     if (!data) {
-        *why = "a picture is not valid base64";
+        *why = kind->bad_base64;
         return NULL;
     }
-    if (*size == 0 || *size > PICTURE_MAX_BYTES) {
+    if (*size == 0 || *size > kind->limit) {
         free(data);
-        *why = "a picture is empty or exceeds 16 MiB";
+        *why = kind->empty_or_big;
         return NULL;
     }
-    if (!picture_kind(data, *size)) {
+    return data;
+}
+
+uint8_t* picture_decode_url(const char* url, size_t n, size_t* size, const char** why) {
+    uint8_t* data = decode_data_url(url, n, &picture_data, size, why);
+    if (data && !picture_kind(data, *size)) {
         free(data);
         *why = "a picture is not a PNG, JPEG, GIF, WebP, BMP or TIFF image";
+        return NULL;
+    }
+    return data;
+}
+
+uint8_t* video_decode_url(const char* url, size_t n, size_t* size, const char** why) {
+    uint8_t* data = decode_data_url(url, n, &video_data, size, why);
+    if (data && !video_kind(data, *size)) {
+        free(data);
+        *why = "a video is not an MP4 or QuickTime movie";
         return NULL;
     }
     return data;
@@ -127,11 +166,15 @@ static void store_drop(size_t index) {
     store[index] = store[--store_count];
 }
 
-void picture_add(Buf* out, const uint8_t* data, size_t size) {
+void picture_add(Buf* out, const uint8_t* data, size_t size, int video) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data, (CC_LONG)size, digest);
     char name[PICTURE_NAME_N + 1];
     for (int i = 0; i < PICTURE_NAME_N / 2; i++) snprintf(name + 2 * i, 3, "%02x", digest[i]);
+    if (video) {  /* "v" and the first 31 digits */
+        memmove(name + 1, name, PICTURE_NAME_N - 1);
+        name[0] = 'v';
+    }
     pthread_mutex_lock(&store_lock);
     size_t found = store_count;
     for (size_t i = 0; i < store_count; i++) {
@@ -182,7 +225,8 @@ int picture_marker_at(const char* text, size_t n, size_t i, char name[PICTURE_NA
     if (n - i < PICTURE_MARKER_N || !is_open(text + i, n - i)) return 0;
     for (size_t k = 0; k < PICTURE_NAME_N; k++) {
         char c = text[i + 3 + k];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+        /* A video's name starts with "v" instead of its first hex digit. */
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (k == 0 && c == 'v'))) return 0;
     }
     if (!is_close(text + i + 3 + PICTURE_NAME_N, n - i - 3 - PICTURE_NAME_N)) return 0;
     memcpy(name, text + i + 3, PICTURE_NAME_N);
@@ -190,12 +234,12 @@ int picture_marker_at(const char* text, size_t n, size_t i, char name[PICTURE_NA
     return 1;
 }
 
-size_t picture_count(const char* text, size_t n) {
+static size_t count_markers(const char* text, size_t n, int videos_only) {
     size_t count = 0;
     char name[PICTURE_NAME_N + 1];
     for (size_t i = 0; i < n;) {
         if (picture_marker_at(text, n, i, name)) {
-            count++;
+            if (!videos_only || name[0] == 'v') count++;
             i += PICTURE_MARKER_N;
         } else {
             i++;
@@ -204,13 +248,17 @@ size_t picture_count(const char* text, size_t n) {
     return count;
 }
 
-static size_t replace_markers(Buf* out, const char* text, size_t n, const char* replacement) {
+size_t picture_count(const char* text, size_t n) { return count_markers(text, n, 0); }
+
+size_t video_count(const char* text, size_t n) { return count_markers(text, n, 1); }
+
+static size_t replace_markers(Buf* out, const char* text, size_t n, const char* picture, const char* video) {
     size_t count = 0, from = 0;
     char name[PICTURE_NAME_N + 1];
     for (size_t i = 0; i < n;) {
         if (picture_marker_at(text, n, i, name)) {
             buf_put(out, text + from, i - from);
-            buf_puts(out, replacement);
+            buf_puts(out, name[0] == 'v' ? video : picture);
             count++;
             i += PICTURE_MARKER_N;
             from = i;
@@ -222,9 +270,11 @@ static size_t replace_markers(Buf* out, const char* text, size_t n, const char* 
     return count;
 }
 
-void picture_placeholder(Buf* out, const char* text, size_t n) { replace_markers(out, text, n, PICTURE_PLACEHOLDER); }
+void picture_placeholder(Buf* out, const char* text, size_t n) {
+    replace_markers(out, text, n, PICTURE_PLACEHOLDER, VIDEO_PLACEHOLDER);
+}
 
-size_t picture_strip(Buf* out, const char* text, size_t n) { return replace_markers(out, text, n, ""); }
+size_t picture_strip(Buf* out, const char* text, size_t n) { return replace_markers(out, text, n, "", ""); }
 
 static int make_directory(const char* path) { return mkdir(path, 0700) != 0 && errno != EEXIST ? -1 : 0; }
 

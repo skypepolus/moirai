@@ -67,17 +67,22 @@ a live session too (a later turn goes to it as a continuation of the history, no
 part of the system turn that opens a conversation, so another effort starts a new engine session, and a
 managed conversation keeps the effort of its first turn.
 
-**Qwen3.8-27B reads pictures.** A model with `vision` takes `image_url` parts in user messages, as OpenAI
+**Qwen3.8-27B reads pictures and videos.** A model with `vision` takes `image_url` parts in user messages, as OpenAI
 clients send them: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` (or the URL as a
 string), mixed with text parts in the order they should be read. Only base64 `data:` URLs are taken (PNG, JPEG, GIF,
-WebP, BMP or TIFF; the gateway never fetches a URL), at most 16 MiB each and 16 to a request; a request may be up
-to 32 MiB. The gateway keeps the bytes in a bounded in-memory store under their SHA-256, leaves the picture in the
-engine session when it sends the prompt, and the engine's input frontend turns it into the model's picture tokens
-(`FS name SUB`, see `ananke/docs/PROTOCOL.md`). Conversation records hold a short marker, never the bytes. A picture
-in any other role, a request with pictures for a model without `vision`, and anything else that is not allowed is an
-HTTP 400. Summaries and searches see "[picture]" where a message had one, and the window is charged up to 1,282 tokens
-a picture; a conversation whose pictures the gateway no longer holds (after a restart) cannot be replayed into a new
-engine session, and the client sends them again.
+WebP, BMP or TIFF; the gateway never fetches a URL), at most 16 MiB each; a request may be up
+to 32 MiB. **Videos** come the same way as `video_url` parts (the form vLLM uses, which OpenAI does not define):
+`{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`, an MP4 or QuickTime movie of at most
+20 MiB; at most 16 pictures and videos to a request, of them 2 videos. The engine samples the video (2 frames a
+second, see `ananke/docs/PROTOCOL.md`) and puts the time before each pair of frames, so the model can say when
+something happens. The gateway keeps the bytes in a bounded in-memory store under their SHA-256, leaves the file in the
+engine session when it sends the prompt, and the engine's input frontend turns it into the model's tokens
+(`FS name SUB`). Conversation records hold a short marker, never the bytes (a video's name starts with `v`). A picture or video
+in any other role, a request with them for a model without `vision`, and anything else that is not allowed is an
+HTTP 400. Summaries and searches see "[picture]" or "[video]" where a message had one, and the window is charged up to
+1,282 tokens a picture and 8,192 a video (a clip of half a minute at 640 x 360 takes about 7,000; the gateway does not
+decode it, and the engine refuses one that does not fit its window); a conversation whose pictures the gateway no longer
+holds (after a restart) cannot be replayed into a new engine session, and the client sends them again.
 
 `/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
 active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
@@ -919,7 +924,7 @@ a longer conversation needs `transfer`.
 
 ## Limits
 
-- Video input and sampling parameters are not supported; pictures are (Qwen3.8 only, see above). Tool
+- Sampling parameters are not supported. Pictures and videos are (Qwen3.8 only, see above). Tool
   messages are accepted only for Granite-H client-owned tool continuation; the
   Python gateway rejects unsupported message content instead of silently
   dropping it.

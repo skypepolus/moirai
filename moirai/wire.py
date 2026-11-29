@@ -53,7 +53,7 @@ def encode_segments(segments) -> bytes:
             out.extend(name)
             out.append(SUB)
         elif kind == "image":
-            if not re.fullmatch(r"[0-9a-f]{32}", value):
+            if not re.fullmatch(r"[0-9a-fv][0-9a-f]{31}", value):
                 raise ValueError("invalid picture name")
             out.append(FS)
             out.extend(value.encode("ascii"))
