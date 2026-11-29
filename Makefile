@@ -62,6 +62,7 @@ test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens tests.test_compaction_parity
 	python3 -m unittest tests.test_registry_parity tests.test_wordpiece_parity tests.test_history_native
 	python3 -m unittest tests.test_reflection_mcp tests.test_timers_mcp tests.test_clock_mcp tests.test_wakeups tests.test_images
+	python3 -m unittest tests.test_model_registry tests.test_chat_template_oracle
 
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config

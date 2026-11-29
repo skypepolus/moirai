@@ -213,16 +213,16 @@ class CapabilityTests(unittest.TestCase):
     def test_capabilities_match_the_supported_features(self):
         self.assertEqual(capabilities("granite-4.0-h-small"), {
             "client_tools": True, "mcp_orchestration": True,
-            "history_memory": True, "compaction": True, "reasoning_control": False})
+            "history_memory": True, "compaction": True, "reasoning_control": False, "vision": False})
         self.assertEqual(capabilities("rwkv7-1.5b-20260805"), {
             "client_tools": True, "mcp_orchestration": True,
-            "history_memory": False, "compaction": False, "reasoning_control": False})
+            "history_memory": False, "compaction": False, "reasoning_control": False, "vision": False})
         self.assertEqual(capabilities("qwen2.5-32b"), {
             "client_tools": False, "mcp_orchestration": False,
-            "history_memory": False, "compaction": True, "reasoning_control": False})
+            "history_memory": False, "compaction": True, "reasoning_control": False, "vision": False})
         self.assertEqual(capabilities("qwen3.8-27b"), {
             "client_tools": False, "mcp_orchestration": False,
-            "history_memory": False, "compaction": True, "reasoning_control": True})
+            "history_memory": False, "compaction": True, "reasoning_control": True, "vision": True})
         self.assertFalse(any(capabilities("not-a-template").values()))
 
     def test_compaction_covers_the_hybrids_that_have_a_chat_template(self):
