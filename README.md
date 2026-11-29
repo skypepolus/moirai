@@ -51,11 +51,21 @@ RWKV-7 selects FP16 or Q8_0 from its weights file (`MOIRAE_RWKV7_WEIGHTS`), so
 discovery lists the FP16 file under `~/.moirae/weights`.
 
 `GET /v1/models` reports what each model supports under `moirai.capabilities`
-(`client_tools`, `mcp_orchestration`, `history_memory` and `compaction`), in both
+(`client_tools`, `mcp_orchestration`, `history_memory`, `compaction` and `reasoning_control`), in both
 gateways. Client-owned tools and MCP orchestration are available for Granite 4.0 H
 Small and for RWKV-7, in both gateways (history search is Granite's alone). A request with tools for any other model is refused
 with HTTP 400 (before, the C gateway ignored the tools and the Python gateway
 answered 502).
+
+**Qwen3.8-27B thinks by default, and a request can choose.** A model with `reasoning_control` takes
+`enable_thinking` (`false` starts the reply after an empty, closed `<think>` block) and
+`reasoning_effort` (`xhigh`, the default, `medium` or `low`: the line the model's chat template puts at the
+start of the system turn), at the top level of the request or in `chat_template_kwargs`, as Qwen's own
+tooling sends them. Any other value is an HTTP 400; a model without `reasoning_control` ignores both. The
+reply holds the reasoning, then `</think>`, then the answer. The thinking choice applies to every turn, in
+a live session too (a later turn goes to it as a continuation of the history, not a new prompt). The effort is
+part of the system turn that opens a conversation, so another effort starts a new engine session, and a
+managed conversation keeps the effort of its first turn.
 
 `/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
 active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
@@ -764,7 +774,8 @@ pending turn or delete canonical messages. A summary the engine's generation cap
 reply ends with ETB instead of ETX) is kept up to its last complete sentence, since the cap is
 small (512 tokens by default) and the summary prompt asks for at most 250 words; a cut summary
 with no complete sentence fails the compaction. Compaction currently supports the
-catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h` and `devstral` templates.
+catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h`, `devstral` and `qwen3_5` (Qwen3.8) templates.
+A thinking model's summary is requested with its thinking off, so the summary is the reply and not its reasoning.
 `reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
 and take the values shown above when left out. The tokenizer and configured
 limits are preflighted at startup.

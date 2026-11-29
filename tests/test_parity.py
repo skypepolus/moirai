@@ -49,7 +49,8 @@ SCENARIOS = [
 
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
-                 session_root=None, compaction=None, templates=(), mcp_tools=("echo",)):
+                 session_root=None, compaction=None, templates=(), mcp_tools=("echo",),
+                 compaction_template=None):
         self.implementation = implementation
         self.env = dict(os.environ)
         self.env.update(env or {})
@@ -106,6 +107,8 @@ class GatewayFixture:
             }
         if compaction:
             config["models"]["granite"]["compaction"] = compaction
+            if compaction_template:
+                config["models"]["granite"]["chat_template"] = compaction_template
         for template in templates:
             config["models"]["t-" + template] = dict(model, chat_template=template)
         config_path = self.root / "config.json"
@@ -346,12 +349,16 @@ class ParityTests(unittest.TestCase):
         for name, python in listed["python"].items():
             c = listed["c"][name]
             with self.subTest(model=name):
-                self.assertEqual(set(c), {"client_tools", "mcp_orchestration", "history_memory", "compaction"})
+                self.assertEqual(set(c), {"client_tools", "mcp_orchestration", "history_memory", "compaction",
+                                          "reasoning_control"})
                 self.assertEqual(c, python)
         self.assertTrue(listed["c"]["t-granite-4.0-h-small"]["client_tools"])
         self.assertTrue(listed["c"]["t-rwkv7-1.5b-20260805"]["client_tools"])
         self.assertTrue(listed["c"]["t-rwkv7-1.5b-20260805"]["mcp_orchestration"])
         self.assertFalse(listed["c"]["t-qwen2.5-32b"]["client_tools"])
+        self.assertTrue(listed["c"]["t-qwen3.8-27b"]["reasoning_control"])
+        self.assertTrue(listed["c"]["t-qwen3.8-27b"]["compaction"])
+        self.assertFalse(listed["c"]["t-qwen2.5-32b"]["reasoning_control"])
 
     def test_client_tools_for_a_model_without_them_are_refused_in_both(self):
         tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
@@ -482,6 +489,81 @@ class ParityTests(unittest.TestCase):
             with self.subTest(conversation=name):
                 self.assertEqual(frames["c"], frames["python"])
                 self.assertTrue(frames["python"][0]["input_frames"])
+
+    def test_qwen3_5_reasoning_options_render_identically(self):
+        options = {
+            "thinking off": {"enable_thinking": False},
+            "thinking off in kwargs": {"chat_template_kwargs": {"enable_thinking": False}},
+            "low": {"reasoning_effort": "low"},
+            "medium": {"reasoning_effort": "medium"},
+            "off and low": {"enable_thinking": False, "reasoning_effort": "low"},
+            "kwargs win": {"enable_thinking": True, "chat_template_kwargs": {"enable_thinking": False}},
+            "null": {"enable_thinking": None, "reasoning_effort": None},
+        }
+        messages = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "ans"},
+                    {"role": "user", "content": "two"}]
+        frames = {}
+        for name, extra in dict(default={}, **options).items():
+            for implementation in ("python", "c"):
+                fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+                try:
+                    self.assertEqual(fixture.run(dict(messages=messages, **extra))["status"], 200, name)
+                    frames[name, implementation] = fixture.state()
+                finally:
+                    fixture.close()
+            with self.subTest(options=name):
+                self.assertEqual(frames[name, "c"], frames[name, "python"])
+                self.assertEqual(frames[name, "python"] == frames["default", "python"], name in ("default", "null"))
+
+    def test_qwen3_5_refuses_bad_reasoning_options_and_other_models_ignore_them(self):
+        bad = ({"reasoning_effort": "high"}, {"reasoning_effort": 3}, {"reasoning_effort": ["low"]},
+               {"enable_thinking": "no"}, {"chat_template_kwargs": {"enable_thinking": 0}},
+               {"chat_template_kwargs": "off"})
+        results = {}
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+            try:
+                for index, extra in enumerate(bad):
+                    results[implementation, index] = fixture.run(
+                        dict(messages=[{"role": "user", "content": "hi"}], **extra))
+                # Granite has no such choice, so what a client sends for it is not an error.
+                results[implementation, "granite"] = fixture.run(
+                    dict(messages=[{"role": "user", "content": "hi"}], model="granite",
+                         reasoning_effort="high", enable_thinking=False))["status"]
+            finally:
+                fixture.close()
+        for index in range(len(bad)):
+            with self.subTest(request=bad[index]):
+                self.assertEqual(results["python", index], results["c", index])
+                self.assertEqual(results["c", index]["status"], 400)
+                self.assertTrue(results["c", index]["body"]["error"]["message"].startswith("bad request: "))
+        self.assertEqual((results["python", "granite"], results["c", "granite"]), (200, 200))
+
+    def test_qwen3_5_goes_on_in_the_live_session_and_starts_over_for_another_effort(self):
+        def conversation(fixture):
+            first = fixture.run({"messages": [{"role": "user", "content": "one"}], "reasoning_effort": "low"})
+            reply = first["body"]["choices"][0]["message"]["content"]
+            history = [{"role": "user", "content": "one"}, {"role": "assistant", "content": reply}]
+            second = fixture.run({"messages": history + [{"role": "user", "content": "two"}],
+                                  "reasoning_effort": "low", "enable_thinking": False})
+            seen = fixture.state()
+            third = fixture.run({"messages": history + [{"role": "user", "content": "two"}],
+                                 "reasoning_effort": "medium"})
+            return [first["status"], second["status"], third["status"]], seen, fixture.state()
+
+        results = {}
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, chat_template="qwen3.8-27b")
+            try:
+                results[implementation] = conversation(fixture)
+            finally:
+                fixture.close()
+        self.assertEqual(results["c"], results["python"])
+        statuses, live, restarted = results["python"]
+        self.assertEqual(statuses, [200, 200, 200])
+        # The second turn went to the same session as a raw continuation; the new effort got a session of its own.
+        self.assertEqual([state["input_modes"] for state in live], [["raw", "raw"]])
+        self.assertEqual([state["input_modes"] for state in restarted], [["raw"]])
 
     def test_message_text_never_becomes_a_control_token(self):
         """A message that spells a special token is text, so only the template's own tokens are controls."""

@@ -535,6 +535,18 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(conversation.data["messages"],
                          [{"role": "user", "content": "canonical"}])
 
+    def test_a_qwen3_5_conversation_with_think_markers_can_be_replayed_but_other_controls_cannot(self):
+        def conversation(*controls):
+            data = {"complete": True, "replayable": True,
+                    "messages": [{"role": "assistant", "content": "x", "controls": list(controls)}]}
+            return mock.Mock(data=data)
+
+        Coordinator._validate_replay("qwen3.8-27b", conversation("think", "/think"))
+        with self.assertRaises(OwnershipError):
+            Coordinator._validate_replay("qwen3.8-27b", conversation("think", "tool_call"))
+        with self.assertRaises(OwnershipError):
+            Coordinator._validate_replay("qwen2.5-32b", conversation("think"))
+
     def test_canonical_history_never_contains_compaction_summary(self):
         canonical = [("user", "fact"), ("assistant", "answer")]
         compacted = compaction.compacted_messages("summary", canonical[-1:])

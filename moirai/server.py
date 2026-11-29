@@ -19,7 +19,7 @@ from .coordinator import (
     BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
 from . import model_registry
-from .chat_templates import capabilities
+from .chat_templates import QWEN3_5_EFFORT, capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
@@ -103,6 +103,24 @@ def client_tools(body):
     if normalized and choice == "none":
         return []
     return normalized
+
+
+def reasoning_options(body):
+    """The request's (thinking, effort) for a model with a switchable reasoning mode; None where absent.
+
+    Both are read from the top level of the body or from `chat_template_kwargs`, which is where
+    Qwen's own tooling puts `enable_thinking`.
+    """
+    kwargs = body.get("chat_template_kwargs", {})
+    if not isinstance(kwargs, dict):
+        raise ValueError("chat_template_kwargs must be an object")
+    thinking = kwargs.get("enable_thinking", body.get("enable_thinking"))
+    effort = kwargs.get("reasoning_effort", body.get("reasoning_effort"))
+    if thinking is not None and not isinstance(thinking, bool):
+        raise ValueError("enable_thinking must be true or false")
+    if effort is not None and (not isinstance(effort, str) or effort not in QWEN3_5_EFFORT):
+        raise ValueError("reasoning_effort must be one of %s" % ", ".join(QWEN3_5_EFFORT))
+    return thinking, effort
 
 
 def visible(events):
@@ -271,7 +289,13 @@ class Handler(BaseHTTPRequestHandler):
             session_id = self._session_id(body, model, messages)
         except ValueError as exc:
             return self._error(400, str(exc))
-        return self._generate_response(body, model, messages, session_id, tools)
+        thinking = effort = None
+        if capabilities(self.coordinator.models[model].get("chat_template", model))["reasoning_control"]:
+            try:
+                thinking, effort = reasoning_options(body)
+            except ValueError as exc:
+                return self._error(400, "bad request: %s" % exc)
+        return self._generate_response(body, model, messages, session_id, tools, thinking, effort)
 
     def _model(self, body):
         model = body.get("model", self.default_model)
@@ -296,12 +320,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("managed sessions require a configured shutdown command")
         return session_id
 
-    def _generate_response(self, body, model, messages, session_id, tools=()):
+    def _generate_response(self, body, model, messages, session_id, tools=(), thinking=None, effort=None):
         started = time.monotonic()
         try:
             with self.coordinator.admission(self._client_cancelled):
                 generation = self.coordinator.generate(
-                    model, messages, session_id, tools or None, _admitted=True)
+                    model, messages, session_id, tools or None, _admitted=True,
+                    thinking=thinking, effort=effort)
                 try:
                     if session_id is not None:
                         try:

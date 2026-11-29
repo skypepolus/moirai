@@ -13,8 +13,8 @@ import threading
 import time
 
 from . import wire
-from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, render as render_chat_template,
-                             render_segments)
+from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, continuation_segments,
+                             render as render_chat_template, render_segments)
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 from .processes import ProcessRegistry, global_snapshot
@@ -84,11 +84,14 @@ def _format_messages(model, messages):
             "user message.\n\n" + transcript)
 
 
-def _frame_prompt(template, messages, reuse, preface=""):
+def _frame_prompt(template, messages, reuse, preface="", thinking=None, effort=None):
     """The prompt for the engine. `preface` is text put before the new user message of a live session."""
     if reuse:
+        segments = continuation_segments(template, preface + messages[-1][1], thinking)
+        if segments is not None:
+            return wire.encode_segments(segments), True
         return wire.encode_message(preface + messages[-1][1]), False
-    segments = render_segments(template, messages)
+    segments = render_segments(template, messages, thinking, effort)
     if segments is not None:
         return wire.encode_segments(segments), True
     return wire.encode_message(_format_messages(template, messages)), False
@@ -138,6 +141,7 @@ class Session:
         self.ownership = None
         self.healthy = False
         self.turns = 0
+        self.effort = None  # the reasoning effort the conversation's first prompt asked for
         self.managed = False
         self.processes = ProcessRegistry()
         self.maintenance_fd = maintenance_lock(ownership_root)
@@ -467,8 +471,15 @@ class Coordinator:
             self._metrics["mcp_tool_seconds_max"] = max(
                 self._metrics["mcp_tool_seconds_max"], elapsed)
 
-    def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False):
-        """Yields ("text", s) / ("control", name) events, then ("end", reason)."""
+    def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False,
+                 thinking=None, effort=None):
+        """Yields ("text", s) / ("control", name) events, then ("end", reason).
+
+        `thinking` (a bool) and `effort` ("xhigh", "medium" or "low") are per-request choices for a model
+        whose template has them (capabilities()["reasoning_control"]); other models ignore them. The effort
+        is part of the system turn that opens a conversation, so a live session of another effort is
+        started over, and a managed conversation keeps the effort of its first turn.
+        """
         if model not in self.models:
             raise EngineError("unknown model: " + model)
         if not messages or messages[-1][0] != "user":
@@ -486,9 +497,11 @@ class Coordinator:
         if client_tools and not capabilities(
                 self.models[model].get("chat_template", model))["client_tools"]:
             raise EngineError("client-owned tools require Granite-H or RWKV-7")
+        if not capabilities(self.models[model].get("chat_template", model))["reasoning_control"]:
+            thinking = effort = None
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
-            session, reuse = self._select_session(model, messages, session_id)
+            session, reuse = self._select_session(model, messages, session_id, effort)
             if not reuse:
                 self.note_metric("engine_sessions_started", 1)
             conversation = self._conversation
@@ -516,7 +529,9 @@ class Coordinator:
                 self._orchestration_tools = {tool["name"] for tool in tool_catalog}
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, messages[-1][1], reuse, memory, summary,
-                tool_catalog, client_tools, preface)
+                tool_catalog, client_tools, preface, thinking, effort)
+            if not reuse:
+                session.effort = effort
             input_bytes = len(message)
             self.note_metric_bytes("model_input", input_bytes)
             yield from self._run_turn(session, conversation, template, messages,
@@ -637,7 +652,7 @@ class Coordinator:
         return state
 
     def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary,
-                     tools=None, client_tools=None, preface=""):
+                     tools=None, client_tools=None, preface="", thinking=None, effort=None):
         if client_tools is not None:
             from . import mcp_orchestration
             if reuse:
@@ -668,7 +683,7 @@ class Coordinator:
                     user, catalog, CATALOG.get(template, {}).get("style"),
                     summary, recent, history=memory is not None)), True
         if memory is None:
-            return _frame_prompt(template, prompt_messages, reuse, preface)
+            return _frame_prompt(template, prompt_messages, reuse, preface, thinking, effort)
         from . import history_memory
         recent = prompt_messages[1:-1] if summary else ()
         prompt = (history_memory.user_prompt(user) if reuse else
@@ -683,8 +698,9 @@ class Coordinator:
             model, self.models[model], self.session_root, self.ready_timeout,
             ownership_root=self.ownership_root)
         try:
+            # The summary is the reply itself, so the model is not left to think first.
             message, raw = _frame_prompt(
-                self.models[model].get("chat_template", model), request, False)
+                self.models[model].get("chat_template", model), request, False, thinking=False)
             try:
                 session.send(message, raw=raw)
             except ContextLengthError as exc:
@@ -1074,7 +1090,9 @@ class Coordinator:
             return
         if not conversation.data["replayable"]:
             raise OwnershipError("source template does not support safe conversation replay")
-        if any(message.get("controls") or message.get("tool_events")
+        # Qwen3.8's template reads a reply's reasoning from the <think> markers in its text.
+        ignored = ("think", "/think") if CATALOG.get(template, {}).get("style") == "qwen3_5" else ()
+        if any([c for c in message.get("controls") or () if c not in ignored] or message.get("tool_events")
                for message in conversation.data["messages"]):
             raise OwnershipError("conversation contains model-specific control tokens or tool events "
                                  "and cannot be migrated")
@@ -1092,7 +1110,7 @@ class Coordinator:
             self._select_session(model, [], session_id)
             return self._conversation.id
 
-    def _select_session(self, model, messages, session_id):
+    def _select_session(self, model, messages, session_id, effort=None):
         session = self._session
         if session_id is not None:
             return self._select_managed_session(model, session_id)
@@ -1100,7 +1118,8 @@ class Coordinator:
             raise OwnershipError("release the active managed session first")
         reuse = (session is not None and session.model == model
                  and len(messages) == len(session.messages) + 1
-                 and messages[:-1] == session.messages)
+                 and messages[:-1] == session.messages
+                 and (effort or "xhigh") == (session.effort or "xhigh"))
         if not reuse:
             if not self._drop():
                 raise EngineError("previous session did not shut down cleanly")

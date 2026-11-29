@@ -1041,7 +1041,7 @@ static int valid_tools(const JVal* req) {
 }
 
 typedef struct {
-    int client_tools, mcp_orchestration, history_memory, compaction;
+    int client_tools, mcp_orchestration, history_memory, compaction, reasoning_control;
 } Capabilities;
 
 /* What this gateway offers for a model; the Python gateway reports the same fields. */
@@ -1055,9 +1055,43 @@ static Capabilities model_capabilities(const Model* model) {
         !strcmp(style, "granite_h") || !strcmp(style, "rwkv"),
         granite_h,
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
-            !strcmp(style, "devstral"),
+            !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"),
+        !strcmp(style, "qwen3_5"),
     };
     return caps;
+}
+
+/* The `thinking` and `effort` of a request to a model with a switchable reasoning mode, as reasoning_options
+ * of moirai/server.py reads them. False, with the reason in err, when a value is not allowed. */
+static int parse_reasoning(const JVal* req, Reasoning* out, char* err, size_t errlen) {
+    const JVal* kwargs = json_get(req, "chat_template_kwargs");
+    if (kwargs && kwargs->type != J_OBJ) {
+        snprintf(err, errlen, "chat_template_kwargs must be an object");
+        return 0;
+    }
+    const JVal* thinking = json_get(kwargs, "enable_thinking");
+    if (!thinking) thinking = json_get(req, "enable_thinking");
+    const JVal* effort = json_get(kwargs, "reasoning_effort");
+    if (!effort) effort = json_get(req, "reasoning_effort");
+    if (thinking && thinking->type != J_NULL) {
+        if (thinking->type != J_BOOL) {
+            snprintf(err, errlen, "enable_thinking must be true or false");
+            return 0;
+        }
+        out->thinking = thinking->boolean != 0;
+    }
+    if (effort && effort->type != J_NULL) {
+        static const char* const names[REASONING_EFFORT_COUNT] = REASONING_EFFORTS;
+        const char* name = json_str(effort);
+        out->effort = -1;
+        for (int i = 0; name && i < REASONING_EFFORT_COUNT; i++)
+            if (!strcmp(name, names[i]) && strlen(name) == effort->len) out->effort = i;
+        if (out->effort < 0) {
+            snprintf(err, errlen, "reasoning_effort must be one of xhigh, medium, low");
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void handle_chat(Conn* c, const char* body, size_t n) {
@@ -1133,6 +1167,22 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_puts(&message, "client-owned tools are not supported by model ");
         buf_put(&message, model->name, model->name_n);
         buf_put(&message, "", 1);
+        respond_error(c, 400, "Bad Request", message.p);
+        buf_free(&message);
+        for (size_t i = 0; i < messages->count; i++) {
+            free(conversation[i].role);
+            free(conversation[i].content);
+        }
+        free(conversation);
+        json_free(req);
+        return;
+    }
+    Reasoning reasoning = REASONING_UNSET;
+    char reasoning_err[128];
+    if (model_capabilities(model).reasoning_control && !parse_reasoning(req, &reasoning, reasoning_err, sizeof reasoning_err)) {
+        Buf message = {0};
+        buf_puts(&message, "bad request: ");
+        buf_puts(&message, reasoning_err);
         respond_error(c, 400, "Bad Request", message.p);
         buf_free(&message);
         for (size_t i = 0; i < messages->count; i++) {
@@ -1299,7 +1349,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     int rc = coord_generate_admitted(
         &coord, model, conversation, messages->count,
-        client_tools, n_client_tools, on_piece, &r, &end, err,
+        client_tools, n_client_tools, reasoning, on_piece, &r, &end, err,
         sizeof err);
     int has_tool_call = rc == 0 && parse_tool_call(&r);
     int mcp_loop = model->mcp.nselected && !tools_value;
@@ -1501,10 +1551,10 @@ static void handle_models(Conn* c) {
         json_put_string(&b, coord.models[i].name, coord.models[i].name_n);
         buf_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"moirae\","
                        "\"moirai\":{\"capabilities\":{\"client_tools\":%s,\"mcp_orchestration\":%s,"
-                       "\"history_memory\":%s,\"compaction\":%s}}}",
+                       "\"history_memory\":%s,\"compaction\":%s,\"reasoning_control\":%s}}}",
                    (long)time(NULL), caps.client_tools ? "true" : "false",
                    caps.mcp_orchestration ? "true" : "false", caps.history_memory ? "true" : "false",
-                   caps.compaction ? "true" : "false");
+                   caps.compaction ? "true" : "false", caps.reasoning_control ? "true" : "false");
     }
 
     buf_puts(&b, "]}");

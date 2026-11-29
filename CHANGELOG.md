@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added (Qwen3.8-27B in the gateways: thinking, effort and compaction)
+
+- **A request chooses whether Qwen3.8 thinks and how hard.** `enable_thinking` and `reasoning_effort`
+  (`xhigh`, `medium`, `low`), at the top level or in `chat_template_kwargs`, change the rendered prompt as
+  the model's own chat template does (checked against its Jinja template for every combination). A bad
+  value is a 400; models without the new `reasoning_control` capability, reported by `GET /v1/models` in
+  both gateways, ignore them. The Python and C gateways render identically (`tests/test_parity.py`).
+- **A later turn goes to the live session as a continuation.** The engine's frontend wraps every message in
+  the whole template, system turn included, which is wrong after the first turn of Qwen3.8's history (it ends
+  with the reply as written, with no end-of-turn token). The gateways now send the closing `<|im_end|>`, the
+  user turn and the generation prompt as a raw message (`continuation_segments`), which is also how the
+  thinking choice reaches a session already running. A different effort, which lives in the system turn,
+  starts a new session; a managed conversation keeps its first turn's effort.
+- **Qwen3.8 compacts.** `qwen3_5` is a compaction (and replay) style in both gateways. Its summary request
+  is rendered with thinking off, so the summary is the reply and not its reasoning, and a conversation whose
+  replies hold `<think>` markers can be resumed (the Python gateway rejected any reply with control tokens).
+
 ### Changed (the Python gateway no longer rehashes the embedding models' files)
 
 - The native MiniLM and evidence (TinyRoBERTa) adapters hashed their weights, executable and model

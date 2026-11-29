@@ -291,15 +291,21 @@ class WireTests(unittest.TestCase):
         from moirai.chat_templates import QWEN3_5_EFFORT
 
         header = (ROOT.parent / "ananke" / "include" / "moirae_chat_templates.h").read_text()
-        coord = (ROOT / "src" / "coord.c").read_text()
-        for name, effort, source in (("XHIGH", "xhigh", header), ("LOW", "low", header),
-                                     ("XHIGH", "xhigh", coord)):
-            prefix = "MOIRAE_QWEN3_5_EFFORT_" if source is header else "QWEN3_5_EFFORT_"
-            block = re.search(r"#define %s%s((?:\s*\\\n\s*\"(?:[^\"\\]|\\.)*\")+|\s+\"(?:[^\"\\]|\\.)*\")"
-                              % (prefix, name), source)
-            self.assertIsNotNone(block, prefix + name)
+        for name, effort in (("XHIGH", "xhigh"), ("LOW", "low")):
+            block = re.search(r"#define MOIRAE_QWEN3_5_EFFORT_%s((?:\s*\\\n\s*\"(?:[^\"\\]|\\.)*\")+|\s+\"(?:[^\"\\]|\\.)*\")"
+                              % name, header)
+            self.assertIsNotNone(block, name)
             text = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', block.group(1)))
-            self.assertEqual(text, QWEN3_5_EFFORT[effort], prefix + name)
+            self.assertEqual(text, QWEN3_5_EFFORT[effort], name)
+
+        # The C gateway keeps the lines in one array, in the order of its REASONING_EFFORTS names.
+        coord = (ROOT / "src" / "coord.c").read_text()
+        table = re.search(r"QWEN3_5_EFFORT_TEXT\[REASONING_EFFORT_COUNT\] = \{(.*?)\n\};", coord, re.S).group(1)
+        lines = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', element))
+                 for element in re.split(r",\n(?=\s*\(?\")", table.strip().rstrip(","))]
+        self.assertEqual(lines, [QWEN3_5_EFFORT[name] for name in ("xhigh", "medium", "low")])
+        names = re.search(r"#define REASONING_EFFORTS \{([^}]*)\}", (ROOT / "src" / "coord.h").read_text()).group(1)
+        self.assertEqual(re.findall(r'"(\w+)"', names), list(QWEN3_5_EFFORT))
 
     def test_encode_escapes_non_text(self):
         self.assertEqual(wire.encode_message("hi\n\x03é"),
@@ -416,7 +422,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(models["data"][0]["id"], "fake")
         self.assertEqual(
             set(models["data"][0]["moirai"]["capabilities"]),
-            {"client_tools", "mcp_orchestration", "history_memory", "compaction"})
+            {"client_tools", "mcp_orchestration", "history_memory", "compaction", "reasoning_control"})
         reply = json.loads(self.post([{"role": "user", "content": "hello"}]))
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")

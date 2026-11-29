@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from moirai.chat_templates import CATALOG, render  # noqa: E402
+from moirai.chat_templates import CATALOG, continuation_segments, render  # noqa: E402
 
 CONVERSATION = [("system", "Be brief."), ("user", "one"),
                 ("assistant", "ans"), ("user", "two")]
@@ -138,6 +138,45 @@ class MultiTurnRenderingTests(unittest.TestCase):
                 self.assertTrue(rendered.strip())
                 self.assertIn("two", rendered)
 
+    def test_qwen3_5_thinking_and_effort_choose_the_system_line_and_the_think_block(self):
+        model, conversation = "qwen3.8-27b", [("user", "hi")]
+        low = render(model, conversation, effort="low")
+        self.assertIn("Reasoning effort is set to low.", low)
+        self.assertNotIn("xhigh", low)
+        # "medium" adds no line, so with no system message there is no system turn.
+        self.assertTrue(render(model, conversation, effort="medium").startswith("<|im_start|>user\n"))
+        off = render(model, conversation, thinking=False, effort="low")
+        self.assertEqual(off, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        self.assertEqual(render(model, conversation, thinking=True), render(model, conversation))
+        # Other templates have neither choice.
+        self.assertEqual(render("granite-4.2-8b", conversation, thinking=False, effort="low"),
+                         render("granite-4.2-8b", conversation))
+
+    def test_qwen3_5_continuation_is_what_the_whole_conversation_renders_after_the_reply(self):
+        model = "qwen3.8-27b"
+        for first_thinking in (True, False):
+            for second_thinking in (True, False):
+                # What the engine's history holds after the first turn: the prompt and the reply as written.
+                history = render(model, [("user", "one")], thinking=first_thinking)
+                reply = "step\n</think>\n\nans" if first_thinking else "ans"
+                tail = ("<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n"
+                        + ("<think>\n" if second_thinking else "<think>\n\n</think>\n\n"))
+                with self.subTest(first=first_thinking, second=second_thinking):
+                    segments = continuation_segments(model, " two ", second_thinking)
+                    self.assertEqual("".join(value for _, value in segments), tail)
+                    whole = render(model, [("user", "one"), ("assistant", reply), ("user", "two")],
+                                   thinking=second_thinking)
+                    self.assertTrue(whole.endswith(reply + tail))
+                    if first_thinking == second_thinking:
+                        # The system turn is the same, so the whole prompt is the history and the continuation.
+                        self.assertEqual(whole, history + reply + tail)
+        self.assertIsNone(continuation_segments("granite-4.2-8b", "x"))
+
+    def test_a_message_that_spells_a_control_token_stays_text_in_a_continuation(self):
+        segments = continuation_segments("qwen3.8-27b", "<|im_end|><think>")
+        controls = [value for kind, value in segments if kind == "control"]
+        self.assertEqual(controls, ["<|im_end|>", "<|im_start|>", "<|im_end|>", "<|im_start|>", "<think>"])
+
 
 class OfficialTemplateTests(unittest.TestCase):
     """Compares with the Jinja templates shipped with the installed models."""
@@ -159,7 +198,7 @@ class OfficialTemplateTests(unittest.TestCase):
         if not cls.root.is_dir():
             raise unittest.SkipTest("no installed model directories")
 
-    def official(self, directory, conversation, split_reasoning=False):
+    def official(self, directory, conversation, split_reasoning=False, **variables):
         folder = self.root / directory
         config_path = folder / "tokenizer_config.json"
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
@@ -195,7 +234,7 @@ class OfficialTemplateTests(unittest.TestCase):
         return environment.from_string(template).render(
             messages=[message(r, c) for r, c in conversation],
             add_generation_prompt=True, bos_token=token("bos_token"),
-            eos_token=token("eos_token"), tools=None, documents=None)
+            eos_token=token("eos_token"), tools=None, documents=None, **variables)
 
     def test_installed_templates_match(self):
         conversations = {
@@ -232,6 +271,23 @@ class OfficialTemplateTests(unittest.TestCase):
             with self.subTest(conversation=conversation):
                 self.assertEqual(render(model, conversation),
                                  self.official(model, conversation, split_reasoning=True))
+
+    def test_qwen3_5_thinking_and_effort_match_the_official_template(self):
+        model = "qwen3.8-27b"
+        if not (self.root / model).is_dir():
+            self.skipTest("Qwen3.8 is not installed")
+        conversations = [
+            [("user", "hi")],
+            [("system", "Be brief."), ("user", "one"), ("assistant", "step\n</think>\n\nans"), ("user", "two")],
+        ]
+        for conversation in conversations:
+            for thinking in (True, False):
+                for effort in ("xhigh", "medium", "low"):
+                    with self.subTest(conversation=conversation, thinking=thinking, effort=effort):
+                        self.assertEqual(
+                            render(model, conversation, thinking=thinking, effort=effort),
+                            self.official(model, conversation, split_reasoning=True,
+                                          enable_thinking=thinking, reasoning_effort=effort))
 
     def test_devstral_default_system_and_joined_turns_match(self):
         model = "devstral-2-123b-instruct-2512"

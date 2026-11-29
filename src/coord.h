@@ -91,6 +91,18 @@ typedef struct {
 /* Called for each piece of the reply: text, or a control token name. */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 
+/* A request's choices for a model with a switchable reasoning mode (capabilities "reasoning_control").
+ * `thinking` is 0 or 1, `effort` an index into REASONING_EFFORTS; -1 leaves the template's own. */
+typedef struct {
+    int thinking;
+    int effort;
+} Reasoning;
+
+#define REASONING_UNSET ((Reasoning){-1, -1})
+/* QWEN3_5_EFFORT of moirai/chat_templates.py, in index order. */
+#define REASONING_EFFORTS {"xhigh", "medium", "low"}
+#define REASONING_EFFORT_COUNT 3
+
 #define COORD_CONTEXT_EXCEEDED 5
 
 /* Sends the last of users[0..n) to a session of `model` (reusing the live one
@@ -100,14 +112,14 @@ typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
  * messages (a conflict, as in the Python gateway), or COORD_CONTEXT_EXCEEDED
  * when the engine refused the prompt because it does not fit. */
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                   ClientTool* tools, size_t ntools, CoordEmit emit,
+                   ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
 int coord_admit(Coord* c, char* err, size_t errlen);
 
 /* The prompt that gives an RWKV model a tool's output (RWKV has no tool-response tokens). */
 void render_rwkv_tool_result(const char* output, size_t n, Buf* out);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                            ClientTool* tools, size_t ntools, CoordEmit emit,
+                            ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                             void* ctx, int* end, char* err,
                             size_t errlen);
 int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,

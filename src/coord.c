@@ -30,6 +30,7 @@ struct Session {
     int out_fd;
     ChatMessage* messages;
     size_t nmessages;
+    int effort; /* the reasoning effort (an index of REASONING_EFFORTS) the conversation's first prompt asked for */
 };
 
 static Session* session_resume(Coord* c, const Model* model, const char* id, char* err, size_t errlen);
@@ -669,16 +670,29 @@ static void trim_span(const char** text, size_t* n) {
     while (*n && isspace((unsigned char)(*text)[*n - 1])) (*n)--;
 }
 
-/* Qwen3.8's reasoning-effort line (xhigh), as in QWEN3_5_EFFORT of moirai/chat_templates.py. */
-#define QWEN3_5_EFFORT_XHIGH \
-    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key " \
-    "assumptions, consider plausible alternatives, and prioritize correctness, consistency, " \
-    "and clarity in the final answer."
+/* Qwen3.8's reasoning-effort lines, by index of REASONING_EFFORTS: QWEN3_5_EFFORT of moirai/chat_templates.py. */
+static const char* const QWEN3_5_EFFORT_TEXT[REASONING_EFFORT_COUNT] = {
+    ("Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
+     "assumptions, consider plausible alternatives, and prioritize correctness, consistency, "
+     "and clarity in the final answer."),
+    "",
+    ("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
+     "the conclusion without unnecessary elaboration."),
+};
+
+static int reasoning_thinking(const Model* model, const Reasoning* r) {
+    return r && r->thinking >= 0 ? r->thinking : model->thinking;
+}
+
+static int reasoning_effort(const Reasoning* r) {
+    return r && r->effort >= 0 ? r->effort : 0;
+}
 
 /* _render_qwen3_5 of moirai/chat_templates.py. */
-static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, Buf* p) {
-    int thinking = model->thinking;
-    const char* instructions = thinking ? QWEN3_5_EFFORT_XHIGH : "";
+static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, const Reasoning* reasoning,
+                           Buf* p) {
+    int thinking = reasoning_thinking(model, reasoning);
+    const char* instructions = thinking ? QWEN3_5_EFFORT_TEXT[reasoning_effort(reasoning)] : "";
     const char* text;
     size_t length = 0;
     const char* system = "";
@@ -769,6 +783,30 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
     }
 }
 
+/* continuation_segments of moirai/chat_templates.py: a new user turn for a live session, whose history
+ * ends with the earlier reply as the model wrote it, so that turn is closed first. */
+static void render_qwen3_5_turn(const Model* model, const char* text, size_t length, const Reasoning* reasoning,
+                                Buf* p) {
+    trim_span(&text, &length);
+    CTL(p, "<|im_end|>");
+    buf_putc(p, '\n');
+    CTL(p, "<|im_start|>");
+    buf_puts(p, "user\n");
+    wire_put_text(p, text, length);
+    CTL(p, "<|im_end|>");
+    buf_putc(p, '\n');
+    CTL(p, "<|im_start|>");
+    buf_puts(p, "assistant\n");
+    CTL(p, "<think>");
+    if (reasoning_thinking(model, reasoning)) {
+        buf_putc(p, '\n');
+    } else {
+        buf_puts(p, "\n\n");
+        CTL(p, "</think>");
+        buf_puts(p, "\n\n");
+    }
+}
+
 /*
  * Plain-text layouts for the remaining catalog styles. Each mirrors the
  * Python renderer in moirai/chat_templates.py, which follows the model's
@@ -776,7 +814,7 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
  * so wire_encode_marked sends them as control tokens; message text never is.
  */
 static int render_text_style(const Model* model, ChatMessage* messages,
-                             size_t n, Buf* p) {
+                             size_t n, const Reasoning* reasoning, Buf* p) {
     const char* style = model->template_style;
     if (!strcmp(style, "chatml_no_system")) {
         for (size_t i = 0; i < n; i++) {
@@ -930,7 +968,7 @@ static int render_text_style(const Model* model, ChatMessage* messages,
         return 1;
     }
     if (!strcmp(style, "qwen3_5")) {
-        render_qwen3_5(model, messages, n, p);
+        render_qwen3_5(model, messages, n, reasoning, p);
         return 1;
     }
     if (!strcmp(style, "devstral")) {
@@ -1047,7 +1085,7 @@ static void rwkv_client_result(const ChatMessage* m, Buf* out) {
 }
 
 static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
-                         ClientTool* tools, size_t ntools, int rebuild, Buf* out) {
+                         ClientTool* tools, size_t ntools, const Reasoning* reasoning, int rebuild, Buf* out) {
     int rwkv = model->template_style && !strcmp(model->template_style, "rwkv");
     if (rwkv && ntools) {
         if (rebuild) {
@@ -1086,6 +1124,13 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             text_segment(out, &started, 0, "assistant", 9);
             text_segment(out, &started, 1, LIT("<|end_of_role|>"));
             wire_finish(out);
+            return 1;
+        }
+        if (model->template_style && !strcmp(model->template_style, "qwen3_5")) {
+            Buf turn = {0};
+            render_qwen3_5_turn(model, messages[n - 1].content, messages[n - 1].content_n, reasoning, &turn);
+            wire_encode_marked(out, turn.p, turn.n);
+            buf_free(&turn);
             return 1;
         }
         wire_encode(out, messages[n - 1].content,
@@ -1252,7 +1297,7 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
     }
     {
         Buf prompt = {0};
-        int rendered = render_text_style(model, messages, n, &prompt);
+        int rendered = render_text_style(model, messages, n, reasoning, &prompt);
         if (rendered) wire_encode_marked(out, prompt.p, prompt.n);
         buf_free(&prompt);
         if (rendered) return 1;
@@ -1292,7 +1337,9 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         compaction_summary_request(model->compaction, old + from, end - from, &carried, &request);
         char role[] = "user";
         ChatMessage user = {role, request.p, sizeof role - 1, request.n};
-        int raw = render_prompt(model, &user, 1, NULL, 0, 1, &prompt);
+        /* The summary is the reply itself, so the model is not left to think first. */
+        Reasoning direct = {0, -1};
+        int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 1, &prompt);
         Session* temporary = session_open(c, model, err, errlen);
         int done = -1, stop = 0;
         if (temporary && session_send(temporary, &prompt, raw, err, errlen) == 0 &&
@@ -1454,7 +1501,7 @@ static void rolling_load(Coord* c) {
 
 static int over_budget(const Model* model, ChatMessage* messages, size_t n, char* err, size_t errlen) {
     Buf framed = {0};
-    render_prompt(model, messages, n, NULL, 0, 1, &framed);
+    render_prompt(model, messages, n, NULL, 0, NULL, 1, &framed);
     long tokens = compaction_wire_tokens(model->compaction, framed.p ? framed.p : "", framed.n);
     buf_free(&framed);
     if (tokens < 0) {
@@ -1494,7 +1541,7 @@ static void seed_excerpts(const Model* model, const ChatMessage* summarized, siz
 }
 
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                            ClientTool* tools, size_t ntools, CoordEmit emit,
+                            ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                             void* ctx, int* end, char* err,
                             size_t errlen) {
     int rc = -1;
@@ -1508,6 +1555,9 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     ChatMessage* effective = managed_messages(c, messages, n, &effective_n);
     int reuse = c->cur && c->cur->model == model &&
                 same_messages(c->cur, effective, effective_n - 1);
+    /* The effort is part of the system turn that opens a conversation: another effort starts a session
+     * over, except in a managed conversation, which keeps the effort of its first turn. */
+    if (reuse && !c->managed && c->cur->effort != reasoning_effort(&reasoning)) reuse = 0;
     if (!reuse && c->cur && c->cur->model == model && ntools &&
         c->cur->nmessages == effective_n - 1 &&
         !strcmp(c->cur->messages[c->cur->nmessages - 1].role, "assistant") &&
@@ -1642,7 +1692,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
             c->cur = session_open(c, model, err, errlen);
         }
         s = c->cur;
-        int raw = render_prompt(model, prompt_messages, prompt_n, tools, ntools,
+        if (s && !reuse) s->effort = reasoning_effort(&reasoning);
+        int raw = render_prompt(model, prompt_messages, prompt_n, tools, ntools, &reasoning,
                                 !reuse, &prompt);
         if (did_compact) emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
         if (s) {
@@ -1686,11 +1737,11 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
 }
 
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                   ClientTool* tools, size_t ntools, CoordEmit emit,
+                   ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen) {
     int admission = coord_admit(c, err, errlen);
     if (admission) return admission;
-    return coord_generate_admitted(c, model, messages, n, tools, ntools,
+    return coord_generate_admitted(c, model, messages, n, tools, ntools, reasoning,
                                     emit, ctx, end, err, errlen);
 }
 

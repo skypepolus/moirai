@@ -68,9 +68,10 @@ class CompactionParityTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def fixture(self, implementation, trail, compaction=None, **env):
+    def fixture(self, implementation, trail, compaction=None, template=None, **env):
         env.update(FAKE_MOIRAE_TRAIL=str(trail), FAKE_MOIRAE_SUMMARY=env.pop("summary", SUMMARY))
-        return GatewayFixture(implementation, env, compaction=dict(self.compaction, **(compaction or {})))
+        return GatewayFixture(implementation, env, compaction=dict(self.compaction, **(compaction or {})),
+                              compaction_template=template)
 
     @staticmethod
     def without_ids(reply):
@@ -80,10 +81,10 @@ class CompactionParityTests(unittest.TestCase):
         body.get("error", {}).pop("moirai_session_id", None)
         return {"status": reply["status"], "body": body}
 
-    def conversation(self, implementation, turns, compaction=None, **env):
+    def conversation(self, implementation, turns, compaction=None, template=None, **env):
         """Replies, the engine's prompts and the canonical messages of a managed conversation."""
         trail = Path(self.directory.name) / ("trail-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
-        fixture = self.fixture(implementation, trail, compaction, **env)
+        fixture = self.fixture(implementation, trail, compaction, template, **env)
         try:
             session, replies = "new", []
             for text in turns:
@@ -147,6 +148,21 @@ class CompactionParityTests(unittest.TestCase):
         python = self.smallest_message_over_budget("python")
         c = self.smallest_message_over_budget("c")
         self.assertEqual(c, python)
+
+    def test_qwen3_5_compacts_the_same_way_in_both_and_its_summary_does_not_think(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        python = self.conversation("python", turns, template="qwen3.8-27b")
+        c = self.conversation("c", turns, template="qwen3.8-27b")
+        self.assertEqual(c, python)
+        replies, prompts, canonical = c
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        self.assertEqual(len(prompts), 5, prompts)
+        # The summary request leaves the model no <think> block to fill; the turn it seeds opens one.
+        self.assertTrue(prompts[1].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"), prompts[1])
+        self.assertIn("<|im_start|>system\n", prompts[2])
+        self.assertIn(SUMMARY, prompts[2])
+        self.assertTrue(prompts[2].endswith("<|im_start|>assistant\n<think>\n"), prompts[2])
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
 
     def test_a_session_the_engine_filled_is_compacted_though_the_estimate_fits(self):
         """A reply cut off by the end of the context leaves the engine's session full, and it refuses the
@@ -460,7 +476,7 @@ class CompactionParityTests(unittest.TestCase):
                     status, stderr = self.check_config(implementation, {"chat_template": template,
                                                                          "compaction": valid})
                     self.assertNotEqual(status, 0)
-                    self.assertIn("compaction requires a replayable ChatML-style, granite_h or devstral template", stderr)
+                    self.assertIn("compaction requires a replayable ChatML-style, granite_h, devstral or qwen3_5 template", stderr)
 
     def test_retrieval_configuration_is_checked_the_same_way(self):
         lexical = {"mode": "lexical"}

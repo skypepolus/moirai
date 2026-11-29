@@ -217,7 +217,7 @@ int compaction_is_summary(const ChatMessage* message, const char** text, size_t*
 
 static int style_supports_compaction(const char* style) {
     return style && (!strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") ||
-                     !strcmp(style, "granite_h") || !strcmp(style, "devstral"));
+                     !strcmp(style, "granite_h") || !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"));
 }
 
 static int has_supported_fields_only(const JVal* object) {
@@ -272,7 +272,7 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
         return -1;
     }
     if (!style_supports_compaction(style)) {
-        snprintf(err, errlen, "compaction requires a replayable ChatML-style, granite_h or devstral template");
+        snprintf(err, errlen, "compaction requires a replayable ChatML-style, granite_h, devstral or qwen3_5 template");
         return -1;
     }
     const JVal* retrieval = json_get(object, "retrieval");

@@ -44,7 +44,7 @@ def validate_config(config, template, transfer=False):
         if CATALOG.get(template, {}).get("style") not in REPLAY_STYLES:
             raise ValueError("transfer requires a replayable template")
     elif not capabilities(template)["compaction"]:
-        raise ValueError("compaction requires a replayable ChatML-style, granite_h or devstral template")
+        raise ValueError("compaction requires a replayable ChatML-style, granite_h, devstral or qwen3_5 template")
     context = config.get("context_tokens")
     reserve = option(config, "reserve_tokens")
     recent = option(config, "recent_messages")

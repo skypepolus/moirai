@@ -129,7 +129,7 @@ def _split_system(messages):
     return None, messages
 
 
-def _render_marked(model, messages):
+def _render_marked(model, messages, thinking=None, effort=None):
     spec = CATALOG.get(model)
     if spec is None:
         return None
@@ -253,7 +253,8 @@ def _render_marked(model, messages):
         return "".join(parts)
 
     if style == "qwen3_5":
-        return _render_qwen3_5(messages, thinking=bool(spec.get("thinking", True)))
+        return _render_qwen3_5(messages, thinking=bool(spec.get("thinking", True)) if thinking is None else thinking,
+                               effort=effort or "xhigh")
 
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,
@@ -286,27 +287,17 @@ def _render_marked(model, messages):
     return None
 
 
-def render(model, messages):
-    """The prompt as one string, special tokens written out as text."""
-    rendered = _render_marked(model, messages)
+def render(model, messages, thinking=None, effort=None):
+    """The prompt as one string, special tokens written out as text.
+
+    `thinking` and `effort` (see QWEN3_5_EFFORT) override the template's defaults where it has them.
+    """
+    rendered = _render_marked(model, messages, thinking, effort)
     return None if rendered is None else _plain(rendered)
 
 
-def render_segments(model, messages):
-    """The prompt as ("control", token) and ("text", text) segments, or None without a template.
-
-    Only the template's own special tokens are controls; a message that spells one stays text.
-    """
-    spec = CATALOG.get(model)
-    if spec is not None and spec["style"] == "chatml":
-        return render_chatml_segments(model, messages)
-    rendered = _render_marked(model, messages)
-    if rendered is None:
-        return None
-    segments = []
-    if spec["style"] == "rwkv":
-        # A raw prompt is the whole prompt; RWKV's frontend no longer adds the history's first token.
-        segments.append(("control", "<|endoftext|>"))
+def _segments(rendered, leading=()):
+    segments = list(leading)
     for index, piece in enumerate(rendered.split(_OPEN)):
         if index:
             token, piece = piece.split(_CLOSE, 1)
@@ -316,13 +307,45 @@ def render_segments(model, messages):
     return segments
 
 
+def render_segments(model, messages, thinking=None, effort=None):
+    """The prompt as ("control", token) and ("text", text) segments, or None without a template.
+
+    Only the template's own special tokens are controls; a message that spells one stays text.
+    """
+    spec = CATALOG.get(model)
+    if spec is not None and spec["style"] == "chatml":
+        return render_chatml_segments(model, messages)
+    rendered = _render_marked(model, messages, thinking, effort)
+    if rendered is None:
+        return None
+    # A raw RWKV prompt is the whole prompt; its frontend no longer adds the history's first token.
+    return _segments(rendered, [("control", "<|endoftext|>")] if spec["style"] == "rwkv" else ())
+
+
+def continuation_segments(model, text, thinking=None):
+    """A new user turn for a live session of a template whose frontend cannot continue it, or None.
+
+    The session's history ends with the reply as the model wrote it, without the end-of-turn token the
+    full rendering gives it, so this closes that turn first. What results is what render_segments gives
+    for the whole conversation, from the end of the earlier reply on.
+    """
+    spec = CATALOG.get(model)
+    if spec is None or spec["style"] != "qwen3_5":
+        return None
+    thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
+    start, end = _control("<|im_start|>"), _control("<|im_end|>")
+    return _segments("%s\n%suser\n%s%s\n%sassistant\n%s%s" % (
+        end, start, _plain(text).strip(), end, start, _control("<think>"),
+        "\n" if thinking else "\n\n" + _control("</think>") + "\n\n"))
+
+
 # Templates whose tool-call syntax Moirai can both prompt for and parse.
 CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
 
 # Styles that render every message from its role and text alone, with no hidden state of the
 # model (reasoning it left out, a state checkpoint). A conversation in one of them can be replayed
 # into another model of one, which is what a model switch needs.
-COMPACTION_STYLES = ("chatml", "chatml_no_system", "granite_h", "devstral")
+COMPACTION_STYLES = ("chatml", "chatml_no_system", "granite_h", "devstral", "qwen3_5")
 # Mamba-Codestral and RWKV-7 keep a fixed-size state that already covers their whole history, so they
 # never compact a live session; but a conversation can still be moved into or out of them (replayed, or
 # seeded from a summary and the messages that match the question: the `transfer` option).
@@ -338,4 +361,5 @@ def capabilities(template):
         "mcp_orchestration": style in ("granite_h", "rwkv"),
         "history_memory": template == "granite-4.0-h-small",
         "compaction": style in COMPACTION_STYLES,
+        "reasoning_control": style == "qwen3_5",
     }
