@@ -189,7 +189,7 @@ class MCPOrchestrationTests(unittest.TestCase):
             events = list(coordinator._mcp_events(
                 session, {"max_rounds": 2}, tool_events))
         call.assert_called_once_with(
-            registry, "local/echo", {"text": "hello"})
+            registry, "local/echo", {"text": "hello"}, {})  # no wake-up context for a server that is not the timers'
         self.assertEqual(events, [("text", "done"), ("end", "ETX")])
         self.assertEqual(tool_events[0]["name"], "local/echo")
         self.assertTrue(session.send.called)

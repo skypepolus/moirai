@@ -230,9 +230,12 @@ def _model_result(result):
     return kept
 
 
-def call(registry, qualified, arguments):
+def call(registry, qualified, arguments, extra_env=None):
+    """Runs a tool; `extra_env` is added to the server process's environment for this call only."""
     server_name, tool_name = registry.validate_namespaced_tool(qualified)
     server = registry.get(server_name)
+    if extra_env:
+        server = dict(server, env=dict(server["env"], **extra_env))
     outcome = mcp_cli._execute(server, "call", tool_name, arguments)
     outcome["result"] = _model_result(outcome["result"])
     return outcome

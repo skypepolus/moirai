@@ -320,7 +320,7 @@ class Coordinator:
 
     def __init__(self, models, session_root=None, ready_timeout=900,
                  reply_timeout=600, ownership_root=None, mcp_servers=None,
-                 queue_limit=2, queue_wait=30):
+                 queue_limit=2, queue_wait=30, wakeups=None):
         for model, config in models.items():
             if "chat_template" in config:
                 template = config["chat_template"]
@@ -350,6 +350,8 @@ class Coordinator:
         self.reply_timeout = reply_timeout
         self.ownership_root = ownership_root or paths.ownership_session_root()
         self.mcp_servers = mcp_servers or {}
+        self.wakeups = wakeups  # the validated `wakeups` section (wakeups.validate_config), or None
+        self._wake_turn = False  # a wake-up's turn is running: its tool calls may not arm another
         self._lock = threading.Lock()
         self._admission = threading.Condition()
         self._queue_limit = queue_limit
@@ -384,11 +386,14 @@ class Coordinator:
         self._orchestration_tools = set()
 
     @contextlib.contextmanager
-    def admission(self, cancelled=None):
+    def admission(self, cancelled=None, immediate=False):
+        """Holds the generation lock; `immediate` refuses at once instead of queueing behind another request."""
         token = object()
         deadline = time.monotonic() + self._queue_wait
         with self._admission:
             if not self._lock.acquire(blocking=False):
+                if immediate:
+                    raise QueueFullError("generation is busy")
                 if self._queue_limit == 0 or len(self._queue) >= self._queue_limit:
                     self._note_cancel("queue_rejections")
                     with self._metrics_lock:
@@ -942,6 +947,61 @@ class Coordinator:
                 raise EngineError("MCP tool request limit exceeded")
             self._mcp_round(session, registry, allowed, call, tool_events)
 
+    def _wake_env(self, qualified):
+        """The conversation's context for the wake-up server, in the environment of its process; {} for another."""
+        if (self.wakeups is None or qualified.split("/", 1)[0] != self.wakeups["server"]
+                or self._conversation is None or self._session is None):
+            return {}
+        env = {"MOIRAI_WAKE_STATE": self.wakeups["state_file"],
+               "MOIRAI_WAKE_CONVERSATION": self._conversation.id,
+               "MOIRAI_WAKE_MAX_PER_DAY": str(self.wakeups["max_per_day"]),
+               "MOIRAI_WAKE_MODEL": self._session.model}
+        if self._wake_turn:
+            env["MOIRAI_WAKE_TURN"] = "1"
+        return env
+
+    def wake(self, entry, message, on_start):
+        """Runs the turn a fired wake-up asks for in its conversation; returns {"text", "finish"}.
+
+        Raises WakeDeferred while the gateway cannot take it (a request is running, another conversation is
+        active, the conversation is owned elsewhere), and on_start() is called once the turn is certain to run,
+        which is when the wake-up counts as delivered.
+        """
+        from .wakeups import WakeDeferred, WakeError
+
+        model = entry.get("model")
+        if not model or model not in self.models:
+            raise WakeError("the model of the wake-up is not configured: %s" % model)
+        try:
+            with self.admission(immediate=True):
+                if self._session is not None and (not self._session.managed
+                                                  or self._conversation.id != entry["conversation"]):
+                    raise WakeDeferred("another session is active in the gateway")
+                self._wake_turn = True
+                try:
+                    return self._run_wake(entry, message, model, on_start)
+                finally:
+                    self._wake_turn = False
+        except BusyError as exc:
+            raise WakeDeferred(str(exc)) from exc
+        except OwnershipError as exc:
+            raise WakeDeferred(str(exc)) from exc
+
+    def _run_wake(self, entry, message, model, on_start):
+        text, finish = [], None
+        generation = self.generate(model, [("user", message)], session_id=entry["conversation"], _admitted=True)
+        for event in generation:
+            if event[0] == "session":
+                if not on_start():
+                    raise EngineError("the wake-up was cancelled")  # cancelled while it waited: nothing was run yet
+            elif event[0] == "text":
+                text.append(event[1])
+            elif event[0] == "end":
+                finish = event[1]
+        if finish == "CAN":
+            raise EngineError("the backend failed while generating")
+        return {"text": "".join(text), "finish": finish}
+
     def _mcp_round(self, session, registry, allowed, events, tool_events):
         """Runs the MCP tool a reply asked for and sends its result to the model."""
         from . import mcp_orchestration
@@ -950,7 +1010,7 @@ class Coordinator:
             name, arguments = mcp_orchestration.parse_call(events, allowed)
             tool_started = time.monotonic()
             try:
-                result = mcp_orchestration.call(registry, name, arguments)
+                result = mcp_orchestration.call(registry, name, arguments, self._wake_env(name))
             finally:
                 self.note_mcp_tool_call(tool_started)
             framed = mcp_orchestration.response({

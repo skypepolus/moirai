@@ -5,6 +5,7 @@ import argparse
 import json
 import hmac
 import os
+import queue
 import re
 import select
 import signal
@@ -158,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
     default_model = None
     allowed_origins = None
     auth_token_env = None
-
+    events = None  # the EventBus of wake-ups, when `wakeups` is configured
     def log_message(self, fmt, *args):
         sys.stderr.write("moirai: " + fmt % args + "\n")
 
@@ -214,6 +215,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"session": self.coordinator.current()})
         elif path == "/v1/moirai/metrics":
             self._json(200, {"metrics": self.coordinator.metrics()})
+        elif path == "/v1/moirai/events":
+            self._events()
         elif path in ("/ready", "/v1/moirai/readiness"):
             self._readiness()
         else:
@@ -253,6 +256,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(403, "invalid bearer token")
                 return False
         return True
+
+    def _events(self):
+        """Server-sent events of the gateway: a model's wake-up and what it answered (?conversation=ID filters)."""
+        if self.events is None:
+            return self._error(404, "wake-ups are not configured")
+        wanted = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("conversation", [None])[0]
+        if wanted is not None and not re.fullmatch(r"[0-9A-Fa-f]{16}", wanted):
+            return self._error(400, "conversation must be a 16-digit session ID")
+        subscriber = self.events.subscribe()
+        try:
+            self._headers(200, "text/event-stream", [("Cache-Control", "no-cache"), ("Connection", "close")])
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(b": moirai events\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    event = subscriber.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")  # also how a closed connection is noticed
+                    self.wfile.flush()
+                    continue
+                if wanted is not None and event.get("conversation") != wanted.upper():
+                    continue
+                self.wfile.write(("id: %d\nevent: %s\ndata: %s\n\n" % (
+                    event["sequence"], event["type"], json.dumps(event))).encode())
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            self.events.unsubscribe(subscriber)
 
     def _release(self, session_id):
         self.close_connection = True
@@ -537,8 +571,13 @@ def main(argv=None):
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),
         config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
-        config.get("queue_wait", 30))
+        config.get("queue_wait", 30), config.get("wakeups"))
     Handler.coordinator = coordinator
+    scheduler = None
+    if config.get("wakeups"):
+        from .wakeups import EventBus, WakeScheduler
+        Handler.events = EventBus()
+        scheduler = WakeScheduler(coordinator, config["wakeups"], Handler.events)
     Handler.default_model = config.get("default_model") or next(iter(config["models"]))
     Handler.allowed_origins = config.get("allowed_origins")
     Handler.auth_token_env = config.get("auth_token_env")
@@ -563,12 +602,16 @@ def main(argv=None):
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, stop)
         print("moirai: listening on http://%s:%d/v1" % (host, port), file=sys.stderr)
+        if scheduler is not None:
+            scheduler.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stopping = True
         try:
+            if scheduler is not None:
+                scheduler.stop()
             try:
                 server.server_close()
             finally:

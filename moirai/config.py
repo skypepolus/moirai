@@ -33,6 +33,9 @@ def validate(config):
                          ("ownership_root", paths.ownership_session_root)):
         _validate_root(key, os.path.expanduser(config.get(key) or default()))
     _validate_mcp_servers(config)
+    if "wakeups" in config:
+        from .wakeups import validate_config as validate_wakeups
+        config["wakeups"] = validate_wakeups(config["wakeups"], models, config.get("mcp_servers", {}))
     Coordinator(
         models, config.get("session_root"),
         config.get("ready_timeout", 900), config.get("reply_timeout", 600),

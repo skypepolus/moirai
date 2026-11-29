@@ -9,7 +9,7 @@ HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
 .PHONY: all test release-check benchmark clean ci-fast ci-sanitize asan tsan check-tables live fuzz
-all: build/moirai build/moirai-reflection
+all: build/moirai build/moirai-reflection build/moirai-timers build/moirai-clock
 
 build/moirai-token-count: src/token_count.c $(TOKENIZER_SRC) $(ANANKE)/include/ananke_tokenizer.h $(ANANKE)/include/ananke_vocab.h
 	@mkdir -p build
@@ -18,6 +18,14 @@ build/moirai-token-count: src/token_count.c $(TOKENIZER_SRC) $(ANANKE)/include/a
 build/moirai-reflection: src/reflection_mcp.c src/json.c src/buf.c $(HDR)
 	@mkdir -p build
 	$(CC) $(CFLAGS) src/reflection_mcp.c src/json.c src/buf.c -o $@ -lm
+
+build/moirai-timers: src/timers_mcp.c src/json.c src/buf.c $(HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/timers_mcp.c src/json.c src/buf.c -o $@ -lm
+
+build/moirai-clock: src/clock_mcp.c src/json.c src/buf.c $(HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/clock_mcp.c src/json.c src/buf.c -o $@ -lm
 
 build/moirai: $(SRC) $(HDR)
 	@mkdir -p build
@@ -30,7 +38,7 @@ build/test_mcp_client: $(CLIENT_TEST_SRC) $(HDR)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLIENT_TEST_SRC) -o $@
 
-test: build/moirai build/test_mcp_client
+test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	state=$$(mktemp -d) && ./build/test_mcp_client "$(PYTHON)" "$(CURDIR)/tests/fake_mcp.py" "$$state"; status=$$?; rm -rf "$$state"; exit $$status
 	python3 tests/test_gateway.py
 	python3 tests/test_terminal.py
@@ -53,7 +61,7 @@ test: build/moirai build/test_mcp_client
 	MOIRAI_BIN=build/moirai python3 tests/test_gateway.py
 	python3 -m unittest tests.test_parity tests.test_engine_gc tests.test_template_tokens tests.test_compaction_parity
 	python3 -m unittest tests.test_registry_parity tests.test_wordpiece_parity tests.test_history_native
-	python3 -m unittest tests.test_reflection_mcp
+	python3 -m unittest tests.test_reflection_mcp tests.test_timers_mcp tests.test_clock_mcp tests.test_wakeups
 
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config

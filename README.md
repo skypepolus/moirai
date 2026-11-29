@@ -600,6 +600,58 @@ supported. Only local stdio tools are supported; remote transports, general
 model orchestration, and IDE-owned tools are future work. Ordinary chat remains
 available on Python 3.9 without these dependencies.
 
+### Timers, alarms and a clock (the model wakes itself)
+
+`build/moirai-timers` and `build/moirai-clock` (`make build/moirai-timers build/moirai-clock`, standalone C99 MCP
+servers like the scratchpad) give a model with MCP orchestration a sense of time and a way to wake itself.
+
+- **`clock`** (`moirai-clock`) is read-only and takes no configuration: `now` gives the local date, time and
+  weekday, or those of an IANA zone (`Asia/Seoul`); `convert` turns a time of one zone into another's.
+- **`timer`** and **`alarm`** (`moirai-timers`) arm a *wake-up*: `timer` after `seconds` (1 to 604,800), `alarm`
+  at a local time such as `2026-11-29T07:30` (or with `Z` or `+HH:MM`), at most 7 days ahead, each with a `note` of up
+  to 500 characters that the model writes for itself. Both also `list` and `cancel` the conversation's pending
+  wake-up, and `alarm now` gives the time. Only one wake-up is pending per conversation, and none can be armed while
+  the model is answering one.
+
+The tool servers run only while a call does, so the gateway keeps the time. With a `wakeups` section it runs a
+scheduler thread: when a wake-up is due it adds a message to that managed conversation, "Your timer fired", the
+note and a reminder that the message comes from the model's own timer and not from the user, and runs a turn
+with it. The reply is part of the conversation like any other, and is published on the event stream. Add
+`mcp_servers`, the tools in a model's `mcp_orchestration`, and `wakeups`:
+
+```json
+{
+  "mcp_servers": {
+    "timers": {"command": "/absolute/path/to/moirai/build/moirai-timers", "args": [], "env": {},
+               "allowed_tools": ["timer", "alarm"], "timeout": 20},
+    "clock": {"command": "/absolute/path/to/moirai/build/moirai-clock", "args": [], "env": {},
+              "allowed_tools": ["clock"], "timeout": 20}
+  },
+  "wakeups": {"server": "timers", "max_per_day": 20},
+  "models": {"granite-4.0-h-small": {
+    "mcp_orchestration": {"tools": ["timers/timer", "timers/alarm", "clock/clock"], "max_rounds": 4}}}
+}
+```
+
+`wakeups` takes `server` (the MCP server that holds the schedule, default `timers`), `state_file` (default
+`$MOIRAI_PATH/wakeups/schedule.json`; a private file shared with the server, which the gateway tells where it is
+and which conversation and model are calling in the server's environment), `max_per_day` (wake-ups in 24 hours,
+1 to 1,000, default 20), `poll_seconds` (default 1), `grace_seconds` (how long a wake-up that cannot be delivered
+is retried before it is dropped, default 900) and `retry_seconds` (default 5). The daily limit is enforced when a
+wake-up is armed (a cancelled one does not count) and again when it fires.
+
+A wake-up is delivered at most once: it is marked fired before the turn starts. It waits, and is retried, while a
+request is running, while another conversation is the gateway's active one (a wake-up does not release it), or
+while another process owns the conversation; after `grace_seconds` it is dropped and an event says why. The model is
+named in the wake-up when it is armed, and that model answers. This needs a managed conversation
+(`moirai_session_id`) with a model that has `mcp_orchestration` (Granite 4.0 H Small and RWKV-7 today).
+
+`GET /v1/moirai/events` is a server-sent event stream (`?conversation=ID` follows one conversation). Each event
+has `type` `wakeup` (`id`, `kind`, `conversation`, `model`, `note`, `due`, the model's `reply` and its `finish`)
+or `wakeup_failed` (the same and an `error`), and a `sequence` number; a comment line every 15 seconds keeps the
+connection open. A client that is not connected misses the event but the reply is in the conversation. The
+Python gateway has this; the C gateway does not yet.
+
 ### Read-only conversation history MCP server
 
 The optional `moirai.history_mcp` stdio server exposes one explicitly selected

@@ -192,14 +192,17 @@ elif role == "output":
                               b'\x1a\x1d</tool_call>\x1a\x03')
                     out.flush()
                     continue
-            if os.environ.get("FAKE_MOIRAE_MCP_TOOL"):
+            triggers = os.environ.get("FAKE_MOIRAE_MCP_TRIGGER", "").split("|")
+            if os.environ.get("FAKE_MOIRAE_MCP_TOOL") and any(trigger in text for trigger in triggers):
+                # FAKE_MOIRAE_MCP_TRIGGER (texts separated by |) limits the call to prompts that hold one of them.
                 tool = os.environ.get("FAKE_MOIRAE_MCP_NAME", "local/echo")
                 if (('"tool":"%s"' % tool in text or '"tool": "%s"' % tool in text) and
                         not os.environ.get("FAKE_MOIRAE_MCP_ALWAYS_CALL")):
                     out.write(b"\x02\x1eMCP remembered answer\x1a\x03")
                     out.flush()
                     continue
-                arguments = '{"text":"hello"}' if tool == "local/echo" else "{}"
+                arguments = os.environ.get("FAKE_MOIRAE_MCP_ARGS") or (
+                    '{"text":"hello"}' if tool == "local/echo" else "{}")
                 out.write(b'\x02\x1d<tool_call>\x1a\x1e'
                           b'{"name":"' + tool.encode() + b'","arguments":' + arguments.encode() + b'}'
                           b'\x1a\x1d</tool_call>\x1a\x03')

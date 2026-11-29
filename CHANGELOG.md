@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added (timers, alarms and a clock: a model wakes itself; Python gateway)
+
+- **`moirai-timers`** (`src/timers_mcp.c`) is a stdio MCP server with the tools `timer` and `alarm`: a model arms
+  a wake-up with a note for itself (1 second to 7 days ahead), lists and cancels it. One pending wake-up per
+  conversation, none while answering one, a configurable limit in 24 hours (`MOIRAI_WAKE_MAX_PER_DAY`, default 20).
+  **`moirai-clock`** (`src/clock_mcp.c`) is a read-only `clock` tool: the time in any IANA zone, and conversions.
+- **The gateway wakes the conversation.** A `wakeups` section makes the Python gateway run a scheduler thread that
+  adds the note to the conversation as a clearly marked message when a wake-up is due and runs a turn; the reply is
+  kept in the conversation and published on the new `GET /v1/moirai/events` stream. Delivery is at most once;
+  a wake-up waits while a request runs or another conversation is active, and is dropped, with an event, after
+  `grace_seconds`. The gateway passes the calling conversation, its model and the limits to the server in its
+  environment (`mcp_orchestration.call(..., extra_env)`); `Coordinator.admission` can refuse at once (`immediate`).
+  The C gateway does not run wake-ups yet.
+
 ### Added (Qwen3.8-27B reads pictures through the gateways)
 
 - **`image_url` content parts in user messages** (base64 `data:image/...` URLs only; PNG, JPEG, GIF, WebP, BMP, TIFF;
