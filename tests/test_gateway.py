@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import contextlib
 import io
@@ -1381,6 +1382,37 @@ class DashboardEditTests(GatewayHarness):
         # the engine was given the whole conversation, the new prompt in it, not just the new question
         self.assertIn("reply in latin.", after[4][1].lower())
         self.assertIn("one", after[4][1])
+
+    def test_an_imported_conversation_continues_by_replay(self):
+        sys.path.insert(0, str(ROOT.parent / "ananke" / "tools"))
+        from dashboard import transfer
+        tree = tempfile.TemporaryDirectory()
+        self.addCleanup(tree.cleanup)
+        os.symlink(self.ownership.name, os.path.join(tree.name, "session"))
+        if not self.proc:
+            self.coordinator.models["fake"]["chat_template"] = "qwen2.5-32b"
+        first, _ = self.converse("one")
+        bundle = os.path.join(tree.name, "bundle")
+        summary = transfer.export_installation("default", tree.name, tree.name + "-none", bundle,
+                                               contents=("conversations",))
+        self.assertEqual(summary["conversations"], 1)
+        source = tempfile.TemporaryDirectory(dir="/tmp")    # a short path: the clone's sockets live under it
+        self.addCleanup(source.cleanup)
+        os.makedirs(os.path.join(source.name, "moirai", "bin"))
+        os.makedirs(os.path.join(source.name, "moirae", "bin"))
+        home = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(home.cleanup)
+        destination = os.path.join(home.name, "moved")
+        with mock.patch.dict(os.environ, {"ANANKE_HOME": os.path.join(home.name, "ananke")}):
+            transfer.import_bundle(bundle, "moved", destination, os.path.join(source.name, "moirae"),
+                                   os.path.join(source.name, "moirai"))
+        # The imported tree's session directory is what a gateway on the other Mac would be given.
+        shutil.rmtree(os.path.join(self.ownership.name, first))
+        shutil.copytree(os.path.join(destination, "moirai", "session", first),
+                        os.path.join(self.ownership.name, first))
+        _, after = self.converse("two", first)
+        self.assertEqual([role for role, _ in after][-4:], ["user", "assistant", "user", "assistant"])
+        self.assertIn("one", after[-1][1])    # replayed whole: the engine saw the first question again
 
     def test_a_conversation_that_is_open_cannot_be_edited(self):
         sys.path.insert(0, str(ROOT.parent / "ananke" / "tools"))
