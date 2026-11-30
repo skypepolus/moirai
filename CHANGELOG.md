@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added (history search for Qwen3.8 / Qwen3.5)
+
+- **`history_memory` for the `qwen3_5` template** in both gateways: a managed conversation offers the model
+  `history_semantic_search` in its own tool list, beside any MCP tools; a call is read in the model's format, runs on the
+  conversation's index (MiniLM), and its result, marked as data, goes back with the other results of the reply. Three
+  searches a turn; a failed search shows the model its error. Ordinary requests are neither offered the tool nor refused.
+  No evidence model for Qwen (`evidence_*` is refused). `history_memory` is now a capability of Qwen models.
+- `--discover` (both gateways) writes `history_memory` for Qwen models when MiniLM's program, Metal library, weights and
+  tokenizer are installed. `tests/test_qwen_tools.py` (`HistorySearchTests`) and `tests/test_registry_parity.py` check
+  both gateways; `MOIRAI_LIFECYCLE_FAKE_HISTORY` now gives the Python gateway the fixed fake result the C one had.
+
 ### Fixed
 
 - C gateway: a managed conversation (`moirai_session_id`) started while an ordinary request's session was live

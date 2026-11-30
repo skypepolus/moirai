@@ -444,7 +444,7 @@ def capabilities(template):
     return {
         "client_tools": template in CLIENT_TOOL_TEMPLATES or style == "qwen3_5",
         "mcp_orchestration": style in ("granite_h", "rwkv", "qwen3_5"),
-        "history_memory": template == "granite-4.0-h-small",
+        "history_memory": template == "granite-4.0-h-small" or style == "qwen3_5",
         "compaction": style in COMPACTION_STYLES,
         "reasoning_control": style == "qwen3_5",
         "vision": style == "qwen3_5",

@@ -54,7 +54,7 @@ discovery lists the FP16 file under `~/.moirae/weights`.
 (`client_tools`, `mcp_orchestration`, `history_memory`, `compaction`, `reasoning_control` and `vision`), in both
 gateways. Client-owned tools and MCP orchestration are available for Granite 4.0 H
 Small, for RWKV-7 and for Qwen3.8 and Qwen3.5 (see "Qwen tool calls" below), in both gateways (history search is
-Granite's alone). A request with tools for any other model is refused
+Granite's and Qwen's, see "History search for Qwen3.8" below). A request with tools for any other model is refused
 with HTTP 400 (before, the C gateway ignored the tools and the Python gateway
 answered 502).
 
@@ -867,6 +867,38 @@ Indexing and model loading add latency. This is disabled by default, does not
 support Mamba-Codestral, and does not provide context budgeting or compaction.
 General MCP orchestration uses the separate configured-server path. IDE-owned
 tools use the client-owned OpenAI tool-call path below.
+
+### History search for Qwen3.8
+
+A managed conversation (`moirai_session_id`, the dashboard, the terminal) of Qwen3.8 or Qwen3.5 can search its own earlier
+messages by meaning, in both gateways. The model is given `history_semantic_search` in its own tool list, next to any MCP
+tools, and calls it in its own format; the search runs on the gateway's index of the whole conversation (the same index and
+MiniLM embedder as Granite's), and the result goes back in the same `<tool_response>` turn as the results of other tools
+in that reply. It is the way to reach what a long conversation, or a compaction summary, no longer holds in view.
+
+```json
+"history_memory": {
+  "model_dir": "~/.moirae/models/all-MiniLM-L6-v2",
+  "provider": "native",
+  "native_bin": "~/.moirae/bin/minilm/minilm",
+  "native_weights": "~/.moirae/weights/all-MiniLM-L6-v2.aot"
+}
+```
+
+`--discover` writes this for every Qwen3.8 and Qwen3.5 model when MiniLM is installed (its program and Metal library from
+`make -C ../moirae minilm`, the weights and tokenizer from the dashboard's installer), so a generated configuration
+has it without editing. Granite's stays a choice, because it refuses ordinary requests.
+
+- **Only managed conversations.** A request that is not one (Chatbox, Continue) has no history of ours to search: it is
+  neither offered the tool nor refused, and goes on as before.
+- **Limits.** Up to three searches a turn, four excerpts each. A search that fails shows the model an error; it never
+  makes up excerpts. Its result is marked as data, not instructions.
+- **No evidence model.** Granite can have its answers replaced by a span a TinyRoBERTa model extracts. A Qwen model
+  answers itself, and `history_memory` with `evidence_*` fields is refused for it.
+- **Tool use is kept in the record.** The Python gateway keeps each search in the conversation record (`tool_events`);
+  a conversation whose record has tool events cannot be replayed into another engine session or model.
+- **Changing it.** Adding or removing `history_memory` changes the model's configuration, so a live engine session of
+  the old configuration is not continued; a Qwen conversation without tool events is replayed into a new one.
 
 ### Conversation compaction
 

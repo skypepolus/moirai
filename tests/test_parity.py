@@ -112,6 +112,7 @@ class GatewayFixture:
                 "model_dir": "fake-model", "provider": "native",
                 "native_bin": "fake-bin", "native_weights": "fake-weights",
             }
+            config["models"]["qwen"]["history_memory"] = dict(config["models"]["granite"]["history_memory"])
         if compaction:
             config["models"]["granite"]["compaction"] = compaction
             if compaction_template:

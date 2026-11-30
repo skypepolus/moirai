@@ -69,6 +69,42 @@ class RegistryParityTests(unittest.TestCase):
         self.assertEqual(json.loads(c[1]), json.loads(py[1]))
         self.assertEqual(list(json.loads(c[1])["models"]), list(json.loads(py[1])["models"]))
 
+    def install_minilm(self, skip=None):
+        for name in ("bin/minilm/minilm", "bin/minilm/minilm.metallib", "weights/all-MiniLM-L6-v2.aot",
+                     "models/all-MiniLM-L6-v2/tokenizer.json"):
+            if name == skip:
+                continue
+            path = os.path.join(self.prefix, *name.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as handle:
+                handle.write("#!/bin/sh\n")
+            os.chmod(path, 0o755)
+
+    def test_a_qwen_model_gets_history_search_when_minilm_is_installed(self):
+        ids = {"qwen3.8-27b-q4_k_m", "qwen3.5-27b-fp16", "granite-4.0-h-small-q4_k_m", "qwen2.5-32b-q4_k_m"}
+        populate(self.prefix, ids)
+        args = ("--discover", "--prefix", self.prefix)
+        for skip, expected in ((None, True), ("bin/minilm/minilm.metallib", False),
+                               ("models/all-MiniLM-L6-v2/tokenizer.json", False)):
+            with self.subTest(skip=skip):
+                self.install_minilm(skip)
+                py, c = python_output(*args), c_output(*args)
+                self.assertEqual(json.loads(c[1]), json.loads(py[1]))
+                models = json.loads(py[1])["models"]
+                for model in ("qwen3.8-27b-q4_k_m", "qwen3.5-27b-fp16"):
+                    self.assertEqual("history_memory" in models[model], expected, model)
+                # Granite's takes over ordinary requests and stays a choice; other models have none.
+                self.assertNotIn("history_memory", models["granite-4.0-h-small-q4_k_m"])
+                self.assertNotIn("history_memory", models["qwen2.5-32b-q4_k_m"])
+                if expected:
+                    self.assertEqual(models["qwen3.8-27b-q4_k_m"]["history_memory"], {
+                        "model_dir": self.prefix + "/models/all-MiniLM-L6-v2", "provider": "native",
+                        "native_bin": self.prefix + "/bin/minilm/minilm",
+                        "native_weights": self.prefix + "/weights/all-MiniLM-L6-v2.aot"})
+                for path in ("bin/minilm/minilm.metallib", "models/all-MiniLM-L6-v2/tokenizer.json"):
+                    if os.path.exists(os.path.join(self.prefix, *path.split("/"))):
+                        os.remove(os.path.join(self.prefix, *path.split("/")))
+
     def test_list_matches_ids_state_and_missing_files(self):
         populate(self.prefix, {"qwen2.5-32b-q8_0", "rwkv7-1.5b-20260805"})
         os.remove(os.path.join(self.prefix, "bin", "qwen2.5", "32b", "q8_0",

@@ -203,9 +203,21 @@ static int collect(const char* prefix, Entry** out) {
 
 /* The C gateway's own feature set, which is narrower than the Python gateway's. */
 static const char* features(const char* template_id) {
-    if (!strcmp(template_id, "granite-4.0-h-small"))
+    if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
     return "chat";
+}
+
+/* The paths of the MiniLM embedder under `prefix` (history_memory_config of moirai/model_registry.py): 1 when
+ * all of its files are there. */
+static int minilm(const char* prefix, char* model_dir, char* program, char* weights, size_t size) {
+    char library[1536], tokenizer[1536];
+    snprintf(model_dir, size, "%s/models/all-MiniLM-L6-v2", prefix);
+    snprintf(program, size, "%s/bin/minilm/minilm", prefix);
+    snprintf(weights, size, "%s/weights/all-MiniLM-L6-v2.aot", prefix);
+    snprintf(library, sizeof library, "%s/bin/minilm/minilm.metallib", prefix);
+    snprintf(tokenizer, sizeof tokenizer, "%s/tokenizer.json", model_dir);
+    return executable(program) && regular(library) && regular(weights) && regular(tokenizer);
 }
 
 int registry_list(const char* prefix) {
@@ -288,6 +300,19 @@ int registry_discover(const char* prefix) {
                 buf_putc(&out, ']');
             } else {
                 json_put_string(&out, path, path_n);
+            }
+        }
+        if (!strncmp(s->template_id, "qwen3.", 6)) {
+            /* Granite's history search refuses ordinary requests, so it stays a choice; Qwen's leaves them alone. */
+            char model_dir[1536], program[1536], weights[1536];
+            if (minilm(prefix, model_dir, program, weights, sizeof model_dir)) {
+                buf_puts(&out, ",\n      \"history_memory\": {\"model_dir\": ");
+                json_put_string(&out, model_dir, strlen(model_dir));
+                buf_puts(&out, ", \"provider\": \"native\", \"native_bin\": ");
+                json_put_string(&out, program, strlen(program));
+                buf_puts(&out, ", \"native_weights\": ");
+                json_put_string(&out, weights, strlen(weights));
+                buf_putc(&out, '}');
             }
         }
         buf_puts(&out, "\n    }");

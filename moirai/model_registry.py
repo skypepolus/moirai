@@ -143,6 +143,19 @@ def _paths(spec, precision, prefix):
     return files, [weights, kernels]
 
 
+def history_memory_config(prefix):
+    """The `history_memory` setting that gives a Qwen3.8 model history search with the MiniLM embedder under
+    `prefix`, or None while any of MiniLM's files (program, Metal library, weights, tokenizer) is missing."""
+    model_dir = os.path.join(prefix, "models", "all-MiniLM-L6-v2")
+    program = os.path.join(prefix, "bin", "minilm", "minilm")
+    weights = os.path.join(prefix, "weights", "all-MiniLM-L6-v2.aot")
+    needed = (os.path.join(prefix, "bin", "minilm", "minilm.metallib"), weights,
+              os.path.join(model_dir, "tokenizer.json"))
+    if not _executable(program) or not all(os.path.isfile(os.path.expanduser(path)) for path in needed):
+        return None
+    return {"model_dir": model_dir, "provider": "native", "native_bin": program, "native_weights": weights}
+
+
 def model_config(spec, precision, prefix=None):
     """Gateway configuration for one model at one precision."""
     prefix = prefix or default_prefix()
@@ -155,6 +168,12 @@ def model_config(spec, precision, prefix=None):
         if "tokenizer_path" in spec:
             command += ["--tokenizer", os.path.join(prefix, spec["tokenizer_path"])]
         config[role] = command if len(command) > 1 else command[0]
+    if CATALOG.get(spec["template"], {}).get("style") == "qwen3_5":
+        # Granite's history search takes over ordinary requests (they are refused), so it stays a choice; a Qwen
+        # model's is for managed conversations only and leaves the others alone.
+        memory = history_memory_config(prefix)
+        if memory:
+            config["history_memory"] = memory
     return config
 
 

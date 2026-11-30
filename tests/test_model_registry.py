@@ -222,7 +222,7 @@ class CapabilityTests(unittest.TestCase):
             "history_memory": False, "compaction": True, "reasoning_control": False, "vision": False})
         self.assertEqual(capabilities("qwen3.8-27b"), {
             "client_tools": True, "mcp_orchestration": True,
-            "history_memory": False, "compaction": True, "reasoning_control": True, "vision": True})
+            "history_memory": True, "compaction": True, "reasoning_control": True, "vision": True})
         self.assertEqual(capabilities("qwen3.5-27b"), capabilities("qwen3.8-27b"))
         self.assertFalse(any(capabilities("not-a-template").values()))
 

@@ -509,7 +509,9 @@ class Coordinator:
         if client_tools and self._style(model) == "qwen3_5":
             orchestration = None  # the client's tools are the ones the model is given
         if memory is not None and session_id is None:
-            raise EngineError("history memory requires a managed conversation")
+            if self._style(model) != "qwen3_5":
+                raise EngineError("history memory requires a managed conversation")
+            memory = None   # a Qwen3.8 request that is not a managed conversation has no history of ours to search
         if orchestration is not None and session_id is None:
             raise EngineError("MCP orchestration requires a managed conversation")
         compaction = self.models[model].get("compaction")
@@ -553,6 +555,9 @@ class Coordinator:
                 _, tool_catalog = mcp_orchestration.discover(
                     orchestration, self.mcp_servers)
                 self._orchestration_tools = {tool["name"] for tool in tool_catalog}
+            if memory is not None and not reuse and client_tools is None and self._style(model) == "qwen3_5":
+                from . import history_memory
+                tool_catalog = (tool_catalog or []) + [history_memory.qwen_tool()]
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, messages[-1][1], reuse, memory, summary,
                 tool_catalog, client_tools, preface, thinking, effort)
@@ -732,7 +737,8 @@ class Coordinator:
                 mcp_orchestration.initial_prompt(
                     user, catalog, CATALOG.get(template, {}).get("style"),
                     summary, recent, history=memory is not None)), True
-        if memory is None:
+        if memory is None or CATALOG.get(template, {}).get("style") == "qwen3_5":
+            # A Qwen3.8 conversation lists the search tool in its own system turn (see tool_catalog).
             return _frame_prompt(template, prompt_messages, reuse, preface, thinking, effort)
         from . import history_memory
         recent = prompt_messages[1:-1] if summary else ()
@@ -847,6 +853,8 @@ class Coordinator:
                 events = self._qwen_client_events(session, client_tools, tool_events)
             elif client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events)
+            elif self._style(session.model) == "qwen3_5" and (memory is not None or orchestration is not None):
+                events = self._qwen_events(session, conversation, memory, orchestration, tool_events)
             elif memory is not None and orchestration is not None:
                 events = self._combined_events(session, conversation, memory, orchestration, tool_events)
             elif memory is not None:
@@ -982,12 +990,10 @@ class Coordinator:
 
         registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
         allowed = self._orchestration_tools or {tool["name"] for tool in tools}
-        schemas = {tool["name"]: tool.get("inputSchema") for tool in tools}
-        qwen = self._style(session.model) == "qwen3_5"
         for round_number in range(config.get("max_rounds", mcp_orchestration.MAX_ROUNDS) + 1):
             events, reason = self._bounded_reply_events(
                 session, "MCP model output")
-            reply, call = self._split_qwen_call(events) if qwen else self._split_call(events)
+            reply, call = self._split_call(events)
             if call is None:
                 yield from reply
                 yield ("end", reason)
@@ -996,7 +1002,7 @@ class Coordinator:
                 raise EngineError("MCP tool request did not complete")
             if round_number == config.get("max_rounds", mcp_orchestration.MAX_ROUNDS):
                 raise EngineError("MCP tool request limit exceeded")
-            self._mcp_round(session, registry, allowed, call, tool_events, schemas)
+            self._mcp_round(session, registry, allowed, call, tool_events)
 
     def _style(self, model):
         return CATALOG.get(self.models.get(model, {}).get("chat_template", model), {}).get("style")
@@ -1089,13 +1095,10 @@ class Coordinator:
     def _conversation_id(self):
         return self._conversation.id if self._conversation is not None else ""
 
-    def _mcp_round(self, session, registry, allowed, events, tool_events, schemas=None):
+    def _mcp_round(self, session, registry, allowed, events, tool_events):
         """Runs the MCP tool a reply asked for and sends its result to the model."""
         from . import mcp_orchestration
 
-        if self._style(session.model) == "qwen3_5":
-            self._qwen_round(session, registry, allowed, events, tool_events, schemas or {})
-            return
         started = None
         name = None
         try:
@@ -1119,30 +1122,93 @@ class Coordinator:
                             "result": result["result"]})
         session.send(wire.encode_segments(framed), raw=True)
 
-    def _qwen_round(self, session, registry, allowed, events, tool_events, schemas):
-        """Runs the MCP tools a Qwen3.8 reply asked for, in order, and sends their results in one turn."""
+    def _qwen_events(self, session, conversation, memory, config, tool_events):
+        """A Qwen3.8 turn with history search and/or MCP tools: a reply that calls them is not shown, the results of
+        its calls (in order) go back in one turn, and the first reply that makes no call is the answer."""
+        from . import history_memory, mcp_orchestration
+
+        registry, schemas, allowed, mcp_limit = None, {}, set(), 0
+        if config is not None:
+            registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
+            allowed = self._orchestration_tools or {tool["name"] for tool in tools}
+            schemas = {tool["name"]: tool.get("inputSchema") for tool in tools}
+            mcp_limit = config.get("max_rounds", mcp_orchestration.MAX_ROUNDS)
+        callable_tools = {name: schemas.get(name) for name in allowed}
+        if memory is not None:
+            callable_tools[history_memory.TOOL_NAME] = history_memory.TOOL["function"]["parameters"]
+        template = self.models.get(session.model, {}).get("chat_template", session.model)
+        history_calls = mcp_rounds = 0
+        while True:
+            events, reason = self._bounded_reply_events(session, "tool model output")
+            reply, call = self._split_qwen_call(events)
+            if call is None:
+                yield from reply
+                yield ("end", reason)
+                return
+            if reason != "ETX":
+                raise EngineError("tool request did not complete")
+            try:
+                calls = mcp_orchestration.parse_qwen_calls(call, callable_tools)
+            except ValueError as exc:
+                raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+            if any(name != history_memory.TOOL_NAME for name, _ in calls):
+                if mcp_rounds == mcp_limit:
+                    raise EngineError("MCP tool request limit exceeded")
+                mcp_rounds += 1
+            texts = []
+            for name, arguments in calls:
+                if name == history_memory.TOOL_NAME:
+                    if history_calls == history_memory.MAX_ROUNDS:
+                        raise EngineError("history tool request limit exceeded")
+                    history_calls += 1
+                    session, text = yield from self._qwen_history_search(
+                        session, conversation, memory, arguments, tool_events)
+                else:
+                    text = self._qwen_mcp_call(session, registry, name, arguments, tool_events)
+                texts.append(text)
+            session.send(wire.encode_segments(tool_response_segments(template, texts, session.thinking)), raw=True)
+
+    def _qwen_mcp_call(self, session, registry, name, arguments, tool_events):
+        """Runs one MCP tool a Qwen3.8 reply called; returns the text the model is shown of the result."""
         from . import mcp_orchestration
 
+        started = self._tool_started(session, name, arguments)
+        tool_started = time.monotonic()
         try:
-            calls = mcp_orchestration.parse_qwen_calls(events, {name: schemas.get(name) for name in allowed})
-        except ValueError as exc:
+            result = mcp_orchestration.call(registry, name, arguments, self._wake_env(name))
+            text = mcp_orchestration.qwen_result_text(result["result"])
+        except (ValueError, OSError, RuntimeError) as exc:
+            self._tool_finished(session, started, name, False, str(exc))
             raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
-        texts = []
-        for name, arguments in calls:
-            started = self._tool_started(session, name, arguments)
-            tool_started = time.monotonic()
-            try:
-                result = mcp_orchestration.call(registry, name, arguments, self._wake_env(name))
-                texts.append(mcp_orchestration.qwen_result_text(result["result"]))
-            except (ValueError, OSError, RuntimeError) as exc:
-                self._tool_finished(session, started, name, False, str(exc))
-                raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
-            finally:
-                self.note_mcp_tool_call(tool_started)
-            self._tool_finished(session, started, name, not result["result"].get("isError"), result["result"])
-            tool_events.append({"name": name, "arguments": arguments, "result": result["result"]})
-        template = self.models.get(session.model, {}).get("chat_template", session.model)
-        session.send(wire.encode_segments(tool_response_segments(template, texts, session.thinking)), raw=True)
+        finally:
+            self.note_mcp_tool_call(tool_started)
+        self._tool_finished(session, started, name, not result["result"].get("isError"), result["result"])
+        tool_events.append({"name": name, "arguments": arguments, "result": result["result"]})
+        return text
+
+    def _qwen_history_search(self, session, conversation, memory, arguments, tool_events):
+        """Runs one history search a Qwen3.8 reply called. Yields warnings and returns (session, the text the model is
+        shown of the result); a failed search shows the model an error, never made-up excerpts."""
+        from . import history_memory
+
+        try:
+            query = history_memory.qwen_query(arguments)
+        except ValueError as exc:
+            raise EngineError("invalid history tool request: %s" % exc) from exc
+        started = self._tool_started(session, history_memory.TOOL_NAME, {"query": query})
+        session, suspended = self._suspend_for_memory_pressure(session)
+        try:
+            history_memory.update_index(self.ownership_root, conversation.id, memory)
+            result = history_memory.search(self.ownership_root, conversation.id, memory, query)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            warning = "history retrieval failed: %s" % exc
+            yield ("warning", warning)
+            result = {"error": warning}
+        self._tool_finished(session, started, history_memory.TOOL_NAME, "error" not in result, result)
+        tool_events.append({"name": history_memory.TOOL_NAME, "arguments": {"query": query}, "result": result})
+        if suspended:
+            session = self._resume_after_memory_pressure(session)
+        return session, history_memory.qwen_result_text(result)
 
     @staticmethod
     def _split_qwen_call(events):
