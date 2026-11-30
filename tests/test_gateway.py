@@ -442,6 +442,21 @@ class GatewayTests(GatewayHarness):
         self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
 
+    def test_every_response_carries_the_cors_headers_whole(self):
+        """A browser page (a chat app in a web view) needs them; the C gateway once wrote only "Access-" of them."""
+        with urllib.request.urlopen(self.url + "/health") as response:
+            headers = {key.lower(): value for key, value in response.headers.items()}
+        self.assertEqual(headers["access-control-allow-origin"], "*")
+        self.assertEqual(headers["access-control-allow-headers"], "Authorization, Content-Type")
+        self.assertEqual(headers["access-control-allow-methods"], "GET, POST, OPTIONS")
+        self.assertFalse([key for key in headers if key.startswith("access-") and not key.startswith("access-control-")])
+        request = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps({
+            "model": "fake", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request) as response:
+            self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
+            response.read()
+
     def test_readiness_distinguishes_liveness_and_model_loading(self):
         health = json.load(urllib.request.urlopen(self.url + "/health"))
         self.assertEqual(health, {"status": "ok"})

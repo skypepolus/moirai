@@ -222,6 +222,30 @@ available resources before starting another model. The UI and handoff have
 fake-engine coverage. A live Qwen terminal-to-gateway handoff and a
 32B-to-72B-to-32B replay round trip have also been exercised.
 
+### Chat client for a running gateway
+
+`moirai.chat` is a chat client that talks to a gateway over HTTP and lets the gateway keep the conversation (it needs only
+the Python standard library, and works from another machine):
+
+```bash
+python3 -m moirai.chat --url http://127.0.0.1:8080 --model qwen3.8-27b-q4_k_m   # a new conversation
+python3 -m moirai.chat --list                                                   # the newest conversations
+python3 -m moirai.chat --last                                                   # go on with the newest
+python3 -m moirai.chat --resume 09B4                                            # or one, by a prefix of its ID
+```
+
+Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
+compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
+model's reasoning dimmed, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
+happen, and prints a timer or alarm that wakes the model in the conversation. `/help` lists its commands: `/list`,
+`/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
+and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the variable that holds a bearer token.
+
+The conversation stays open in the gateway while the client runs, because a gateway holds one at a time and delivers a
+wake-up only into the open one; `/quit` releases it (`--keep` leaves it open). Another client's open conversation is
+refused (HTTP 409), not waited for. Press Ctrl-C to stop reading a reply: the gateway finishes the turn, and the
+client waits for it before the next message.
+
 ### Session ownership and handoff
 
 The Python gateway and terminal hold an exclusive conversation lock under
@@ -443,6 +467,11 @@ directory as trusted, since loading a model uses the installed ML libraries.
 
 The Python gateway exposes an opt-in incremental handoff API:
 
+- `GET /v1/moirai/conversations[?limit=N]` lists the newest conversations of the gateway's ownership root (default 50,
+  at most 500): `id`, `title`, `model`, `messages`, `modified`, `status` and whether this gateway has it `active`.
+  `GET /v1/moirai/conversations/<ID>` returns one with its messages (`role` and `content`). Both gateways serve the
+  same JSON (`moirai/conversation_api.py`, `src/conversations.c`). The history is private, so a request that carries an
+  `Origin` header (a browser page) is refused with 403 unless the gateway's `allowed_origins` has it.
 - `GET /v1/moirai/session` reports the active conversation, title, model and
   engine session ID, or `null`.
 - `POST /v1/moirai/sessions/<id>/release` cleanly shuts down and releases it.

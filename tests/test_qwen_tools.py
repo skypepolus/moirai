@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -249,6 +250,34 @@ class RoundTripTests(unittest.TestCase):
         outcome = self.run_model(fixture_calls, env={"FAKE_MOIRAE_QWEN_ALWAYS": "1"})
         self.assertEqual(outcome["result"]["message"], "MCP tool request limit exceeded")
         self.assertEqual(outcome["calls"], "hello\nhello\n")
+
+
+class RecordTests(unittest.TestCase):
+    """A managed turn that used a tool is recorded with the answer that followed the result, in both gateways."""
+
+    def record(self, implementation, model, env):
+        fixture = GatewayFixture(implementation, env, mcp=True)
+        try:
+            reply = fixture.run({"model": model, "moirai_session_id": "new",
+                                 "messages": [{"role": "user", "content": "use echo"}]})
+            session = reply["body"]["moirai_session_id"]
+            urllib.request.urlopen(urllib.request.Request(
+                fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
+                {"Content-Type": "application/json"})).close()
+            data = json.loads((fixture.root / "ownership" / session / "conversation.json").read_text())
+            return [(m["role"], m["content"]) for m in data["messages"]], reply["body"]["choices"][0]["message"]["content"]
+        finally:
+            fixture.close()
+
+    def test_the_answer_after_the_tool_result_is_what_the_conversation_keeps(self):
+        call = json.dumps(["<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n</function>"])
+        for model, env in (("qwen", {"FAKE_MOIRAE_QWEN_CALLS": call}), ("granite", {"FAKE_MOIRAE_MCP_TOOL": "1"})):
+            records = {implementation: self.record(implementation, model, env) for implementation in ("python", "c")}
+            with self.subTest(model=model):
+                self.assertEqual(records["c"], records["python"])
+                messages, answer = records["python"]
+                self.assertEqual(messages[-1], ("assistant", answer))
+                self.assertNotIn("Checking.", messages[-1][1])    # the words before the call are not the answer
 
 
 SEARCH = "<function=history_semantic_search>\n<parameter=query>\nold fact\n</parameter>\n</function>"

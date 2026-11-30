@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added (a chat client for a running gateway)
+
+- **`python -m moirai.chat`**: a stateful HTTP client for managed conversations (new, `--list`, `--last`, `--resume`),
+  with history on resume, a streamed reply with the reasoning split from the answer, the tool calls of the turn, wake-ups
+  delivered into the conversation, and commands (`/help`). Standard library only, so it works against a remote gateway.
+- **`GET /v1/moirai/conversations[?limit=N]` and `/v1/moirai/conversations/<ID>`** in both gateways, for a client that
+  cannot read the ownership root. A request with an `Origin` header is refused unless the origin is allowed.
+  `tests/test_conversations_api.py` and `tests/test_chat_client.py` run against both gateways.
+
+### Fixed (found with the chat client)
+
+- **C gateway: no CORS headers were sent.** `CORS` was a pointer, so `buf_puts` (which takes the length of a literal from
+  `sizeof`) wrote only its first 7 bytes, `Access-`, and every response lost its `Access-Control-*` headers; a
+  streaming response's `X-Moirai-Session-Id` header became `Access-X-Moirai-Session-Id`. The headers are whole now and
+  `Access-Control-Allow-Headers` names `Authorization`, as Python's does.
+- **C gateway: a managed turn that used a tool recorded the wrong assistant message** (Granite: empty; Qwen: the words
+  before the call), so the conversation's history, replay and search index lacked the answer. It records the answer that
+  follows the tool's result, as the Python gateway does (`RecordTests` in `tests/test_qwen_tools.py`).
+
 ### Added (history search for Qwen3.8 / Qwen3.5)
 
 - **`history_memory` for the `qwen3_5` template** in both gateways: a managed conversation offers the model

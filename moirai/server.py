@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .coordinator import (
     BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
-from . import images, model_registry, settings
+from . import conversation_api, images, model_registry, settings
 from .chat_templates import CATALOG, QWEN3_5_EFFORT, capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
@@ -251,6 +251,8 @@ class Handler(BaseHTTPRequestHandler):
                 for name, config in self.coordinator.models.items()]})
         elif path == "/v1/moirai/session":
             self._json(200, {"session": self.coordinator.current()})
+        elif path == "/v1/moirai/conversations" or path.startswith("/v1/moirai/conversations/"):
+            self._conversations(path)
         elif path == "/v1/moirai/metrics":
             self._json(200, {"metrics": self.coordinator.metrics()})
         elif path == "/v1/moirai/events":
@@ -294,6 +296,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(403, "invalid bearer token")
                 return False
         return True
+
+    def _conversations(self, path):
+        """The conversation list and one conversation's messages (see conversation_api.py). A web page's request is
+        refused unless its origin was allowed: the history is private, and a page can reach a local gateway."""
+        if self.headers.get("Origin") is not None and not (
+                self.allowed_origins is not None and self.headers.get("Origin") in self.allowed_origins):
+            return self._error(403, "conversations are not served to a browser page whose origin is not allowed")
+        active = self.coordinator.active_conversation()
+        if path == "/v1/moirai/conversations":
+            limit = conversation_api.clamp_limit(
+                urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("limit", [None])[0])
+            return self._json(200, {"conversations": conversation_api.listing(
+                self.coordinator.ownership_root, limit, active)})
+        found = conversation_api.detail(self.coordinator.ownership_root, path.rsplit("/", 1)[1], active)
+        if found is None:
+            return self._error(404, "no such conversation")
+        return self._json(200, found)
 
     def _events(self):
         """Server-sent events of the gateway: a model's wake-up and what it answered, and each tool call and its

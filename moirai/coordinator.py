@@ -1550,6 +1550,11 @@ class Coordinator:
             if not self._drop():
                 raise OwnershipError("session did not shut down cleanly")
 
+    def active_conversation(self):
+        """The ID of the conversation this gateway has open, or None (read without the lock, so it never waits)."""
+        conversation, session = self._conversation, self._session
+        return conversation.id if conversation is not None and session is not None else None
+
     def current(self):
         with self._lock:
             if self._session is None:

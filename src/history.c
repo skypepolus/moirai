@@ -716,6 +716,34 @@ static int snapshot_read(Hx* h, const char* directory, const char* id, Snapshot*
     return 0;
 }
 
+JVal* history_read_conversation(const char* directory, const char* id) {
+    char* path = path_join_lit(directory, "conversation.json");
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) return NULL;
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || !private_owner(&info)) {
+        close(fd);
+        return NULL;
+    }
+    Buf text = {0};
+    char block[16384];
+    ssize_t n;
+    while ((n = read(fd, block, sizeof block)) > 0) {
+        buf_put(&text, block, (size_t)n);
+        if (text.n > MAX_FILE_BYTES) break;
+    }
+    close(fd);
+    JVal* root = NULL;
+    if (n >= 0 && text.p && text.n <= MAX_FILE_BYTES) root = json_parse(text.p, text.n);
+    buf_free(&text);
+    if (root && !valid_conversation(root, id)) {
+        json_free(root);
+        root = NULL;
+    }
+    return root;
+}
+
 /* Resolves the conversation directory, which must be private and user-owned. */
 static int conversation_directory(Hx* h, const char* root, const char* id, char** directory,
                                   char upper[17]) {

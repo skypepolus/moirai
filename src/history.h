@@ -25,6 +25,10 @@ int history_check_config(const JVal* config, char* err, size_t errlen);
 int history_search(const char* ownership_root, const char* conversation_id,
                    const JVal* config, const char* query, Buf* out, char* err, size_t errlen);
 
+/* Reads and validates the canonical conversation `id` in `directory`: the parsed record (free it with json_free), or NULL
+ * when it is missing, is not a private file of this user, or fails validation. */
+JVal* history_read_conversation(const char* directory, const char* id);
+
 /* Counters for tests: bytes read to hash files, and vocabularies built, since the process started. */
 unsigned long long history_hashed_bytes(void);
 unsigned long history_vocab_loads(void);

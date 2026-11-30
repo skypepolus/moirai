@@ -21,6 +21,7 @@
 
 #include "buf.h"
 #include "compaction.h"
+#include "conversations.h"
 #include "coord.h"
 #include "engine_gc.h"
 #include "events.h"
@@ -475,9 +476,10 @@ static void write_all(Conn* c, const char* p, size_t n) {
     }
 }
 
-static const char* const CORS =
-    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+/* A literal, not a pointer: buf_puts takes the length of a literal from sizeof, which for a pointer is 8. */
+#define CORS \
+    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n" \
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
 
 static void respond(Conn* c, int status, const char* reason, const char* ctype, const char* body,
                     size_t n) {
@@ -2406,6 +2408,32 @@ static int deliver_wake(void* context, const WakeEntry* entry, const char* messa
 
 /* GET /v1/moirai/events: server-sent events; ?conversation=ID follows one conversation (see events.h). `request_line`
  * is the request's first line ("GET /v1/moirai/events?conversation=ID HTTP/1.1"), which keeps the query. */
+/* GET /v1/moirai/conversations[?limit=N] and /v1/moirai/conversations/<ID> (see conversations.h). A web page's request
+ * is refused unless its origin was allowed: the history is private, and a page can reach a local gateway. */
+static void handle_conversations(Conn* c, const char* path, const char* request_line) {
+    if (c->origin && (!allowed_origin || strcmp(c->origin, allowed_origin))) {
+        respond_error(c, 403, "Forbidden", "conversations are not served to a browser page whose origin is not allowed");
+        return;
+    }
+    const char* active = coord_managed_id(&coord);
+    const char* root = coord.ownership_root ? coord.ownership_root : "";
+    Buf b = {0};
+    static const char one[] = "/v1/moirai/conversations/";
+    if (!strncmp(path, one, sizeof one - 1)) {
+        if (!conversations_get(root, path + sizeof one - 1, active, &b)) {
+            respond_error(c, 404, "Not Found", "no such conversation");
+            buf_free(&b);
+            return;
+        }
+    } else {
+        const char* query = strchr(request_line, '?');
+        const char* given = query ? strstr(query, "limit=") : NULL;
+        conversations_list(root, conversations_limit(given ? given + strlen("limit=") : NULL), active, &b);
+    }
+    respond_json(c, 200, "OK", &b);
+    buf_free(&b);
+}
+
 static void handle_events(Conn* c, const char* request_line) {
     char wanted[SESSION_ID_LEN + 1] = "";
     int filtered = 0;
@@ -2553,6 +2581,9 @@ static void* serve(void* arg) {
             handle_models(&c);
         } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/events")) {
             handle_events(&c, in.p);
+        } else if (strcmp(method, "GET") == 0 &&
+                   (!strcmp(path, "/v1/moirai/conversations") || !strncmp(path, "/v1/moirai/conversations/", 25))) {
+            handle_conversations(&c, path, in.p);
         } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/session")) {
             Buf b = {0};
             const char* sid = coord_managed_id(&coord);

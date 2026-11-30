@@ -2019,11 +2019,22 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
         snprintf(err, errlen, "no active model session for tool follow-up");
         return -1;
     }
+    TextCollector collector = {emit, ctx, {0}, 0};
     int rc = session_send(c, c->cur, prompt, 1, err, errlen);
     if (rc == 0)
-        rc = session_reply(c, c->cur, emit, ctx, end, err, errlen);
+        rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
     else if (prompt_too_long(err))
         rc = COORD_CONTEXT_EXCEEDED;
+    if (rc == 0 && *end != 0x18 && c->cur->nmessages) {
+        /* The reply that follows a tool's result is the answer the conversation keeps, not the words before the call. */
+        Session* s = c->cur;
+        ChatMessage* last = &s->messages[s->nmessages - 1];
+        free(last->content);
+        last->content = str_dup_n(collector.text.p ? collector.text.p : "", collector.text.n);
+        last->content_n = collector.text.n;
+        write_managed_conversation(c, s->messages, s->nmessages);
+    }
+    buf_free(&collector.text);
     pthread_mutex_unlock(&c->lock);
     return rc;
 }
