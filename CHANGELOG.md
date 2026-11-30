@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Removed
+
+- **`.github/workflows/ci.yml` and `live.yml`.** There are no GitHub Actions workflows for now; the `make ci-fast`,
+  `make ci-sanitize`, `make live` and `make fuzz` targets they ran remain, and commit `f5a5398` has the workflow files
+  to bring back when another developer joins.
+
 ### Added (the chat client as an installed command)
 
 - **`moirai-chat`**: `make install` installs the chat client as a command in `~/.moirai/bin` (a shell launcher and the two

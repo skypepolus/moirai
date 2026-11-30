@@ -7,8 +7,8 @@ MCP stdio client with schema validation, native history search (MiniLM, a
 WordPiece tokenizer and a SQLite vector index), native model discovery, and a C
 reflection-scratchpad MCP server (`build/moirai-reflection`).
 
-Phase 16 is in progress. Continuous integration is defined (`.github/workflows`):
-a fast tier, a sanitizer tier and a live-model tier, with ASan/UBSan and
+Phase 16 is in progress. Continuous integration is defined as Makefile targets (the GitHub workflows that ran them were
+removed for now; commit `f5a5398` has them): a fast tier, a sanitizer tier and a live-model tier, with ASan/UBSan and
 ThreadSanitizer clean on the gateway. The C paths had only been tested against fake engines,
 so they were run against real models. With Granite 4.0 H Small Q4_K_M through
 `build/moirai`, `tests/e2e_granite.py` passed 28 of 28 history-search and
@@ -188,9 +188,8 @@ flow.
    Zamba2 and Jamba keep an attention cache as large as the context window, so
    they get gateway compaction (both gateways) and a restart checkpoint
    instead. See [moirae/PHASE.md](../moirae/PHASE.md).
-3. Deferred until another developer joins: run the GitHub workflows once
-   (`ci.yml`, and `live.yml` on a runner with the weights) and fix whatever the
-   hosted environment shows.
+3. Deferred until another developer joins: bring the GitHub workflows back (`ci.yml`, and `live.yml` on a runner with
+   the weights; both are in commit `f5a5398`), run them once and fix whatever the hosted environment shows.
 4. Fuzz targets exist (`make fuzz`, `tests/fuzz/`); the next step is coverage-guided
    runs with libFuzzer where available, and fuzzing the engine frontends' parsers.
 5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the

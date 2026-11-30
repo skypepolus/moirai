@@ -953,12 +953,11 @@ fake engines and unit fixtures.
 
 ### 16.3. Quality and safety
 
-- **Continuous integration — defined and verified locally.**
-  `.github/workflows/ci.yml` runs `make ci-fast` (build, the full test suite and
-  the Unicode-table check) and `make ci-sanitize` (AddressSanitizer + UBSan, then
-  ThreadSanitizer) on every push and pull request. `.github/workflows/live.yml`
-  runs `make live`, the real-Granite evaluation, on a self-hosted runner labelled
-  `moirae-weights`, on demand and weekly, and uploads its JSON lines. The fast and sanitizer
+- **Continuous integration — verified locally; the workflows are removed for now.**
+  They were `.github/workflows/ci.yml` (`make ci-fast`: build, the full test suite and the Unicode-table check; and
+  `make ci-sanitize`: AddressSanitizer + UBSan, then ThreadSanitizer; on every push and pull request) and
+  `.github/workflows/live.yml` (`make live`, the real-Granite evaluation, on a self-hosted runner labelled
+  `moirae-weights`, on demand and weekly, uploading its JSON lines). Commit `f5a5398` has both; the targets remain. The fast and sanitizer
   jobs were run on a fresh virtualenv with an empty `HOME` (no models), which found two things a development machine hides: a Qwen
   preflight test that assumed an installed model, and a compaction test that
   needs the `tokenizers` package (now in `requirements-test.txt`). The workflows

@@ -98,9 +98,9 @@ command arguments or paths.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push and pull request, and each step is
-a Makefile target you can run locally (set `CC="xcrun --sdk macosx clang"` on
-macOS and install `requirements-test.txt`):
+There are no GitHub Actions workflows for now (`ci.yml` and `live.yml` were removed; commit `f5a5398` has them). The
+tiers they ran are Makefile targets you can run locally (set `CC="xcrun --sdk macosx clang"` on macOS and install
+`requirements-test.txt`):
 
 ```bash
 make ci-fast       # build, the whole test suite, Unicode-table drift check; needs no model
@@ -110,10 +110,8 @@ make fuzz          # the fuzz harnesses in tests/fuzz under ASan and UBSan (FUZZ
 ```
 
 Tests that need model weights skip themselves, so `ci-fast` works on a machine
-with nothing installed. `live.yml` runs `make live` weekly and on demand on a
-self-hosted runner labelled `moirae-weights`, and uploads the per-case JSON
-lines. The C sources include `../ananke`, so the workflows check out both
-repositories side by side.
+with nothing installed. The removed `live.yml` ran `make live` weekly and on demand on a self-hosted runner labelled
+`moirae-weights`. The C sources include `../ananke`, so a workflow has to check out both repositories side by side.
 
 Run the Python compatibility/security release gate with:
 
