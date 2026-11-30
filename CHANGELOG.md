@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added (idle suspend from the dashboard)
+
+- **The ananke dashboard sets `client_tool_idle_seconds`** for the Qwen models of the configuration it writes at a start
+  (window: Settings tab, Gateway box; terminal: `z`; command line: `idle-suspend NAME SECONDS|off`; default off). Other
+  models are left alone, since a `pressure_suspend` on Granite would switch on its tool suspend.
+
 ### Removed
 
 - **`.github/workflows/ci.yml` and `live.yml`.** There are no GitHub Actions workflows for now; the `make ci-fast`,

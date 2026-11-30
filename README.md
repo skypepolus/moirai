@@ -1030,7 +1030,9 @@ does not render or tokenize the record again. With other tools, or another model
 session instead. While suspended, `/ready` reports `"status": "suspended"` (HTTP 503), the
 event stream carries a `suspended` event, and the chat client says so. A request that arrives while the engine is being
 stopped gets HTTP 429 (the chat client waits and sends it again). Releasing a suspended conversation needs no engine.
-Python and C gateways both do this; the setting is not used by other kinds of requests.
+Python and C gateways both do this; the setting is not used by other kinds of requests. The ananke dashboard can switch
+it on for every Qwen model (Settings tab, `z` in the terminal, `idle-suspend` on the command line); it then writes the
+setting into the configuration it makes at each start.
 
 When the rendered active transcript exceeds `context_tokens - reserve_tokens`,
 Moirai closes the active engine session, asks temporary same-model sessions to
