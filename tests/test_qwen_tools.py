@@ -762,6 +762,23 @@ class ClientToolTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_results_are_taken_only_once_for_the_calls_of_the_reply(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL])})
+                try:
+                    session, call = self.first_calls(fixture)
+                    two = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": session, "messages": [
+                        {"role": "tool", "tool_call_id": call["id"], "content": "a"},
+                        {"role": "tool", "tool_call_id": call["id"], "content": "b"}]})
+                    self.assertEqual(two["status"], 409, two)
+                    self.assertEqual(self.results(fixture, session, call)["status"], 200)
+                    stray = self.results(fixture, session, call)
+                    self.assertEqual(stray["status"], 409, stray)
+                    self.assertIn("not waiting", stray["body"]["error"]["message"])
+                finally:
+                    fixture.close()
+
     def test_results_without_the_tools_and_tools_for_another_model_are_refused(self):
         outcome = self.conversation([self.CALL], [
             self.managed(),

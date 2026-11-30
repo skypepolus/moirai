@@ -90,6 +90,7 @@ typedef struct {
         char call_id[64];
     } suspended;
     unsigned long idle_epoch; /* changes whenever a watcher for such a wait is to stop */
+    int (*under_pressure)(void); /* what coord_watch_results was last given, to watch again after a refused request */
     /* The summary compaction last made for the managed conversation, and what it covers. */
     struct {
         char conversation[SESSION_ID_LEN + 1];

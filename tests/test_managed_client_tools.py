@@ -1,7 +1,10 @@
 """A managed conversation with the client's tools, for Granite-H and RWKV-7 (Qwen is in test_qwen_tools.py)."""
 import json
 import os
+import tempfile
+import time
 import unittest
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -155,6 +158,67 @@ class ManagedClientToolTests(unittest.TestCase):
                     finally:
                         fixture.close()
                 self.assertEqual(outcomes[1], outcomes[0], (model, release))
+
+
+    def test_results_are_taken_only_for_the_calls_of_the_reply_the_conversation_ends_with(self):
+        def scenario(fixture, model):
+            new = fixture.run({"model": model, "tools": TOOLS, "moirai_session_id": "new",
+                               "messages": [{"role": "tool", "tool_call_id": "x", "content": "a result"}]})
+            self.assertEqual(new["status"], 400, new)
+            session, call = self.first(fixture, model)
+            two = fixture.run({"model": model, "tools": TOOLS, "moirai_session_id": session, "messages": [
+                {"role": "tool", "tool_call_id": call["id"], "content": "one"},
+                {"role": "tool", "tool_call_id": call["id"], "content": "two"}]})
+            self.assertEqual(two["status"], 409, two)
+            self.assertIn("made 1 tool call", two["body"]["error"]["message"])
+            self.assertEqual(self.roles(fixture, session), ["user", "assistant", "tool_calls"])    # nothing was written
+            self.assertEqual(self.results(fixture, model, session, call)["status"], 200)    # and it still waits
+            stray = self.results(fixture, model, session, call)    # the reply is answered now
+            self.assertEqual(stray["status"], 409, stray)
+            self.assertIn("not waiting", stray["body"]["error"]["message"])
+            self.assertEqual(self.roles(fixture, session), ["user", "assistant", "tool_calls", "tool", "assistant"])
+        self.each(scenario)
+
+    def test_a_refused_request_does_not_end_the_wait_for_the_idle_suspend(self):
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_CLIENT_TOOL": "1", "MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1",
+                    "MOIRAI_LIFECYCLE_IDLE_SECONDS": "0.5"})
+                try:
+                    session, call = self.first(fixture, "granite")
+                    refused = fixture.run({"model": "granite", "tools": TOOLS, "moirai_session_id": session, "messages": [
+                        {"role": "tool", "tool_call_id": call["id"], "content": "one"},
+                        {"role": "tool", "tool_call_id": call["id"], "content": "two"}]})
+                    self.assertEqual(refused["status"], 409, refused)
+                    deadline = time.monotonic() + 15
+                    while fixture.state() and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertEqual(fixture.state(), [])    # the engine was stopped, as without the refused request
+                finally:
+                    fixture.close()
+
+    def test_the_conversations_own_system_text_comes_first_in_the_tools_prompt(self):
+        if set(IMPLEMENTATIONS) != {"python", "c"}:
+            self.skipTest("needs both gateways")
+        with tempfile.TemporaryDirectory() as temp:
+            prompt = Path(temp) / "system.txt"
+            prompt.write_text("Answer in French.")
+            for model in MODELS:
+                outcomes = []
+                for implementation in IMPLEMENTATIONS:
+                    fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1",
+                                                              "MOIRAI_DEFAULT_SYSTEM_FILE": str(prompt)})
+                    try:
+                        session, call = self.first(fixture, model)
+                        self.post(fixture, "/v1/moirai/sessions/%s/release" % session)    # written again, whole
+                        answer = self.results(fixture, model, session, call)
+                        text = answer["body"]["choices"][0]["message"]["content"]
+                        self.assertLess(text.index("Answer in French."), text.index("You may call only the listed tools"))
+                        outcomes.append([frame.replace(call["id"].encode(), b"<call>") for frame in self.frames(fixture)])
+                    finally:
+                        fixture.close()
+                self.assertEqual(outcomes[1], outcomes[0], model)
 
 
 if __name__ == "__main__":

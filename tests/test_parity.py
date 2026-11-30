@@ -110,6 +110,10 @@ class GatewayFixture:
         if self.env.get("MOIRAI_LIFECYCLE_QWEN_IDLE_SECONDS"):
             config["models"]["qwen"]["pressure_suspend"] = {
                 "client_tool_idle_seconds": float(self.env["MOIRAI_LIFECYCLE_QWEN_IDLE_SECONDS"])}
+        if self.env.get("MOIRAI_LIFECYCLE_IDLE_SECONDS"):    # every model that takes the client's tools
+            for name in ("qwen", "granite", "rwkv"):
+                config["models"][name]["pressure_suspend"] = {
+                    "client_tool_idle_seconds": float(self.env["MOIRAI_LIFECYCLE_IDLE_SECONDS"])}
         if self.env.get("MOIRAI_LIFECYCLE_FAKE_HISTORY"):
             config["models"]["granite"]["history_memory"] = {
                 "model_dir": "fake-model", "provider": "native",

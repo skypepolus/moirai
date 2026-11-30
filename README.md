@@ -661,8 +661,13 @@ turn (as for the stateless requests above), and they make one call per reply. A 
 messages (`user`, `assistant`, `tool_calls`, `tool`), and a new engine session is given the whole record in the same
 form: the tools turn, each reply with its call written as the model wrote it, each result as a tool response. Granite-H's
 result carries the ID of the call it answers in the live session and `call_1`, `call_2`... in a replay; the words a model
-says before a call are not kept. A system message is not part of this prompt (the dashboard's default prompt is not used
-with the client's tools). Both gateways write the same bytes (`tests/test_managed_client_tools.py`).
+says before a call are not kept. The conversation's own system text (the dashboard's default prompt, in a managed
+conversation) opens the tools turn, before the tools. Both gateways write the same bytes
+(`tests/test_managed_client_tools.py`).
+
+A managed conversation takes `tool` results only for the calls of the reply its record ends with, all of them, and never
+in a new conversation: anything else is HTTP 409 (HTTP 400 for `new`) and changes nothing (a conversation that waits
+for its results goes on waiting, and its idle suspend with it).
 
 A reply's `</think>` marker is now kept in the conversation record by both gateways (they dropped it), so a Qwen
 conversation replays with its reasoning in place, and a record that has it is accepted for replay.

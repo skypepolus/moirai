@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed (tool results in managed conversations)
+
+- **A managed conversation takes tool results only for the calls of the reply it ends with, all of them.** Results for a
+  conversation that is not waiting for any, or too few or too many, are HTTP 409 and change nothing (a refused request
+  leaves the idle suspend watching); results in a `new` conversation are HTTP 400. Both gateways, for every model.
+- **The conversation's own system text opens the tools turn of a managed Granite-H or RWKV-7 conversation**, before the
+  tools; it was left out.
+
 ### Added (the client's tools in managed Granite-H and RWKV-7 conversations)
 
 - **A managed Granite-H or RWKV-7 conversation takes the client's `tools`** and the results of its call, in both gateways,

@@ -219,10 +219,11 @@ def _client_call_text(encoded, style):
 def _render_client_tools(messages, tools, style):
     """A Granite-H or RWKV conversation with the client's tools: the tools turn, then the messages, with each
     "tool_calls" message written at the end of the reply before it and each "tool" message as a tool response."""
-    messages = _roles(messages)
-    rest = [(role, content) for role, content in messages if role != "system"]
+    system, rest = _split_system(messages)
+    rest = [(role, content) for role, content in rest if role != "system"]
+    opening = (system + "\n\n" if system else "") + _client_tool_text(tools, style)    # the conversation's own system text first
     if style == "rwkv":
-        parts = ["System: " + _client_tool_text(tools, style) + "\n\n"]
+        parts = ["System: " + opening + "\n\n"]
         for index, (role, content) in enumerate(rest):
             if role == "user":
                 parts.append("User: %s\n\n" % content)
@@ -237,7 +238,7 @@ def _render_client_tools(messages, tools, style):
         return "".join(parts)
     role_start, role_end, text_end = (_control("<|start_of_role|>"), _control("<|end_of_role|>"),
                                      _control("<|end_of_text|>"))
-    parts = ["%ssystem%s%s%s\n" % (role_start, role_end, _client_tool_text(tools, style), text_end)]
+    parts = ["%ssystem%s%s%s\n" % (role_start, role_end, opening, text_end)]
     results = 0
     for index, (role, content) in enumerate(rest):
         if role == "user":

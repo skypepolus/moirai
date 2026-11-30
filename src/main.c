@@ -1921,7 +1921,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             valid_sid = isxdigit((unsigned char)requested[i]);
         /* One new user message; or, with the client's tools of a Qwen3.8 model, the results of the calls it made. */
         int results = (qwen_model || granite_tools) && tools_value && tools_value->type == J_ARR && tools_value->count &&
-                      nconv > 0;
+                      nconv > 0 && strcmp(requested, "new");
         for (size_t i = 0; results && i < nconv; i++) results = !strcmp(conversation[i].role, "tool");
         if ((!strcmp(requested, "new") || valid_sid) &&
             ((nconv == 1 && !strcmp(json_str(json_get(messages->items[0], "role")), "user")) || results)) {

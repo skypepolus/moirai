@@ -550,6 +550,12 @@ class Coordinator:
             if not reuse:
                 self.note_metric("engine_sessions_started", 1)
             conversation = self._conversation
+            if session_id is not None and messages[-1][0] == "tool":
+                try:
+                    self._check_results(conversation, messages)
+                except OwnershipError:
+                    self._wait_again_for_results(conversation)    # the request changed nothing
+                    raise
             if session_id is not None:
                 yield ("session", conversation.id)
             template = self.models[model].get("chat_template", model)
@@ -938,6 +944,26 @@ class Coordinator:
                 self._watch_for_results(session)
 
     # ---- a conversation that waits for the client's tool results ----
+
+    @staticmethod
+    def _check_results(conversation, messages):
+        """A managed conversation takes the results of tool calls only for the calls of the reply it ends with, all
+        of them."""
+        last = conversation.messages()[-1:]
+        if not last or last[0][0] != "tool_calls":
+            raise OwnershipError("the conversation is not waiting for the results of tool calls")
+        calls = len(json.loads(last[0][1]))
+        if calls != len(messages):
+            raise OwnershipError("the reply made %d tool call(s): send the result of each, not %d result(s)"
+                                 % (calls, len(messages)))
+
+    def _wait_again_for_results(self, conversation):
+        """Puts back what a request that was refused had cleared: the conversation still waits for its results."""
+        session = self._session
+        last = conversation.messages()[-1:]
+        if session is not None and not session.suspended and last and last[0][0] == "tool_calls":
+            session.awaiting_results = True
+            self._watch_for_results(session)
 
     def _watch_for_results(self, session):
         """With `client_tool_idle_seconds` configured, stops the engine of a conversation whose client has not sent the

@@ -450,6 +450,8 @@ class Handler(BaseHTTPRequestHandler):
         results = (bool(messages) and all(role == "tool" for role, _ in messages) and client_tools
                    and CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style")
                    in ("qwen3_5", "granite_h", "rwkv"))
+        if results and session_id == "new":
+            raise ValueError("the results of tool calls belong to a conversation that made the calls, not to a new one")
         if any(isinstance(m, dict) and m.get("role") == "tool" for m in body.get("messages") or ()) and not results:
             raise ValueError("managed sessions require a model and one new user message "
                              "(or, with the client's tools, the results of the calls the model made)")
