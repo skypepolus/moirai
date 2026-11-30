@@ -135,6 +135,7 @@ def _resume_directory(session_root, session_id):
 class Session:
     suspended = False  # its engine was stopped to free memory while the conversation stays open
     awaiting_results = False  # its last reply called the client's tools, whose results have not come
+    last_call_id = None  # the ID of the call the model made last (Granite-H and RWKV-7 read it in the result)
     _suspended_clean = None
 
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
@@ -519,7 +520,7 @@ class Coordinator:
             raise EngineError("no user message")
         memory = self.models[model].get("history_memory")
         orchestration = self.models[model].get("mcp_orchestration")
-        if client_tools and self._style(model) == "qwen3_5":
+        if client_tools:
             orchestration = memory = None  # the client's tools are the ones the model is given
         if memory is not None and session_id is None:
             if self._style(model) != "qwen3_5":
@@ -544,7 +545,7 @@ class Coordinator:
             self._stop_idle_watch()
             if self._session is not None:
                 self._session.awaiting_results = False
-            tools_key = self._tools_key(model, client_tools)
+            tools_key = self._tools_key(model, client_tools, session_id is not None)
             session, reuse = self._select_session(model, messages, session_id, effort, tools_key)
             if not reuse:
                 self.note_metric("engine_sessions_started", 1)
@@ -576,7 +577,7 @@ class Coordinator:
                 tool_catalog = (tool_catalog or []) + [history_memory.qwen_tool()]
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, messages[-1][1], reuse, memory, summary,
-                tool_catalog, client_tools, preface, thinking, effort)
+                tool_catalog, client_tools, preface, thinking, effort, session_id is not None)
             if not reuse:
                 session.effort = effort
                 session.tools_key = tools_key
@@ -701,7 +702,19 @@ class Coordinator:
         return state
 
     def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary,
-                     tools=None, client_tools=None, preface="", thinking=None, effort=None):
+                     tools=None, client_tools=None, preface="", thinking=None, effort=None, managed=False):
+        if client_tools is not None and managed and CATALOG.get(template, {}).get("style") in ("granite_h", "rwkv"):
+            # The conversation's record says what the model has read: the tools turn, the messages, the calls
+            # and their results, written again whenever the engine session is new.
+            if not reuse:
+                return wire.encode_segments(render_segments(
+                    template, prompt_messages, tools=[tool["function"] for tool in client_tools])), True
+            if prompt_messages[-1][0] == "tool":
+                from . import mcp_orchestration
+                return wire.encode_segments(mcp_orchestration.response(
+                    {"tool_call_id": self._session.last_call_id or "call_1", "content": prompt_messages[-1][1]},
+                    CATALOG.get(template, {}).get("style"))), True
+            return wire.encode_message(preface + user), False
         if client_tools is not None and CATALOG.get(template, {}).get("style") == "qwen3_5":
             from . import mcp_orchestration
             if not reuse:
@@ -721,6 +734,8 @@ class Coordinator:
         if client_tools is not None:
             from . import mcp_orchestration
             if reuse:
+                if not user.startswith("{"):    # not a tool's result (the C gateway tells them apart the same way)
+                    return wire.encode_message(user), False
                 return wire.encode_segments(
                     mcp_orchestration.response(
                         json.loads(user), CATALOG.get(template, {}).get("style"))), True
@@ -856,7 +871,7 @@ class Coordinator:
                   client_tools=None):
         assistant, controls, segments, tool_events, called = [], [], [], [], []
         reason = None
-        qwen_calls = client_tools is not None and self._style(session.model) == "qwen3_5"
+        qwen_calls = client_tools is not None and (self._style(session.model) == "qwen3_5" or managed)
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") in REPLAY_STYLES)
             try:
@@ -869,7 +884,7 @@ class Coordinator:
             if client_tools is not None and self._style(session.model) == "qwen3_5":
                 events = self._qwen_client_events(session, client_tools, tool_events)
             elif client_tools is not None:
-                events = self._client_tool_events(session, client_tools, tool_events)
+                events = self._client_tool_events(session, client_tools, tool_events, record=not managed)
             elif self._style(session.model) == "qwen3_5" and (memory is not None or orchestration is not None):
                 events = self._qwen_events(session, conversation, memory, orchestration, tool_events)
             elif memory is not None and orchestration is not None:
@@ -918,7 +933,7 @@ class Coordinator:
                 # The calls follow the reply as the next request's history has them (see server.chat_messages).
                 session.messages.append(("tool_calls", json.dumps(
                     called, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
-            if called and managed and self._style(session.model) == "qwen3_5":
+            if called and managed:
                 session.awaiting_results = True
                 self._watch_for_results(session)
 
@@ -1348,7 +1363,7 @@ class Coordinator:
                 mcp_calls += 1
                 self._mcp_round(session, registry, allowed, call, tool_events)
 
-    def _client_tool_events(self, session, tools, tool_events):
+    def _client_tool_events(self, session, tools, tool_events, record=True):
         from . import mcp_orchestration
 
         allowed = {tool["function"]["name"] for tool in tools}
@@ -1371,9 +1386,11 @@ class Coordinator:
             "function": {"name": name, "arguments": json.dumps(
                 arguments, ensure_ascii=True, allow_nan=False)},
         }
-        tool_events.append({"name": name, "arguments": arguments,
-                            "result": {"client_owned": True,
-                                       "tool_call_id": call_id}})
+        session.last_call_id = call_id
+        if record:    # a managed conversation keeps the calls as messages, which replay, and not as tool events
+            tool_events.append({"name": name, "arguments": arguments,
+                                "result": {"client_owned": True,
+                                           "tool_call_id": call_id}})
         yield ("client_tool_call", call)
         yield ("end", "TOOL")
 
@@ -1511,10 +1528,11 @@ class Coordinator:
         return count or 1
 
 
-    def _tools_key(self, model, client_tools):
+    def _tools_key(self, model, client_tools, managed=False):
         """What a live session was given as the client's tools, for a model that lists them in its first turn
-        (Qwen3.8): a session of other tools is started over."""
-        if client_tools is None or self._style(model) != "qwen3_5":
+        (Qwen3.8; Granite-H and RWKV-7 in a managed conversation): a session of other tools is started over."""
+        if client_tools is None or not (self._style(model) == "qwen3_5"
+                                        or (managed and self._style(model) in ("granite_h", "rwkv"))):
             return None
         return json.dumps([tool["function"] for tool in client_tools], sort_keys=True)
 
@@ -1576,6 +1594,7 @@ class Coordinator:
         session = self._session
         if session.id == suspended.id:
             session.tools_key = suspended.tools_key
+            session.last_call_id = suspended.last_call_id
         if session.turns > 0 and session.tools_key != tools_key:
             self._conversation.forget_revisions()
             self._switch_model(model)

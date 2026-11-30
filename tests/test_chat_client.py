@@ -234,6 +234,24 @@ class ToolTests(unittest.TestCase):
         plain = "<function=run_command>\n<parameter=command>\necho built\n</parameter>\n</function>"
         self.each([plain], scenario, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "0"})
 
+    def test_a_granite_model_gets_the_tools_too(self):
+        def scenario(fixture, workspace):
+            (workspace / "README.md").write_text("the secret is 42\n")
+            code, out, err = run_chat(fixture, ["what is in README.md?", "/quit"], "--model", "granite",
+                                      "--workspace", str(workspace))
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("[read_file ", out)
+            self.assertIn("the secret is 42", out)
+            self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "assistant"])
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        scenario(fixture, Path(workspace).resolve())
+                finally:
+                    fixture.close()
+
     def test_the_model_can_read_the_memory_of_the_gateways_machine(self):
         def scenario(fixture, workspace):
             code, out, err = run_chat(fixture, ["how is memory?", "/quit"], "--model", "qwen",

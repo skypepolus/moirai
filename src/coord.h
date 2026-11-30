@@ -87,6 +87,7 @@ typedef struct {
         const Model* model;
         char* tools_key;
         int effort;
+        char call_id[64];
     } suspended;
     unsigned long idle_epoch; /* changes whenever a watcher for such a wait is to stop */
     /* The summary compaction last made for the managed conversation, and what it covers. */
@@ -130,6 +131,9 @@ int coord_admit(Coord* c, char* err, size_t errlen);
 /* Adds the calls (the JSON of a "tool_calls" message) the last reply made to the live session's messages, where the
  * next request's history has them. */
 void coord_note_calls(Coord* c, const char* json, size_t n);
+/* The same for a reply of a Granite-H or RWKV-7 model that made one call, with `call_id` its ID: the words before the call
+ * are not kept (the Python gateway does not keep them either). */
+void coord_note_client_call(Coord* c, const char* json, size_t n, const char* call_id);
 
 /* The prompt that gives an RWKV model a tool's output (RWKV has no tool-response tokens). */
 void render_rwkv_tool_result(const char* output, size_t n, Buf* out);

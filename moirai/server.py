@@ -403,7 +403,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tools and not capabilities(self.coordinator.models[model].get("chat_template", model))["client_tools"]:
             return self._error(400, "client-owned tools are not supported by model " + model)
-        if CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style") == "qwen3_5":
+        style = CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style")
+        # Qwen3.8 has the roles itself; Granite-H and RWKV-7 keep the calls and results of a managed conversation
+        # as the same roles, to write them again whenever the conversation is replayed.
+        if style == "qwen3_5" or (tools and "moirai_session_id" in body and style in ("granite_h", "rwkv")):
             try:
                 messages = chat_messages(body.get("messages"), structured=True)
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -446,7 +449,10 @@ class Handler(BaseHTTPRequestHandler):
         # A reply that called the client's tools is answered with their results, all of them and nothing else.
         results = (bool(messages) and all(role == "tool" for role, _ in messages) and client_tools
                    and CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style")
-                   == "qwen3_5")
+                   in ("qwen3_5", "granite_h", "rwkv"))
+        if any(isinstance(m, dict) and m.get("role") == "tool" for m in body.get("messages") or ()) and not results:
+            raise ValueError("managed sessions require a model and one new user message "
+                             "(or, with the client's tools, the results of the calls the model made)")
         if "model" not in body or not (len(messages) == 1 and messages[0][0] == "user" or results):
             raise ValueError("managed sessions require a model and one new user message "
                              "(or, with the client's tools, the results of the calls the model made)")

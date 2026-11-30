@@ -1804,7 +1804,13 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         return;
     }
     int qwen_model = model->template_style && !strcmp(model->template_style, "qwen3_5");
-    if (qwen_model) {
+    /* A managed conversation of Granite-H or RWKV-7 that is given the client's tools keeps their calls and results as
+     * messages, as Qwen3.8's does. */
+    int granite_tools = model->template_style &&
+                        (!strcmp(model->template_style, "granite_h") || !strcmp(model->template_style, "rwkv")) &&
+                        tools_value && tools_value->type == J_ARR && tools_value->count &&
+                        json_get(req, "moirai_session_id");
+    if (qwen_model || granite_tools) {
         const char* structured_why = "invalid message";
         ChatMessage* structured = calloc(2 * messages->count, sizeof *structured);
         size_t produced = 0;
@@ -1914,7 +1920,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         for (size_t i = 0; i < requested_n && valid_sid; i++)
             valid_sid = isxdigit((unsigned char)requested[i]);
         /* One new user message; or, with the client's tools of a Qwen3.8 model, the results of the calls it made. */
-        int results = qwen_model && tools_value && tools_value->type == J_ARR && tools_value->count && nconv > 0;
+        int results = (qwen_model || granite_tools) && tools_value && tools_value->type == J_ARR && tools_value->count &&
+                      nconv > 0;
         for (size_t i = 0; results && i < nconv; i++) results = !strcmp(conversation[i].role, "tool");
         if ((!strcmp(requested, "new") || valid_sid) &&
             ((nconv == 1 && !strcmp(json_str(json_get(messages->items[0], "role")), "user")) || results)) {
@@ -2152,6 +2159,22 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_free(&record);
         }
     }
+    int granite_call = 0;
+    if (granite_tools && managed && rc == 0 && has_tool_call && !r.qwen && r.ntools && r.tools[0].client_owned) {
+        /* The one call of a Granite-H or RWKV-7 reply is kept with the conversation, for its replay. */
+        JVal* arguments = json_parse(r.call_arguments, r.call_arguments_n);
+        Buf record = {0};
+        buf_puts(&record, "[{\"name\":");
+        json_put_string(&record, r.call_name, r.call_name_n);
+        buf_puts(&record, ",\"arguments\":");
+        json_put_value(&record, arguments);
+        buf_puts(&record, "}]");
+        r.call_id[r.call_id_n] = '\0';
+        coord_note_client_call(&coord, record.p, record.n, r.call_id);
+        buf_free(&record);
+        json_free(arguments);
+        granite_call = 1;
+    }
     if (r.qwen && !r.client) {
         /* The reply was kept until it was known to make no call; now it is the answer. */
         if (rc == 0 && r.stream && r.text.n) {
@@ -2172,7 +2195,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             snprintf(err, sizeof err, "failed to persist engine ownership link");
         }
         coord_note_engine(&coord);
-        if (r.client && has_tool_call && rc == 0) coord_watch_results(&coord, model, memory_under_pressure);
+        if ((r.client || granite_call) && has_tool_call && rc == 0)
+            coord_watch_results(&coord, model, memory_under_pressure);
     }
     if (r.tool_state && !has_tool_call && !empty_call(&r)) {
         rc = -1;

@@ -355,11 +355,9 @@ class Chat:
         self.session = "new"
 
     def tools_on(self):
-        """The model's tools are offered when there is a workspace and the model takes the client's tools in a managed
-        conversation (a Qwen model: the one with reasoning control)."""
+        """The model's tools are offered when there is a workspace and the model takes the client's tools."""
         capabilities = next((m["capabilities"] for m in self.models if m["id"] == self.model), {})
-        return self.workspace is not None and bool(capabilities.get("client_tools")
-                                                   and capabilities.get("reasoning_control"))
+        return self.workspace is not None and bool(capabilities.get("client_tools"))
 
     def send(self, text):
         if self.attachments:
@@ -692,7 +690,7 @@ def main(argv=None):
     parser.add_argument("--no-think", action="store_true", help="no reasoning before the answer (Qwen3.8)")
     parser.add_argument("--hide-reasoning", action="store_true", help="show only the answer")
     parser.add_argument("--workspace", metavar="DIR", help="give the model tools (read_file, search, edit_file, "
-                        "run_command) that run here, in DIR, and not on the gateway (Qwen models)")
+                        "run_command) that run here, in DIR, and not on the gateway (Qwen, Granite-H and RWKV-7 models)")
     parser.add_argument("--read-only", action="store_true", help="with --workspace: only the tools that read")
     parser.add_argument("--suspend", choices=("auto", "ask", "never"), default="auto",
                         help="with --workspace: when the model asks for itself to be stopped while a long command runs, "

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added (the client's tools in managed Granite-H and RWKV-7 conversations)
+
+- **A managed Granite-H or RWKV-7 conversation takes the client's `tools`** and the results of its call, in both gateways,
+  and keeps them as `tool_calls` and `tool` messages next to `user` and `assistant`, so the record can be replayed into a
+  new engine session (after a release, a changed tool set or a suspend that could not resume), and the conversation can be
+  suspended and resumed like a Qwen one. `moirai-chat --workspace` offers the tools to these models too.
+  `tests/test_managed_client_tools.py` (both gateways, and byte-for-byte equal engine input) and
+  `tests/test_client_tool_framing.py`.
+- **Fixed:** a stateless Granite-H or RWKV-7 request with client tools crashed the Python gateway when a plain user
+  message followed a tool round; it is sent as a plain message, as the C gateway did. Tool results without the tools of
+  the request are refused for a managed conversation in both gateways (the Python gateway took them as a user message).
+
 ### Added (idle suspend from the dashboard)
 
 - **The ananke dashboard sets `client_tool_idle_seconds`** for the Qwen models of the configuration it writes at a start

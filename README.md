@@ -244,7 +244,7 @@ happen, and prints a timer or alarm that wakes the model in the conversation. `/
 `/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
 and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the variable that holds a bearer token.
 
-**Tools for coding (Qwen models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
+**Tools for coding (Qwen, Granite-H and RWKV-7 models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
 `DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):
 
 | tool | does | asks you |
@@ -647,15 +647,22 @@ Any other change (other tools, an edited reply) renders the history again in a n
 `mcp_orchestration` does not apply to a request that brings its own tools. A call that cannot be read is HTTP 502
 (`invalid client tool request: ...`).
 
-**Client-owned tools in a managed conversation** (Qwen only) let the client user, who need not be the gateway's user, run
+**Client-owned tools in a managed conversation** (Qwen3.8, Granite-H and RWKV-7) let the client user, who need not be the gateway's user, run
 the tools on their own machine while the gateway keeps the conversation. The request has `moirai_session_id`, the
 `tools`, and either one new user message or the `tool` results of all the calls of the last reply (nothing else); the
 reply holds the calls as above, with `moirai_session_id`. The record holds the turn as `user`, `assistant` (the words),
 `tool_calls` (JSON `[{"name","arguments"}]`), one `tool` per result and the `assistant` answer, which the model's template
 renders again on a replay, a switch of model or a resume. The engine session is reused while the tools stay the same;
 other tools, or a first request after the conversation was released, render the whole record into a new session. The
-client's tools win over the server's own MCP tools and history search in that conversation. Only Qwen is supported: a
-Granite-H or RWKV-7 conversation keeps to the stateless way above.
+client's tools win over the server's own MCP tools and history search in that conversation.
+
+Granite-H and RWKV-7 have no template of their own for tools: the first turn of a conversation lists them in a tools
+turn (as for the stateless requests above), and they make one call per reply. A managed conversation keeps the same
+messages (`user`, `assistant`, `tool_calls`, `tool`), and a new engine session is given the whole record in the same
+form: the tools turn, each reply with its call written as the model wrote it, each result as a tool response. Granite-H's
+result carries the ID of the call it answers in the live session and `call_1`, `call_2`... in a replay; the words a model
+says before a call are not kept. A system message is not part of this prompt (the dashboard's default prompt is not used
+with the client's tools). Both gateways write the same bytes (`tests/test_managed_client_tools.py`).
 
 A reply's `</think>` marker is now kept in the conversation record by both gateways (they dropped it), so a Qwen
 conversation replays with its reasoning in place, and a record that has it is accepted for replay.
