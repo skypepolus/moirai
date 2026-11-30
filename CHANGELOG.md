@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added (the chat client as an installed command)
+
+- **`moirai-chat`**: `make install` installs the chat client as a command in `~/.moirai/bin` (a shell launcher and the two
+  Python files under `lib/moirai-chat`), so it runs from any directory, also through a symbolic link, with the Mac's own
+  Python 3. `make install-client` installs only it. `InstalledLauncherTests` in `tests/test_chat_client.py`.
+
 ### Added (the model decides to be suspended)
 
 - **The user can choose it too:** at a `run_command` approval prompt `s` approves the command and has the gateway stop the

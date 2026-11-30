@@ -234,6 +234,11 @@ python3 -m moirai.chat --last                                                   
 python3 -m moirai.chat --resume 09B4                                            # or one, by a prefix of its ID
 ```
 
+`make install` also installs it as the command `moirai-chat` (`$MOIRAI_PATH/bin`, default `~/.moirai/bin`), which runs
+from any directory with the same options: a ten-line shell launcher (`moirai-chat.sh`) that runs the installed copy of
+`chat.py` and `client_tools.py` under `lib/moirai-chat` with `python3` (`$MOIRAI_CHAT_PYTHON` names another). `make
+install-client` installs just that, and `make uninstall` removes it. The client is Python for now.
+
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
 compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
 model's reasoning dimmed, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they

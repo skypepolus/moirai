@@ -92,21 +92,35 @@ clean:
 	rm -rf build
 
 # ---- installing under $MOIRAI_PATH ----------------------------------------------
-# Copies what is already built (it never builds) to $(PREFIX)/bin: the gateway and its MCP servers.
+# Copies what is already built (it never builds) to $(PREFIX)/bin: the gateway and its MCP servers, and the chat
+# client, which is Python (standard library only): its sources go to $(PREFIX)/lib/moirai-chat/moirai_chat and a
+# launcher, moirai-chat, to $(PREFIX)/bin.
 # PREFIX is $MOIRAI_PATH when that is set (an absolute path; empty means the default), else ~/.moirai.
 PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(HOME)/.moirai)
 INSTALLED = moirai moirai-reflection moirai-timers moirai-clock
+CLIENT_PY = moirai/chat.py moirai/client_tools.py
+CLIENT_DIR = $(PREFIX)/lib/moirai-chat/moirai_chat
 
-.PHONY: install uninstall
-install:
+.PHONY: install install-client uninstall
+install: install-client
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
 	@for f in $(INSTALLED); do test -x "build/$$f" || { echo "build/$$f is not built: run make all"; exit 1; }; done
 	@mkdir -p "$(PREFIX)/bin"
 	@for f in $(INSTALLED); do install -m 755 "build/$$f" "$(PREFIX)/bin/$$f" && echo "installed $(PREFIX)/bin/$$f"; done
 
+install-client:
+	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
+	@rm -rf "$(CLIENT_DIR)"
+	@mkdir -p "$(CLIENT_DIR)" "$(PREFIX)/bin"
+	@install -m 644 $(CLIENT_PY) "$(CLIENT_DIR)/"
+	@: > "$(CLIENT_DIR)/__init__.py"
+	@install -m 755 moirai-chat.sh "$(PREFIX)/bin/moirai-chat" && echo "installed $(PREFIX)/bin/moirai-chat"
+
 # Removes only the files `make install` writes.
 uninstall:
-	@for f in $(INSTALLED); do rm -f "$(PREFIX)/bin/$$f"; done
+	@for f in $(INSTALLED) moirai-chat; do rm -f "$(PREFIX)/bin/$$f"; done
+	@rm -rf "$(CLIENT_DIR)"
+	@-rmdir "$(PREFIX)/lib/moirai-chat" "$(PREFIX)/lib" 2>/dev/null; true
 # ---- continuous integration ---------------------------------------------------
 # ci-fast needs no model weights: tests that need them skip themselves.
 # live needs real weights and is run by hand or on a self-hosted runner.

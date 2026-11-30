@@ -256,6 +256,33 @@ class ToolTests(unittest.TestCase):
         self.each([call], scenario)
 
 
+class InstalledLauncherTests(unittest.TestCase):
+    """`make install-client`: the moirai-chat command, run from anywhere, through a symbolic link, against a gateway."""
+
+    def test_the_installed_command_chats_from_any_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            prefix, elsewhere = Path(temp) / "prefix", Path(temp) / "elsewhere"
+            subprocess.run(["make", "install-client", "PREFIX=%s" % prefix], cwd=ROOT, check=True, capture_output=True)
+            (elsewhere / "moirai_chat").mkdir(parents=True)    # a directory of the user's must not shadow the client
+            (elsewhere / "moirai_chat" / "chat.py").write_text("raise SystemExit('the wrong client')")
+            link = elsewhere / "mc"
+            link.symlink_to(prefix / "bin" / "moirai-chat")
+            for implementation in IMPLEMENTATIONS:
+                with self.subTest(implementation=implementation):
+                    fixture = GatewayFixture(implementation)
+                    try:
+                        done = subprocess.run([str(link), "--url", fixture.url, "--model", "fake"],
+                                              input="hello\n/quit\n", capture_output=True, text=True,
+                                              cwd=elsewhere, timeout=60)
+                        self.assertEqual((done.returncode, done.stderr), (0, ""))
+                        self.assertIn("echo: hello", done.stdout)
+                    finally:
+                        fixture.close()
+            subprocess.run(["make", "uninstall", "PREFIX=%s" % prefix], cwd=ROOT, check=True, capture_output=True)
+            self.assertFalse((prefix / "bin" / "moirai-chat").exists())
+            self.assertFalse((prefix / "lib" / "moirai-chat").exists())
+
+
 class UnitTests(unittest.TestCase):
     def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
         text = "I think so.\n</think>\n\nThe answer."
