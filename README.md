@@ -255,7 +255,9 @@ and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the vari
 Files must lie inside `DIR` (symbolic links are resolved first). A command is **not** confined: it is a shell command
 with your rights, which is why it, like an edit, is approved by you: `y`, `n`, or `a` to approve that tool for the rest
 of the session. `--yes` approves them all; without it and without a terminal (messages on standard input) an edit or
-command is refused, and the model is told so. `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
+command is refused, and the model is told so. At the prompt for a command you can also answer `s` to approve it and have
+the gateway stop the model while it runs (see below), whether or not the model asked, and whatever the memory and the
+command's length: it is your choice. (`--yes` and "always" do not ask.) `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
 loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
 
 **The model can decide to be suspended.** A long command (a full build, a large test suite) can need the memory the model

@@ -214,6 +214,26 @@ class ToolTests(unittest.TestCase):
             self.assertIn("suspend declined: the user did not agree", out)
         self.each([self.SUSPENDING], ask, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
 
+    def test_at_a_terminal_the_user_can_have_the_model_stopped_for_a_command_it_did_not_ask_about(self):
+        import pty
+
+        def scenario(fixture, workspace):
+            master, slave = pty.openpty()
+            try:
+                os.write(master, b"build it\ns\n/quit\n")    # the message, the answer at the prompt, then quit
+                done = subprocess.run(
+                    [sys.executable, "-m", "moirai.chat", "--url", fixture.url, "--model", "qwen", "--workspace",
+                     str(workspace)], stdin=slave, capture_output=True, text=True, cwd=ROOT, timeout=60)
+            finally:
+                os.close(master)
+                os.close(slave)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("[s]uspend the model meanwhile", done.stdout)
+            self.assertIn("the gateway stopped the model while this runs", done.stdout)
+            self.assertIn("built", done.stdout)
+        plain = "<function=run_command>\n<parameter=command>\necho built\n</parameter>\n</function>"
+        self.each([plain], scenario, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "0"})
+
     def test_the_model_can_read_the_memory_of_the_gateways_machine(self):
         def scenario(fixture, workspace):
             code, out, err = run_chat(fixture, ["how is memory?", "/quit"], "--model", "qwen",
@@ -256,13 +276,16 @@ class UnitTests(unittest.TestCase):
     def test_the_user_approves_a_tool_once_or_always(self):
         from unittest import mock
         shown = chat.Chat(chat.Client("http://x"), io.StringIO(), interactive=True)
-        for answer, expected in (("y", True), ("n", False), ("", False), ("a", True)):
+        for answer, expected in (("y", "yes"), ("n", "no"), ("", "no"), ("s", "suspend"), ("a", "yes")):
+            shown.approved.clear()
             with mock.patch("builtins.input", return_value=answer):
-                self.assertEqual(shown._approved("run_command", "run: ls", ""), expected, answer)
+                self.assertEqual(shown._decide("run_command", "run: ls", ""), expected, answer)
+        with mock.patch("builtins.input", return_value="s"):
+            self.assertEqual(shown._decide("edit_file", "edit f", ""), "no")    # only a command can be suspended for
         with mock.patch("builtins.input", side_effect=AssertionError("asked again")):
-            self.assertTrue(shown._approved("run_command", "run: ls", ""))    # "always" was said
+            self.assertEqual(shown._decide("run_command", "run: ls", ""), "yes")    # "always" was said
             shown.approval = "yes"
-            self.assertTrue(shown._approved("edit_file", "edit f", ""))
+            self.assertEqual(shown._decide("edit_file", "edit f", ""), "yes")
 
     def test_asking_the_user_whether_to_stop_the_model(self):
         from unittest import mock
@@ -280,6 +303,27 @@ class UnitTests(unittest.TestCase):
         shown.suspended = False
         with mock.patch("builtins.input", return_value="y"):
             self.assertEqual(shown._suspend_for({"suspend": True}), "not suspended: busy")
+
+    def test_the_user_can_have_the_model_stopped_for_any_command(self):
+        from unittest import mock
+        client = mock.Mock()
+        client.memory.return_value = {"free_percent": 60, "level": "normal"}
+        shown = chat.Chat(client, io.StringIO(), interactive=True)
+        shown.session, shown.suspend_policy = "0123456789ABCDEF", "never"
+        shown.workspace = mock.Mock()
+        shown.workspace.needs_approval.return_value = True
+        shown.workspace.describe.return_value = ("run: make", "")
+        shown.workspace.call.return_value = "exit code 0\n"
+        with mock.patch("builtins.input", return_value="s"):    # the model did not ask; memory is fine; policy never
+            result = shown._run_call({"id": "c", "name": "run_command", "arguments": '{"command": "make", "timeout": 5}'})
+        client.suspend.assert_called_once_with("0123456789ABCDEF")
+        self.assertIn("stopped the model while this command ran", result)
+        client.suspend.reset_mock()
+        shown.suspended = False
+        with mock.patch("builtins.input", return_value="y"):    # approved without suspending: none is asked for
+            result = shown._run_call({"id": "c", "name": "run_command", "arguments": '{"command": "make"}'})
+        client.suspend.assert_not_called()
+        self.assertNotIn("stopped the model", result)
 
     def test_events_are_shown_only_when_asked_for(self):
         out = io.StringIO()

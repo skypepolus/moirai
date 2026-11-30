@@ -433,11 +433,14 @@ class Chat:
         summary, detail = self.workspace.describe(name, arguments)
         self.say("  [%s]" % _printable(summary if self.workspace.needs_approval(name)
                                        else "%s %s" % (name, _printable(json.dumps(arguments))[:200])), style="tool")
-        if self.workspace.needs_approval(name) and not self._approved(name, summary, detail):
+        decision = self._decide(name, summary, detail) if self.workspace.needs_approval(name) else "yes"
+        if decision == "no":
             self.say("  [not approved]", style="warn")
             return "error: the user did not approve this call"
         self.workspace.memory = self.memory_text
-        note = self._suspend_for(arguments) if name == "run_command" and arguments.get("suspend") is True else ""
+        note = ""
+        if name == "run_command" and (decision == "suspend" or arguments.get("suspend") is True):
+            note = self._suspend_for(arguments, chosen=decision == "suspend")
         try:
             result = self.workspace.call(name, arguments)
         except KeyboardInterrupt:
@@ -458,20 +461,22 @@ class Chat:
             return "error: the gateway reports no memory figure"
         return "gateway memory: %s%% free (%s)" % (memory["free_percent"], memory["level"])
 
-    def _suspend_for(self, arguments):
-        """The model asked to be stopped while its command runs: does it if the policy and the facts allow, and returns
-        the note that tells the model what happened."""
+    def _suspend_for(self, arguments, chosen=False):
+        """The model asked to be stopped while its command runs, or the user did (`chosen`): does it if the policy and
+        the facts allow (the user's choice needs no policy), and returns the note that tells the model what happened."""
         if self.suspended:
             return ""
         seconds = arguments.get("timeout") if isinstance(arguments.get("timeout"), int) else client_tools.DEFAULT_TIMEOUT
-        if self.suspend_policy == "never":
-            return "suspend declined: this client does not suspend the model"
-        if seconds < client_tools.MIN_SUSPEND_SECONDS:
-            return "suspend declined: a command that runs under %d s is not worth restarting the model for" % \
-                client_tools.MIN_SUSPEND_SECONDS
         if self.session == "new":
             return "suspend declined: there is no conversation to suspend"
-        if self.suspend_policy == "ask":
+        if chosen:
+            pass    # the user decided, whatever the memory and the length of the command
+        elif self.suspend_policy == "never":
+            return "suspend declined: this client does not suspend the model"
+        elif seconds < client_tools.MIN_SUSPEND_SECONDS:
+            return "suspend declined: a command that runs under %d s is not worth restarting the model for" % \
+                client_tools.MIN_SUSPEND_SECONDS
+        elif self.suspend_policy == "ask":
             if not self._yes("  stop the model while this runs? [y/N]: "):
                 return "suspend declined: the user did not agree"
         else:
@@ -502,23 +507,27 @@ class Chat:
         except EOFError:
             return False
 
-    def _approved(self, name, summary, detail):
+    def _decide(self, name, summary, detail):
+        """"no", "yes", or "suspend" (a command, with the model stopped while it runs: the user's own choice)."""
         if self.approval == "yes" or name in self.approved:
-            return True
+            return "yes"
         if not self.interactive:
-            return False    # standard input carries the messages: there is no one to ask
+            return "no"    # standard input carries the messages: there is no one to ask
         if detail:
             self.say(_printable(detail), style="dim")
         with self.lock:
-            self.out.write("  approve? [y]es / [n]o / [a]lways %s: " % name)
+            self.out.write("  approve? [y]es / [n]o / %s[a]lways %s: " % (
+                "[s]uspend the model meanwhile / " if name == "run_command" else "", name))
             self.out.flush()
         try:
             answer = input("").strip().lower()
         except EOFError:
-            return False
+            return "no"
         if answer in ("a", "always"):
             self.approved.add(name)
-        return answer in ("y", "yes", "a", "always")
+        if answer in ("s", "suspend") and name == "run_command":
+            return "suspend"
+        return "yes" if answer in ("y", "yes", "a", "always") else "no"
 
     def show_tools(self):
         if self.workspace is None:

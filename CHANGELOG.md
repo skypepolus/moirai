@@ -4,6 +4,8 @@
 
 ### Added (the model decides to be suspended)
 
+- **The user can choose it too:** at a `run_command` approval prompt `s` approves the command and has the gateway stop the
+  model while it runs, regardless of the model's request, the memory level or the command's length.
 - **`POST /v1/moirai/sessions/<id>/suspend`** in both gateways: stops the engine of a conversation that waits for the
   client's tool results (Moirae's safe shutdown); the next request starts it again. `GET /v1/moirai/session` now reports
   `memory` in the C gateway too.
