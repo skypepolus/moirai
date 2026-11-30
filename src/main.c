@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -126,8 +127,27 @@ static int command_executable(const Cmd* cmd) {
     return 0;
 }
 
+/* <prefix>/share/chat_templates.json for an executable installed as <prefix>/bin/moirai, where `make install` puts the
+ * catalog: 1 and the path in `out`, or 0. */
+static int installed_catalog(char* out, size_t cap) {
+    char exe[PATH_MAX], real[PATH_MAX];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0 || !realpath(exe, real)) return 0;
+    char* slash = strrchr(real, '/');
+    if (!slash) return 0;
+    *slash = 0;                         /* <prefix>/bin */
+    slash = strrchr(real, '/');
+    if (!slash) return 0;
+    *slash = 0;                         /* <prefix> */
+    return snprintf(out, cap, "%s/share/chat_templates.json", real) < (int)cap;
+}
+
+/* The catalog: $ANANKE_CHAT_TEMPLATES, else the installed copy beside this executable, else the checkout's, as seen
+ * from the directory the gateway runs in. */
 static JVal* load_catalog(void) {
     const char* path = getenv("ANANKE_CHAT_TEMPLATES");
+    char installed[PATH_MAX + 32];
+    if (!path && installed_catalog(installed, sizeof installed) && access(installed, R_OK) == 0) path = installed;
     const char* fallback = "../ananke/chat_templates.json";
     FILE* f = fopen(path ? path : fallback, "rb");
     if (!f) return NULL;

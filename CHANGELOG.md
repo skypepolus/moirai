@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added (installed chat-template catalog)
+
+- The C gateway looks for the chat-template catalog in `$ANANKE_CHAT_TEMPLATES`, then in `<prefix>/share/chat_templates.json`
+  beside the installed `<prefix>/bin/moirai` (which the root `make install` writes), then, as before, in
+  `../ananke/chat_templates.json` from the directory it runs in. An installed gateway no longer fails with
+  `invalid chat_template` when it is started from another directory.
+
 ### Added (Qwen3.8 / Qwen3.5 tool calling)
 
 - **MCP orchestration for the `qwen3_5` template** in both gateways: the model's own `# Tools` system turn, strict
