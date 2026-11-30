@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added (Qwen3.8 / Qwen3.5 tool calling)
+
+- **MCP orchestration for the `qwen3_5` template** in both gateways: the model's own `# Tools` system turn, strict
+  `<function=...><parameter=...>` call parsing with schema-typed values, up to four calls per reply, results in one
+  `<tool_response>` turn, and `tool_call` / `tool_result` events as for the other models. The tool-call markers are sent as
+  control tokens. Built-in MCP (`MOIRAI_BUILTIN_MCP`) now covers these models too. Checked live on Qwen3.8-27B
+  Q4_K_M with the clock tool (`tests/test_qwen_tools.py`, `src/qwen_tools.c`).
+- **Client-owned `tools` for Qwen** (`client_tools` capability) in both gateways: the model's calls (several per reply)
+  are returned as `tool_calls` after the words that came before them, and the request's history, with its earlier
+  calls and `tool` results, is rendered by the model's own template. A live session continues with just the new
+  turn when the history matches (same tools and effort, the reply as sent, one user message or the results of the
+  last reply's calls); otherwise the whole history is rendered into a new one. Streamed calls carry an `index` (every model's,
+  as OpenAI's format has it). Verified live on Qwen3.8-27B Q4_K_M, where two parallel calls and their results
+  took 38 prompt tokens in the second request.
+- Fixed: both gateways dropped `</think>` and `<think>` from the reply they remembered (and, for the Python one, from a
+  Qwen conversation's record), so a later request that echoed the reply never matched the live session, and a record with
+  the marker was refused for replay. The C gateway's remembered reply also held the space between calls.
+- Fixed: in the C gateway, a user message starting with `{` was taken for a tool result on a live Qwen conversation with tools.
+
 ### Added (wake-ups and timers in the C gateway)
 
 - **The C gateway runs wake-ups** (`src/wakeups.c`), so `moirai-timers` works with both gateways: the `wakeups`

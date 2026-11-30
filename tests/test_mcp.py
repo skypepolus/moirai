@@ -26,7 +26,7 @@ class MCPTests(unittest.TestCase):
         self.config = self.root / "config.json"
         self.server = {"command": sys.executable, "args": [FAKE],
                        "env": {"MCP_TEST_STATE": str(self.root)},
-                       "allowed_tools": ["echo", "failure", "slow", "crash"], "timeout": 5}
+                       "allowed_tools": ["echo", "failure", "slow", "crash", "typed"], "timeout": 5}
         self.save()
 
     def save(self):
@@ -41,7 +41,7 @@ class MCPTests(unittest.TestCase):
         listed = self.cli("list", "local")
         self.assertEqual(listed.returncode, 0, listed.stderr)
         tools = json.loads(listed.stdout)["tools"]
-        self.assertEqual({tool["name"] for tool in tools}, {"echo", "failure", "slow", "crash"})
+        self.assertEqual({tool["name"] for tool in tools}, {"echo", "failure", "slow", "crash", "typed"})
         self.assertTrue(all(tool["allowed"] for tool in tools))
         self.assertEqual(len(json.loads(listed.stdout)["processes"]), 1)
         self.assertTrue((self.root / "stopped").exists())

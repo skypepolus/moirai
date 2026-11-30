@@ -27,6 +27,7 @@
 #include "mcp.h"
 #include "proc.h"
 #include "history.h"
+#include "qwen_tools.h"
 #include "registry.h"
 #include "json.h"
 #include "settings.h"
@@ -259,9 +260,10 @@ static int load_config(const char* path, char** host, int* port) {
         const JVal* orchestration = json_get(m, "mcp_orchestration");
         if (orchestration) {
             if (!out->template_style ||
-                (strcmp(out->template_style, "granite_h") && strcmp(out->template_style, "rwkv"))) {
-                fprintf(stderr, "moirai: model %s: mcp_orchestration requires the granite_h or rwkv template\n",
-                        out->name);
+                (strcmp(out->template_style, "granite_h") && strcmp(out->template_style, "rwkv") &&
+                 strcmp(out->template_style, "qwen3_5"))) {
+                fprintf(stderr, "moirai: model %s: mcp_orchestration requires the granite_h, qwen3_5 or rwkv "
+                                "template\n", out->name);
                 return -1;
             }
             const JVal* tools = json_get(orchestration, "tools");
@@ -515,6 +517,12 @@ typedef struct {
     Buf text; /* non-streaming accumulator */
     Buf tool_text;
     int tool_state;
+    int qwen;  /* the model is Qwen3.8's: its calls are read by qwen_frame_piece */
+    int client;/* ... and they are calls of the client's tools, which it runs */
+    int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
+    QwenFrame frame;
+    QwenCall calls[QWEN_MAX_CALLS];
+    size_t ncalls;
     ClientTool* tools;
     size_t ntools;
     char call_id[48];
@@ -539,6 +547,7 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
 
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
+    if (r->qwen && qwen_frame_piece(&r->frame, is_control, s, n)) return;
     if (is_control && n == 11 && !memcmp(s, "<tool_call>", 11)) {
         r->tool_state = 1;
         r->tool_text.n = 0;
@@ -554,7 +563,7 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
         return;
     }
     if (is_control && !is_think(s, n)) return;
-    if (!r->stream) {
+    if (!r->stream || r->hold) {
         buf_put(&r->text, s, n);
         return;
     }
@@ -1132,8 +1141,106 @@ static int empty_call(const Reply* reply) {
     return 1;
 }
 
-static void tool_call_json(Buf* out, Reply* reply) {
-    buf_puts(out, "{\"id\":");
+/* Whether a Qwen3.8 reply made a call it was allowed to finish. A call that was cut short is an error (rc, err). */
+static int qwen_called(const Reply* r, int end, int* rc, char* err, size_t errlen) {
+    if (!qwen_frame_made_call(&r->frame)) return 0;
+    if (end != 0x03) {
+        *rc = -1;
+        snprintf(err, errlen, r->client ? "client tool request did not complete" : "MCP tool request did not complete");
+        return 0;
+    }
+    return 1;
+}
+
+/* The calls of a reply to a request with the client's tools, as they go to the client: the id of each is its own,
+ * and a streamed one has its `index` among them. */
+static void client_call_json(Buf* out, const Reply* r, size_t i, int indexed) {
+    static unsigned counter;
+    buf_putc(out, '{');
+    if (indexed) buf_printf(out, "\"index\":%zu,", i);
+    buf_printf(out, "\"id\":\"call_%016llx%04x%04x\",\"type\":\"function\",\"function\":{\"name\":",
+               (unsigned long long)time(NULL), (unsigned)getpid() & 0xffff,
+               __sync_fetch_and_add(&counter, 1) & 0xffff);
+    json_put_string(out, r->calls[i].name, r->calls[i].name_n);
+    buf_puts(out, ",\"arguments\":");
+    json_put_string(out, r->calls[i].arguments, r->calls[i].arguments_n);
+    buf_puts(out, "}}");
+}
+
+/* The reply's calls as the JSON of a "tool_calls" message: what the next request's history has for them. */
+static void client_calls_record(Buf* out, const Reply* r) {
+    buf_putc(out, '[');
+    for (size_t i = 0; i < r->ncalls; i++) {
+        JVal* arguments = json_parse(r->calls[i].arguments, r->calls[i].arguments_n);
+        if (i) buf_putc(out, ',');
+        buf_puts(out, "{\"name\":");
+        json_put_string(out, r->calls[i].name, r->calls[i].name_n);
+        buf_puts(out, ",\"arguments\":");
+        json_put_value(out, arguments);
+        buf_putc(out, '}');
+        json_free(arguments);
+    }
+    buf_putc(out, ']');
+}
+
+static void qwen_forget_calls(Reply* r) {
+    qwen_calls_free(r->calls, r->ncalls);
+    r->ncalls = 0;
+    qwen_frame_reset(&r->frame);
+    r->text.n = 0; /* what came before the calls is not part of the answer that follows their results */
+}
+
+/* Runs the tools a Qwen3.8 reply called, in order, and renders the turn that gives their results to the model. */
+static int qwen_round(Conn* c, const Model* model, Reply* r, const char* managed, Reasoning reasoning, Buf* followup,
+                      char* err, size_t errlen) {
+    char reason[160];
+    if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, r->calls, &r->ncalls, reason, sizeof reason)) {
+        snprintf(err, errlen, "invalid or failed MCP tool call: %s", reason);
+        return -1;
+    }
+    const char* conversation = managed ? managed : "";
+    Buf texts[QWEN_MAX_CALLS] = {{0}};
+    int rc = 0;
+    size_t done = 0;
+    for (; done < r->ncalls && rc == 0; done++) {
+        const QwenCall* call = &r->calls[done];
+        unsigned long number = events_next_call();
+        struct timespec started;
+        clock_gettime(CLOCK_MONOTONIC, &started);
+        Buf helper = {0}, shown = {0};
+        int ok;
+        publish_tool_call(model, conversation, number, call->name, call->arguments, call->arguments_n);
+        if (execute_mcp_tool(call->name, call->arguments, managed, model, c->wake, &helper, err, errlen) != 0) {
+            publish_tool_result(model, conversation, number, call->name, 0, &started, err, strlen(err));
+            rc = -1;
+        } else if (!qwen_result_text(helper.p ? helper.p : "", helper.n, &texts[done], 256 * 1024)) {
+            snprintf(err, errlen, "invalid or failed MCP tool call: MCP tool result exceeds size limit");
+            publish_tool_result(model, conversation, number, call->name, 0, &started,
+                                LIT("MCP tool result exceeds size limit"));
+            rc = -1;
+        } else {
+            tool_result_text(&helper, &shown, &ok);
+            publish_tool_result(model, conversation, number, call->name, ok, &started, shown.p ? shown.p : "",
+                                shown.n);
+        }
+        buf_free(&helper);
+        buf_free(&shown);
+    }
+    if (rc == 0) {
+        const char* pieces[QWEN_MAX_CALLS];
+        size_t lengths[QWEN_MAX_CALLS];
+        for (size_t i = 0; i < r->ncalls; i++) {
+            pieces[i] = texts[i].p ? texts[i].p : "";
+            lengths[i] = texts[i].n;
+        }
+        coord_render_qwen_tool_response(model, pieces, lengths, r->ncalls, reasoning, followup);
+    }
+    for (size_t i = 0; i < QWEN_MAX_CALLS; i++) buf_free(&texts[i]);
+    return rc;
+}
+
+static void tool_call_json(Buf* out, Reply* reply, int indexed) {
+    buf_puts(out, indexed ? "{\"index\":0,\"id\":" : "{\"id\":");
     json_put_string(out, reply->call_id, reply->call_id_n);
     buf_puts(out, ",\"type\":\"function\",\"function\":{\"name\":");
     json_put_string(out, reply->call_name, reply->call_name_n);
@@ -1214,8 +1321,61 @@ static void free_messages(ChatMessage* messages, size_t n) {
     }
 }
 
-static int load_messages(const JVal* messages, ChatMessage* out, const char** why) {
-    size_t pictures = 0, videos = 0;
+/* The calls of an assistant message as the JSON of a "tool_calls" message, [{"name":..,"arguments":{..}}] (python:
+ * server._client_calls). NULL, with `why`, when they are not well formed. */
+static char* client_calls_json(const JVal* calls, size_t* length, const char** why) {
+    if (!calls || calls->type != J_ARR || !calls->count) {
+        *why = "tool_calls must be a non-empty array";
+        return NULL;
+    }
+    Buf out = {0};
+    buf_putc(&out, '[');
+    for (size_t i = 0; i < calls->count; i++) {
+        const JVal* function = json_get(calls->items[i], "function");
+        const JVal* name = json_get(function, "name");
+        const JVal* arguments = json_get(function, "arguments");
+        JVal* parsed = NULL;
+        if (!name || name->type != J_STR || !name->len) {
+            *why = "each tool call needs a function name";
+            buf_free(&out);
+            return NULL;
+        }
+        if (arguments && arguments->type == J_STR) {
+            size_t k = 0;
+            while (k < arguments->len && isspace((unsigned char)arguments->str[k])) k++;
+            if (k < arguments->len) {
+                parsed = json_parse(arguments->str, arguments->len);
+                arguments = parsed;
+            } else {
+                arguments = NULL;
+            }
+        }
+        if (arguments && arguments->type != J_OBJ) {
+            *why = "tool call arguments must be a JSON object";
+            json_free(parsed);
+            buf_free(&out);
+            return NULL;
+        }
+        if (i) buf_putc(&out, ',');
+        buf_puts(&out, "{\"name\":");
+        json_put_string(&out, name->str, name->len);
+        buf_puts(&out, ",\"arguments\":");
+        if (arguments) json_put_value(&out, arguments);
+        else buf_puts(&out, "{}");
+        buf_putc(&out, '}');
+        json_free(parsed);
+    }
+    buf_putc(&out, ']');
+    *length = out.n;
+    return out.p;
+}
+
+/* The request's messages. With `structured` (Qwen3.8's template, which has the roles itself) a tool result is a
+ * "tool" message and the calls of an assistant message follow it as a "tool_calls" message, so `out` holds up to twice as
+ * many; otherwise a tool result is a user message holding its JSON. `*produced` is how many were made. */
+static int load_messages(const JVal* messages, ChatMessage* out, size_t* produced, int structured,
+                         const char** why) {
+    size_t pictures = 0, videos = 0, w = 0;
     for (size_t i = 0; i < messages->count; i++) {
         const JVal* role_value = json_get(messages->items[i], "role");
         const char* role = json_str(role_value);
@@ -1223,55 +1383,78 @@ static int load_messages(const JVal* messages, ChatMessage* out, const char** wh
         size_t content_n;
         int is_tool = role && role_n == sizeof "tool" - 1 && !memcmp(role, "tool", role_n);
         int is_user = role && role_n == sizeof "user" - 1 && !memcmp(role, "user", role_n);
+        int is_assistant = role && role_n == sizeof "assistant" - 1 && !memcmp(role, "assistant", role_n);
         char* content = message_text(json_get(messages->items[i], "content"), is_user, &content_n, why);
         if (!content) {
-            free_messages(out, i);
+            free_messages(out, w);
             return 0;
+        }
+        char* calls = NULL;
+        size_t calls_n = 0;
+        if (structured && is_assistant && json_get(messages->items[i], "tool_calls")) {
+            calls = client_calls_json(json_get(messages->items[i], "tool_calls"), &calls_n, why);
+            if (!calls) {
+                free(content);
+                free_messages(out, w);
+                return 0;
+            }
         }
         if (is_tool) {
             const JVal* call_id_value = json_get(messages->items[i], "tool_call_id");
             const char* call_id = json_str(call_id_value);
             if (!call_id) {
                 free(content);
-                free_messages(out, i);
+                free_messages(out, w);
                 *why = "invalid message";
                 return 0;
             }
-            Buf framed = {0};
-            buf_puts(&framed, "{\"tool_call_id\": ");
-            json_put_string(&framed, call_id, call_id_value->len);
-            buf_puts(&framed, ", \"content\": ");
-            json_put_string(&framed, content, content_n);
-            buf_putc(&framed, '}');
-            free(content);
-            content = framed.p;
-            content_n = framed.n;
-            role = "user";
-            role_n = sizeof "user" - 1;
+            if (!structured) {
+                Buf framed = {0};
+                buf_puts(&framed, "{\"tool_call_id\": ");
+                json_put_string(&framed, call_id, call_id_value->len);
+                buf_puts(&framed, ", \"content\": ");
+                json_put_string(&framed, content, content_n);
+                buf_putc(&framed, '}');
+                free(content);
+                content = framed.p;
+                content_n = framed.n;
+                role = "user";
+                role_n = sizeof "user" - 1;
+            }
         }
         if (!role || !content) {
-            free_messages(out, i);
+            free_messages(out, w);
             free(content);
+            free(calls);
             *why = "invalid message";
             return 0;
         }
         pictures += picture_count(content, content_n);
         videos += video_count(content, content_n);
-        out[i].role = str_dup_n(role, role_n);
-        out[i].content = content;
-        out[i].role_n = role_n;
-        out[i].content_n = content_n;
+        out[w].role = str_dup_n(role, role_n);
+        out[w].content = content;
+        out[w].role_n = role_n;
+        out[w].content_n = content_n;
+        w++;
+        if (calls) {
+            out[w].role = str_dup_n(LIT("tool_calls"));
+            out[w].content = calls;
+            out[w].role_n = sizeof "tool_calls" - 1;
+            out[w].content_n = calls_n;
+            w++;
+        }
     }
     if (pictures > PICTURE_MAX_COUNT) {
-        free_messages(out, messages->count);
+        free_messages(out, w);
         *why = "a request takes at most 16 pictures and videos";
         return 0;
     }
     if (videos > VIDEO_MAX_COUNT) {
-        free_messages(out, messages->count);
+        free_messages(out, w);
         *why = "a request takes at most 2 videos";
         return 0;
     }
+    *produced = w;
     return 1;
 }
 
@@ -1325,8 +1508,8 @@ static Capabilities model_capabilities(const Model* model) {
     int granite_h = !strcmp(template, "granite-4.0-h-small");
     int rwkv = !strcmp(template, "rwkv7-1.5b-20260805");
     Capabilities caps = {
-        granite_h || rwkv,
-        !strcmp(style, "granite_h") || !strcmp(style, "rwkv"),
+        granite_h || rwkv || !strcmp(style, "qwen3_5"),
+        !strcmp(style, "granite_h") || !strcmp(style, "rwkv") || !strcmp(style, "qwen3_5"),
         granite_h,
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
             !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"),
@@ -1392,7 +1575,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     ChatMessage* conversation = calloc(messages->count, sizeof *conversation);
     const char* why = "invalid message";
-    if (!load_messages(messages, conversation, &why)) {
+    size_t nconv = 0;
+    if (!load_messages(messages, conversation, &nconv, 0, &why)) {
         free(conversation);
         Buf message = {0};
         buf_puts(&message, "bad request: ");
@@ -1408,7 +1592,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         const char* want = json_str(requested_model);
         if (!want) {
             respond_error(c, 400, "Bad Request", "model must be a string");
-            for (size_t i = 0; i < messages->count; i++) {
+            for (size_t i = 0; i < nconv; i++) {
                 free(conversation[i].role);
                 free(conversation[i].content);
             }
@@ -1429,7 +1613,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_puts(&message, want);
             respond_error(c, 404, "Not Found", message.p);
             buf_free(&message);
-            for (size_t i = 0; i < messages->count; i++) {
+            for (size_t i = 0; i < nconv; i++) {
                 free(conversation[i].role);
                 free(conversation[i].content);
             }
@@ -1440,7 +1624,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     if (!model_capabilities(model).vision) {
         size_t pictures = 0;
-        for (size_t i = 0; i < messages->count; i++)
+        for (size_t i = 0; i < nconv; i++)
             pictures += picture_count(conversation[i].content, conversation[i].content_n);
         if (pictures) {
             Buf message = {0};
@@ -1449,7 +1633,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_puts(&message, " does not take pictures or videos");
             respond_error(c, 400, "Bad Request", message.p);
             buf_free(&message);
-            free_messages(conversation, messages->count);
+            free_messages(conversation, nconv);
             free(conversation);
             json_free(req);
             return;
@@ -1466,13 +1650,42 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_put(&message, "", 1);
         respond_error(c, 400, "Bad Request", message.p);
         buf_free(&message);
-        for (size_t i = 0; i < messages->count; i++) {
+        for (size_t i = 0; i < nconv; i++) {
             free(conversation[i].role);
             free(conversation[i].content);
         }
         free(conversation);
         json_free(req);
         return;
+    }
+    int qwen_model = model->template_style && !strcmp(model->template_style, "qwen3_5");
+    if (qwen_model) {
+        const char* structured_why = "invalid message";
+        if (tools_value && tools_value->type == J_ARR && tools_value->count && json_get(req, "moirai_session_id")) {
+            respond_error(c, 400, "Bad Request", "client-owned tools do not take a managed conversation");
+            free_messages(conversation, nconv);
+            free(conversation);
+            json_free(req);
+            return;
+        }
+        ChatMessage* structured = calloc(2 * messages->count, sizeof *structured);
+        size_t produced = 0;
+        if (!load_messages(messages, structured, &produced, 1, &structured_why)) {
+            Buf message = {0};
+            buf_puts(&message, "bad request: ");
+            buf_puts(&message, structured_why);
+            respond_error(c, 400, "Bad Request", message.p);
+            buf_free(&message);
+            free(structured);
+            free_messages(conversation, nconv);
+            free(conversation);
+            json_free(req);
+            return;
+        }
+        free_messages(conversation, nconv);
+        free(conversation);
+        conversation = structured;
+        nconv = produced;
     }
     Reasoning reasoning = REASONING_UNSET;
     char reasoning_err[128];
@@ -1482,7 +1695,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_puts(&message, reasoning_err);
         respond_error(c, 400, "Bad Request", message.p);
         buf_free(&message);
-        for (size_t i = 0; i < messages->count; i++) {
+        for (size_t i = 0; i < nconv; i++) {
             free(conversation[i].role);
             free(conversation[i].content);
         }
@@ -1531,7 +1744,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if ((int)n_client_tools < 0) {
             free(client_tools);
             respond_error(c, 502, "Bad Gateway", "MCP discovery failed");
-            for (size_t i = 0; i < messages->count; i++) {
+            for (size_t i = 0; i < nconv; i++) {
                 free(conversation[i].role);
                 free(conversation[i].content);
             }
@@ -1562,7 +1775,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         for (size_t i = 0; i < requested_n && valid_sid; i++)
             valid_sid = isxdigit((unsigned char)requested[i]);
         if ((!strcmp(requested, "new") || valid_sid) &&
-            messages->count == 1 &&
+            nconv == 1 &&
             !strcmp(json_str(json_get(messages->items[0], "role")), "user")) {
             const char* active = coord_managed_id(&coord);
             if (!strcmp(requested, "new")) {
@@ -1614,6 +1827,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.model_n = model->name_n;
     r.tools = client_tools;
     r.ntools = n_client_tools;
+    r.client = qwen_model && n_client_tools > 0 && client_tools[0].client_owned;
+    r.qwen = r.client || (qwen_model && model->mcp.nselected && !tools_value);
+    r.hold = r.qwen && !r.client; /* a client gets the words before a call, as they come */
     new_id(r.id, sizeof r.id);
     int end = 0;
     char err[256] = "";
@@ -1622,7 +1838,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         respond_session_error(c, admitted == 2 ? 429 : 503,
                               admitted == 2 ? "Too Many Requests" : "Service Unavailable", err, managed);
         buf_free(&r.text);
-        for (size_t i = 0; i < messages->count; i++) {
+        for (size_t i = 0; i < nconv; i++) {
             free(conversation[i].role);
             free(conversation[i].content);
         }
@@ -1647,14 +1863,29 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     if (c->on_start) c->on_start(c->on_start_context);
     int rc = coord_generate_admitted(
-        &coord, model, conversation, messages->count,
+        &coord, model, conversation, nconv,
         client_tools, n_client_tools, reasoning, on_piece, &r, &end, err,
         sizeof err);
-    int has_tool_call = rc == 0 && parse_tool_call(&r);
+    int has_tool_call = rc == 0 && (r.qwen ? qwen_called(&r, end, &rc, err, sizeof err) : parse_tool_call(&r));
     int mcp_loop = model->mcp.nselected && !tools_value;
     int history_loop = model->history_json != NULL && !tools_value;
     int history_rounds = 0, mcp_rounds = 0;
-    while (has_tool_call && (mcp_loop || history_loop)) {
+    while (r.qwen && !r.client && has_tool_call) {
+        if (mcp_rounds >= model->mcp.max_rounds) break;
+        mcp_rounds++;
+        Buf followup = {0};
+        rc = qwen_round(c, model, &r, managed, reasoning, &followup, err, sizeof err);
+        if (rc != 0) {
+            buf_free(&followup);
+            break;
+        }
+        qwen_forget_calls(&r);
+        rc = coord_tool_followup(&coord, &followup, on_piece, &r, &end, err, sizeof err);
+        buf_free(&followup);
+        if (rc != 0) break;
+        has_tool_call = qwen_called(&r, end, &rc, err, sizeof err);
+    }
+    while (!r.qwen && has_tool_call && (mcp_loop || history_loop)) {
         /* A history search or an MCP tool, by name; each has its own limit. */
         int is_history = history_loop && !strcmp(r.call_name, HISTORY_TOOL);
         if (is_history ? history_rounds >= HISTORY_ROUNDS : !mcp_loop || mcp_rounds >= model->mcp.max_rounds)
@@ -1767,6 +1998,32 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         rc = -1;
         snprintf(err, sizeof err, "MCP tool request limit exceeded");
     }
+    if (r.client && rc == 0 && has_tool_call) {
+        char reason[160];
+        if (!qwen_parse_calls(&r.frame, r.tools, r.ntools, r.calls, &r.ncalls, reason, sizeof reason)) {
+            rc = -1;
+            snprintf(err, sizeof err, "invalid client tool request: %s", reason);
+            has_tool_call = 0;
+        } else {
+            Buf record = {0};
+            client_calls_record(&record, &r);
+            coord_note_calls(&coord, record.p, record.n);
+            buf_free(&record);
+        }
+    }
+    if (r.qwen && !r.client) {
+        /* The reply was kept until it was known to make no call; now it is the answer. */
+        if (rc == 0 && r.stream && r.text.n) {
+            Buf d = {0};
+            buf_puts(&d, "{\"content\":");
+            json_put_string(&d, r.text.p, r.text.n);
+            buf_putc(&d, '}');
+            sse_chunk(&r, d.p, NULL);
+            buf_free(&d);
+            r.text.n = 0;
+        }
+        has_tool_call = 0;
+    }
     if (managed && rc == 0) {
         const char* engine_id = coord_current_engine(&coord);
         if (engine_id && persist_engine_link(model, engine_id, 1, 1) != 0) {
@@ -1796,10 +2053,18 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             write_all(c, b.p, b.n);
             buf_free(&b);
         }
-        if (has_tool_call) {
+        for (size_t i = 0; r.client && has_tool_call && i < r.ncalls; i++) {
             Buf delta = {0};
             buf_puts(&delta, "{\"tool_calls\":[");
-            tool_call_json(&delta, &r);
+            client_call_json(&delta, &r, i, 1);
+            buf_puts(&delta, "]}");
+            sse_chunk(&r, delta.p, NULL);
+            buf_free(&delta);
+        }
+        if (has_tool_call && !r.client) {
+            Buf delta = {0};
+            buf_puts(&delta, "{\"tool_calls\":[");
+            tool_call_json(&delta, &r, 1);
             buf_puts(&delta, "]}");
             sse_chunk(&r, delta.p, NULL);
             buf_free(&delta);
@@ -1831,11 +2096,21 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                    (long)time(NULL));
         json_put_string(&b, model->name, model->name_n);
         buf_puts(&b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        if (has_tool_call) buf_puts(&b, "null,\"tool_calls\":[");
-        else json_put_string(&b, r.text.p ? r.text.p : "", r.text.n);
-        if (has_tool_call) {
-            tool_call_json(&b, &r);
+        if (r.client && has_tool_call) {
+            if (r.text.n) json_put_string(&b, r.text.p, r.text.n);
+            else buf_puts(&b, "null");
+            buf_puts(&b, ",\"tool_calls\":[");
+            for (size_t i = 0; i < r.ncalls; i++) {
+                if (i) buf_putc(&b, ',');
+                client_call_json(&b, &r, i, 0);
+            }
             buf_puts(&b, "]");
+        } else if (has_tool_call) {
+            buf_puts(&b, "null,\"tool_calls\":[");
+            tool_call_json(&b, &r, 0);
+            buf_puts(&b, "]");
+        } else {
+            json_put_string(&b, r.text.p ? r.text.p : "", r.text.n);
         }
         buf_printf(&b, "},\"finish_reason\":\"%s\"}]}", has_tool_call ? "tool_calls"
                     : end == 0x17 ? "length" : "stop");
@@ -1853,7 +2128,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     buf_free(&r.text);
     buf_free(&r.tool_text);
-    for (size_t i = 0; i < messages->count; i++) {
+    qwen_calls_free(r.calls, r.ncalls);
+    qwen_frame_free(&r.frame);
+    for (size_t i = 0; i < nconv; i++) {
         free(conversation[i].role);
         free(conversation[i].content);
     }

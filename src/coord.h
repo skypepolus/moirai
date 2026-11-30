@@ -117,9 +117,16 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
                    ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
 int coord_admit(Coord* c, char* err, size_t errlen);
+/* Adds the calls (the JSON of a "tool_calls" message) the last reply made to the live session's messages, where the
+ * next request's history has them. */
+void coord_note_calls(Coord* c, const char* json, size_t n);
 
 /* The prompt that gives an RWKV model a tool's output (RWKV has no tool-response tokens). */
 void render_rwkv_tool_result(const char* output, size_t n, Buf* out);
+/* The turn that gives a Qwen3.8 model the results of its tool calls (python: tool_response_segments), for the live
+ * session whose last reply made them. */
+void coord_render_qwen_tool_response(const Model* model, const char* const* texts, const size_t* lengths, size_t n,
+                                     Reasoning reasoning, Buf* out);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                             void* ctx, int* end, char* err,

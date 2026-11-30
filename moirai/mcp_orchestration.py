@@ -19,7 +19,7 @@ def validate_config(config, template, mcp_servers):
         raise ValueError("mcp_orchestration must contain supported fields")
     if not capabilities(template)["mcp_orchestration"]:
         raise ValueError(
-            "mcp_orchestration requires the granite_h or rwkv template"
+            "mcp_orchestration requires the granite_h, qwen3_5 or rwkv template"
         )
     registry = MCPRegistry({"mcp_servers": mcp_servers})
     servers = config.get("servers")
@@ -219,6 +219,143 @@ def response(result, style="granite_h"):
         ("text", "\n"), ("control", "<|start_of_role|>"),
         ("text", "assistant"), ("control", "<|end_of_role|>"),
     ]
+
+
+def _strict_json(text):
+    """`text` as JSON, refusing duplicate object keys and NaN or Infinity."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+    def constant(value):
+        raise ValueError("invalid JSON value: " + value)
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def qwen_tool_schemas(tools):
+    """The tools as the OpenAI-style function objects Qwen3.8's template lists in its system turn."""
+    return [{
+        "type": "function",
+        "function": {
+            "name": tool["name"],
+            "description": tool.get("description") or "",
+            "parameters": tool.get("inputSchema") or tool.get("input_schema") or {},
+        },
+    } for tool in tools]
+
+
+MAX_QWEN_CALLS = 4  # calls in one reply
+
+
+def _json_kinds(value):
+    if value is None:
+        return ("null",)
+    if isinstance(value, bool):
+        return ("boolean",)
+    if isinstance(value, int):
+        return ("integer", "number")
+    if isinstance(value, float):
+        return ("number",)
+    if isinstance(value, str):
+        return ("string",)
+    return ("array",) if isinstance(value, list) else ("object",)
+
+
+def _qwen_argument(text, schema):
+    """A parameter's value: the text itself where its schema says string (or says nothing), else its JSON."""
+    kinds = schema.get("type") if isinstance(schema, dict) else None
+    kinds = [kinds] if isinstance(kinds, str) else [kind for kind in kinds or () if isinstance(kind, str)]
+    if not kinds or kinds == ["string"]:
+        return text
+    try:
+        value = _strict_json(text.strip())
+        if any(kind in kinds for kind in _json_kinds(value)):
+            return value
+    except (ValueError, RecursionError):
+        pass
+    if "string" in kinds:
+        return text
+    raise ValueError("a tool call parameter does not fit its schema")
+
+
+def _qwen_parameters(body, schema):
+    arguments = {}
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    body = body.lstrip()
+    while body:
+        close, end = body.find(">"), body.find("</parameter>")
+        name = body[len("<parameter="):close]
+        if (not body.startswith("<parameter=") or close < 0 or end < close
+                or not name or "<" in name or any(c.isspace() for c in name)):
+            raise ValueError("invalid tool call parameter")
+        if name in arguments:
+            raise ValueError("duplicate tool call parameter")
+        value = body[close + 1:end]
+        value = value[1:] if value.startswith("\n") else value
+        value = value[:-1] if value.endswith("\n") else value
+        entry = properties.get(name) if isinstance(properties, dict) else None
+        arguments[name] = _qwen_argument(value, entry)
+        body = body[end + len("</parameter>"):].lstrip()
+    return arguments
+
+
+def parse_qwen_calls(events, allowed_schemas):
+    """The calls in a Qwen3.8 reply, from its first <tool_call>: a list of (name, arguments).
+
+    `allowed_schemas` maps each callable tool's name to its input schema. A call is
+    `<function=NAME>` with a `<parameter=KEY>` block for each argument, between the call markers; only white
+    space may separate calls or follow the last one.
+    """
+    opening, closing = ("control", "<tool_call>"), ("control", "</tool_call>")
+    calls, text, inside = [], [], False
+    total = 0
+    if opening not in events:
+        raise ValueError("invalid MCP tool-call framing")
+    for event in events[events.index(opening):]:
+        if event == opening and not inside:
+            inside, text = True, []
+        elif event == closing and inside:
+            inside = False
+            body = "".join(text).strip()
+            total += len(body.encode("utf-8"))
+            if total > MAX_CALL_BYTES:
+                raise ValueError("MCP tool call exceeds size limit")
+            if not (body.startswith("<function=") and body.endswith("</function>")):
+                raise ValueError("invalid MCP tool-call framing")
+            close = body.find(">")
+            name = body[len("<function="):close]
+            if name not in allowed_schemas:
+                raise ValueError("unsupported tool name")
+            calls.append((name, _qwen_parameters(body[close + 1:-len("</function>")], allowed_schemas[name])))
+            if len(calls) > MAX_QWEN_CALLS:
+                raise ValueError("too many tool calls in one reply")
+        elif event[0] == "text" and (inside or not event[1].strip()):
+            text.append(event[1])
+        else:
+            raise ValueError("invalid MCP tool-call framing")
+    if inside or not calls:
+        raise ValueError("invalid MCP tool-call framing")
+    return calls
+
+
+def qwen_result_text(result):
+    """What a Qwen3.8 model is shown of a tool's result: its text, or else the whole result as JSON.
+
+    Only the text of a result without an error is shown as is; the rest keeps the fields that say what it is.
+    """
+    content = result.get("content") if isinstance(result, dict) else None
+    if (isinstance(content, list) and content and not result.get("isError")
+            and all(isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+                    for item in content)):
+        text = "\n".join(item["text"] for item in content)
+    else:
+        text = json.dumps(result, ensure_ascii=False, allow_nan=False)
+    if len(text.encode("utf-8")) > MAX_RESULT_BYTES:
+        raise ValueError("MCP tool result exceeds size limit")
+    return text
 
 
 def _model_result(result):

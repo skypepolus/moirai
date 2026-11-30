@@ -72,14 +72,45 @@ QWEN3_5_EFFORT = {
 }
 
 
-def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, preserve_thinking=True):
+# What Qwen3.8's template says about calling a function, after the list of tools.
+QWEN3_5_TOOLS_HEAD = "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+QWEN3_5_TOOLS_TAIL = (
+    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\n"
+    "multiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be "
+    "nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function "
+    "call, but NOT after\n- If there is no function call available, answer the question like normal with "
+    "your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
+
+
+def _qwen_calls(encoded, has_content):
+    """The calls of an assistant message (the JSON of a "tool_calls" message, or None) as Qwen3.8's template
+    writes them after the reply's text: each is `<function=NAME>` with a `<parameter=KEY>` block per argument,
+    a string as it is and any other value as JSON."""
+    if not encoded:
+        return ""
+    open_call, close_call = _control("<tool_call>"), _control("</tool_call>")
+    blocks = []
+    for call in json.loads(encoded):
+        parameters = "".join("<parameter=%s>\n%s\n</parameter>\n" % (
+            key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+            for key, value in call["arguments"].items())
+        blocks.append("%s\n<function=%s>\n%s</function>\n%s" % (open_call, call["name"], parameters, close_call))
+    return ("\n\n" if has_content else "") + "\n".join(blocks)
+
+
+def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, preserve_thinking=True,
+                    tools=None):
     """Qwen3.8's (or, without `effort_line` and `preserve_thinking`, Qwen3.5's) chat template for plain role and
     text messages (no tools, no images).
 
     An earlier reply that holds a "</think>" is split there: what comes before is its reasoning, and what
     follows is the reply. Qwen3.8's template keeps the reasoning of every reply (preserved thinking); Qwen3.5's
     keeps it only for replies after the last user message, and has no reasoning-effort line. Consecutive tool
-    results share one user turn.
+    results share one user turn. `tools` (OpenAI-style function objects) are listed in the system turn.
     """
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
     open_think, close_think = _control("<think>"), _control("</think>")
@@ -88,7 +119,16 @@ def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, p
     last_query = max((i for i, (role, _) in enumerate(messages) if role == "user"), default=-1)
     system = messages[0][1].strip() if messages and messages[0][0] == "system" else ""
     parts = []
-    if system:
+    if tools:
+        # Qwen3.8's template: tojson is json.dumps with its defaults and no ASCII escaping. Its tokenizer reads
+        # the call markers in the instructions as the tokens they are.
+        listing = _plain("".join("\n" + json.dumps(tool, ensure_ascii=False) for tool in tools))
+        tail = QWEN3_5_TOOLS_TAIL.replace("<tool_call>", _control("<tool_call>")).replace(
+            "</tool_call>", _control("</tool_call>"))
+        parts.append("%ssystem\n%s%s%s%s%s%s\n" % (
+            start, instructions + "\n\n" if instructions else "", QWEN3_5_TOOLS_HEAD, listing,
+            tail, "\n\n" + system if system else "", end))
+    elif system:
         parts.append("%ssystem\n%s%s%s\n" % (start, instructions + "\n\n" if instructions else "", system, end))
     elif instructions:
         parts.append("%ssystem\n%s%s\n" % (start, instructions, end))
@@ -96,6 +136,8 @@ def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, p
         parts.append("%ssystem\n%s\n" % (start, end))  # Qwen3.5 writes an empty system turn for a blank message
     for index, (role, content) in enumerate(messages):
         text = content.strip()
+        if role == "tool_calls":
+            continue  # written with the assistant message before it
         if role == "user":
             parts.append("%suser\n%s%s\n" % (start, text, end))
         elif role == "assistant":
@@ -105,15 +147,17 @@ def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, p
                 if reasoning.startswith("<think>"):
                     reasoning = reasoning[len("<think>"):].strip()
                 text = answer.strip()
+            calls = _qwen_calls(messages[index + 1][1] if index + 1 < len(messages)
+                                and messages[index + 1][0] == "tool_calls" else None, bool(text))
             if preserve_thinking or index > last_query:
-                parts.append("%sassistant\n%s\n%s\n%s\n\n%s%s\n" % (
-                    start, open_think, reasoning, close_think, text, end))
+                parts.append("%sassistant\n%s\n%s\n%s\n\n%s%s%s\n" % (
+                    start, open_think, reasoning, close_think, text, calls, end))
             else:
-                parts.append("%sassistant\n%s%s\n" % (start, text, end))
+                parts.append("%sassistant\n%s%s%s\n" % (start, text, calls, end))
         elif role == "tool":
             if index == 0 or messages[index - 1][0] != "tool":
                 parts.append(start + "user")
-            parts.append("\n<tool_response>\n%s\n</tool_response>" % text)
+            parts.append("\n%s\n%s\n%s" % (_control("<tool_response>"), text, _control("</tool_response>")))
             if index + 1 == len(messages) or messages[index + 1][0] != "tool":
                 parts.append(end + "\n")
     parts.append(start + "assistant\n" + open_think + ("\n" if thinking else "\n\n" + close_think + "\n\n"))
@@ -143,7 +187,7 @@ def _split_system(messages):
     return None, messages
 
 
-def _render_marked(model, messages, thinking=None, effort=None):
+def _render_marked(model, messages, thinking=None, effort=None, tools=None):
     spec = CATALOG.get(model)
     if spec is None:
         return None
@@ -269,7 +313,7 @@ def _render_marked(model, messages, thinking=None, effort=None):
     if style == "qwen3_5":
         return _render_qwen3_5(messages, thinking=bool(spec.get("thinking", True)) if thinking is None else thinking,
                                effort=effort or "xhigh", effort_line=spec.get("reasoning_effort", True),
-                               preserve_thinking=spec.get("preserve_thinking", True))
+                               preserve_thinking=spec.get("preserve_thinking", True), tools=tools)
 
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,
@@ -328,15 +372,16 @@ def _segments(rendered, leading=()):
     return segments
 
 
-def render_segments(model, messages, thinking=None, effort=None):
+def render_segments(model, messages, thinking=None, effort=None, tools=None):
     """The prompt as ("control", token) and ("text", text) segments, or None without a template.
 
-    Only the template's own special tokens are controls; a message that spells one stays text.
+    Only the template's own special tokens are controls; a message that spells one stays text. `tools` are
+    listed in the prompt by a template that has them (see capabilities()["mcp_orchestration"]).
     """
     spec = CATALOG.get(model)
     if spec is not None and spec["style"] == "chatml":
         return render_chatml_segments(model, messages)
-    rendered = _render_marked(model, messages, thinking, effort)
+    rendered = _render_marked(model, messages, thinking, effort, tools)
     if rendered is None:
         return None
     # A raw RWKV prompt is the whole prompt; its frontend no longer adds the history's first token.
@@ -360,7 +405,26 @@ def continuation_segments(model, text, thinking=None):
         "\n" if thinking else "\n\n" + _control("</think>") + "\n\n"))
 
 
-# Templates whose tool-call syntax Moirai can both prompt for and parse.
+def tool_response_segments(model, texts, thinking=None):
+    """The turn that gives a Qwen3.8 model the results of its tool calls, one text per call, in a live session.
+
+    The session's history ends with the reply that made the calls, as the model wrote it, so this closes
+    that turn first. The results share one user turn, as the template renders them.
+    """
+    spec = CATALOG.get(model)
+    if spec is None or spec["style"] != "qwen3_5":
+        return None
+    thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
+    start, end = _control("<|im_start|>"), _control("<|im_end|>")
+    results = "".join("\n%s\n%s\n%s" % (_control("<tool_response>"), _plain(text).strip(),
+                                          _control("</tool_response>")) for text in texts)
+    return _segments("%s\n%suser%s%s\n%sassistant\n%s%s" % (
+        end, start, results, end, start, _control("<think>"),
+        "\n" if thinking else "\n\n" + _control("</think>") + "\n\n"))
+
+
+# Templates whose tool-call syntax Moirai can both prompt for and parse (the "qwen3_5" style too: see
+# capabilities()).
 CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
 
 # Styles that render every message from its role and text alone, with no hidden state of the
@@ -378,8 +442,8 @@ def capabilities(template):
     """What the gateway can offer for a model with this chat template."""
     style = CATALOG.get(template, {}).get("style")
     return {
-        "client_tools": template in CLIENT_TOOL_TEMPLATES,
-        "mcp_orchestration": style in ("granite_h", "rwkv"),
+        "client_tools": template in CLIENT_TOOL_TEMPLATES or style == "qwen3_5",
+        "mcp_orchestration": style in ("granite_h", "rwkv", "qwen3_5"),
         "history_memory": template == "granite-4.0-h-small",
         "compaction": style in COMPACTION_STYLES,
         "reasoning_control": style == "qwen3_5",

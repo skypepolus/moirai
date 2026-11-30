@@ -53,7 +53,8 @@ discovery lists the FP16 file under `~/.moirae/weights`.
 `GET /v1/models` reports what each model supports under `moirai.capabilities`
 (`client_tools`, `mcp_orchestration`, `history_memory`, `compaction`, `reasoning_control` and `vision`), in both
 gateways. Client-owned tools and MCP orchestration are available for Granite 4.0 H
-Small and for RWKV-7, in both gateways (history search is Granite's alone). A request with tools for any other model is refused
+Small, for RWKV-7 and for Qwen3.8 and Qwen3.5 (see "Qwen tool calls" below), in both gateways (history search is
+Granite's alone). A request with tools for any other model is refused
 with HTTP 400 (before, the C gateway ignored the tools and the Python gateway
 answered 502).
 
@@ -550,6 +551,38 @@ confirmation. Output is JSON on stdout; diagnostics and prompts go to stderr.
 Arguments can be visible in process listings and diagnostics: do not pass
 secrets this way. Tool-reported errors produce a nonzero exit status.
 
+### Qwen tool calls
+
+Qwen3.8 and Qwen3.5 take `mcp_orchestration` like Granite, with their own template's tool format, so the model
+calls the tools as it was trained to. The tools are listed in the system turn (`# Tools`, one JSON object each); the
+model replies, after optional reasoning and words, with `<tool_call>` blocks of the form
+`<function=server/tool>` with a `<parameter=name>` block for each argument. Moirai reads them strictly: only the
+listed tools, no duplicate parameters, at most four calls in one reply. A parameter is the text itself unless the
+tool's schema gives another type (number, boolean, array, object), in which case it must be that JSON (a schema that also
+allows `string` takes the text). The calls run in order and their results go back in one `<tool_response>` turn;
+a result is its text, or its JSON when it is an error or has no text. A reply that cannot be read, or whose call was
+cut short, ends the request with HTTP 502 and nothing runs. `max_rounds` counts replies that call tools.
+
+The reasoning and words before a call are not part of the answer; the reply to the last turn is, and is sent when the
+request ends (a streamed request gets it as one chunk). Everything is the same in both gateways
+(`tests/test_qwen_tools.py`; the prompts are checked against the model's own Jinja template in
+`tests/test_chat_template_oracle.py`).
+
+**Client-owned tools** (`tools` in the request, as an IDE sends them) work the same way, except that Moirai does not
+run the calls: the reply holds the words before them as `content` (with the reasoning's `<think>` markers, as any
+reply has) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
+The client runs them and sends the conversation back, with each result as a `tool` message. The request is stateless
+(no `moirai_session_id`; a managed conversation is refused with HTTP 400): the model's own template renders the whole
+history, its tools, the earlier calls and their results. When the history is what a live engine session already holds
+(the same tools and reasoning effort, the reply echoed as it was sent, and the new messages only the user's or the
+results of that reply's calls), only the new turn is sent, so a tool round costs the result and not the history again.
+Any other change (other tools, an edited reply) renders the history again in a new session. A server's own
+`mcp_orchestration` does not apply to a request that brings its own tools. A call that cannot be read is HTTP 502
+(`invalid client tool request: ...`).
+
+A reply's `</think>` marker is now kept in the conversation record by both gateways (they dropped it), so a Qwen
+conversation replays with its reasoning in place, and a record that has it is accepted for replay.
+
 ### Managed MCP orchestration
 
 Granite-H managed sessions can opt in to registered, allowlisted local MCP
@@ -685,7 +718,7 @@ A wake-up is delivered at most once: it is marked fired before the turn starts. 
 request is running, while another conversation is the gateway's active one (a wake-up does not release it), or
 while another process owns the conversation; after `grace_seconds` it is dropped and an event says why. The model is
 named in the wake-up when it is armed, and that model answers. This needs a managed conversation
-(`moirai_session_id`) with a model that has `mcp_orchestration` (Granite 4.0 H Small and RWKV-7 today).
+(`moirai_session_id`) with a model that has `mcp_orchestration` (Granite 4.0 H Small, RWKV-7 and Qwen3.8/3.5 today).
 
 `GET /v1/moirai/events` is a server-sent event stream (`?conversation=ID` follows one conversation). Each event
 has `type` `wakeup` (`id`, `kind`, `conversation`, `model`, `note`, `due`, the model's `reply` and its `finish`)
@@ -971,7 +1004,7 @@ a longer conversation needs `transfer`.
 ## Limits
 
 - Sampling parameters are not supported. Pictures and videos are (Qwen3.8 only, see above). Tool
-  messages are accepted only for Granite-H client-owned tool continuation; the
+  messages are accepted only for Granite-H and Qwen client-owned tool continuation; the
   Python gateway rejects unsupported message content instead of silently
   dropping it.
 - Non-ChatML catalog renderers currently send literal template markers as text, not protocol control tokens; their live compatibility is not established.

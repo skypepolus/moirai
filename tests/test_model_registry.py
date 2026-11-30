@@ -221,7 +221,7 @@ class CapabilityTests(unittest.TestCase):
             "client_tools": False, "mcp_orchestration": False,
             "history_memory": False, "compaction": True, "reasoning_control": False, "vision": False})
         self.assertEqual(capabilities("qwen3.8-27b"), {
-            "client_tools": False, "mcp_orchestration": False,
+            "client_tools": True, "mcp_orchestration": True,
             "history_memory": False, "compaction": True, "reasoning_control": True, "vision": True})
         self.assertEqual(capabilities("qwen3.5-27b"), capabilities("qwen3.8-27b"))
         self.assertFalse(any(capabilities("not-a-template").values()))
@@ -233,10 +233,10 @@ class CapabilityTests(unittest.TestCase):
         self.assertFalse(capabilities("jamba-v0.1")["compaction"])
         self.assertFalse(capabilities("mamba-codestral-7b")["compaction"])
 
-    def test_only_two_templates_offer_client_tools(self):
+    def test_only_these_templates_offer_client_tools(self):
         enabled = sorted(template for template in CATALOG
                          if capabilities(template)["client_tools"])
-        self.assertEqual(enabled, ["granite-4.0-h-small", "rwkv7-1.5b-20260805"])
+        self.assertEqual(enabled, ["granite-4.0-h-small", "qwen3.5-27b", "qwen3.8-27b", "rwkv7-1.5b-20260805"])
 
 
 if __name__ == "__main__":

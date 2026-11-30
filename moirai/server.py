@@ -63,7 +63,31 @@ def message_text(content, pictures=False):
     raise ValueError("message content must be a string or an array of text parts")
 
 
-def chat_messages(messages):
+def _client_calls(calls):
+    """The calls of an assistant message as the JSON of a "tool_calls" message: [{"name", "arguments"}]."""
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("tool_calls must be a non-empty array")
+    result = []
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not function["name"]:
+            raise ValueError("each tool call needs a function name")
+        arguments = function.get("arguments", "")
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        if not isinstance(arguments, dict):
+            raise ValueError("tool call arguments must be a JSON object")
+        result.append({"name": function["name"], "arguments": arguments})
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def chat_messages(messages, structured=False):
+    """The request's messages as (role, text) pairs.
+
+    A tool result is a user message holding its JSON, which the models that take client-owned tools through that
+    framing read back. With `structured` (the Qwen3.8 template, which has the roles itself) it is a "tool" message,
+    and the calls of an assistant message follow it as a "tool_calls" message.
+    """
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty array")
     result = []
@@ -78,6 +102,8 @@ def chat_messages(messages):
             if content is not None and not isinstance(content, str):
                 raise ValueError("assistant tool-call content must be a string or null")
             result.append(("assistant", images.clean(content or "")))
+            if structured:
+                result.append(("tool_calls", _client_calls(message["tool_calls"])))
         elif role == "tool":
             tool_id = message.get("tool_call_id")
             if not isinstance(tool_id, str) or not tool_id:
@@ -88,10 +114,10 @@ def chat_messages(messages):
             }, ensure_ascii=True)
             if len(payload.encode("utf-8")) > MAX_RESULT_BYTES:
                 raise ValueError("tool result exceeds 256 KiB")
-            result.append(("user", payload))
+            result.append(("tool", message_text(content)) if structured else ("user", payload))
         else:
             result.append((role, message_text(content, role == "user")))
-    if result[-1][0] != "user":
+    if result[-1][0] != "user" and not (structured and result[-1][0] == "tool"):
         raise ValueError("the last message must come from the user or a tool")
     names = [name for _, content in result for name in images.names(content)]
     if len(names) > images.MAX_IMAGES:
@@ -148,12 +174,15 @@ def reasoning_options(body):
 
 
 def visible(events):
-    """Text pieces of a reply; keeps <think> markers so UIs can fold reasoning."""
+    """Text pieces of a reply; keeps <think> markers so UIs can fold reasoning. A tool call is a dict with its
+    `index` among the reply's calls, which a streamed delta needs to tell them apart."""
+    calls = 0
     for event in events:
         if event[0] == "text":
             yield event[1], None
         elif event[0] == "client_tool_call":
-            yield {"tool_calls": [event[1]]}, None
+            yield {"tool_calls": [dict(event[1], index=calls)]}, None
+            calls += 1
         elif event[0] == "control" and _THINK.match(event[1]):
             yield event[1], None
         elif event[0] == "warning":
@@ -343,6 +372,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tools and not capabilities(self.coordinator.models[model].get("chat_template", model))["client_tools"]:
             return self._error(400, "client-owned tools are not supported by model " + model)
+        if CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style") == "qwen3_5":
+            if tools and "moirai_session_id" in body:
+                return self._error(400, "client-owned tools do not take a managed conversation")
+            try:
+                messages = chat_messages(body.get("messages"), structured=True)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                return self._error(400, "bad request: %s" % exc)
         if (not capabilities(self.coordinator.models[model].get("chat_template", model))["vision"]
                 and any(images.names(content) for _, content in messages)):
             return self._error(400, "model %s does not take pictures or videos" % model)
@@ -450,7 +486,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             for piece, end in events:
                 if isinstance(piece, dict):
-                    tool_calls.extend(piece["tool_calls"])
+                    tool_calls.extend({key: value for key, value in call.items() if key != "index"}
+                                      for call in piece["tool_calls"])
                 else:
                     text.append(piece)
                 reason = end or reason

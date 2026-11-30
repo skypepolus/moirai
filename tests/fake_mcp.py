@@ -21,6 +21,15 @@ def echo(text: str) -> str:
 
 
 @server.tool()
+def typed(count: int, flag: bool, items: list[str], note: str = "") -> str:
+    """Records what it was given, with the types."""
+    line = "%s %s %s %s" % (type(count).__name__, flag, items, repr(note))
+    with open(os.path.join(state, "calls"), "a", encoding="utf-8") as output:
+        output.write(line + "\n")
+    return line
+
+
+@server.tool()
 def failure() -> str:
     raise ToolError("intentional failure")
 

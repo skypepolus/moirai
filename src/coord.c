@@ -33,6 +33,7 @@ struct Session {
     ChatMessage* messages;
     size_t nmessages;
     int effort; /* the reasoning effort (an index of REASONING_EFFORTS) the conversation's first prompt asked for */
+    char* tools_key; /* the client's tools a Qwen3.8 session's first prompt listed; NULL for any other */
 };
 
 static Session* session_resume(Coord* c, const Model* model, const char* id, char* err, size_t errlen);
@@ -227,6 +228,7 @@ static void session_close(Session* s) {
         free(s->messages[i].content);
     }
     free(s->messages);
+    free(s->tools_key);
     free(s);
 }
 
@@ -469,6 +471,31 @@ static int same_messages(const Session* s, ChatMessage* messages, size_t n) {
     return 1;
 }
 
+/* How many messages at the end are new to a live session: the results of a reply's tool calls together, else the
+ * one user message (python: Coordinator._tail). */
+static size_t new_messages(const ChatMessage* messages, size_t n) {
+    size_t count = 0;
+    while (count < n && messages[n - 1 - count].role_n == 4 && !memcmp(messages[n - 1 - count].role, "tool", 4))
+        count++;
+    return count ? count : 1;
+}
+
+/* The client's tools as a Qwen3.8 session's first prompt lists them (NULL for any other request). */
+static char* client_tools_key(const Model* model, const ClientTool* tools, size_t ntools) {
+    if (!ntools || !tools[0].client_owned || !model->template_style || strcmp(model->template_style, "qwen3_5"))
+        return NULL;
+    Buf key = {0};
+    for (size_t i = 0; i < ntools; i++) {
+        buf_put(&key, tools[i].schema_json, tools[i].schema_n);
+        buf_putc(&key, '\n');
+    }
+    return key.p;
+}
+
+static int same_tools_key(const char* a, const char* b) {
+    return (!a && !b) || (a && b && !strcmp(a, b));
+}
+
 static void remember(Session* s, ChatMessage* messages, size_t n,
                      const char* assistant) {
     for (size_t i = 0; i < s->nmessages; i++) {
@@ -656,11 +683,13 @@ static void collect_reply(void* ctx, int control, const char* text, size_t n) {
     if (control && n == 11 && !memcmp(text, "<tool_call>", 11)) {
         collector->in_tool_call = 1;
     } else if (control && n == 12 && !memcmp(text, "</tool_call>", 12)) {
-        collector->in_tool_call = 0;
         collector->emit(collector->ctx, control, text, n);
-        return;
+        return; /* what follows a call (the space between calls) is not part of the reply */
     } else if (!control && !collector->in_tool_call) {
         buf_put(&collector->text, text, n);
+    } else if (control && !collector->in_tool_call &&
+               ((n == 7 && !memcmp(text, "<think>", 7)) || (n == 8 && !memcmp(text, "</think>", 8)))) {
+        buf_put(&collector->text, text, n); /* the reply keeps its reasoning's markers, as python's does */
     }
     collector->emit(collector->ctx, control, text, n);
 }
@@ -740,9 +769,67 @@ static int reasoning_effort(const Reasoning* r) {
     return r && r->effort >= 0 ? r->effort : 0;
 }
 
+/* QWEN3_5_TOOLS_HEAD and QWEN3_5_TOOLS_TAIL of moirai/chat_templates.py; the tail's call markers are tokens. */
+#define QWEN3_5_TOOLS_HEAD "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+
+static void put_qwen3_5_tools_tail(Buf* p) {
+    buf_puts(p, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
+    CTL(p, "<tool_call>");
+    buf_puts(p, "\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\n"
+                "multiple lines\n</parameter>\n</function>\n");
+    CTL(p, "</tool_call>");
+    buf_puts(p, "\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner "
+                "<function=...></function> block must be nested within ");
+    CTL(p, "<tool_call>");
+    CTL(p, "</tool_call>");
+    buf_puts(p, " XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your "
+                "function call in natural language BEFORE the function call, but NOT after\n- If there is no "
+                "function call available, answer the question like normal with your current knowledge and do not "
+                "tell the user about function calls\n</IMPORTANT>");
+}
+
+/* _qwen_calls of moirai/chat_templates.py: the calls of an assistant message (the JSON of the "tool_calls" message
+ * after it) as Qwen3.8's template writes them after the reply's text. */
+static void put_qwen3_5_calls(Buf* p, const ChatMessage* encoded, int has_content) {
+    JVal* calls = json_parse(encoded->content, encoded->content_n);
+    if (!calls || calls->type != J_ARR) {
+        json_free(calls);
+        return;
+    }
+    if (has_content && calls->count) buf_puts(p, "\n\n");
+    for (size_t i = 0; i < calls->count; i++) {
+        const JVal* name = json_get(calls->items[i], "name");
+        const JVal* arguments = json_get(calls->items[i], "arguments");
+        if (i) buf_putc(p, '\n');
+        CTL(p, "<tool_call>");
+        buf_puts(p, "\n<function=");
+        if (name && name->type == J_STR) wire_put_text(p, name->str, name->len);
+        buf_puts(p, ">\n");
+        for (size_t k = 0; arguments && arguments->type == J_OBJ && k < arguments->count; k++) {
+            const JVal* value = arguments->items[k];
+            buf_puts(p, "<parameter=");
+            wire_put_text(p, arguments->keys[k], strlen(arguments->keys[k]));
+            buf_puts(p, ">\n");
+            if (value->type == J_STR) {
+                wire_put_text(p, value->str, value->len);
+            } else {
+                Buf json = {0};
+                json_put_value_spaced(&json, value);
+                wire_put_text(p, json.p, json.n);
+                buf_free(&json);
+            }
+            buf_puts(p, "\n</parameter>\n");
+        }
+        buf_puts(p, "</function>\n");
+        CTL(p, "</tool_call>");
+    }
+    json_free(calls);
+}
+
 /* _render_qwen3_5 of moirai/chat_templates.py. */
 static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, const Reasoning* reasoning,
-                           Buf* p) {
+                           ClientTool* tools, size_t ntools, Buf* p) {
     int thinking = reasoning_thinking(model, reasoning);
     const char* instructions = thinking && model->reasoning_effort ? QWEN3_5_EFFORT_TEXT[reasoning_effort(reasoning)] : "";
     const char* text;
@@ -762,7 +849,26 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
         system_n = messages[0].content_n;
         trim_span(&system, &system_n);
     }
-    if (system_n || *instructions || (!model->reasoning_effort && n && is_system_role(&messages[0]))) {
+    if (ntools) {
+        CTL(p, "<|im_start|>");
+        buf_puts(p, "system\n");
+        if (*instructions) {
+            buf_puts(p, instructions);
+            buf_puts(p, "\n\n");
+        }
+        buf_puts(p, QWEN3_5_TOOLS_HEAD);
+        for (size_t i = 0; i < ntools; i++) {
+            buf_putc(p, '\n');
+            wire_put_text(p, tools[i].schema_json, tools[i].schema_n);
+        }
+        put_qwen3_5_tools_tail(p);
+        if (system_n) {
+            buf_puts(p, "\n\n");
+            wire_put_text(p, system, system_n);
+        }
+        CTL(p, "<|im_end|>");
+        buf_putc(p, '\n');
+    } else if (system_n || *instructions || (!model->reasoning_effort && n && is_system_role(&messages[0]))) {
         CTL(p, "<|im_start|>");
         buf_puts(p, "system\n");
         buf_puts(p, instructions);
@@ -808,8 +914,10 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
             }
             CTL(p, "<|im_start|>");
             buf_puts(p, "assistant\n");
+            const ChatMessage* encoded = i + 1 < n && role_is(&messages[i + 1], "tool_calls") ? &messages[i + 1] : NULL;
             if (!model->preserve_thinking && have_query && i < last_query) {
                 wire_put_text(p, answer, answer_n);
+                if (encoded) put_qwen3_5_calls(p, encoded, answer_n > 0);
                 CTL(p, "<|im_end|>");
                 buf_putc(p, '\n');
                 continue;
@@ -821,6 +929,7 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
             CTL(p, "</think>");
             buf_puts(p, "\n\n");
             wire_put_text(p, answer, answer_n);
+            if (encoded) put_qwen3_5_calls(p, encoded, answer_n > 0);
             CTL(p, "<|im_end|>");
             buf_putc(p, '\n');
         } else if (role_is(&messages[i], "tool")) {
@@ -828,9 +937,12 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
                 CTL(p, "<|im_start|>");
                 buf_puts(p, "user");
             }
-            buf_puts(p, "\n<tool_response>\n");
+            buf_putc(p, '\n');
+            CTL(p, "<tool_response>");
+            buf_putc(p, '\n');
             wire_put_text(p, text, length);
-            buf_puts(p, "\n</tool_response>");
+            buf_putc(p, '\n');
+            CTL(p, "</tool_response>");
             if (i + 1 == n || !role_is(&messages[i + 1], "tool")) {
                 CTL(p, "<|im_end|>");
                 buf_putc(p, '\n');
@@ -873,14 +985,49 @@ static void render_qwen3_5_turn(const Model* model, const char* text, size_t len
     }
 }
 
+/* tool_response_segments of moirai/chat_templates.py: the turn that gives a Qwen3.8 model its tool results. */
+void coord_render_qwen_tool_response(const Model* model, const char* const* texts, const size_t* lengths, size_t n,
+                                     Reasoning reasoning, Buf* out) {
+    Buf p = {0};
+    CTL(&p, "<|im_end|>");
+    buf_putc(&p, '\n');
+    CTL(&p, "<|im_start|>");
+    buf_puts(&p, "user");
+    for (size_t i = 0; i < n; i++) {
+        const char* text = texts[i];
+        size_t length = lengths[i];
+        trim_span(&text, &length);
+        buf_putc(&p, '\n');
+        CTL(&p, "<tool_response>");
+        buf_putc(&p, '\n');
+        wire_put_text(&p, text, length);
+        buf_putc(&p, '\n');
+        CTL(&p, "</tool_response>");
+    }
+    CTL(&p, "<|im_end|>");
+    buf_putc(&p, '\n');
+    CTL(&p, "<|im_start|>");
+    buf_puts(&p, "assistant\n");
+    CTL(&p, "<think>");
+    if (reasoning_thinking(model, &reasoning)) {
+        buf_putc(&p, '\n');
+    } else {
+        buf_puts(&p, "\n\n");
+        CTL(&p, "</think>");
+        buf_puts(&p, "\n\n");
+    }
+    wire_encode_marked(out, p.p, p.n);
+    buf_free(&p);
+}
+
 /*
  * Plain-text layouts for the remaining catalog styles. Each mirrors the
  * Python renderer in moirai/chat_templates.py, which follows the model's
  * official chat template. The template's own special tokens are marked (CTL)
  * so wire_encode_marked sends them as control tokens; message text never is.
  */
-static int render_text_style(const Model* model, ChatMessage* messages,
-                             size_t n, const Reasoning* reasoning, Buf* p) {
+static int render_text_style(const Model* model, ChatMessage* messages, size_t n, const Reasoning* reasoning,
+                             ClientTool* tools, size_t ntools, Buf* p) {
     const char* style = model->template_style;
     if (!strcmp(style, "chatml_no_system")) {
         for (size_t i = 0; i < n; i++) {
@@ -1034,7 +1181,7 @@ static int render_text_style(const Model* model, ChatMessage* messages,
         return 1;
     }
     if (!strcmp(style, "qwen3_5")) {
-        render_qwen3_5(model, messages, n, reasoning, p);
+        render_qwen3_5(model, messages, n, reasoning, tools, ntools, p);
         return 1;
     }
     if (!strcmp(style, "devstral")) {
@@ -1164,7 +1311,8 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
         }
     }
     if (!rebuild) {
-        if (ntools && n && messages[n - 1].content[0] == '{') {
+        if (ntools && n && messages[n - 1].content[0] == '{' &&
+            !(model->template_style && !strcmp(model->template_style, "qwen3_5"))) {
             int started = 0;
             {
                 Str token = STR("<|start_of_role|>");
@@ -1190,6 +1338,19 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
             text_segment(out, &started, 0, "assistant", 9);
             text_segment(out, &started, 1, LIT("<|end_of_role|>"));
             wire_finish(out);
+            return 1;
+        }
+        if (model->template_style && !strcmp(model->template_style, "qwen3_5") && role_is(&messages[n - 1], "tool")) {
+            size_t count = new_messages(messages, n);
+            const char** texts = calloc(count, sizeof *texts);
+            size_t* lengths = calloc(count, sizeof *lengths);
+            for (size_t i = 0; i < count; i++) {
+                texts[i] = messages[n - count + i].content;
+                lengths[i] = messages[n - count + i].content_n;
+            }
+            coord_render_qwen_tool_response(model, texts, lengths, count, reasoning ? *reasoning : REASONING_UNSET, out);
+            free(texts);
+            free(lengths);
             return 1;
         }
         if (model->template_style && !strcmp(model->template_style, "qwen3_5")) {
@@ -1363,13 +1524,27 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
     }
     {
         Buf prompt = {0};
-        int rendered = render_text_style(model, messages, n, reasoning, &prompt);
+        int rendered = render_text_style(model, messages, n, reasoning, tools, ntools, &prompt);
         if (rendered) wire_encode_marked(out, prompt.p, prompt.n);
         buf_free(&prompt);
         if (rendered) return 1;
     }
     wire_encode(out, messages[n - 1].content, messages[n - 1].content_n);
     return 0;
+}
+
+void coord_note_calls(Coord* c, const char* json, size_t n) {
+    pthread_mutex_lock(&c->lock);
+    Session* s = c->cur;
+    if (s && s->nmessages) {
+        s->messages = realloc(s->messages, (s->nmessages + 1) * sizeof *s->messages);
+        ChatMessage* last = &s->messages[s->nmessages++];
+        last->role = str_dup_n(LIT("tool_calls"));
+        last->role_n = sizeof "tool_calls" - 1;
+        last->content = str_dup_n(json, n);
+        last->content_n = n;
+    }
+    pthread_mutex_unlock(&c->lock);
 }
 
 int coord_admit(Coord* c, char* err, size_t errlen) {
@@ -1636,12 +1811,14 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     c->active = 1;
     size_t effective_n;
     ChatMessage* effective = managed_messages(c, messages, n, &effective_n);
+    char* tools_key = client_tools_key(model, tools, ntools);
     int reuse = c->cur && c->cur->model == model &&
-                same_messages(c->cur, effective, effective_n - 1);
+                same_messages(c->cur, effective, effective_n - new_messages(effective, effective_n)) &&
+                (c->managed || same_tools_key(c->cur->tools_key, tools_key));
     /* The effort is part of the system turn that opens a conversation: another effort starts a session
      * over, except in a managed conversation, which keeps the effort of its first turn. */
     if (reuse && !c->managed && c->cur->effort != reasoning_effort(&reasoning)) reuse = 0;
-    if (!reuse && c->cur && c->cur->model == model && ntools &&
+    if (!reuse && c->cur && c->cur->model == model && ntools && !tools_key &&
         c->cur->nmessages == effective_n - 1 &&
         !strcmp(c->cur->messages[c->cur->nmessages - 1].role, "assistant") &&
         !c->cur->messages[c->cur->nmessages - 1].content[0] &&
@@ -1775,7 +1952,12 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
             c->cur = session_open(c, model, err, errlen);
         }
         s = c->cur;
-        if (s && !reuse) s->effort = reasoning_effort(&reasoning);
+        if (s && !reuse) {
+            s->effort = reasoning_effort(&reasoning);
+            free(s->tools_key);
+            s->tools_key = tools_key;
+            tools_key = NULL;
+        }
         int raw = render_prompt(model, prompt_messages, prompt_n, tools, ntools, &reasoning,
                                 !reuse, &prompt);
         if (did_compact) emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
@@ -1799,6 +1981,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         session_discard(c, c->cur);
         c->cur = NULL;
     }
+    free(tools_key);
     buf_free(&collector.text);
     buf_free(&summary);
     buf_free(&summary_message);

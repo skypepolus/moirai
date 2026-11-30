@@ -16,7 +16,7 @@ import time
 from . import images, paths, wire
 from .settings import default_system
 from .chat_templates import (CATALOG, REPLAY_STYLES, capabilities, continuation_segments,
-                             render as render_chat_template, render_segments)
+                             render as render_chat_template, render_segments, tool_response_segments)
 from .conversation import Conversation
 from .ownership import OwnershipError, SessionOwnership, maintenance_lock
 from .processes import ProcessRegistry, global_snapshot
@@ -145,6 +145,8 @@ class Session:
         self.healthy = False
         self.turns = 0
         self.effort = None  # the reasoning effort the conversation's first prompt asked for
+        self.thinking = None  # whether the latest turn asked the model to think (None: not a choice)
+        self.tools_key = None  # the client's tools, which the first prompt of a Qwen3.8 session listed
         self.managed = False
         self.processes = ProcessRegistry()
         self.maintenance_fd = maintenance_lock(ownership_root)
@@ -500,10 +502,12 @@ class Coordinator:
         """
         if model not in self.models:
             raise EngineError("unknown model: " + model)
-        if not messages or messages[-1][0] != "user":
+        if not messages or messages[-1][0] not in ("user", "tool"):
             raise EngineError("no user message")
         memory = self.models[model].get("history_memory")
         orchestration = self.models[model].get("mcp_orchestration")
+        if client_tools and self._style(model) == "qwen3_5":
+            orchestration = None  # the client's tools are the ones the model is given
         if memory is not None and session_id is None:
             raise EngineError("history memory requires a managed conversation")
         if orchestration is not None and session_id is None:
@@ -522,7 +526,8 @@ class Coordinator:
             raise EngineError("model %s cannot take pictures" % model)
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
-            session, reuse = self._select_session(model, messages, session_id, effort)
+            tools_key = self._tools_key(model, client_tools)
+            session, reuse = self._select_session(model, messages, session_id, effort, tools_key)
             if not reuse:
                 self.note_metric("engine_sessions_started", 1)
             conversation = self._conversation
@@ -553,6 +558,8 @@ class Coordinator:
                 tool_catalog, client_tools, preface, thinking, effort)
             if not reuse:
                 session.effort = effort
+                session.tools_key = tools_key
+            session.thinking = thinking
             input_bytes = len(message)
             self.note_metric_bytes("model_input", input_bytes)
             yield from self._run_turn(session, conversation, template, messages,
@@ -674,6 +681,22 @@ class Coordinator:
 
     def _turn_prompt(self, template, prompt_messages, user, reuse, memory, summary,
                      tools=None, client_tools=None, preface="", thinking=None, effort=None):
+        if client_tools is not None and CATALOG.get(template, {}).get("style") == "qwen3_5":
+            from . import mcp_orchestration
+            if not reuse:
+                # The model's own template lists the tools and writes the earlier calls and their results.
+                return wire.encode_segments(render_segments(
+                    template, prompt_messages, thinking, effort,
+                    tools=mcp_orchestration.qwen_tool_schemas(
+                        [dict(tool["function"], inputSchema=tool["function"].get("parameters"))
+                         for tool in client_tools]))), True
+            tail = self._tail(prompt_messages)
+            if prompt_messages[-1][0] == "tool":
+                segments = tool_response_segments(
+                    template, [content for _, content in prompt_messages[-tail:]], thinking)
+            else:
+                segments = continuation_segments(template, preface + user, thinking)
+            return wire.encode_segments(segments), True
         if client_tools is not None:
             from . import mcp_orchestration
             if reuse:
@@ -690,6 +713,12 @@ class Coordinator:
                 mcp_orchestration.client_initial_prompt(
                     user, normalized, CATALOG.get(template, {}).get("style")
                 )), True
+        if tools is not None and CATALOG.get(template, {}).get("style") == "qwen3_5":
+            from . import mcp_orchestration
+            # The model's own template lists the tools in the system turn of the whole conversation.
+            return wire.encode_segments(render_segments(
+                template, prompt_messages, thinking, effort,
+                tools=mcp_orchestration.qwen_tool_schemas(tools))), True
         if tools is not None:
             from . import mcp_orchestration
             catalog = list(tools)
@@ -785,7 +814,7 @@ class Coordinator:
             if not reuse:
                 self._validate_replay(template, conversation)
         elif reuse:
-            canonical = conversation.messages() + messages[-1:]
+            canonical = conversation.messages() + messages[len(messages) - self._tail(messages):]
         else:
             canonical = list(messages)
         spec = CATALOG.get(template, {})
@@ -803,7 +832,7 @@ class Coordinator:
     def _run_turn(self, session, conversation, template, messages, canonical,
                   message, raw_template, reuse, managed, memory, orchestration=None,
                   client_tools=None):
-        assistant, controls, segments, tool_events = [], [], [], []
+        assistant, controls, segments, tool_events, called = [], [], [], [], []
         reason = None
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") in REPLAY_STYLES)
@@ -814,7 +843,9 @@ class Coordinator:
                 conversation.abandon()
                 self._drop()
                 raise
-            if client_tools is not None:
+            if client_tools is not None and self._style(session.model) == "qwen3_5":
+                events = self._qwen_client_events(session, client_tools, tool_events)
+            elif client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events)
             elif memory is not None and orchestration is not None:
                 events = self._combined_events(session, conversation, memory, orchestration, tool_events)
@@ -842,6 +873,9 @@ class Coordinator:
                     yield event
                     continue
                 else:
+                    if event[0] == "client_tool_call":
+                        called.append({"name": event[1]["function"]["name"],
+                                       "arguments": json.loads(event[1]["function"]["arguments"])})
                     self._collect_segment(event, assistant, controls, segments)
                 yield event
         except BaseException:
@@ -852,6 +886,10 @@ class Coordinator:
             self._drop()
         else:
             session.messages = list(messages) + [("assistant", "".join(assistant))]
+            if called and self._style(session.model) == "qwen3_5":
+                # The calls follow the reply as the next request's history has them (see server.chat_messages).
+                session.messages.append(("tool_calls", json.dumps(
+                    called, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
 
     def _memory_events(self, session, conversation, memory, tool_events):
         from . import history_memory
@@ -944,10 +982,12 @@ class Coordinator:
 
         registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
         allowed = self._orchestration_tools or {tool["name"] for tool in tools}
+        schemas = {tool["name"]: tool.get("inputSchema") for tool in tools}
+        qwen = self._style(session.model) == "qwen3_5"
         for round_number in range(config.get("max_rounds", mcp_orchestration.MAX_ROUNDS) + 1):
             events, reason = self._bounded_reply_events(
                 session, "MCP model output")
-            reply, call = self._split_call(events)
+            reply, call = self._split_qwen_call(events) if qwen else self._split_call(events)
             if call is None:
                 yield from reply
                 yield ("end", reason)
@@ -956,7 +996,10 @@ class Coordinator:
                 raise EngineError("MCP tool request did not complete")
             if round_number == config.get("max_rounds", mcp_orchestration.MAX_ROUNDS):
                 raise EngineError("MCP tool request limit exceeded")
-            self._mcp_round(session, registry, allowed, call, tool_events)
+            self._mcp_round(session, registry, allowed, call, tool_events, schemas)
+
+    def _style(self, model):
+        return CATALOG.get(self.models.get(model, {}).get("chat_template", model), {}).get("style")
 
     def _wake_env(self, qualified):
         """The conversation's context for the wake-up server, in the environment of its process; {} for another."""
@@ -1046,10 +1089,13 @@ class Coordinator:
     def _conversation_id(self):
         return self._conversation.id if self._conversation is not None else ""
 
-    def _mcp_round(self, session, registry, allowed, events, tool_events):
+    def _mcp_round(self, session, registry, allowed, events, tool_events, schemas=None):
         """Runs the MCP tool a reply asked for and sends its result to the model."""
         from . import mcp_orchestration
 
+        if self._style(session.model) == "qwen3_5":
+            self._qwen_round(session, registry, allowed, events, tool_events, schemas or {})
+            return
         started = None
         name = None
         try:
@@ -1072,6 +1118,47 @@ class Coordinator:
         tool_events.append({"name": name, "arguments": arguments,
                             "result": result["result"]})
         session.send(wire.encode_segments(framed), raw=True)
+
+    def _qwen_round(self, session, registry, allowed, events, tool_events, schemas):
+        """Runs the MCP tools a Qwen3.8 reply asked for, in order, and sends their results in one turn."""
+        from . import mcp_orchestration
+
+        try:
+            calls = mcp_orchestration.parse_qwen_calls(events, {name: schemas.get(name) for name in allowed})
+        except ValueError as exc:
+            raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+        texts = []
+        for name, arguments in calls:
+            started = self._tool_started(session, name, arguments)
+            tool_started = time.monotonic()
+            try:
+                result = mcp_orchestration.call(registry, name, arguments, self._wake_env(name))
+                texts.append(mcp_orchestration.qwen_result_text(result["result"]))
+            except (ValueError, OSError, RuntimeError) as exc:
+                self._tool_finished(session, started, name, False, str(exc))
+                raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+            finally:
+                self.note_mcp_tool_call(tool_started)
+            self._tool_finished(session, started, name, not result["result"].get("isError"), result["result"])
+            tool_events.append({"name": name, "arguments": arguments, "result": result["result"]})
+        template = self.models.get(session.model, {}).get("chat_template", session.model)
+        session.send(wire.encode_segments(tool_response_segments(template, texts, session.thinking)), raw=True)
+
+    @staticmethod
+    def _split_qwen_call(events):
+        """(reply, call) for a Qwen3.8 reply; its template lets reasoning and words come before a call.
+
+        What comes before the call is not shown: only the reply that makes no call is. A call that is only
+        markers and white space (the model began one and stopped) is no call.
+        """
+        opening, closing = ("control", "<tool_call>"), ("control", "</tool_call>")
+        if opening not in events:
+            return (events, None) if closing not in events else ([], events)
+        index = events.index(opening)
+        if all(event in (opening, closing) or (event[0] == "text" and not event[1].strip())
+               for event in events[index:]):
+            return events[:index], None
+        return events[:index], events[index:]
 
     def _combined_events(self, session, conversation, memory, config, tool_events):
         """Both tool sets in one session: each call is a history search or an MCP tool, by its name.
@@ -1139,6 +1226,34 @@ class Coordinator:
         yield ("client_tool_call", call)
         yield ("end", "TOOL")
 
+    def _qwen_client_events(self, session, tools, tool_events):
+        """A Qwen3.8 reply to a request with client-owned tools: its words, then its calls for the client to run."""
+        from . import mcp_orchestration
+
+        schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
+        events, reason = self._bounded_reply_events(session, "client tool model output")
+        reply, call = self._split_qwen_call(events)
+        if call is None:
+            yield from reply
+            yield ("end", reason)
+            return
+        if reason != "ETX":
+            raise EngineError("client tool request did not complete")
+        try:
+            calls = mcp_orchestration.parse_qwen_calls(call, schemas)
+        except ValueError as exc:
+            raise EngineError("invalid client tool request: %s" % exc) from exc
+        yield from reply
+        for name, arguments in calls:
+            call_id = "call_" + __import__("uuid").uuid4().hex
+            tool_events.append({"name": name, "arguments": arguments,
+                                "result": {"client_owned": True, "tool_call_id": call_id}})
+            yield ("client_tool_call", {
+                "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(
+                    arguments, ensure_ascii=True, allow_nan=False)}})
+        yield ("end", "TOOL")
+
     @staticmethod
     def _split_call(events):
         """(reply, call): the model's reply, or the call it made (None when it made no call).
@@ -1203,6 +1318,8 @@ class Coordinator:
             controls.append(event[1])
             if event[1] in ("think", "/think"):
                 assistant.append("<%s>" % event[1])
+            elif event[1] in ("<think>", "</think>"):
+                assistant.append(event[1])  # the gateways keep the reasoning's markers in the reply
 
     @staticmethod
     def _validate_replay(template, conversation):
@@ -1213,7 +1330,7 @@ class Coordinator:
         if not conversation.data["replayable"]:
             raise OwnershipError("source template does not support safe conversation replay")
         # Qwen3.8's template reads a reply's reasoning from the <think> markers in its text.
-        ignored = ("think", "/think") if CATALOG.get(template, {}).get("style") == "qwen3_5" else ()
+        ignored = ("think", "/think", "<think>", "</think>") if CATALOG.get(template, {}).get("style") == "qwen3_5" else ()
         if not capabilities(template)["vision"] and any(
                 images.names(message["content"]) for message in conversation.data["messages"]):
             raise OwnershipError("conversation contains pictures and the target model cannot take them")
@@ -1235,16 +1352,33 @@ class Coordinator:
             self._select_session(model, [], session_id)
             return self._conversation.id
 
-    def _select_session(self, model, messages, session_id, effort=None):
+    @staticmethod
+    def _tail(messages):
+        """How many messages at the end are new to a live session: the results of a reply's tool calls
+        together, else the one user message."""
+        count = 0
+        while count < len(messages) and messages[-1 - count][0] == "tool":
+            count += 1
+        return count or 1
+
+
+    def _tools_key(self, model, client_tools):
+        """What a live session was given as the client's tools, for a model that lists them in its first turn
+        (Qwen3.8): a session of other tools is started over."""
+        if client_tools is None or self._style(model) != "qwen3_5":
+            return None
+        return json.dumps([tool["function"] for tool in client_tools], sort_keys=True)
+
+    def _select_session(self, model, messages, session_id, effort=None, tools_key=None):
         session = self._session
         if session_id is not None:
             return self._select_managed_session(model, session_id)
         if session is not None and session.managed:
             raise OwnershipError("release the active managed session first")
         reuse = (session is not None and session.model == model
-                 and len(messages) == len(session.messages) + 1
-                 and messages[:-1] == session.messages
-                 and (effort or "xhigh") == (session.effort or "xhigh"))
+                 and messages[:len(messages) - self._tail(messages)] == session.messages
+                 and (effort or "xhigh") == (session.effort or "xhigh")
+                 and tools_key == session.tools_key)
         if not reuse:
             if not self._drop():
                 raise EngineError("previous session did not shut down cleanly")

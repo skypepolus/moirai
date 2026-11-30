@@ -1,0 +1,439 @@
+"""Qwen3.8 calls the MCP tools of its template: the prompt, the parsing of a call, and a round trip."""
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from moirai import mcp_orchestration as orchestration
+from moirai.chat_templates import capabilities, render_segments, tool_response_segments
+from moirai.coordinator import Coordinator
+from tests.test_parity import GatewayFixture
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = "qwen3.8-27b"
+SCHEMAS = {
+    "local/echo": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+    "local/sum": {"type": "object", "properties": {
+        "values": {"type": "array"}, "n": {"type": "integer"}, "flag": {"type": "boolean"},
+        "either": {"type": ["integer", "string"]}, "note": {"type": "string"}}},
+    "local/none": None,
+}
+OPEN, CLOSE = ("control", "<tool_call>"), ("control", "</tool_call>")
+
+
+def call(*body):
+    return [OPEN, ("text", "\n<function=%s>\n%s</function>\n" % (body[0], "".join(body[1:]))), CLOSE]
+
+
+def parameter(name, value):
+    return "<parameter=%s>\n%s\n</parameter>\n" % (name, value)
+
+
+class ParsingTests(unittest.TestCase):
+    def parse(self, events):
+        return orchestration.parse_qwen_calls(events, SCHEMAS)
+
+    def test_strings_stay_text_and_other_types_are_json(self):
+        events = call("local/sum", parameter("values", "[1, 2]"), parameter("n", "3"),
+                      parameter("flag", "true"), parameter("either", "7"), parameter("note", "7"),
+                      parameter("extra", " raw \n text "))
+        self.assertEqual(self.parse(events), [("local/sum", {
+            "values": [1, 2], "n": 3, "flag": True, "either": 7, "note": "7", "extra": " raw \n text "})])
+
+    def test_only_one_newline_at_each_end_of_a_value_is_dropped(self):
+        events = [OPEN, ("text", "<function=local/echo>\n<parameter=text>\n\nx\n\n</parameter></function>"), CLOSE]
+        self.assertEqual(self.parse(events), [("local/echo", {"text": "\nx\n"})])
+
+    def test_a_string_allowed_by_the_schema_is_the_fallback_for_other_json(self):
+        events = call("local/sum", parameter("either", "seven"), parameter("n", "3"))
+        self.assertEqual(self.parse(events)[0][1], {"either": "seven", "n": 3})
+
+    def test_several_calls_keep_their_order_and_text_before_the_first_is_ignored(self):
+        events = [("text", "I will look."), *call("local/echo", parameter("text", "a")),
+                  *call("local/none"), ("text", "\n")]
+        self.assertEqual(self.parse(events), [("local/echo", {"text": "a"}), ("local/none", {})])
+
+    def test_malformed_calls_are_refused(self):
+        valid = parameter("text", "a")
+        bad = {
+            "unknown tool": call("local/other", valid),
+            "no function": [OPEN, ("text", "{}"), CLOSE],
+            "unclosed": [OPEN, ("text", "<function=local/echo>\n" + valid)],
+            "duplicate parameter": call("local/echo", valid, valid),
+            "unclosed parameter": call("local/echo", "<parameter=text>\na\n"),
+            "text between parameters": call("local/echo", valid + "oops\n"),
+            "wrong type": call("local/sum", parameter("n", "three")),
+            "bad json": call("local/sum", parameter("values", "[1,")),
+            "duplicate json key": call("local/sum", parameter("values", '{"a": 1, "a": 2}')),
+            "words after": call("local/echo", valid) + [("text", "done")],
+            "control inside": [OPEN, ("control", "<think>"), CLOSE],
+            "nested": [OPEN, OPEN, CLOSE],
+            "too many": [event for _ in range(5) for event in call("local/none")],
+            "too long": call("local/echo", parameter("text", "x" * 20000)),
+        }
+        for name, events in bad.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    self.parse(events)
+
+    def test_a_result_is_its_text_unless_it_holds_more(self):
+        text = {"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "isError": False}
+        self.assertEqual(orchestration.qwen_result_text(text), "a\nb")
+        failed = dict(text, isError=True)
+        self.assertEqual(json.loads(orchestration.qwen_result_text(failed))["isError"], True)
+        # A server that returns structured content gives its text as well, which says the same.
+        self.assertEqual(orchestration.qwen_result_text(dict(text, structuredContent={"x": 1})), "a\nb")
+        picture = {"content": [{"type": "image", "data": "e30="}], "isError": False}
+        self.assertIn('"type": "image"', orchestration.qwen_result_text(picture))
+
+
+class PromptTests(unittest.TestCase):
+    def test_the_template_lists_the_tools_in_its_system_turn(self):
+        tools = orchestration.qwen_tool_schemas([{"name": "local/echo", "description": "Echo é",
+                                                  "inputSchema": SCHEMAS["local/echo"]}])
+        text = "".join(value for _, value in render_segments(
+            MODEL, [("system", "Be brief."), ("user", "hi")], tools=tools))
+        self.assertTrue(text.startswith("<|im_start|>system\nReasoning effort is set to xhigh."))
+        self.assertIn('<tools>\n{"type": "function", "function": {"name": "local/echo", "description": '
+                      '"Echo é", "parameters": {"type": "object", ', text)
+        self.assertIn("</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+                      "<|im_start|>assistant\n<think>\n", text)
+
+    def test_the_call_and_result_markers_are_control_tokens(self):
+        segments = tool_response_segments(MODEL, ["a", " b "], thinking=False)
+        self.assertEqual(segments[:4], [("control", "<|im_end|>"), ("text", "\n"),
+                                        ("control", "<|im_start|>"), ("text", "user\n")])
+        self.assertEqual(
+            [value for kind, value in segments if kind == "control"],
+            ["<|im_end|>", "<|im_start|>", "<tool_response>", "</tool_response>", "<tool_response>",
+             "</tool_response>", "<|im_end|>", "<|im_start|>", "<think>", "</think>"])
+        self.assertEqual("".join(value for kind, value in segments if kind == "text"),
+                         "\nuser\n\na\n\n\nb\n\nassistant\n\n\n\n\n")
+
+    def test_only_a_template_with_tools_takes_orchestration(self):
+        self.assertTrue(capabilities(MODEL)["mcp_orchestration"])
+        self.assertTrue(capabilities("qwen3.5-27b")["mcp_orchestration"])
+        self.assertFalse(capabilities("qwen2.5-32b-instruct")["mcp_orchestration"])
+
+
+class ReasoningRecordTests(unittest.TestCase):
+    def test_a_reply_keeps_the_markers_of_its_reasoning_and_can_be_replayed(self):
+        assistant, controls, segments = [], [], []
+        for event in (("text", "plan"), ("control", "</think>"), ("text", "\n\nanswer")):
+            Coordinator._collect_segment(event, assistant, controls, segments)
+        self.assertEqual("".join(assistant), "plan</think>\n\nanswer")
+        data = {"complete": True, "replayable": True,
+                "messages": [{"role": "assistant", "content": "".join(assistant), "controls": controls}]}
+        Coordinator._validate_replay(MODEL, mock.Mock(data=data))
+
+
+@unittest.skipUnless(importlib.util.find_spec("mcp"), "MCP dependencies required")
+class RoundTripTests(unittest.TestCase):
+    def run_model(self, calls, implementations=("python", "c"), message="use echo", extra=None, env=None):
+        results = []
+        for implementation in implementations:
+            fixture = GatewayFixture(implementation, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)),
+                                     mcp=True, mcp_tools=("echo", "failure", "typed"))
+            try:
+                payload = {"model": "qwen", "moirai_session_id": "new",
+                           "messages": [{"role": "user", "content": message}]}
+                payload.update(extra or {})
+                result = fixture.run(payload)
+                if result["status"] != 200:
+                    # A gateway reports an error in its own way; what is the same is what it says.
+                    result = {"status": result["status"], "message": result["body"]["error"]["message"]}
+                elif isinstance(result["body"], list):
+                    # How a streamed answer is cut into chunks is each gateway's own.
+                    chunks = [chunk["choices"][0] for chunk in result["body"] if chunk.get("choices")]
+                    result = {"status": 200, "content": "".join(c["delta"].get("content", "") for c in chunks),
+                              "finish": [c["finish_reason"] for c in chunks if c["finish_reason"]]}
+                else:
+                    result["body"].pop("moirai_session_id", None)
+                path = fixture.root / "mcp-state" / "calls"
+                results.append({"result": result, "calls": path.read_text() if path.exists() else "",
+                                "state": fixture.state() if result["status"] == 200 else None})
+            finally:
+                fixture.close()
+        for other in results[1:]:
+            self.assertEqual(other, results[0])
+        return results[0]
+
+    def test_a_call_runs_and_its_result_reaches_the_model(self):
+        outcome = self.run_model(["<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n</function>"])
+        self.assertEqual(outcome["calls"], "hello\n")
+        content = outcome["result"]["body"]["choices"][0]["message"]["content"]
+        # The fake model echoes the turn it was given: the call's result, closed and followed by its reply.
+        self.assertIn("<tool_response>\necho: hello\n</tool_response>", content)
+        self.assertIn("assistant\n<think>\n", content)
+        self.assertNotIn("Checking.", content)
+
+    def test_several_calls_share_one_turn_in_order(self):
+        calls = ["<function=local/echo>\n<parameter=text>\none\n</parameter>\n</function>",
+                 "<function=local/echo>\n<parameter=text>\ntwo\n</parameter>\n</function>"]
+        outcome = self.run_model(calls)
+        self.assertEqual(outcome["calls"], "one\ntwo\n")
+        content = outcome["result"]["body"]["choices"][0]["message"]["content"]
+        self.assertIn("<tool_response>\necho: one\n</tool_response>\n<tool_response>\necho: two\n</tool_response>",
+                      content)
+
+    def test_a_failed_tool_shows_the_model_its_error(self):
+        outcome = self.run_model(["<function=local/failure>\n</function>"])
+        content = outcome["result"]["body"]["choices"][0]["message"]["content"]
+        self.assertIn('"isError": true', content)
+
+    def test_a_malformed_call_runs_nothing(self):
+        outcome = self.run_model(["<function=local/echo>\n<parameter=text>\nhello\n</function>"])
+        self.assertEqual(outcome["result"]["status"], 502)
+        self.assertEqual(outcome["result"]["message"],
+                         "invalid or failed MCP tool call: invalid tool call parameter")
+        self.assertEqual(outcome["calls"], "")
+
+    def test_calls_that_cannot_be_read_are_reported_alike(self):
+        echo = "<parameter=text>\nhi\n</parameter>\n"
+        cases = {
+            "unsupported tool name": ["<function=local/other>\n" + echo + "</function>"],
+            "invalid MCP tool-call framing": ["not a call"],
+            "duplicate tool call parameter": ["<function=local/echo>\n" + echo + echo + "</function>"],
+            "a tool call parameter does not fit its schema": [
+                "<function=local/typed>\n<parameter=count>\nmany\n</parameter>\n</function>"],
+            "too many tool calls in one reply": ["<function=local/echo>\n" + echo + "</function>"] * 5,
+        }
+        for reason, calls in cases.items():
+            with self.subTest(reason):
+                outcome = self.run_model(calls)
+                self.assertEqual(outcome["result"]["message"], "invalid or failed MCP tool call: " + reason)
+                # The reply that was too long to run is refused before any of its calls runs.
+                self.assertEqual(outcome["calls"], "")
+
+    def test_parameters_take_the_types_of_their_schema(self):
+        call = ("<function=local/typed>\n<parameter=count>\n3\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n"
+                "<parameter=items>\n[\"a\", \"b\"]\n</parameter>\n<parameter=note>\n7\n</parameter>\n</function>")
+        outcome = self.run_model([call])
+        self.assertEqual(outcome["calls"], "int True ['a', 'b'] '7'\n")
+
+    def test_a_streamed_answer_is_the_one_that_is_not(self):
+        calls = ["<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n</function>"]
+        whole = self.run_model(calls)["result"]["body"]["choices"][0]
+        streamed = self.run_model(calls, extra={"stream": True})["result"]
+        self.assertEqual(streamed["content"], whole["message"]["content"])
+        self.assertEqual(streamed["finish"], [whole["finish_reason"]])
+        self.assertNotIn("Checking.", streamed["content"])
+
+    def test_a_later_turn_of_the_conversation_can_call_tools_too(self):
+        calls = ["<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n</function>"]
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps(calls)}, mcp=True)
+            try:
+                first = fixture.run({"model": "qwen", "moirai_session_id": "new",
+                                     "messages": [{"role": "user", "content": "one"}]})
+                second = fixture.run({"model": "qwen", "moirai_session_id": first["body"]["moirai_session_id"],
+                                      "messages": [{"role": "user", "content": "two"}]})
+                self.assertEqual(second["status"], 200, second)
+                results.append({"content": second["body"]["choices"][0]["message"]["content"],
+                                "calls": (fixture.root / "mcp-state" / "calls").read_text(),
+                                "state": fixture.state()})
+            finally:
+                fixture.close()
+        self.assertEqual(results[1], results[0])
+        self.assertEqual(results[0]["calls"], "hello\nhello\n")
+        # The second turn goes on from the reply the model wrote, and does not list the tools again.
+        frames = bytes.fromhex(results[0]["state"][0]["input_frames"])
+        self.assertIn(b"user\ntwo", frames)
+        self.assertEqual(frames.count(b"# Tools"), 1)
+
+    def test_the_rounds_are_limited(self):
+        # The fake model calls again at every turn: max_rounds is 2.
+        fixture_calls = ["<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n</function>"]
+        outcome = self.run_model(fixture_calls, env={"FAKE_MOIRAE_QWEN_ALWAYS": "1"})
+        self.assertEqual(outcome["result"]["message"], "MCP tool request limit exceeded")
+        self.assertEqual(outcome["calls"], "hello\nhello\n")
+
+
+class ClientToolTests(unittest.TestCase):
+    """A request with the client's own `tools`: the model's calls go back to the client, which runs them."""
+
+    TOOLS = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Weather in a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                       "required": ["city"]}}}]
+    CALL = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>"
+
+    def conversation(self, calls, steps, mcp=False, env=None):
+        """Runs `steps` (functions of the previous replies, giving a payload each) on both gateways; what each
+        gateway answered, and what the engine was sent, must be the same."""
+        outcomes = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)),
+                                     mcp=mcp)
+            try:
+                replies = []
+                for step in steps:
+                    payload = dict(step(replies), model="qwen")
+                    replies.append(fixture.run(payload))
+                ids = {}
+                shown = []
+                for reply in replies:
+                    text = json.dumps(reply, sort_keys=True)
+                    for call in self.calls_of(reply):
+                        text = text.replace(call["id"], ids.setdefault(call["id"], "<call %d>" % len(ids)))
+                    shown.append(json.loads(text))
+                frames = bytes.fromhex(fixture.state()[0]["input_frames"]) if replies[-1]["status"] == 200 else b""
+                outcomes.append({"replies": shown, "frames": frames, "ids": len(ids)})
+            finally:
+                fixture.close()
+        self.assertEqual(outcomes[1], outcomes[0])
+        return outcomes[0]
+
+    @staticmethod
+    def calls_of(reply):
+        body = reply["body"]
+        if isinstance(body, list):
+            return [call for chunk in body for choice in chunk.get("choices", [])
+                    for call in choice["delta"].get("tool_calls", [])]
+        return [call for choice in body.get("choices", []) for call in choice["message"].get("tool_calls", [])]
+
+    def asking(self, *replies_to_use):
+        return lambda replies: {"tools": self.TOOLS, "messages": [{"role": "user", "content": "weather?"}]}
+
+    def answering(self, results):
+        """The next request of a client: the reply it was given, then the result of each of its calls."""
+        def step(replies):
+            message = replies[-1]["body"]["choices"][0]["message"]
+            return {"tools": self.TOOLS, "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": message["content"], "tool_calls": message["tool_calls"]},
+                *[{"role": "tool", "tool_call_id": call["id"], "content": result}
+                  for call, result in zip(message["tool_calls"], results)]]}
+        return step
+
+    def test_a_call_goes_to_the_client_with_the_words_before_it(self):
+        outcome = self.conversation([self.CALL], [self.asking()])
+        choice = outcome["replies"][0]["body"]["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["content"], "Plan it.\n</think>\n\nChecking.\n\n")
+        (call,) = choice["message"]["tool_calls"]
+        self.assertEqual(call["function"], {"name": "get_weather", "arguments": '{"city": "Paris", "days": 3}'})
+        self.assertEqual(outcome["frames"].count(b"# Tools"), 1)
+        self.assertIn(b'"name": "get_weather", "description": "Weather in a city", "parameters": {"type": "object"',
+                      outcome["frames"])
+
+    def test_the_result_continues_the_live_session(self):
+        outcome = self.conversation([self.CALL], [self.asking(), self.answering(["Sunny"])])
+        answer = outcome["replies"][1]["body"]["choices"][0]
+        self.assertEqual(answer["finish_reason"], "stop")
+        # The engine was given only the new turn, which closes the reply that made the call.
+        self.assertTrue(answer["message"]["content"].startswith("echo: <|im_end|>\n<|im_start|>user\n<tool_response>\nSunny"))
+        self.assertNotIn("# Tools", answer["message"]["content"])
+        self.assertEqual(outcome["frames"].count(b"# Tools"), 1)
+
+    def test_a_client_that_changes_the_words_gets_the_whole_conversation_rendered(self):
+        def trimmed(replies):
+            payload = self.answering(["Sunny"])(replies)
+            payload["messages"][1]["content"] = "Checking."
+            return payload
+        outcome = self.conversation([self.CALL], [self.asking(), trimmed])
+        answer = outcome["replies"][1]["body"]["choices"][0]["message"]["content"]
+        self.assertIn("# Tools", answer)  # a new engine session was given all of it
+        self.assertIn("<|im_start|>assistant\n<think>\n\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n"
+                      "<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
+                      "</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nSunny\n</tool_response><|im_end|>\n",
+                      answer)
+
+    def test_several_calls_get_their_results_in_one_turn(self):
+        second = "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>"
+        outcome = self.conversation([self.CALL, second], [self.asking(), self.answering(["Sunny", "Rainy"])])
+        calls = outcome["replies"][0]["body"]["choices"][0]["message"]["tool_calls"]
+        self.assertEqual([call["function"]["arguments"] for call in calls],
+                         ['{"city": "Paris", "days": 3}', '{"city": "Rome"}'])
+        self.assertEqual(outcome["ids"], 2)
+        answer = outcome["replies"][1]["body"]["choices"][0]["message"]["content"]
+        self.assertIn("<tool_response>\nSunny\n</tool_response>\n<tool_response>\nRainy\n</tool_response><|im_end|>", answer)
+        self.assertEqual(outcome["frames"].count(b"# Tools"), 1)
+
+    def test_other_tools_start_the_conversation_over(self):
+        def other(replies):
+            payload = self.answering(["Sunny"])(replies)
+            payload["tools"] = self.TOOLS + [{"type": "function", "function": {"name": "get_time"}}]
+            return payload
+        outcome = self.conversation([self.CALL], [self.asking(), other])
+        self.assertIn('"name": "get_time", "description": "", "parameters": {}',
+                      outcome["replies"][1]["body"]["choices"][0]["message"]["content"])
+        self.assertIn(b'"name": "get_time", "description": "", "parameters": {}', outcome["frames"])
+
+    def test_streamed_calls_have_an_index_each(self):
+        def streaming(replies):
+            return dict(self.asking()(replies), stream=True)
+        second = "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>"
+        outcome = self.conversation([self.CALL, second], [streaming])
+        chunks = outcome["replies"][0]["body"]
+        calls = self.calls_of(outcome["replies"][0])
+        self.assertEqual([call["index"] for call in calls], [0, 1])
+        content = "".join(choice["delta"].get("content", "") for chunk in chunks for choice in chunk.get("choices", []))
+        self.assertEqual(content, "Plan it.\n</think>\n\nChecking.\n\n")
+        finishes = [choice["finish_reason"] for chunk in chunks for choice in chunk.get("choices", [])
+                    if choice["finish_reason"]]
+        self.assertEqual(finishes, ["tool_calls"])
+
+    def test_the_client_tools_win_over_the_servers_own(self):
+        outcome = self.conversation([self.CALL], [self.asking(), self.answering(["Sunny"])], mcp=True)
+        self.assertEqual(outcome["replies"][0]["body"]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(outcome["replies"][1]["status"], 200)
+
+    def test_a_call_that_cannot_be_read_is_an_error(self):
+        cases = {
+            "unsupported tool name": "<function=other>\n</function>",
+            "a tool call parameter does not fit its schema":
+                "<function=get_weather>\n<parameter=days>\nmany\n</parameter>\n</function>",
+            "invalid MCP tool-call framing": "get_weather(city='Paris')",
+        }
+        for reason, call in cases.items():
+            with self.subTest(reason):
+                outcome = self.conversation([call], [self.asking()])
+                reply = outcome["replies"][0]
+                self.assertEqual(reply["status"], 502)
+                self.assertEqual(reply["body"]["error"]["message"], "invalid client tool request: " + reason)
+
+    def test_a_managed_conversation_does_not_take_client_tools(self):
+        outcome = self.conversation([self.CALL], [
+            lambda replies: {"tools": self.TOOLS, "moirai_session_id": "new",
+                             "messages": [{"role": "user", "content": "weather?"}]}])
+        self.assertEqual(outcome["replies"][0]["status"], 400)
+        self.assertIn("managed", outcome["replies"][0]["body"]["error"]["message"])
+
+    def test_a_history_of_calls_is_rendered_alike_by_both_gateways(self):
+        arguments = {"city": "Paris", "days": 3, "metric": True, "tags": ["a", 1], "where": {"k": None, "s": "x"}}
+        def history(replies):
+            return {"tools": self.TOOLS, "reasoning_effort": "low", "messages": [
+                {"role": "system", "content": " Be brief. "},
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "Plan.\n</think>\n\nOn it.", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps(arguments)}},
+                    {"id": "b", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]},
+                {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "Sunny"}]},
+                {"role": "tool", "tool_call_id": "b", "content": "Rainy"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}]},
+                {"role": "tool", "tool_call_id": "c", "content": "Windy"}]}
+        outcome = self.conversation([self.CALL], [history])
+        text = outcome["replies"][0]["body"]["choices"][0]["message"]["content"]
+        self.assertIn("<parameter=where>\n{\"k\": null, \"s\": \"x\"}\n</parameter>", text)
+        self.assertIn("<parameter=tags>\n[\"a\", 1]\n</parameter>", text)
+        self.assertIn("<parameter=metric>\ntrue\n</parameter>", text)
+        self.assertIn("</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nSunny\n</tool_response>\n"
+                      "<tool_response>\nRainy\n</tool_response><|im_end|>", text)
+
+    def test_bad_calls_in_the_history_are_refused(self):
+        def broken(replies):
+            return {"tools": self.TOOLS, "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": None,
+                 "tool_calls": [{"id": "x", "type": "function", "function": {"name": "get_weather", "arguments": "[1]"}}]},
+                {"role": "tool", "tool_call_id": "x", "content": "Sunny"}]}
+        outcome = self.conversation([self.CALL], [broken])
+        self.assertEqual(outcome["replies"][0]["status"], 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

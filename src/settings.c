@@ -147,7 +147,7 @@ static void put_server(Buf* out, int index, const char* root) {
 static int orchestrates(const JVal* catalog, const JVal* model) {
     const char* template = json_str(json_get(model, "chat_template"));
     const char* style = template ? json_str(json_get(json_get(catalog, template), "style")) : NULL;
-    return style && (!strcmp(style, "granite_h") || !strcmp(style, "rwkv"));
+    return style && (!strcmp(style, "granite_h") || !strcmp(style, "rwkv") || !strcmp(style, "qwen3_5"));
 }
 
 /* One model's object, with its mcp_orchestration adjusted. */

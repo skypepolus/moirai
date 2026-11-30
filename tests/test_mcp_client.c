@@ -29,7 +29,7 @@ static McpRegistry registry_for(const char* python, const char* script, const ch
     snprintf(config, sizeof config,
              "{\"mcp_servers\":{\"local\":{\"command\":\"%s\",\"args\":[\"%s\"],"
              "\"env\":{\"MCP_TEST_STATE\":\"%s\"},"
-             "\"allowed_tools\":[\"echo\",\"failure\",\"slow\",\"crash\"],\"timeout\":%s}}}",
+             "\"allowed_tools\":[\"echo\",\"failure\",\"slow\",\"crash\",\"typed\"],\"timeout\":%s}}}",
              python, script, state, timeout);
     JVal* root = json_parse(config, strlen(config));
     McpRegistry registry;
@@ -130,9 +130,9 @@ int main(int argc, char** argv) {
     assert(mcp_list_tools(server, &out, err, sizeof err) == 0);
     JVal* listing = json_parse(out.p, out.n);
     const JVal* tools = json_get(listing, "tools");
-    assert(tools && tools->type == J_ARR && tools->count == 4);
-    const char* expected[] = {"crash", "echo", "failure", "slow"};
-    for (size_t i = 0; i < 4; i++) {
+    assert(tools && tools->type == J_ARR && tools->count == 5);
+    const char* expected[] = {"crash", "echo", "failure", "slow", "typed"};
+    for (size_t i = 0; i < 5; i++) {
         assert(!strcmp(json_str(json_get(tools->items[i], "name")), expected[i]));
         assert(json_get(tools->items[i], "allowed")->boolean == 1);
         assert(json_get(tools->items[i], "inputSchema"));

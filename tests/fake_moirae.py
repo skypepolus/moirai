@@ -3,6 +3,7 @@
 Roles: session_create, backend, input, output, shutdown. State lives in
 $FAKE_MOIRAE_ROOT/<id>/. The reply to "x" is "echo: x" in two segments.
 """
+import json
 import os
 import random
 import sys
@@ -192,6 +193,16 @@ elif role == "output":
                               b'\x1a\x1d</tool_call>\x1a\x03')
                     out.flush()
                     continue
+            if os.environ.get("FAKE_MOIRAE_QWEN_CALLS") and (
+                    "<tool_response>" not in text or os.environ.get("FAKE_MOIRAE_QWEN_ALWAYS")):
+                # Qwen3.8's reply that calls tools: reasoning, a few words, then each call (the JSON
+                # list of FAKE_MOIRAE_QWEN_CALLS holds the text of each) between the call markers.
+                out.write(b"\x02\x1ePlan it.\n\x1a\x1d</think>\x1a\x1e\n\nChecking.\n\n\x1a")
+                for call in json.loads(os.environ["FAKE_MOIRAE_QWEN_CALLS"]):
+                    out.write(b"\x1d<tool_call>\x1a\x1e" + call.encode() + b"\x1a\x1d</tool_call>\x1a\x1e\n\x1a")
+                out.write(b"\x03")
+                out.flush()
+                continue
             triggers = os.environ.get("FAKE_MOIRAE_MCP_TRIGGER", "").split("|")
             if os.environ.get("FAKE_MOIRAE_MCP_TOOL") and any(trigger in text for trigger in triggers):
                 # FAKE_MOIRAE_MCP_TRIGGER (texts separated by |) limits the call to prompts that hold one of them.

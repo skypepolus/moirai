@@ -237,10 +237,11 @@ class OfficialTemplateTests(unittest.TestCase):
                 return {"role": role, "content": answer.strip(), "reasoning_content": reasoning}
             return {"role": role, "content": content}
 
+        tools = variables.pop("tools", None)
         return environment.from_string(template).render(
             messages=[message(r, c) for r, c in conversation],
             add_generation_prompt=True, bos_token=token("bos_token"),
-            eos_token=token("eos_token"), tools=None, documents=None, **variables)
+            eos_token=token("eos_token"), tools=tools, documents=None, **variables)
 
     def test_installed_templates_match(self):
         conversations = {
@@ -318,6 +319,76 @@ class OfficialTemplateTests(unittest.TestCase):
                             render(model, conversation, thinking=thinking, effort=effort),
                             self.official(model, conversation, split_reasoning=True,
                                           enable_thinking=thinking, reasoning_effort=effort))
+
+    def test_qwen3_5_tools_and_their_results_match_the_official_template(self):
+        from moirai.chat_templates import render_segments, tool_response_segments
+        model = "qwen3.8-27b"
+        if not (self.root / model).is_dir():
+            self.skipTest("Qwen3.8 is not installed")
+        tools = [{"type": "function", "function": {
+            "name": "clock/now", "description": "The time, in zone é.",
+            "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}, "required": []}}}]
+        text = lambda segments: "".join(value for _, value in segments)
+        for conversation in ([("user", "time?")], [("system", " Be brief. "), ("user", "time?")]):
+            for thinking in (True, False):
+                with self.subTest(conversation=conversation, thinking=thinking):
+                    start = text(render_segments(model, conversation, thinking, tools=tools))
+                    self.assertEqual(start, self.official(model, conversation, enable_thinking=thinking,
+                                                          tools=tools))
+        # A reply that calls two tools, and their results in one turn, as the template writes them.
+        reply = ("need the time\n</think>\n\nLet me check.\n\n<tool_call>\n<function=clock/now>\n"
+                 "<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n"
+                 "<function=clock/now>\n</function>\n</tool_call>")
+        calls = [{"function": {"name": "clock/now", "arguments": {"zone": "UTC"}}},
+                 {"function": {"name": "clock/now", "arguments": {}}}]
+        messages = [{"role": "user", "content": "time?"},
+                    {"role": "assistant", "content": "Let me check.", "reasoning_content": "need the time",
+                     "tool_calls": calls},
+                    {"role": "tool", "content": " 12:00 "}, {"role": "tool", "content": "x"}]
+        folder = self.root / model
+        template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", (folder / "chat_template.jinja").read_text())
+        environment = self.jinja2.Environment(
+            loader=self.jinja2.BaseLoader(), trim_blocks=True, lstrip_blocks=True,
+            extensions=["jinja2.ext.loopcontrols"])
+        environment.filters["tojson"] = lambda value, **_: json.dumps(value, ensure_ascii=False)
+        official = environment.from_string(template).render(
+            messages=messages, add_generation_prompt=True, tools=tools)
+        prompt = text(render_segments(model, [("user", "time?")], True, tools=tools))
+        self.assertEqual(prompt + reply + text(tool_response_segments(model, [" 12:00 ", "x"], True)), official)
+
+    def test_qwen3_5_history_with_tool_calls_matches_the_official_template(self):
+        from moirai.chat_templates import render_segments
+        model = "qwen3.8-27b"
+        if not (self.root / model).is_dir():
+            self.skipTest("Qwen3.8 is not installed")
+        tools = [{"type": "function", "function": {"name": "t", "description": "d", "parameters": {}}}]
+        arguments = [{"zone": "UTC", "n": 3, "flag": True, "items": [1, "a"], "nested": {"k": None}},
+                     {}]
+        calls = json.dumps([{"name": "t", "arguments": arguments[0]}, {"name": "u", "arguments": arguments[1]}])
+        history = [("user", "q"),
+                   ("assistant", "step\n</think>\n\nChecking."), ("tool_calls", calls),
+                   ("tool", " r1 "), ("tool", "r2"),
+                   ("assistant", "\n</think>\n"), ("tool_calls", json.dumps([{"name": "t", "arguments": {}}])),
+                   ("tool", "r3")]
+        official_messages = [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "Checking.", "reasoning_content": "step", "tool_calls": [
+                {"function": {"name": "t", "arguments": arguments[0]}},
+                {"function": {"name": "u", "arguments": arguments[1]}}]},
+            {"role": "tool", "content": " r1 "}, {"role": "tool", "content": "r2"},
+            {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [
+                {"function": {"name": "t", "arguments": {}}}]},
+            {"role": "tool", "content": "r3"}]
+        template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "",
+                          (self.root / model / "chat_template.jinja").read_text())
+        environment = self.jinja2.Environment(
+            loader=self.jinja2.BaseLoader(), trim_blocks=True, lstrip_blocks=True,
+            extensions=["jinja2.ext.loopcontrols"])
+        environment.filters["tojson"] = lambda value, **_: json.dumps(value, ensure_ascii=False)
+        official = environment.from_string(template).render(
+            messages=official_messages, add_generation_prompt=True, tools=tools)
+        mine = "".join(value for _, value in render_segments(model, history, tools=tools))
+        self.assertEqual(mine, official)
 
     def test_devstral_default_system_and_joined_turns_match(self):
         model = "devstral-2-123b-instruct-2512"

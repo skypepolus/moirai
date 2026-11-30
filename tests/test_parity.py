@@ -80,6 +80,7 @@ class GatewayFixture:
                 "fake": model,
                 "granite": dict(model, chat_template="granite-4.0-h-small"),
                 "rwkv": dict(model, chat_template="rwkv7-1.5b-20260805"),
+                "qwen": dict(model, chat_template="qwen3.8-27b"),
             },
             "ready_timeout": 20,
             "reply_timeout": 20,
@@ -99,7 +100,7 @@ class GatewayFixture:
                 },
             }
             (self.root / "mcp-state").mkdir()
-            for name in ("granite", "rwkv"):
+            for name in ("granite", "rwkv", "qwen"):
                 config["models"][name]["mcp_orchestration"] = {
                     "tools": ["local/" + tool for tool in mcp_tools], "max_rounds": 2,
                 }
