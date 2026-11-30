@@ -9,8 +9,11 @@ class PressurePolicyTests(unittest.TestCase):
     def test_configuration_is_strict(self):
         validate_config(None)
         validate_config({})
+        validate_config({"client_tool_idle_seconds": 90})
         for config in (
                 {"unknown": 1},
+                {"client_tool_idle_seconds": 0},
+                {"client_tool_idle_seconds": "90"},
                 {"min_tool_seconds": 0},
                 {"warn_free_percent": 0},
                 {"warn_free_percent": 10, "critical_free_percent": 10}):

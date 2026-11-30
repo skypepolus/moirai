@@ -222,12 +222,14 @@ class UnitTests(unittest.TestCase):
         shown._event("tool_call", {"tool": "clock/now", "arguments": "{}"})
         shown._event("tool_result", {"tool": "clock/now", "ok": True, "seconds": 0.02, "result": "12:00"})
         shown._event("wakeup", {"kind": "timer", "note": "tea", "reply": "Your tea is ready."})
+        shown._event("suspended", {"conversation": "X", "reason": "memory pressure"})
         shown.show_events = False
         shown._event("tool_call", {"tool": "hidden", "arguments": "{}"})
         text = out.getvalue()
         self.assertIn("[clock/now {}]", text)
         self.assertIn("[clock/now: ok in 0.0 s]", text)
         self.assertIn("timer wake-up (tea): Your tea is ready.", text)
+        self.assertIn("stopped the model to free memory", text)
         self.assertNotIn("hidden", text)
 
 

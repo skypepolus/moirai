@@ -107,6 +107,9 @@ class GatewayFixture:
             config["models"]["granite"]["pressure_suspend"] = {
                 "min_tool_seconds": 10, "estimated_tool_seconds": 10,
             }
+        if self.env.get("MOIRAI_LIFECYCLE_QWEN_IDLE_SECONDS"):
+            config["models"]["qwen"]["pressure_suspend"] = {
+                "client_tool_idle_seconds": float(self.env["MOIRAI_LIFECYCLE_QWEN_IDLE_SECONDS"])}
         if self.env.get("MOIRAI_LIFECYCLE_FAKE_HISTORY"):
             config["models"]["granite"]["history_memory"] = {
                 "model_dir": "fake-model", "provider": "native",

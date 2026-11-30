@@ -272,6 +272,8 @@ class Chat:
             self.say("\n%s wake-up (%s): %s" % (event.get("kind", ""), _printable(str(event.get("note", ""))),
                                                _printable(str(event.get("reply", "")))), style="wake")
             self.prompt()
+        elif kind == "suspended":
+            self.say("  [the gateway stopped the model to free memory; your next message starts it again]", style="dim")
         elif kind == "wakeup_failed":
             self.say("\nwake-up failed: %s" % _printable(str(event.get("error", ""))), style="warn")
             self.prompt()

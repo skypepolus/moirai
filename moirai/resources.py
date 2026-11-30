@@ -1,6 +1,7 @@
 """Read-only macOS process and system memory-resource sampling."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 
@@ -9,6 +10,9 @@ FREE_PERCENT = re.compile(r"System-wide memory free percentage:\s+(\d+)%", re.AS
 
 
 def system_memory():
+    forced = os.environ.get("MOIRAI_LIFECYCLE_FORCE_PRESSURE")    # a test hook: "1" is critical, "0" is normal
+    if forced in ("0", "1"):
+        return {"free_percent": 3, "level": "critical"} if forced == "1" else {"free_percent": 60, "level": "normal"}
     result = subprocess.run(
         ["memory_pressure", "-Q"], capture_output=True, text=True,
         timeout=5, check=True)

@@ -1,7 +1,9 @@
 """Qwen3.8 calls the MCP tools of its template: the prompt, the parsing of a call, and a round trip."""
 import importlib.util
 import json
+import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -610,6 +612,111 @@ class ClientToolTests(unittest.TestCase):
             self.assertIn("<function=get_weather>", answer)
             self.assertIn("<tool_response>\nSunny", answer)
         self.assertEqual(results[-1], results[0])
+
+    def idle_fixture(self, implementation, pressure):
+        return GatewayFixture(implementation, {
+            "FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL]), "MOIRAI_LIFECYCLE_QWEN_IDLE_SECONDS": "0.3",
+            "MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1" if pressure else "0"})
+
+    def first_calls(self, fixture):
+        first = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": "new",
+                             "messages": [{"role": "user", "content": "weather?"}]})
+        return first["body"]["moirai_session_id"], first["body"]["choices"][0]["message"]["tool_calls"][0]
+
+    def results(self, fixture, session, call):
+        return fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": session,
+                            "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}]})
+
+    @staticmethod
+    def readiness(fixture):
+        try:
+            with urllib.request.urlopen(fixture.url + "/ready") as response:
+                return json.loads(response.read())["status"]
+        except urllib.error.HTTPError as error:
+            return json.loads(error.read())["status"]
+
+    def suspended(self, fixture):
+        return self.wait_until(lambda: self.readiness(fixture) == "suspended")
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 15
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return condition()
+
+    def test_an_idle_conversation_waiting_for_results_suspends_under_memory_pressure_and_resumes(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = self.idle_fixture(implementation, pressure=True)
+                try:
+                    session, call = self.first_calls(fixture)
+                    self.assertTrue(self.suspended(fixture), "the engine was not stopped")
+                    self.assertEqual(fixture.state(), [])
+                    second = self.results(fixture, session, call)
+                    self.assertEqual(second["status"], 200, second)
+                    [state] = fixture.state()    # the same engine session, started again and sent only the results
+                    self.assertEqual(bytes.fromhex(state["input_frames"]).count(b"# Tools"), 1)
+                    self.assertIn("<tool_response>\nSunny", second["body"]["choices"][0]["message"]["content"])
+                    self.assertEqual(len(list((fixture.root / "sessions").iterdir())), 1)
+                finally:
+                    fixture.close()
+
+    def test_the_suspension_is_published_as_an_event(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL]), "MOIRAI_LIFECYCLE_QWEN_IDLE_SECONDS": "2",
+                    "MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
+                try:
+                    session, _ = self.first_calls(fixture)
+                    kinds = []
+                    with urllib.request.urlopen(fixture.url + "/v1/moirai/events?conversation=" + session,
+                                                timeout=20) as events:
+                        for raw in events:
+                            line = raw.decode().strip()
+                            if line.startswith("event:"):
+                                kinds.append(line[6:].strip())
+                            if "suspended" in kinds:
+                                break
+                    self.assertIn("suspended", kinds)
+                finally:
+                    fixture.close()
+
+    def test_without_memory_pressure_the_waiting_engine_stays_loaded(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = self.idle_fixture(implementation, pressure=False)
+                try:
+                    session, call = self.first_calls(fixture)
+                    time.sleep(1.5)
+                    self.assertEqual(len(fixture.state()), 1)
+                    self.assertEqual(self.results(fixture, session, call)["status"], 200)
+                finally:
+                    fixture.close()
+
+    def test_a_suspended_conversation_can_be_released_and_other_tools_replay_it(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = self.idle_fixture(implementation, pressure=True)
+                try:
+                    session, call = self.first_calls(fixture)
+                    self.assertTrue(self.suspended(fixture))
+                    other = [dict(self.TOOLS[0], function=dict(self.TOOLS[0]["function"], name="get_time"))]
+                    second = fixture.run({"model": "qwen", "tools": other, "moirai_session_id": session,
+                                          "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}]})
+                    self.assertEqual(second["status"], 200, second)
+                    self.assertIn(b"get_time", bytes.fromhex(fixture.state()[-1]["input_frames"]))
+                    urllib.request.urlopen(urllib.request.Request(
+                        fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
+                        {"Content-Type": "application/json"})).close()
+                    session, call = self.first_calls(fixture)
+                    self.assertTrue(self.suspended(fixture))
+                    released = urllib.request.Request(
+                        fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
+                        {"Content-Type": "application/json"})
+                    urllib.request.urlopen(released).close()    # released while suspended: no engine to stop
+                finally:
+                    fixture.close()
 
     def test_results_without_the_tools_and_tools_for_another_model_are_refused(self):
         outcome = self.conversation([self.CALL], [

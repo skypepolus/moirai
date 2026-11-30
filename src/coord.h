@@ -31,6 +31,7 @@ typedef struct {
     MCPConfig mcp;
     int pressure_enabled;
     double pressure_estimated_seconds;
+    double idle_seconds; /* "client_tool_idle_seconds" of pressure_suspend; 0 when not configured */
     char* pressure_json;
     size_t pressure_json_n;
     char* history_json;
@@ -79,6 +80,15 @@ typedef struct {
     pthread_cond_t admission_cond;
     pthread_mutex_t lock;
     Session* cur;
+    /* A managed conversation whose engine was stopped to free memory while it waited for the client's tool results:
+     * the engine session to start again, and what the live one had settled. */
+    struct {
+        char engine[64];
+        const Model* model;
+        char* tools_key;
+        int effort;
+    } suspended;
+    unsigned long idle_epoch; /* changes whenever a watcher for such a wait is to stop */
     /* The summary compaction last made for the managed conversation, and what it covers. */
     struct {
         char conversation[SESSION_ID_LEN + 1];
@@ -139,7 +149,12 @@ int coord_resume(Coord* c, const Model* model, const char* id,
                  char* err, size_t errlen);
 void coord_note_engine(Coord* c);
 
-/* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy. */
+/* Starts watching the conversation that just ended a reply with calls for the client's tools: when no request has come
+ * for model->idle_seconds and `under_pressure` says memory is short, its engine is stopped (the next request starts it
+ * again, in the same engine session). Checked again every model->idle_seconds while there is no pressure. */
+void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void));
+
+/* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy, -2 when suspended. */
 int coord_readiness(Coord* c, const char* model);
 const char* coord_current_model(Coord* c);
 const char* coord_current_engine(Coord* c);

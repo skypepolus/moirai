@@ -2,6 +2,7 @@
 #include "coord.h"
 #include "settings.h"
 #include "engine_gc.h"
+#include "events.h"
 #include "proc.h"
 
 #include <errno.h>
@@ -48,6 +49,15 @@ static long now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void settle_suspended(Coord* c) {
+    free(c->suspended.tools_key);
+    memset(&c->suspended, 0, sizeof c->suspended);
+}
+
+static void stop_idle_watch(Coord* c) {
+    __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
 }
 
 static int acquire_generation(Coord* c, char* err, size_t errlen) {
@@ -1799,6 +1809,23 @@ static void seed_excerpts(const Model* model, const ChatMessage* summarized, siz
     buf_free(&block);
 }
 
+/* Starts the engine of a suspended conversation again: the same engine session when it is the same model, which keeps
+ * its state (the tools it listed and its effort are what they were). Otherwise the record is rendered afresh. */
+static void resume_suspended(Coord* c, const Model* model) {
+    if (!c->suspended.engine[0]) return;
+    if (!c->cur && c->managed && c->suspended.model == model) {
+        char err[256];
+        c->cur = session_resume(c, model, c->suspended.engine, err, sizeof err);
+        if (c->cur) {
+            seed_session_messages(c);
+            c->cur->tools_key = c->suspended.tools_key;
+            c->suspended.tools_key = NULL;
+            c->cur->effort = c->suspended.effort;
+        }
+    }
+    settle_suspended(c);
+}
+
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                             void* ctx, int* end, char* err,
@@ -1810,6 +1837,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     }
     c->generations++;
     c->active = 1;
+    stop_idle_watch(c);
+    resume_suspended(c, model);
     size_t effective_n;
     ChatMessage* effective = managed_messages(c, messages, n, &effective_n);
     char* tools_key = client_tools_key(model, tools, ntools);
@@ -2146,8 +2175,68 @@ int coord_resume(Coord* c, const Model* model, const char* id,
     return c->cur ? 0 : -1;
 }
 
+typedef struct {
+    Coord* c;
+    const Model* model;
+    unsigned long epoch;
+    int (*under_pressure)(void);
+} IdleWatch;
+
+static void* idle_watch_main(void* argument) {
+    IdleWatch watch = *(IdleWatch*)argument;
+    free(argument);
+    Coord* c = watch.c;
+    long period = (long)(watch.model->idle_seconds * 1000);
+    if (period < 1) period = 1;
+    for (;;) {
+        long until = now_ms() + period;
+        while (now_ms() < until) {
+            if (__atomic_load_n(&c->idle_epoch, __ATOMIC_SEQ_CST) != watch.epoch) return NULL;
+            sleep_ms(period < 50 ? (int)period : 50);
+        }
+        if (!watch.under_pressure()) continue;    /* it may come later: the wait goes on */
+        if (pthread_mutex_trylock(&c->lock) != 0) continue;    /* a request runs: it ends the watch itself */
+        int done = 0;
+        if (__atomic_load_n(&c->idle_epoch, __ATOMIC_SEQ_CST) != watch.epoch) {
+            done = 1;
+        } else if (c->managed && c->cur && c->cur->model == watch.model && c->cur->id[0]) {
+            Session* s = c->cur;
+            settle_suspended(c);
+            snprintf(c->suspended.engine, sizeof c->suspended.engine, "%s", s->id);
+            c->suspended.model = s->model;
+            c->suspended.effort = s->effort;
+            c->suspended.tools_key = s->tools_key ? strdup(s->tools_key) : NULL;
+            session_close(s);
+            c->cur = NULL;
+            events_publish("suspended", c->managed_id, "\"reason\":\"memory pressure while the client runs its tools\"");
+            done = 1;
+        }
+        pthread_mutex_unlock(&c->lock);
+        if (done) return NULL;
+    }
+}
+
+void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void)) {
+    if (model->idle_seconds <= 0 || !under_pressure) return;
+    IdleWatch* watch = calloc(1, sizeof *watch);
+    watch->c = c;
+    watch->model = model;
+    watch->under_pressure = under_pressure;
+    watch->epoch = __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, idle_watch_main, watch) != 0) {
+        free(watch);
+        return;
+    }
+    pthread_detach(thread);
+}
+
 int coord_readiness(Coord* c, const char* model) {
     if (pthread_mutex_trylock(&c->lock) != 0) return -1;
+    if (!c->cur && c->managed && c->suspended.engine[0]) {
+        pthread_mutex_unlock(&c->lock);
+        return -2;
+    }
     int rc = (c->cur && (!model || strcmp(c->cur->model->name, model) == 0)
               && alive(&c->cur->backend) && alive(&c->cur->output)) ? 1 : 0;
     pthread_mutex_unlock(&c->lock);
@@ -2262,6 +2351,8 @@ int coord_release(Coord* c, const char* session_id) {
         pthread_mutex_unlock(&c->lock);
         return -1;
     }
+    stop_idle_watch(c);
+    settle_suspended(c);
     session_discard(c, c->cur);
     c->cur = NULL;
     char path[1024], temporary[1024];
@@ -2333,7 +2424,9 @@ void coord_metrics_json(Coord* c, Buf* out) {
 }
 
 void coord_close(Coord* c) {
+    stop_idle_watch(c);
     pthread_mutex_lock(&c->lock);
+    settle_suspended(c);
     session_discard(c, c->cur);
     c->cur = NULL;
     free(c->rolling.summary);

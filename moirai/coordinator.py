@@ -133,6 +133,9 @@ def _resume_directory(session_root, session_id):
 
 
 class Session:
+    suspended = False  # its engine was stopped to free memory while the conversation stays open
+    _suspended_clean = None
+
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
                  ownership_root=None, conversation_id=None):
         ownership_root = ownership_root or paths.ownership_session_root()
@@ -266,7 +269,15 @@ class Session:
                     yield event
                     return
 
+    def suspend(self):
+        """Stops the engine and keeps the object as a marker of the open conversation; a new Session resumes it."""
+        clean = self.close()
+        self.suspended, self._suspended_clean = True, clean
+        return clean
+
     def close(self):
+        if self.suspended:
+            return self._suspended_clean
         try:
             return self._close()
         finally:
@@ -388,6 +399,7 @@ class Coordinator:
         }
         self._session = None
         self._conversation = None
+        self._idle = None  # the Event that stops the watcher of a conversation that waits for the client's tool results
         self._rolling = None
         self._orchestration_tools = set()
 
@@ -528,6 +540,7 @@ class Coordinator:
             raise EngineError("model %s cannot take pictures" % model)
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
+            self._stop_idle_watch()
             tools_key = self._tools_key(model, client_tools)
             session, reuse = self._select_session(model, messages, session_id, effort, tools_key)
             if not reuse:
@@ -902,6 +915,51 @@ class Coordinator:
                 # The calls follow the reply as the next request's history has them (see server.chat_messages).
                 session.messages.append(("tool_calls", json.dumps(
                     called, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
+            if called and managed and self._style(session.model) == "qwen3_5":
+                self._watch_for_results(session)
+
+    # ---- a conversation that waits for the client's tool results ----
+
+    def _watch_for_results(self, session):
+        """With `client_tool_idle_seconds` configured, stops the engine of a conversation whose client has not sent the
+        results of its calls for that long, if the system's memory is under pressure; the next request resumes it."""
+        seconds = (self.models[session.model].get("pressure_suspend") or {}).get("client_tool_idle_seconds")
+        if seconds is None:
+            return
+        stop = self._idle = threading.Event()
+        threading.Thread(target=self._suspend_when_idle, args=(stop, session, seconds), daemon=True).start()
+
+    def _stop_idle_watch(self):
+        stop, self._idle = self._idle, None
+        if stop is not None:
+            stop.set()
+
+    def _suspend_when_idle(self, stop, session, seconds):
+        from .pressure import under_pressure
+
+        while not stop.wait(seconds):    # without pressure the wait goes on: it may come later
+            try:
+                if not under_pressure(resources.system_memory()):
+                    continue
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                continue
+            try:
+                with self.admission(immediate=True):
+                    if stop.is_set() or self._session is not session:
+                        return
+                    self._idle = None
+                    if session.suspend():
+                        self._publish_suspended()
+                    else:
+                        self._drop()
+                    return
+            except EngineError:
+                continue    # a request is running, or the gateway is closing (the wait then ends)
+
+    def _publish_suspended(self):
+        if self.events is not None:
+            self.events.publish({"type": "suspended", "conversation": self._conversation_id(),
+                                 "reason": "memory pressure while the client runs its tools"})
 
     def _memory_events(self, session, conversation, memory, tool_events):
         from . import history_memory
@@ -1466,7 +1524,9 @@ class Coordinator:
         if session is not None and (session_id == "new" or not session.managed
                                     or self._conversation.id != session_id.upper()):
             raise OwnershipError("release the active gateway session first")
-        if session is None:
+        if session is not None and session.suspended:
+            self._resume_suspended(session, model, tools_key)
+        elif session is None:
             self._open_conversation(model, session_id)
             if tools_key is not None and self._session.turns > 0:
                 # What a resumed engine session's first prompt listed is not known: render the record afresh.
@@ -1480,6 +1540,22 @@ class Coordinator:
             self._conversation.forget_revisions()
             self._switch_model(model)
         return self._session, self._session.turns > 0
+
+    def _resume_suspended(self, suspended, model, tools_key):
+        """Starts the engine of an open conversation again, in the same engine session when it is the same model
+        and the same tools (its state is kept); otherwise the record is rendered afresh."""
+        self._session = None
+        try:
+            self._start_link(model)
+        except BaseException:
+            self._drop()
+            raise
+        session = self._session
+        if session.id == suspended.id:
+            session.tools_key = suspended.tools_key
+        if session.turns > 0 and session.tools_key != tools_key:
+            self._conversation.forget_revisions()
+            self._switch_model(model)
 
     def _open_conversation(self, model, session_id):
         cfg = self.models[model]
@@ -1542,6 +1618,7 @@ class Coordinator:
             raise
 
     def _drop(self):
+        self._stop_idle_watch()
         session, self._session = self._session, None
         conversation, self._conversation = self._conversation, None
         try:
@@ -1574,6 +1651,7 @@ class Coordinator:
                       "engine_session_id": self._session.id,
                       "title": self._conversation.data["title"],
                       "managed": self._session.managed,
+                      "suspended": self._session.suspended,
                       "processes": self._session.processes.snapshot()}
             try:
                 result["memory"] = resources.system_memory()
@@ -1593,10 +1671,11 @@ class Coordinator:
         try:
             session = self._session
             loaded = session is not None and (selected is None or session.model == selected)
-            healthy = loaded and self._session_processes_ready(session)
+            suspended = loaded and session.suspended
+            healthy = loaded and not suspended and self._session_processes_ready(session)
             status = "not_loaded"
             if loaded:
-                status = "ready" if healthy else "unhealthy"
+                status = "suspended" if suspended else "ready" if healthy else "unhealthy"
             result = {
                 "ready": healthy,
                 "status": status,

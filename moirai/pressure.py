@@ -12,12 +12,15 @@ def validate_config(config):
         return
     if not isinstance(config, dict) or set(config) - {
             "min_tool_seconds", "estimated_tool_seconds",
-            "warn_free_percent", "critical_free_percent"}:
+            "warn_free_percent", "critical_free_percent", "client_tool_idle_seconds"}:
         raise ValueError("pressure_suspend must contain supported fields")
     minimum = config.get("min_tool_seconds", MIN_TOOL_SECONDS)
     estimated = config.get("estimated_tool_seconds", minimum)
     warning = config.get("warn_free_percent", DEFAULT_WARN_PERCENT)
     critical = config.get("critical_free_percent", DEFAULT_CRITICAL_PERCENT)
+    idle = config.get("client_tool_idle_seconds", 1)
+    if type(idle) not in (int, float) or idle <= 0:
+        raise ValueError("client_tool_idle_seconds must be positive")
     if type(minimum) not in (int, float) or minimum <= 0:
         raise ValueError("min_tool_seconds must be positive")
     if type(estimated) not in (int, float) or estimated <= 0:
@@ -28,6 +31,10 @@ def validate_config(config):
         raise ValueError("critical_free_percent must be below warn_free_percent")
 
 
+def under_pressure(memory):
+    return isinstance(memory, dict) and memory.get("level") in ("warning", "critical")
+
+
 def should_suspend(memory, estimated_seconds, resumable, config=None):
     if not resumable:
         return False
@@ -36,6 +43,4 @@ def should_suspend(memory, estimated_seconds, resumable, config=None):
     if (type(estimated_seconds) not in (int, float)
             or estimated_seconds < policy.get("min_tool_seconds", MIN_TOOL_SECONDS)):
         return False
-    if not isinstance(memory, dict) or memory.get("level") not in ("warning", "critical"):
-        return False
-    return True
+    return under_pressure(memory)

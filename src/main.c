@@ -326,6 +326,8 @@ static int load_config(const char* path, char** host, int* port) {
             const JVal* estimated = json_get(pressure, "estimated_tool_seconds");
             out->pressure_estimated_seconds =
                 estimated && estimated->type == J_NUM ? estimated->num : 10;
+            const JVal* idle = json_get(pressure, "client_tool_idle_seconds");
+            out->idle_seconds = idle && idle->type == J_NUM && idle->num > 0 ? idle->num : 0;
         }
         const JVal* history = json_get(m, "history_memory");
         if (history) {
@@ -820,21 +822,36 @@ static int matching_engine(const Model* model, const char* conversation_id,
     return found;
 }
 
-static int should_suspend_model(const Model* model) {
-    if (!model->pressure_enabled) return 0;
-    if (getenv("MOIRAI_LIFECYCLE_FORCE_PRESSURE")) return 1;
+/* The system's free memory percentage (macOS `memory_pressure -Q`), or -1 when it cannot be read. A test hook:
+ * MOIRAI_LIFECYCLE_FORCE_PRESSURE is "1" for critical and "0" for normal. */
+static int free_memory_percent(void) {
+    const char* forced = getenv("MOIRAI_LIFECYCLE_FORCE_PRESSURE");
+    if (forced && !strcmp(forced, "1")) return 3;
+    if (forced && !strcmp(forced, "0")) return 60;
     Buf result = {0};
     const char* argv[] = {"memory_pressure", "-Q", NULL};
     Buf error = {0};
     if (run_command(argv, &result, &error) != 0) {
         buf_free(&result); buf_free(&error);
-        return 0;
+        return -1;
     }
-    int free_percent = 0;
+    int free_percent = -1;
     static const char marker[] = "System-wide memory free percentage:";
-    char* at = strstr(result.p, marker);
+    char* at = result.p ? strstr(result.p, marker) : NULL;
     if (at) free_percent = atoi(at + sizeof marker - 1);
     buf_free(&result); buf_free(&error);
+    return free_percent;
+}
+
+static int memory_under_pressure(void) {
+    int free_percent = free_memory_percent();
+    return free_percent >= 0 && free_percent <= 15;
+}
+
+static int should_suspend_model(const Model* model) {
+    if (!model->pressure_enabled) return 0;
+    int free_percent = free_memory_percent();
+    if (free_percent < 0) return 0;
     double minimum = 10.0;
     JVal* parsed = json_parse(model->pressure_json, model->pressure_json_n);
     const JVal* configured = json_get(parsed, "min_tool_seconds");
@@ -2155,6 +2172,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             snprintf(err, sizeof err, "failed to persist engine ownership link");
         }
         coord_note_engine(&coord);
+        if (r.client && has_tool_call && rc == 0) coord_watch_results(&coord, model, memory_under_pressure);
     }
     if (r.tool_state && !has_tool_call && !empty_call(&r)) {
         rc = -1;
@@ -2600,7 +2618,7 @@ static void* serve(void* arg) {
             Buf b = {0};
             buf_printf(&b, "{\"ready\":%s,\"status\":\"%s\"",
                        ready == 1 ? "true" : "false",
-                       ready == 1 ? "ready" : ready == -1 ? "generating" : "not_loaded");
+                       ready == 1 ? "ready" : ready == -1 ? "generating" : ready == -2 ? "suspended" : "not_loaded");
             if (active_model) {
                 buf_puts(&b, ",\"model\":");
                 json_put_string(&b, active_model, strlen(active_model));

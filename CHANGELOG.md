@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added (suspend a conversation that waits for the client's tools)
+
+- **`pressure_suspend.client_tool_idle_seconds`**: a managed Qwen conversation whose last reply called the client's tools
+  and has had no results for that long has its engine stopped when memory is under pressure, and started again in the
+  same engine session by the next request or wake-up. `/ready` reports `suspended`; an event says so. Both gateways;
+  `ClientToolTests` in `tests/test_qwen_tools.py`. (The `MOIRAI_LIFECYCLE_FORCE_PRESSURE` test hook, `1` or `0`, is
+  honored by the Python gateway too now, and the C gateway no longer suspends when `memory_pressure` cannot be read.)
+
 ### Added (client-owned tools in managed conversations, and coding tools in the chat client)
 
 - **A managed Qwen conversation takes the client's `tools`** and the results of its calls (`tool` messages), in both

@@ -992,6 +992,23 @@ shuts the model down cleanly, executes the read-only search once, then resumes
 the same engine session and sends the result. Restart failure aborts the turn;
 the tool is never retried.
 
+A conversation that waits for a client's own tools (see "Client-owned tools in a managed conversation") can be
+suspended too, with `client_tool_idle_seconds`:
+
+```json
+"pressure_suspend": {"client_tool_idle_seconds": 120}
+```
+
+When a reply ended with calls for the client's tools and no results have come for that many seconds, **and** macOS
+memory is under pressure (the same free-memory check), the engine is shut down cleanly; the conversation stays open and
+owned by the gateway. Without pressure nothing is stopped, and the check is made again every `client_tool_idle_seconds`
+for as long as the client is silent. The client's next request (or a wake-up) starts the same engine session again,
+keeping its state, so it costs a restart and not a re-prefill of the record; with other tools, or another model, the
+record is rendered into a new session instead. While suspended, `/ready` reports `"status": "suspended"` (HTTP 503), the
+event stream carries a `suspended` event, and the chat client says so. A request that arrives while the engine is being
+stopped gets HTTP 429 (the chat client waits and sends it again). Releasing a suspended conversation needs no engine.
+Python and C gateways both do this; the setting is not used by other kinds of requests.
+
 When the rendered active transcript exceeds `context_tokens - reserve_tokens`,
 Moirai closes the active engine session, asks temporary same-model sessions to
 summarize only the older prefix, then starts a fresh session with that system
