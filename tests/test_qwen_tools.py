@@ -393,11 +393,13 @@ class ClientToolTests(unittest.TestCase):
                        "required": ["city"]}}}]
     CALL = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>"
 
-    def conversation(self, calls, steps, mcp=False, env=None):
+    MANAGED = ("python", "c")
+
+    def conversation(self, calls, steps, mcp=False, env=None, implementations=("python", "c")):
         """Runs `steps` (functions of the previous replies, giving a payload each) on both gateways; what each
         gateway answered, and what the engine was sent, must be the same."""
         outcomes = []
-        for implementation in ("python", "c"):
+        for implementation in implementations:
             fixture = GatewayFixture(implementation, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)),
                                      mcp=mcp)
             try:
@@ -407,16 +409,28 @@ class ClientToolTests(unittest.TestCase):
                     replies.append(fixture.run(payload))
                 ids = {}
                 shown = []
+                sessions = [reply["body"]["moirai_session_id"] for reply in replies
+                            if isinstance(reply["body"], dict) and "moirai_session_id" in reply["body"]]
+                record = None
+                if sessions:
+                    path = fixture.root / "ownership" / sessions[0] / "conversation.json"
+                    record = [(m["role"], m["content"]) for m in json.loads(path.read_text())["messages"]]
                 for reply in replies:
                     text = json.dumps(reply, sort_keys=True)
                     for call in self.calls_of(reply):
                         text = text.replace(call["id"], ids.setdefault(call["id"], "<call %d>" % len(ids)))
+                    for session in sessions:
+                        text = text.replace(session, "<session>")
                     shown.append(json.loads(text))
-                frames = bytes.fromhex(fixture.state()[0]["input_frames"]) if replies[-1]["status"] == 200 else b""
-                outcomes.append({"replies": shown, "frames": frames, "ids": len(ids)})
+                states = fixture.state() if replies[-1]["status"] == 200 else []
+                frames = bytes.fromhex(states[0]["input_frames"]) if states else b""
+                outcomes.append({"replies": shown, "frames": frames, "ids": len(ids), "record": record,
+                                 "sessions": len(states),
+                                 "last_frames": bytes.fromhex(states[-1]["input_frames"]) if states else b""})
             finally:
                 fixture.close()
-        self.assertEqual(outcomes[1], outcomes[0])
+        for other in outcomes[1:]:
+            self.assertEqual(other, outcomes[0])
         return outcomes[0]
 
     @staticmethod
@@ -528,12 +542,83 @@ class ClientToolTests(unittest.TestCase):
                 self.assertEqual(reply["status"], 502)
                 self.assertEqual(reply["body"]["error"]["message"], "invalid client tool request: " + reason)
 
-    def test_a_managed_conversation_does_not_take_client_tools(self):
+    def managed(self, session=None, tools=None):
+        """A managed request: the user's message to a new conversation, or (with `session`) the results of the calls."""
+        def step(replies):
+            sid = replies[0]["body"]["moirai_session_id"] if replies else "new"
+            if session is None:
+                return {"tools": tools or self.TOOLS, "moirai_session_id": sid,
+                        "messages": [{"role": "user", "content": "weather?"}]}
+            message = replies[-1]["body"]["choices"][0]["message"]
+            return {"tools": tools if tools is not None else self.TOOLS, "moirai_session_id": sid,
+                    "messages": [{"role": "tool", "tool_call_id": call["id"], "content": result}
+                                 for call, result in zip(message["tool_calls"], session)]}
+        return step
+
+    def test_a_managed_conversation_takes_client_tools_and_their_results(self):
+        outcome = self.conversation([self.CALL], [self.managed(), self.managed(session=["Sunny"])],
+                                    implementations=self.MANAGED)
+        first, second = (reply["body"]["choices"][0] for reply in outcome["replies"])
+        self.assertEqual(first["finish_reason"], "tool_calls")
+        self.assertEqual(first["message"]["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertEqual(second["finish_reason"], "stop")
+        # The live session went on with only the results, and the tools were listed once.
+        self.assertTrue(second["message"]["content"].startswith(
+            "echo: <|im_end|>\n<|im_start|>user\n<tool_response>\nSunny"))
+        self.assertEqual(outcome["frames"].count(b"# Tools"), 1)
+        # The record has what a request's history has: the user's message, the reply, the calls, the results, the answer.
+        self.assertEqual([role for role, _ in outcome["record"]], ["user", "assistant", "tool_calls", "tool", "assistant"])
+        self.assertEqual(json.loads(outcome["record"][2][1]), [
+            {"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}])
+        self.assertEqual(outcome["record"][3][1], "Sunny")
+
+    def test_other_tools_start_a_managed_conversation_over_from_its_record(self):
+        other = [{"type": "function", "function": {"name": "get_time", "description": "Time",
+                                                  "parameters": {"type": "object", "properties": {}}}}]
+        outcome = self.conversation([self.CALL], [self.managed(), self.managed(session=["Sunny"], tools=other)],
+                                    implementations=self.MANAGED)
+        answer = outcome["replies"][1]["body"]["choices"][0]["message"]["content"]
+        # A new engine session was given the whole conversation, the calls and results in the model's format.
+        self.assertIn("<function=get_weather>", answer)
+        self.assertIn("<tool_response>\nSunny", answer)
+        self.assertIn("weather?", answer)    # the first message again: a continuation would not have it
+        self.assertEqual(outcome["sessions"], 1)    # the first engine session was shut down
+        self.assertEqual(outcome["last_frames"].count(b"# Tools"), 1)
+        self.assertIn(b"get_time", outcome["last_frames"])
+
+    def test_a_released_conversation_that_ends_in_calls_goes_on_from_its_record(self):
+        results = []
+        for implementation in self.MANAGED:
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL])})
+            try:
+                first = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": "new",
+                                     "messages": [{"role": "user", "content": "weather?"}]})
+                session = first["body"]["moirai_session_id"]
+                urllib.request.urlopen(urllib.request.Request(
+                    fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
+                    {"Content-Type": "application/json"})).close()
+                call = first["body"]["choices"][0]["message"]["tool_calls"][0]
+                second = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": session,
+                                      "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}]})
+                self.assertEqual(second["status"], 200, second)
+                results.append(second["body"]["choices"][0]["message"]["content"])
+            finally:
+                fixture.close()
+        for answer in results:
+            # Rendered whole into a new engine session: the question, the call in the model's format, the result.
+            self.assertIn("weather?", answer)
+            self.assertIn("<function=get_weather>", answer)
+            self.assertIn("<tool_response>\nSunny", answer)
+        self.assertEqual(results[-1], results[0])
+
+    def test_results_without_the_tools_and_tools_for_another_model_are_refused(self):
         outcome = self.conversation([self.CALL], [
-            lambda replies: {"tools": self.TOOLS, "moirai_session_id": "new",
-                             "messages": [{"role": "user", "content": "weather?"}]}])
-        self.assertEqual(outcome["replies"][0]["status"], 400)
-        self.assertIn("managed", outcome["replies"][0]["body"]["error"]["message"])
+            self.managed(),
+            lambda replies: {"moirai_session_id": replies[0]["body"]["moirai_session_id"],
+                             "messages": [{"role": "tool", "tool_call_id": "x", "content": "Sunny"}]}],
+            implementations=self.MANAGED)
+        self.assertEqual(outcome["replies"][1]["status"], 400)
+        self.assertIn("one new user message", outcome["replies"][1]["body"]["error"]["message"])
 
     def test_a_history_of_calls_is_rendered_alike_by_both_gateways(self):
         arguments = {"city": "Paris", "days": 3, "metric": True, "tags": ["a", 1], "where": {"k": None, "s": "x"}}

@@ -22,7 +22,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from . import client_tools
+
 MAX_FILE_BYTES = 256 * 1024
+MAX_ROUNDS = 40    # calls of the model's tools in answer to one message
 THINK_END = "</think>"
 HELP = """Commands:
   /list [N]         the newest conversations
@@ -35,6 +38,7 @@ HELP = """Commands:
   /think on|off     let the model reason before it answers (a new conversation)
   /reasoning show|hide   show the reasoning as it comes, or only the answer
   /events on|off    show tool calls and wake-ups as they happen
+  /tools            the workspace the model's tools work in, and what they may do
   /file PATH        attach a UTF-8 file to the next message
   /paste            enter a multiline message; finish with a line containing only .
   /help             this text
@@ -107,11 +111,16 @@ class Client:
     def set_title(self, session_id, title):
         self._json("POST", "/v1/moirai/sessions/%s/title" % session_id, {"title": title})
 
-    def send(self, model, session, text, effort=None, thinking=None):
-        """Sends `text` as the new message of conversation `session` ("new" for a new one) and yields what the gateway
-        streams back: ("session", ID), ("text", words) and ("finish", reason). Raises GatewayError."""
+    def send(self, model, session, text, effort=None, thinking=None, tools=None, results=None):
+        """Sends `text` as the new message of conversation `session` ("new" for a new one), or, when the model called
+        the client's `tools`, the `results` ([{"role": "tool", "tool_call_id", "content"}] for all its calls); yields
+        what the gateway streams back: ("session", ID), ("text", words), ("calls", [{"id", "name", "arguments"}]) and
+        ("finish", reason). Raises GatewayError."""
         body = {"model": model, "moirai_session_id": session, "stream": True,
-                "messages": [{"role": "user", "content": text}]}
+                "messages": results if results is not None else [{"role": "user", "content": text}]}
+        if tools:
+            body["tools"] = tools
+        calls = {}
         if effort:
             body["reasoning_effort"] = effort
         if thinking is not None:
@@ -126,7 +135,7 @@ class Client:
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
-                    return
+                    break
                 try:
                     chunk = json.loads(payload)
                 except ValueError:
@@ -137,8 +146,19 @@ class Client:
                     content = choice.get("delta", {}).get("content")
                     if content:
                         yield ("text", content)
+                    for part in choice.get("delta", {}).get("tool_calls") or []:
+                        call = calls.setdefault(part.get("index", len(calls)), {"id": "", "name": "", "arguments": ""})
+                        function = part.get("function") or {}
+                        call["id"] = part.get("id") or call["id"]
+                        call["name"] += function.get("name") or ""
+                        call["arguments"] += function.get("arguments") or ""
                     if choice.get("finish_reason"):
+                        if calls:
+                            yield ("calls", [calls[index] for index in sorted(calls)])
+                            calls = {}
                         yield ("finish", choice["finish_reason"])
+        if calls:
+            yield ("calls", [calls[index] for index in sorted(calls)])
 
     def follow_events(self, session_id, handle, stop):
         """Calls handle(event) for each event of conversation `session_id` until `stop` is set; reconnects after a drop."""
@@ -215,6 +235,9 @@ class Chat:
         self.show_reasoning = True
         self.show_events = True
         self.attachments = []
+        self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
+        self.approval = "ask"    # "ask" the user before an edit or a command, or "yes": approve them all
+        self.approved = set()    # the tools the user approved for the rest of the session
         self.stop_events = None
         self.events_thread = None
 
@@ -317,18 +340,37 @@ class Chat:
                     self.say("could not release %s: %s" % (self.session, error), style="warn")
         self.session = "new"
 
+    def tools_on(self):
+        """The model's tools are offered when there is a workspace and the model takes the client's tools in a managed
+        conversation (a Qwen model: the one with reasoning control)."""
+        capabilities = next((m["capabilities"] for m in self.models if m["id"] == self.model), {})
+        return self.workspace is not None and bool(capabilities.get("client_tools")
+                                                   and capabilities.get("reasoning_control"))
+
     def send(self, text):
         if self.attachments:
             context = "\n\n".join("[File: %s]\n%s" % (path, content) for path, content in self.attachments)
             text = context + "\n\n" + text
+        results = None
+        for _ in range(MAX_ROUNDS):
+            calls = self._round(text, results)
+            self.attachments.clear()
+            if not calls:
+                return
+            results = [{"role": "tool", "tool_call_id": call["id"], "content": self._run_call(call)} for call in calls]
+        self.say("(stopped after %d rounds of tool calls; say go on to continue)" % MAX_ROUNDS, style="warn")
+        # The last calls still need their results, or the conversation cannot go on from them.
+        self._round(None, [{"role": "tool", "tool_call_id": call["id"], "content": "error: stopped by the client"}
+                           for call in calls])
+
+    def _round(self, text, results):
+        """One request and its streamed reply; the calls the model made, if any. Retries while the gateway finishes an
+        interrupted turn."""
         attempts = 0
         while True:
             try:
-                self._stream(text)
-                self.attachments.clear()
-                return
+                return self._stream(text, results)
             except GatewayError as error:
-                # An interrupted turn is still being finished by the gateway: wait for it and send again.
                 if error.status in (409, 429, 503) and "release" not in str(error) and attempts < 30:
                     attempts += 1
                     self.say("(waiting for the gateway)", style="dim")
@@ -336,12 +378,14 @@ class Chat:
                     continue
                 raise
 
-    def _stream(self, text):
+    def _stream(self, text, results):
         reasoning = Reasoning(self.reasoning_on())
         shown = False
         last = "answer"
+        calls = []
         try:
-            for kind, value in self.client.send(self.model, self.session, text, self.effort, self.thinking):
+            for kind, value in self.client.send(self.model, self.session, text, self.effort, self.thinking,
+                                                self.workspace.tools() if self.tools_on() else None, results):
                 if kind == "session":
                     if value != self.session:
                         self.session = value
@@ -350,12 +394,71 @@ class Chat:
                     for part, words in reasoning.feed(value):
                         shown = self._write(part, words, last) or shown
                         last = part
+                elif kind == "calls":
+                    calls = value
             for part, words in reasoning.flush():
                 shown = self._write(part, words, last) or shown
         except KeyboardInterrupt:
             self.say("\n(interrupted; the gateway finishes the turn)", style="warn")
+            return []
+        if calls:
+            self.say("")
+        else:
+            self.say("" if shown else "(no reply)")
+        return calls
+
+    # ---- the model's tools, which run here ----
+
+    def _run_call(self, call):
+        name = call["name"]
+        arguments = client_tools.parse_arguments(call["arguments"])
+        if arguments is None:
+            self.say("  [%s: the arguments are not a JSON object]" % name, style="warn")
+            return "error: the arguments are not a JSON object"
+        summary, detail = self.workspace.describe(name, arguments)
+        self.say("  [%s]" % _printable(summary if self.workspace.needs_approval(name)
+                                       else "%s %s" % (name, _printable(json.dumps(arguments))[:200])), style="tool")
+        if self.workspace.needs_approval(name) and not self._approved(name, summary, detail):
+            self.say("  [not approved]", style="warn")
+            return "error: the user did not approve this call"
+        try:
+            result = self.workspace.call(name, arguments)
+        except KeyboardInterrupt:
+            return "error: interrupted by the user"
+        lines = result.splitlines()
+        shown = "\n".join("    " + _printable(line)[:160] for line in lines[:12])
+        self.say(shown + ("\n    ... %d more line(s)" % (len(lines) - 12) if len(lines) > 12 else ""), style="dim")
+        return result
+
+    def _approved(self, name, summary, detail):
+        if self.approval == "yes" or name in self.approved:
+            return True
+        if not self.interactive:
+            return False    # standard input carries the messages: there is no one to ask
+        if detail:
+            self.say(_printable(detail), style="dim")
+        with self.lock:
+            self.out.write("  approve? [y]es / [n]o / [a]lways %s: " % name)
+            self.out.flush()
+        try:
+            answer = input("").strip().lower()
+        except EOFError:
+            return False
+        if answer in ("a", "always"):
+            self.approved.add(name)
+        return answer in ("y", "yes", "a", "always")
+
+    def show_tools(self):
+        if self.workspace is None:
+            self.say("no tools: start the client with --workspace DIR to give the model its tools", style="warn")
             return
-        self.say("" if shown else "(no reply)")
+        self.say("workspace %s; tools: %s; %s" % (
+            self.workspace.root, ", ".join(sorted(tool["function"]["name"] for tool in self.workspace.tools())),
+            "edits and commands are approved" if self.approval == "yes" else
+            "edits and commands need your approval" if self.interactive else
+            "edits and commands are refused (no one to ask; use --yes)"))
+        if not self.tools_on():
+            self.say("the model %s does not take them in a conversation" % self.model, style="warn")
 
     def _write(self, part, words, last):
         if part == "think" and not self.show_reasoning:
@@ -408,6 +511,8 @@ class Chat:
             elif word == "/events":
                 self.show_events = rest != "off"
                 self.say("events are %s" % ("shown" if self.show_events else "hidden"))
+            elif word == "/tools":
+                self.show_tools()
             elif word == "/file":
                 self.attach(rest)
             elif word == "/paste":
@@ -505,6 +610,11 @@ def main(argv=None):
     parser.add_argument("--effort", choices=("low", "medium", "xhigh"), help="the reasoning effort (Qwen3.8)")
     parser.add_argument("--no-think", action="store_true", help="no reasoning before the answer (Qwen3.8)")
     parser.add_argument("--hide-reasoning", action="store_true", help="show only the answer")
+    parser.add_argument("--workspace", metavar="DIR", help="give the model tools (read_file, search, edit_file, "
+                        "run_command) that run here, in DIR, and not on the gateway (Qwen models)")
+    parser.add_argument("--read-only", action="store_true", help="with --workspace: only the tools that read")
+    parser.add_argument("--yes", action="store_true", help="with --workspace: approve every edit and command "
+                        "(without it, an edit or command is asked about, or refused when input is not a terminal)")
     parser.add_argument("--no-events", action="store_true", help="do not show tool calls and wake-ups")
     args = parser.parse_args(argv)
     token = os.environ.get(args.token_env) if args.token_env else None
@@ -516,7 +626,10 @@ def main(argv=None):
                 color=sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     chat.effort, chat.thinking = args.effort, False if args.no_think else None
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events
+    chat.approval = "yes" if args.yes else "ask"
     try:
+        if args.workspace:
+            chat.workspace = client_tools.Workspace(args.workspace, read_only=args.read_only)
         chat.start(args.model)
         if args.list:
             chat.list(50)
@@ -530,7 +643,7 @@ def main(argv=None):
             target = newest[0]["id"]
         if target:
             chat.resume(target)
-    except GatewayError as error:
+    except (GatewayError, client_tools.ToolError) as error:
         print("moirai.chat: %s" % error, file=sys.stderr)
         return 1
     chat.run(_lines(interactive), keep=args.keep)

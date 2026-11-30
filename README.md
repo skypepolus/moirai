@@ -241,6 +241,22 @@ happen, and prints a timer or alarm that wakes the model in the conversation. `/
 `/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
 and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the variable that holds a bearer token.
 
+**Tools for coding (Qwen models).** `--workspace DIR` gives the model four tools that run on the client's machine, in
+`DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):
+
+| tool | does | asks you |
+| --- | --- | --- |
+| `read_file` | a file, whole or by line range (a long one in parts) | no |
+| `search` | a regular expression in the text files, or the files that match a glob (`.git`, `node_modules`, ... skipped) | no |
+| `edit_file` | replaces one exact piece of text (it must occur once), or creates a file | yes, with the diff |
+| `run_command` | a shell command in `DIR`, with a timeout (60 s, at most 600) and capped output | yes |
+
+Files must lie inside `DIR` (symbolic links are resolved first). A command is **not** confined: it is a shell command
+with your rights, which is why it, like an edit, is approved by you: `y`, `n`, or `a` to approve that tool for the rest
+of the session. `--yes` approves them all; without it and without a terminal (messages on standard input) an edit or
+command is refused, and the model is told so. `--read-only` offers only `read_file` and `search`. The model's tool
+loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
+
 The conversation stays open in the gateway while the client runs, because a gateway holds one at a time and delivers a
 wake-up only into the open one; `/quit` releases it (`--keep` leaves it open). Another client's open conversation is
 refused (HTTP 409), not waited for. Press Ctrl-C to stop reading a reply: the gateway finishes the turn, and the
@@ -602,14 +618,24 @@ request ends (a streamed request gets it as one chunk). Everything is the same i
 **Client-owned tools** (`tools` in the request, as an IDE sends them) work the same way, except that Moirai does not
 run the calls: the reply holds the words before them as `content` (with the reasoning's `<think>` markers, as any
 reply has) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
-The client runs them and sends the conversation back, with each result as a `tool` message. The request is stateless
-(no `moirai_session_id`; a managed conversation is refused with HTTP 400): the model's own template renders the whole
-history, its tools, the earlier calls and their results. When the history is what a live engine session already holds
+The client runs them and sends the conversation back, with each result as a `tool` message. A request without
+`moirai_session_id` is stateless: the model's own template renders the whole history, its tools, the earlier calls and
+their results. When the history is what a live engine session already holds
 (the same tools and reasoning effort, the reply echoed as it was sent, and the new messages only the user's or the
 results of that reply's calls), only the new turn is sent, so a tool round costs the result and not the history again.
 Any other change (other tools, an edited reply) renders the history again in a new session. A server's own
 `mcp_orchestration` does not apply to a request that brings its own tools. A call that cannot be read is HTTP 502
 (`invalid client tool request: ...`).
+
+**Client-owned tools in a managed conversation** (Qwen only) let the client user, who need not be the gateway's user, run
+the tools on their own machine while the gateway keeps the conversation. The request has `moirai_session_id`, the
+`tools`, and either one new user message or the `tool` results of all the calls of the last reply (nothing else); the
+reply holds the calls as above, with `moirai_session_id`. The record holds the turn as `user`, `assistant` (the words),
+`tool_calls` (JSON `[{"name","arguments"}]`), one `tool` per result and the `assistant` answer, which the model's template
+renders again on a replay, a switch of model or a resume. The engine session is reused while the tools stay the same;
+other tools, or a first request after the conversation was released, render the whole record into a new session. The
+client's tools win over the server's own MCP tools and history search in that conversation. Only Qwen is supported: a
+Granite-H or RWKV-7 conversation keeps to the stateless way above.
 
 A reply's `</think>` marker is now kept in the conversation record by both gateways (they dropped it), so a Qwen
 conversation replays with its reasoning in place, and a record that has it is accepted for replay.

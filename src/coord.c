@@ -1543,6 +1543,7 @@ void coord_note_calls(Coord* c, const char* json, size_t n) {
         last->role_n = sizeof "tool_calls" - 1;
         last->content = str_dup_n(json, n);
         last->content_n = n;
+        write_managed_conversation(c, s->messages, s->nmessages); /* the calls are part of a managed conversation */
     }
     pthread_mutex_unlock(&c->lock);
 }
@@ -1812,9 +1813,11 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     size_t effective_n;
     ChatMessage* effective = managed_messages(c, messages, n, &effective_n);
     char* tools_key = client_tools_key(model, tools, ntools);
+    /* The model's first turn lists the client's tools: other tools start the session over, a managed conversation's
+     * too (the whole record is rendered into a new engine session). */
     int reuse = c->cur && c->cur->model == model &&
                 same_messages(c->cur, effective, effective_n - new_messages(effective, effective_n)) &&
-                (c->managed || same_tools_key(c->cur->tools_key, tools_key));
+                same_tools_key(c->cur->tools_key, tools_key);
     /* The effort is part of the system turn that opens a conversation: another effort starts a session
      * over, except in a managed conversation, which keeps the effort of its first turn. */
     if (reuse && !c->managed && c->cur->effort != reasoning_effort(&reasoning)) reuse = 0;

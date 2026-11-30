@@ -392,8 +392,6 @@ class Handler(BaseHTTPRequestHandler):
         if tools and not capabilities(self.coordinator.models[model].get("chat_template", model))["client_tools"]:
             return self._error(400, "client-owned tools are not supported by model " + model)
         if CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style") == "qwen3_5":
-            if tools and "moirai_session_id" in body:
-                return self._error(400, "client-owned tools do not take a managed conversation")
             try:
                 messages = chat_messages(body.get("messages"), structured=True)
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -402,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
                 and any(images.names(content) for _, content in messages)):
             return self._error(400, "model %s does not take pictures or videos" % model)
         try:
-            session_id = self._session_id(body, model, messages)
+            session_id = self._session_id(body, model, messages, tools)
         except ValueError as exc:
             return self._error(400, str(exc))
         thinking = effort = None
@@ -426,15 +424,20 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return model
 
-    def _session_id(self, body, model, messages):
+    def _session_id(self, body, model, messages, client_tools=()):
         if "moirai_session_id" not in body:
             return None
         session_id = body.get("moirai_session_id")
         if (not isinstance(session_id, str)
                 or (session_id != "new" and not re.fullmatch(r"[0-9A-Fa-f]{16}", session_id))):
             raise ValueError("moirai_session_id must be 'new' or a 16-digit session ID")
-        if len(messages) != 1 or messages[0][0] != "user" or "model" not in body:
-            raise ValueError("managed sessions require a model and one new user message")
+        # A reply that called the client's tools is answered with their results, all of them and nothing else.
+        results = (bool(messages) and all(role == "tool" for role, _ in messages) and client_tools
+                   and CATALOG.get(self.coordinator.models[model].get("chat_template", model), {}).get("style")
+                   == "qwen3_5")
+        if "model" not in body or not (len(messages) == 1 and messages[0][0] == "user" or results):
+            raise ValueError("managed sessions require a model and one new user message "
+                             "(or, with the client's tools, the results of the calls the model made)")
         if not self.coordinator.models[model].get("shutdown"):
             raise ValueError("managed sessions require a configured shutdown command")
         return session_id

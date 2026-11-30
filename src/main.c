@@ -1789,13 +1789,6 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     int qwen_model = model->template_style && !strcmp(model->template_style, "qwen3_5");
     if (qwen_model) {
         const char* structured_why = "invalid message";
-        if (tools_value && tools_value->type == J_ARR && tools_value->count && json_get(req, "moirai_session_id")) {
-            respond_error(c, 400, "Bad Request", "client-owned tools do not take a managed conversation");
-            free_messages(conversation, nconv);
-            free(conversation);
-            json_free(req);
-            return;
-        }
         ChatMessage* structured = calloc(2 * messages->count, sizeof *structured);
         size_t produced = 0;
         if (!load_messages(messages, structured, &produced, 1, &structured_why)) {
@@ -1903,9 +1896,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         int valid_sid = requested_n == SESSION_ID_LEN;
         for (size_t i = 0; i < requested_n && valid_sid; i++)
             valid_sid = isxdigit((unsigned char)requested[i]);
+        /* One new user message; or, with the client's tools of a Qwen3.8 model, the results of the calls it made. */
+        int results = qwen_model && tools_value && tools_value->type == J_ARR && tools_value->count && nconv > 0;
+        for (size_t i = 0; results && i < nconv; i++) results = !strcmp(conversation[i].role, "tool");
         if ((!strcmp(requested, "new") || valid_sid) &&
-            nconv == 1 &&
-            !strcmp(json_str(json_get(messages->items[0], "role")), "user")) {
+            ((nconv == 1 && !strcmp(json_str(json_get(messages->items[0], "role")), "user")) || results)) {
             const char* active = coord_managed_id(&coord);
             if (!strcmp(requested, "new")) {
                 if (active) {
@@ -1942,7 +1937,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             }
         } else {
             respond_error(c, 400, "Bad Request",
-                          "managed sessions require one user message");
+                          "managed sessions require a model and one new user message (or, with the client's tools, "
+                          "the results of the calls the model made)");
             return;
         }
     } else if (coord_managed_id(&coord)) {

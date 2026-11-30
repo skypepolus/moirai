@@ -581,7 +581,8 @@ static int valid_message(const JVal* m) {
     if (!m || m->type != J_OBJ) return 0;
     const JVal* role = json_get(m, "role");
     if (!is_str(role) || (strcmp(role->str, "system") && strcmp(role->str, "developer") &&
-                          strcmp(role->str, "user") && strcmp(role->str, "assistant")))
+                          strcmp(role->str, "user") && strcmp(role->str, "assistant") &&
+                          strcmp(role->str, "tool_calls") && strcmp(role->str, "tool")))
         return 0;
     if (!is_str(json_get(m, "content"))) return 0;
     const JVal* controls = json_get(m, "controls");

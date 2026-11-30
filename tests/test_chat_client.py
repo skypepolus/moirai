@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
@@ -115,6 +116,78 @@ class ClientTests(unittest.TestCase):
         self.each(scenario)
 
 
+class ToolTests(unittest.TestCase):
+    """The model's tools run in the client's workspace: the gateway only ever sees the calls and their results."""
+
+    def each(self, calls, scenario):
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps(calls)})
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        scenario(fixture, Path(workspace).resolve())
+                finally:
+                    fixture.close()
+
+    def roles(self, fixture):
+        [item] = conversations(fixture)
+        with urllib.request.urlopen(fixture.url + "/v1/moirai/conversations/" + item["id"]) as response:
+            return [m["role"] for m in json.loads(response.read())["messages"]]
+
+    def test_the_model_reads_a_file_of_the_workspace_and_answers_from_it(self):
+        def scenario(fixture, workspace):
+            (workspace / "note.txt").write_text("the secret is 42\n")
+            code, out, err = run_chat(fixture, ["what is in note.txt?", "/quit"], "--model", "qwen",
+                                      "--workspace", str(workspace))
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("[read_file ", out)
+            self.assertIn("the secret is 42", out)    # shown from the result, and echoed back by the fake model
+            self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "assistant"])
+        self.each(["<function=read_file>\n<parameter=path>\nnote.txt\n</parameter>\n</function>"], scenario)
+
+    def test_an_edit_needs_approval_and_without_a_terminal_it_is_refused(self):
+        call = ("<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n<parameter=old_text>\nold\n</parameter>\n"
+                "<parameter=new_text>\nnew\n</parameter>\n</function>")
+
+        def scenario(fixture, workspace):
+            (workspace / "f.txt").write_text("old\n")
+            code, out, err = run_chat(fixture, ["change it", "/quit"], "--model", "qwen", "--workspace", str(workspace))
+            self.assertEqual(code, 0, err)
+            self.assertIn("[edit f.txt]", out)
+            self.assertIn("[not approved]", out)
+            self.assertEqual((workspace / "f.txt").read_text(), "old\n")
+            self.assertIn("did not approve", out)    # the model was told, and the fake echoes it back
+        self.each([call], scenario)
+
+    def test_an_approved_edit_and_command_run_in_the_workspace(self):
+        calls = ["<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n<parameter=old_text>\nold\n</parameter>\n"
+                 "<parameter=new_text>\nnew\n</parameter>\n</function>",
+                 "<function=run_command>\n<parameter=command>\ncat f.txt\n</parameter>\n</function>"]
+
+        def scenario(fixture, workspace):
+            (workspace / "f.txt").write_text("old\n")
+            code, out, err = run_chat(fixture, ["change it", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--yes")
+            self.assertEqual(code, 0, err)
+            self.assertEqual((workspace / "f.txt").read_text(), "new\n")
+            self.assertIn("exit code 0", out)
+            self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "tool", "assistant"])
+        self.each(calls, scenario)
+
+    def test_read_only_offers_nothing_that_writes_and_no_workspace_means_no_tools(self):
+        call = "<function=read_file>\n<parameter=path>\nnote.txt\n</parameter>\n</function>"
+
+        def scenario(fixture, workspace):
+            code, out, err = run_chat(fixture, ["/tools", "/quit"], "--model", "qwen")
+            self.assertIn("no tools", out)
+            code, out, err = run_chat(fixture, ["/tools", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--read-only")
+            self.assertIn("tools: read_file, search", out)
+            code, out, err = run_chat(fixture, ["/tools", "/quit"], "--workspace", str(workspace))    # the fake model
+            self.assertIn("does not take them", out)
+        self.each([call], scenario)
+
+
 class UnitTests(unittest.TestCase):
     def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
         text = "I think so.\n</think>\n\nThe answer."
@@ -131,6 +204,17 @@ class UnitTests(unittest.TestCase):
         parts = unfinished.feed("never closed") + unfinished.flush()
         self.assertEqual("".join(words for kind, words in parts if kind == "think"), "never closed")
         self.assertEqual([kind for kind, _ in parts if kind != "think"], [])
+
+    def test_the_user_approves_a_tool_once_or_always(self):
+        from unittest import mock
+        shown = chat.Chat(chat.Client("http://x"), io.StringIO(), interactive=True)
+        for answer, expected in (("y", True), ("n", False), ("", False), ("a", True)):
+            with mock.patch("builtins.input", return_value=answer):
+                self.assertEqual(shown._approved("run_command", "run: ls", ""), expected, answer)
+        with mock.patch("builtins.input", side_effect=AssertionError("asked again")):
+            self.assertTrue(shown._approved("run_command", "run: ls", ""))    # "always" was said
+            shown.approval = "yes"
+            self.assertTrue(shown._approved("edit_file", "edit f", ""))
 
     def test_events_are_shown_only_when_asked_for(self):
         out = io.StringIO()

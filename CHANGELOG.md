@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added (client-owned tools in managed conversations, and coding tools in the chat client)
+
+- **A managed Qwen conversation takes the client's `tools`** and the results of its calls (`tool` messages), in both
+  gateways, so a client on another machine, or of another user, runs the tools while the gateway keeps the conversation.
+  The record has `tool_calls` and `tool` messages next to `user` and `assistant`; other tools, or a resume, replay it.
+- **`moirai.chat --workspace DIR`** gives the model `read_file`, `search`, `edit_file` and `run_command`, run in `DIR` on
+  the client (`moirai/client_tools.py`): files are confined to `DIR`, edits and commands need approval (`--yes`,
+  `--read-only`). `tests/test_client_tools.py`, and `ToolTests` in `tests/test_chat_client.py` against both gateways.
+
 ### Added (a chat client for a running gateway)
 
 - **`python -m moirai.chat`**: a stateful HTTP client for managed conversations (new, `--list`, `--last`, `--resume`),

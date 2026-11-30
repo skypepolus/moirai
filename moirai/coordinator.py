@@ -507,7 +507,7 @@ class Coordinator:
         memory = self.models[model].get("history_memory")
         orchestration = self.models[model].get("mcp_orchestration")
         if client_tools and self._style(model) == "qwen3_5":
-            orchestration = None  # the client's tools are the ones the model is given
+            orchestration = memory = None  # the client's tools are the ones the model is given
         if memory is not None and session_id is None:
             if self._style(model) != "qwen3_5":
                 raise EngineError("history memory requires a managed conversation")
@@ -840,6 +840,7 @@ class Coordinator:
                   client_tools=None):
         assistant, controls, segments, tool_events, called = [], [], [], [], []
         reason = None
+        qwen_calls = client_tools is not None and self._style(session.model) == "qwen3_5"
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") in REPLAY_STYLES)
             try:
@@ -870,7 +871,9 @@ class Coordinator:
                         if not reuse and managed and conversation.data["messages"] and reason == "ETB":
                             raise EngineError("replayed conversation or reply exceeded the engine limit")
                         conversation.finish(canonical, "".join(assistant), controls, segments,
-                                            reason, session.id, tool_events)
+                                            reason, session.id, tool_events,
+                                            calls=json.dumps(called, ensure_ascii=False, separators=(",", ":"),
+                                                             allow_nan=False) if called and qwen_calls else None)
                         if memory is not None and client_tools is None:
                             try:
                                 from .history_memory import update_index
@@ -884,7 +887,8 @@ class Coordinator:
                     if event[0] == "client_tool_call":
                         called.append({"name": event[1]["function"]["name"],
                                        "arguments": json.loads(event[1]["function"]["arguments"])})
-                    self._collect_segment(event, assistant, controls, segments)
+                    else:    # the calls are recorded after the reply, not as part of it
+                        self._collect_segment(event, assistant, controls, segments)
                 yield event
         except BaseException:
             session.healthy = False
@@ -1312,8 +1316,6 @@ class Coordinator:
         yield from reply
         for name, arguments in calls:
             call_id = "call_" + __import__("uuid").uuid4().hex
-            tool_events.append({"name": name, "arguments": arguments,
-                                "result": {"client_owned": True, "tool_call_id": call_id}})
             yield ("client_tool_call", {
                 "id": call_id, "type": "function",
                 "function": {"name": name, "arguments": json.dumps(
@@ -1438,7 +1440,7 @@ class Coordinator:
     def _select_session(self, model, messages, session_id, effort=None, tools_key=None):
         session = self._session
         if session_id is not None:
-            return self._select_managed_session(model, session_id)
+            return self._select_managed_session(model, session_id, tools_key)
         if session is not None and session.managed:
             raise OwnershipError("release the active managed session first")
         reuse = (session is not None and session.model == model
@@ -1459,14 +1461,23 @@ class Coordinator:
                 raise
         return session, reuse
 
-    def _select_managed_session(self, model, session_id):
+    def _select_managed_session(self, model, session_id, tools_key=None):
         session = self._session
         if session is not None and (session_id == "new" or not session.managed
                                     or self._conversation.id != session_id.upper()):
             raise OwnershipError("release the active gateway session first")
         if session is None:
             self._open_conversation(model, session_id)
+            if tools_key is not None and self._session.turns > 0:
+                # What a resumed engine session's first prompt listed is not known: render the record afresh.
+                self._conversation.forget_revisions()
+                self._switch_model(model)
         elif session.model != model:
+            self._switch_model(model)
+        elif session.turns > 0 and session.tools_key != tools_key:
+            # The model's first turn lists the client's tools: other tools mean the conversation is started over in
+            # a new engine session (the whole record is rendered into it).
+            self._conversation.forget_revisions()
             self._switch_model(model)
         return self._session, self._session.turns > 0
 

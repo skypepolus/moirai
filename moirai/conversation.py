@@ -94,7 +94,7 @@ class Conversation:
                  and isinstance(data.get("messages"), list) and isinstance(data.get("links"), list))
         if valid:
             valid = all(isinstance(m, dict) and m.get("role") in
-                        ("system", "developer", "user", "assistant")
+                        ("system", "developer", "user", "assistant", "tool_calls", "tool")
                         and isinstance(m.get("content"), str)
                         and isinstance(m.get("controls", []), list)
                         and all(isinstance(c, str) for c in m.get("controls", []))
@@ -180,6 +180,13 @@ class Conversation:
                                    "digest": self._digest() if revision is not None else None})
         self.save()
 
+    def forget_revisions(self):
+        """Makes every link unresumable (its revision and digest are cleared), so the conversation is replayed whole into
+        a new engine session at its next turn."""
+        for link in self.data["links"]:
+            link["revision"] = link["digest"] = None
+        self.save()
+
     def replace_link(self, old_id, session, session_root, revision):
         """Links `session` in place of the engine session `old_id`, which can no longer be resumed."""
         self.data["links"] = [link for link in self.data["links"] if link["id"] != old_id]
@@ -204,7 +211,9 @@ class Conversation:
         self.save()
 
     def finish(self, messages, assistant, controls, segments, reason, session_id,
-               tool_events=None):
+               tool_events=None, calls=None):
+        """Records the turn: `messages`, then the reply. `calls` (the JSON of the calls a Qwen3.8 reply made to the
+        client's tools) is recorded after the reply as a "tool_calls" message, as a request's history has it."""
         previous = self.data["messages"]
         prefix = [(m["role"], m["content"]) for m in previous]
         if messages[:len(prefix)] == prefix:
@@ -217,6 +226,8 @@ class Conversation:
         if tool_events:
             response["tool_events"] = tool_events
         self.data["messages"] = records + [response]
+        if calls:
+            self.data["messages"].append({"role": "tool_calls", "content": calls})
         for link in self.data["links"]:
             if link["id"] == session_id:
                 link["revision"] = len(self.data["messages"])
