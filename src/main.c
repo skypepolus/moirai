@@ -1814,6 +1814,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
                     return;
                 }
             }
+            coord_drop_ordinary(&coord);
             if (coord_set_managed(&coord, managed_sid,
                                   !strcmp(requested, "new")) != 0) {
                 respond_error(c, 409, "Conflict", "session is owned by another gateway");

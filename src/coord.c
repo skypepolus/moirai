@@ -2188,6 +2188,17 @@ static int make_private_tree(const char* path) {
     return 0;
 }
 
+int coord_drop_ordinary(Coord* c) {
+    pthread_mutex_lock(&c->lock);
+    int dropped = !c->managed && c->cur != NULL;
+    if (dropped) {
+        session_discard(c, c->cur);
+        c->cur = NULL;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return dropped;
+}
+
 int coord_set_managed(Coord* c, const char* session_id, int create) {
     pthread_mutex_lock(&c->lock);
     if (c->managed && strcmp(c->managed_id, session_id))

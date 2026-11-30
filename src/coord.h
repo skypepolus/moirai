@@ -144,6 +144,9 @@ int coord_readiness(Coord* c, const char* model);
 const char* coord_current_model(Coord* c);
 const char* coord_current_engine(Coord* c);
 const char* coord_managed_id(Coord* c);
+/* Closes and removes the live session of an ordinary (transcript) request, if any; 1 when one was. A managed
+ * conversation must not start on it: it would carry that request's history into the conversation. */
+int coord_drop_ordinary(Coord* c);
 
 /* Whether a wake-up of `conversation` can run now: 0, or 1 with why set. It cannot while a request runs, or while
  * another session (an ordinary one, or another conversation) is the gateway's. */

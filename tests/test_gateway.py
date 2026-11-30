@@ -516,6 +516,23 @@ class GatewayTests(GatewayHarness):
             finally:
                 coordinator.close()
 
+    def test_a_managed_conversation_does_not_inherit_an_ordinary_sessions_history(self):
+        self.post([{"role": "user", "content": "ordinary question"}])
+        try:
+            reply = json.loads(self.post([{"role": "user", "content": "managed question"}],
+                                         moirai_session_id="new"))
+        except urllib.error.HTTPError as error:    # the Python gateway asks for the ordinary session to be released
+            self.assertFalse(self.proc)
+            self.assertEqual(error.code, 409)
+            return
+        session_id = reply["moirai_session_id"]
+        request = urllib.request.Request(self.url + "/v1/moirai/sessions/" + session_id + "/release",
+                                         b"{}", {"Content-Type": "application/json"})
+        urllib.request.urlopen(request).close()
+        record = json.loads((Path(self.ownership.name) / session_id / "conversation.json").read_text())
+        self.assertEqual([m["content"] for m in record["messages"]],
+                         ["managed question", "echo: managed question"])
+
     def test_python_managed_conversation_can_resume_through_c(self):
         if not self.proc:
             self.skipTest("C handoff test")

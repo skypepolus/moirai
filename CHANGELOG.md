@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- C gateway: a managed conversation (`moirai_session_id`) started while an ordinary request's session was live
+  reused that session, so the new conversation carried the other client's history in its record and in the model's
+  context. The ordinary session is now ended first (the Python gateway refuses with HTTP 409). Found with Continue CLI
+  and a managed request on the same gateway; `test_a_managed_conversation_does_not_inherit_an_ordinary_sessions_history`.
+
 ### Added (installed chat-template catalog)
 
 - The C gateway looks for the chat-template catalog in `$ANANKE_CHAT_TEMPLATES`, then in `<prefix>/share/chat_templates.json`

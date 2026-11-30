@@ -458,7 +458,9 @@ The Python gateway exposes an opt-in incremental handoff API:
 The ID returned is the stable conversation ID, not necessarily the active engine
 session ID. The gateway keeps a managed session until explicitly released or shut
 down; other requests cannot replace it. Release an ordinary active gateway session
-before starting a managed one. Standard OpenAI-compatible requests retain
+before starting a managed one (the Python gateway refuses with HTTP 409 until you do; the C gateway has no ID
+to release it by, so it ends the ordinary session itself, and the managed conversation starts empty either way).
+Standard OpenAI-compatible requests retain
 their existing transcript-based behavior when no managed session is active.
 
 ### Settings from the ananke dashboard (environment)
