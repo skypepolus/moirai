@@ -1002,9 +1002,12 @@ suspended too, with `client_tool_idle_seconds`:
 When a reply ended with calls for the client's tools and no results have come for that many seconds, **and** macOS
 memory is under pressure (the same free-memory check), the engine is shut down cleanly; the conversation stays open and
 owned by the gateway. Without pressure nothing is stopped, and the check is made again every `client_tool_idle_seconds`
-for as long as the client is silent. The client's next request (or a wake-up) starts the same engine session again,
-keeping its state, so it costs a restart and not a re-prefill of the record; with other tools, or another model, the
-record is rendered into a new session instead. While suspended, `/ready` reports `"status": "suspended"` (HTTP 503), the
+for as long as the client is silent. The client's next request (or a wake-up) starts the same engine session again. The
+shutdown is Moirae's own (`*_shutdown --session-id`: the engine finishes, flushes the session's token history and metadata
+and exits), and the restart rebuilds the KV cache and the recurrent state from that history, which the engine prefills
+again, so the wait is a model load plus a prefill of the whole conversation; but the gateway sends only the new turn and
+does not render or tokenize the record again. With other tools, or another model, the record is rendered into a new
+session instead. While suspended, `/ready` reports `"status": "suspended"` (HTTP 503), the
 event stream carries a `suspended` event, and the chat client says so. A request that arrives while the engine is being
 stopped gets HTTP 429 (the chat client waits and sends it again). Releasing a suspended conversation needs no engine.
 Python and C gateways both do this; the setting is not used by other kinds of requests.
