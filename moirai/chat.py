@@ -105,6 +105,15 @@ class Client:
     def conversation(self, session_id):
         return self._json("GET", "/v1/moirai/conversations/" + session_id)
 
+    def memory(self):
+        """The gateway machine's {"free_percent", "level"}, or None when it reports none."""
+        session = self._json("GET", "/v1/moirai/session").get("session") or {}
+        return session.get("memory")
+
+    def suspend(self, session_id):
+        """Has the gateway stop the model's engine while the client runs the tools it called; the next request starts it."""
+        self._json("POST", "/v1/moirai/sessions/%s/suspend" % session_id, {})
+
     def release(self, session_id):
         self._json("POST", "/v1/moirai/sessions/%s/release" % session_id, {})
 
@@ -238,6 +247,8 @@ class Chat:
         self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
         self.approval = "ask"    # "ask" the user before an edit or a command, or "yes": approve them all
         self.approved = set()    # the tools the user approved for the rest of the session
+        self.suspend_policy = "auto"    # whether to stop the model when it asks, while a command runs: auto, ask or never
+        self.suspended = False    # the model was stopped for the calls of the round that is being run
         self.stop_events = None
         self.events_thread = None
 
@@ -273,7 +284,8 @@ class Chat:
                                                _printable(str(event.get("reply", "")))), style="wake")
             self.prompt()
         elif kind == "suspended":
-            self.say("  [the gateway stopped the model to free memory; your next message starts it again]", style="dim")
+            if not self.suspended:
+                self.say("  [the gateway stopped the model to free memory; your next message starts it again]", style="dim")
         elif kind == "wakeup_failed":
             self.say("\nwake-up failed: %s" % _printable(str(event.get("error", ""))), style="warn")
             self.prompt()
@@ -385,6 +397,7 @@ class Chat:
         shown = False
         last = "answer"
         calls = []
+        self.suspended = False    # a request starts the model again
         try:
             for kind, value in self.client.send(self.model, self.session, text, self.effort, self.thinking,
                                                 self.workspace.tools() if self.tools_on() else None, results):
@@ -423,14 +436,71 @@ class Chat:
         if self.workspace.needs_approval(name) and not self._approved(name, summary, detail):
             self.say("  [not approved]", style="warn")
             return "error: the user did not approve this call"
+        self.workspace.memory = self.memory_text
+        note = self._suspend_for(arguments) if name == "run_command" and arguments.get("suspend") is True else ""
         try:
             result = self.workspace.call(name, arguments)
         except KeyboardInterrupt:
             return "error: interrupted by the user"
+        if note:
+            result += "\n[%s]" % note
         lines = result.splitlines()
         shown = "\n".join("    " + _printable(line)[:160] for line in lines[:12])
         self.say(shown + ("\n    ... %d more line(s)" % (len(lines) - 12) if len(lines) > 12 else ""), style="dim")
         return result
+
+    def memory_text(self):
+        try:
+            memory = self.client.memory()
+        except GatewayError as error:
+            return "error: %s" % error
+        if not memory:
+            return "error: the gateway reports no memory figure"
+        return "gateway memory: %s%% free (%s)" % (memory["free_percent"], memory["level"])
+
+    def _suspend_for(self, arguments):
+        """The model asked to be stopped while its command runs: does it if the policy and the facts allow, and returns
+        the note that tells the model what happened."""
+        if self.suspended:
+            return ""
+        seconds = arguments.get("timeout") if isinstance(arguments.get("timeout"), int) else client_tools.DEFAULT_TIMEOUT
+        if self.suspend_policy == "never":
+            return "suspend declined: this client does not suspend the model"
+        if seconds < client_tools.MIN_SUSPEND_SECONDS:
+            return "suspend declined: a command that runs under %d s is not worth restarting the model for" % \
+                client_tools.MIN_SUSPEND_SECONDS
+        if self.session == "new":
+            return "suspend declined: there is no conversation to suspend"
+        if self.suspend_policy == "ask":
+            if not self._yes("  stop the model while this runs? [y/N]: "):
+                return "suspend declined: the user did not agree"
+        else:
+            try:
+                memory = self.client.memory()
+            except GatewayError as error:
+                return "suspend declined: the gateway's memory could not be read (%s)" % error
+            if not memory or memory.get("level") not in ("warning", "critical"):
+                return ("suspend declined: memory is not short (%s), and suspending only pays under pressure"
+                        % ("%s%% free" % memory["free_percent"] if memory else "unknown"))
+        self.suspended = True    # before the request, so that the event it causes is not shown a second time
+        try:
+            self.client.suspend(self.session)
+        except GatewayError as error:
+            self.suspended = False
+            return "not suspended: %s" % error
+        self.say("  [the gateway stopped the model while this runs; your next message starts it again]", style="dim")
+        return "the gateway stopped the model while this command ran and starts it again with this result"
+
+    def _yes(self, question):
+        if not self.interactive:
+            return False
+        with self.lock:
+            self.out.write(question)
+            self.out.flush()
+        try:
+            return input("").strip().lower() in ("y", "yes")
+        except EOFError:
+            return False
 
     def _approved(self, name, summary, detail):
         if self.approval == "yes" or name in self.approved:
@@ -615,6 +685,9 @@ def main(argv=None):
     parser.add_argument("--workspace", metavar="DIR", help="give the model tools (read_file, search, edit_file, "
                         "run_command) that run here, in DIR, and not on the gateway (Qwen models)")
     parser.add_argument("--read-only", action="store_true", help="with --workspace: only the tools that read")
+    parser.add_argument("--suspend", choices=("auto", "ask", "never"), default="auto",
+                        help="with --workspace: when the model asks for itself to be stopped while a long command runs, "
+                        "do it under memory pressure (auto, the default), ask you, or never")
     parser.add_argument("--yes", action="store_true", help="with --workspace: approve every edit and command "
                         "(without it, an edit or command is asked about, or refused when input is not a terminal)")
     parser.add_argument("--no-events", action="store_true", help="do not show tool calls and wake-ups")
@@ -629,6 +702,7 @@ def main(argv=None):
     chat.effort, chat.thinking = args.effort, False if args.no_think else None
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events
     chat.approval = "yes" if args.yes else "ask"
+    chat.suspend_policy = args.suspend
     try:
         if args.workspace:
             chat.workspace = client_tools.Workspace(args.workspace, read_only=args.read_only)

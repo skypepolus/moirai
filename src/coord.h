@@ -154,6 +154,11 @@ void coord_note_engine(Coord* c);
  * again, in the same engine session). Checked again every model->idle_seconds while there is no pressure. */
 void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void));
 
+/* Stops the engine of the open conversation `session_id` at its client's request, while the client runs the tools its
+ * last reply called (the next request starts it again). 0 on success (also when it is already suspended); -1 when the
+ * conversation is not open here, -2 when a request is running, -3 when it is not waiting for tool results; err says why. */
+int coord_suspend_waiting(Coord* c, const char* session_id, char* err, size_t errlen);
+
 /* Returns 1 when the active model is ready, 0 when not loaded, -1 while busy, -2 when suspended. */
 int coord_readiness(Coord* c, const char* model);
 const char* coord_current_model(Coord* c);

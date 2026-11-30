@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added (the model decides to be suspended)
+
+- **`POST /v1/moirai/sessions/<id>/suspend`** in both gateways: stops the engine of a conversation that waits for the
+  client's tool results (Moirae's safe shutdown); the next request starts it again. `GET /v1/moirai/session` now reports
+  `memory` in the C gateway too.
+- **`moirai.chat --workspace`**: a `memory_status` tool (the gateway machine's free memory) and a `suspend` argument of
+  `run_command`; `--suspend auto|ask|never` decides whether the client honors it (auto: under memory pressure and for a
+  command of at least 30 s). The model is told the outcome in the command's result.
+
 ### Added (suspend a conversation that waits for the client's tools)
 
 - **`pressure_suspend.client_tool_idle_seconds`**: a managed Qwen conversation whose last reply called the client's tools

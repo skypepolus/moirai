@@ -682,6 +682,50 @@ class ClientToolTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def post(self, fixture, path):
+        request = urllib.request.Request(fixture.url + path, b"{}", {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    def test_the_client_can_suspend_a_conversation_that_waits_for_its_results(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL])})
+                try:
+                    session, call = self.first_calls(fixture)
+                    path = "/v1/moirai/sessions/%s/suspend" % session
+                    self.assertEqual(self.post(fixture, path), (200, {"status": "suspended"}))
+                    self.assertEqual(self.readiness(fixture), "suspended")
+                    self.assertEqual(fixture.state(), [])
+                    self.assertEqual(self.post(fixture, path)[0], 200)    # again: nothing to do
+                    second = self.results(fixture, session, call)
+                    self.assertEqual(second["status"], 200, second)
+                    [state] = fixture.state()
+                    self.assertEqual(bytes.fromhex(state["input_frames"]).count(b"# Tools"), 1)
+                    # The conversation has its answer now: nothing is waited for.
+                    status, body = self.post(fixture, path)
+                    self.assertEqual(status, 409, body)
+                    self.assertIn("not waiting", body["error"]["message"])
+                    self.assertEqual(self.post(fixture, "/v1/moirai/sessions/0123456789ABCDEF/suspend")[0], 409)
+                finally:
+                    fixture.close()
+
+    def test_the_session_status_tells_the_memory_of_the_gateways_machine(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL]),
+                                                          "MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
+                try:
+                    self.first_calls(fixture)
+                    with urllib.request.urlopen(fixture.url + "/v1/moirai/session") as response:
+                        memory = json.loads(response.read())["session"]["memory"]
+                    self.assertEqual(memory, {"free_percent": 3, "level": "critical"})
+                finally:
+                    fixture.close()
+
     def test_without_memory_pressure_the_waiting_engine_stays_loaded(self):
         for implementation in self.MANAGED:
             with self.subTest(implementation=implementation):

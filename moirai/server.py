@@ -269,6 +269,9 @@ class Handler(BaseHTTPRequestHandler):
         release = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/release", path)
         if release:
             return self._release(release.group(1))
+        suspend = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/suspend", path)
+        if suspend:
+            return self._suspend(suspend.group(1))
         title = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/title", path)
         if title:
             return self._set_title(title.group(1))
@@ -355,6 +358,15 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             return self._error(500, str(exc))
         return self._json(200, {"status": "released"})
+
+    def _suspend(self, session_id):
+        try:
+            self.coordinator.suspend(session_id)
+        except OwnershipError as exc:
+            return self._error(409, str(exc))
+        except OSError as exc:
+            return self._error(500, str(exc))
+        return self._json(200, {"status": "suspended"})
 
     def _readiness(self):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

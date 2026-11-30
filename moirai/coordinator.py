@@ -134,6 +134,7 @@ def _resume_directory(session_root, session_id):
 
 class Session:
     suspended = False  # its engine was stopped to free memory while the conversation stays open
+    awaiting_results = False  # its last reply called the client's tools, whose results have not come
     _suspended_clean = None
 
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
@@ -541,6 +542,8 @@ class Coordinator:
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
             self._stop_idle_watch()
+            if self._session is not None:
+                self._session.awaiting_results = False
             tools_key = self._tools_key(model, client_tools)
             session, reuse = self._select_session(model, messages, session_id, effort, tools_key)
             if not reuse:
@@ -916,6 +919,7 @@ class Coordinator:
                 session.messages.append(("tool_calls", json.dumps(
                     called, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
             if called and managed and self._style(session.model) == "qwen3_5":
+                session.awaiting_results = True
                 self._watch_for_results(session)
 
     # ---- a conversation that waits for the client's tool results ----
@@ -949,17 +953,36 @@ class Coordinator:
                         return
                     self._idle = None
                     if session.suspend():
-                        self._publish_suspended()
+                        self._publish_suspended("memory pressure while the client runs its tools")
                     else:
                         self._drop()
                     return
             except EngineError:
                 continue    # a request is running, or the gateway is closing (the wait then ends)
 
-    def _publish_suspended(self):
+    def _publish_suspended(self, reason):
         if self.events is not None:
-            self.events.publish({"type": "suspended", "conversation": self._conversation_id(),
-                                 "reason": "memory pressure while the client runs its tools"})
+            self.events.publish({"type": "suspended", "conversation": self._conversation_id(), "reason": reason})
+
+    def suspend(self, session_id):
+        """Stops the engine of the open conversation `session_id` at its client's request, while the client runs the
+        tools its last reply called; the next request starts it again. Suspending a suspended conversation is fine."""
+        try:
+            with self.admission(immediate=True):
+                session = self._session
+                if session is None or not session.managed or self._conversation.id != session_id.upper():
+                    raise OwnershipError("session is not active in this gateway")
+                if session.suspended:
+                    return
+                if not session.awaiting_results:
+                    raise OwnershipError("the conversation is not waiting for the results of tool calls")
+                self._stop_idle_watch()
+                if not session.suspend():
+                    self._drop()
+                    raise OwnershipError("session did not shut down cleanly")
+                self._publish_suspended("requested by the client while it runs its tools")
+        except BusyError as exc:
+            raise OwnershipError("the gateway is busy: %s" % exc) from exc
 
     def _memory_events(self, session, conversation, memory, tool_events):
         from . import history_memory

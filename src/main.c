@@ -2527,6 +2527,7 @@ static void* serve(void* arg) {
         static const char release_prefix[] = "/v1/moirai/sessions/";
         static const char release_suffix[] = "/release";
         static const char title_suffix[] = "/title";
+        static const char suspend_suffix[] = "/suspend";
         const size_t prefix_n = sizeof release_prefix - 1;
         const size_t release_n = sizeof release_suffix - 1;
         const size_t title_n = sizeof title_suffix - 1;
@@ -2561,6 +2562,21 @@ static void* serve(void* arg) {
                     respond_json(&c, 200, "OK", &b);
                     buf_free(&b);
                 }
+            }
+        } else if (strcmp(method, "POST") == 0 &&
+                   !strncmp(path, release_prefix, prefix_n) &&
+                   plen == prefix_n + SESSION_ID_LEN + sizeof suspend_suffix - 1 &&
+                   !strcmp(path + plen - (sizeof suspend_suffix - 1), suspend_suffix)) {
+            char sid[17] = "", why[160] = "";
+            memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+            int rc_suspend = coord_suspend_waiting(&coord, sid, why, sizeof why);
+            if (rc_suspend != 0) {
+                respond_error(&c, 409, "Conflict", why);
+            } else {
+                Buf b = {0};
+                buf_puts(&b, "{\"status\":\"suspended\"}");
+                respond_json(&c, 200, "OK", &b);
+                buf_free(&b);
             }
         } else if (strcmp(method, "POST") == 0 &&
                        !strncmp(path, release_prefix, prefix_n) &&
@@ -2605,6 +2621,12 @@ static void* serve(void* arg) {
             if (sid) {
                 buf_puts(&b, "{\"session_id\":");
                 json_put_string(&b, sid, SESSION_ID_LEN);
+                int free_percent = free_memory_percent();
+                if (free_percent >= 0)
+                    buf_printf(&b, ",\"memory\":{\"free_percent\":%d,\"level\":\"%s\"}", free_percent,
+                               free_percent <= 5 ? "critical" : free_percent <= 15 ? "warning" : "normal");
+                else
+                    buf_puts(&b, ",\"memory_error\":\"memory_pressure did not report the free percentage\"");
                 buf_puts(&b, ",\"managed\":true}}");
             } else {
                 buf_puts(&b, "null}");

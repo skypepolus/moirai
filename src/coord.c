@@ -35,6 +35,7 @@ struct Session {
     size_t nmessages;
     int effort; /* the reasoning effort (an index of REASONING_EFFORTS) the conversation's first prompt asked for */
     char* tools_key; /* the client's tools a Qwen3.8 session's first prompt listed; NULL for any other */
+    int awaiting_results; /* its last reply called the client's tools, whose results have not come */
 };
 
 static Session* session_resume(Coord* c, const Model* model, const char* id, char* err, size_t errlen);
@@ -1553,6 +1554,7 @@ void coord_note_calls(Coord* c, const char* json, size_t n) {
         last->role_n = sizeof "tool_calls" - 1;
         last->content = str_dup_n(json, n);
         last->content_n = n;
+        s->awaiting_results = c->managed;
         write_managed_conversation(c, s->messages, s->nmessages); /* the calls are part of a managed conversation */
     }
     pthread_mutex_unlock(&c->lock);
@@ -1838,6 +1840,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     c->generations++;
     c->active = 1;
     stop_idle_watch(c);
+    if (c->cur) c->cur->awaiting_results = 0;
     resume_suspended(c, model);
     size_t effective_n;
     ChatMessage* effective = managed_messages(c, messages, n, &effective_n);
@@ -2175,6 +2178,43 @@ int coord_resume(Coord* c, const Model* model, const char* id,
     return c->cur ? 0 : -1;
 }
 
+/* Stops the live session's engine and remembers what resume_suspended needs; `reason` is a JSON-free sentence. */
+static void suspend_current(Coord* c, const char* reason) {
+    Session* s = c->cur;
+    settle_suspended(c);
+    snprintf(c->suspended.engine, sizeof c->suspended.engine, "%s", s->id);
+    c->suspended.model = s->model;
+    c->suspended.effort = s->effort;
+    c->suspended.tools_key = s->tools_key ? strdup(s->tools_key) : NULL;
+    session_close(s);
+    c->cur = NULL;
+    char fields[200];
+    snprintf(fields, sizeof fields, "\"reason\":\"%s\"", reason);
+    events_publish("suspended", c->managed_id, fields);
+}
+
+int coord_suspend_waiting(Coord* c, const char* session_id, char* err, size_t errlen) {
+    if (pthread_mutex_trylock(&c->lock) != 0) {
+        snprintf(err, errlen, "the gateway is busy: a request is running");
+        return -2;
+    }
+    int rc = 0;
+    if (!c->managed || strcmp(c->managed_id, session_id)) {
+        snprintf(err, errlen, "session is not active in this gateway");
+        rc = -1;
+    } else if (!c->cur && c->suspended.engine[0]) {
+        rc = 0;    /* already suspended */
+    } else if (!c->cur || !c->cur->awaiting_results) {
+        snprintf(err, errlen, "the conversation is not waiting for the results of tool calls");
+        rc = -3;
+    } else {
+        stop_idle_watch(c);
+        suspend_current(c, "requested by the client while it runs its tools");
+    }
+    pthread_mutex_unlock(&c->lock);
+    return rc;
+}
+
 typedef struct {
     Coord* c;
     const Model* model;
@@ -2200,15 +2240,7 @@ static void* idle_watch_main(void* argument) {
         if (__atomic_load_n(&c->idle_epoch, __ATOMIC_SEQ_CST) != watch.epoch) {
             done = 1;
         } else if (c->managed && c->cur && c->cur->model == watch.model && c->cur->id[0]) {
-            Session* s = c->cur;
-            settle_suspended(c);
-            snprintf(c->suspended.engine, sizeof c->suspended.engine, "%s", s->id);
-            c->suspended.model = s->model;
-            c->suspended.effort = s->effort;
-            c->suspended.tools_key = s->tools_key ? strdup(s->tools_key) : NULL;
-            session_close(s);
-            c->cur = NULL;
-            events_publish("suspended", c->managed_id, "\"reason\":\"memory pressure while the client runs its tools\"");
+            suspend_current(c, "memory pressure while the client runs its tools");
             done = 1;
         }
         pthread_mutex_unlock(&c->lock);

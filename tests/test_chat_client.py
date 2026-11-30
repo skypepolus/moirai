@@ -119,10 +119,10 @@ class ClientTests(unittest.TestCase):
 class ToolTests(unittest.TestCase):
     """The model's tools run in the client's workspace: the gateway only ever sees the calls and their results."""
 
-    def each(self, calls, scenario):
+    def each(self, calls, scenario, env=None):
         for implementation in IMPLEMENTATIONS:
             with self.subTest(implementation=implementation):
-                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps(calls)})
+                fixture = GatewayFixture(implementation, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)))
                 try:
                     with tempfile.TemporaryDirectory() as workspace:
                         scenario(fixture, Path(workspace).resolve())
@@ -174,6 +174,54 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "tool", "assistant"])
         self.each(calls, scenario)
 
+    SUSPENDING = ("<function=run_command>\n<parameter=command>\necho built\n</parameter>\n"
+                  "<parameter=suspend>\ntrue\n</parameter>\n</function>")
+
+    def test_the_model_can_have_itself_stopped_while_a_long_command_runs_under_memory_pressure(self):
+        def scenario(fixture, workspace):
+            code, out, err = run_chat(fixture, ["build it", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--yes")
+            self.assertEqual(code, 0, err)
+            self.assertIn("the gateway stopped the model while this runs", out)
+            self.assertIn("starts it again with this result", out)    # the model was told, and the fake echoes it
+            self.assertIn("built", out)
+            self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "assistant"])
+        self.each([self.SUSPENDING], scenario, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
+
+    def test_it_is_not_stopped_without_memory_pressure_or_when_the_client_says_never(self):
+        def scenario(fixture, workspace):
+            code, out, err = run_chat(fixture, ["build it", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--yes")
+            self.assertIn("suspend declined: memory is not short (60% free)", out)
+            code, out, err = run_chat(fixture, ["build it", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--yes", "--suspend", "never")
+            self.assertIn("does not suspend the model", out)
+            self.assertNotIn("the gateway stopped the model", out)
+        self.each([self.SUSPENDING], scenario, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "0"})
+
+    def test_a_short_command_is_not_worth_it_and_asking_without_a_terminal_declines(self):
+        short = self.SUSPENDING.replace("<parameter=suspend>", "<parameter=timeout>\n10\n</parameter>\n<parameter=suspend>")
+
+        def scenario(fixture, workspace):
+            code, out, err = run_chat(fixture, ["build it", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--yes")
+            self.assertIn("under 30 s is not worth", out)
+        self.each([short], scenario, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
+
+        def ask(fixture, workspace):
+            code, out, err = run_chat(fixture, ["build it", "/quit"], "--model", "qwen", "--workspace", str(workspace),
+                                      "--yes", "--suspend", "ask")
+            self.assertIn("suspend declined: the user did not agree", out)
+        self.each([self.SUSPENDING], ask, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
+
+    def test_the_model_can_read_the_memory_of_the_gateways_machine(self):
+        def scenario(fixture, workspace):
+            code, out, err = run_chat(fixture, ["how is memory?", "/quit"], "--model", "qwen",
+                                      "--workspace", str(workspace))
+            self.assertEqual(code, 0, err)
+            self.assertIn("gateway memory: 3% free (critical)", out)
+        self.each(["<function=memory_status>\n</function>"], scenario, env={"MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
+
     def test_read_only_offers_nothing_that_writes_and_no_workspace_means_no_tools(self):
         call = "<function=read_file>\n<parameter=path>\nnote.txt\n</parameter>\n</function>"
 
@@ -182,7 +230,7 @@ class ToolTests(unittest.TestCase):
             self.assertIn("no tools", out)
             code, out, err = run_chat(fixture, ["/tools", "/quit"], "--model", "qwen", "--workspace", str(workspace),
                                       "--read-only")
-            self.assertIn("tools: read_file, search", out)
+            self.assertIn("tools: memory_status, read_file, search", out)
             code, out, err = run_chat(fixture, ["/tools", "/quit"], "--workspace", str(workspace))    # the fake model
             self.assertIn("does not take them", out)
         self.each([call], scenario)
@@ -215,6 +263,23 @@ class UnitTests(unittest.TestCase):
             self.assertTrue(shown._approved("run_command", "run: ls", ""))    # "always" was said
             shown.approval = "yes"
             self.assertTrue(shown._approved("edit_file", "edit f", ""))
+
+    def test_asking_the_user_whether_to_stop_the_model(self):
+        from unittest import mock
+        client = mock.Mock()
+        shown = chat.Chat(client, io.StringIO(), interactive=True)
+        shown.session, shown.suspend_policy = "0123456789ABCDEF", "ask"
+        with mock.patch("builtins.input", return_value="n"):
+            self.assertIn("did not agree", shown._suspend_for({"suspend": True}))
+        client.suspend.assert_not_called()
+        with mock.patch("builtins.input", return_value="y"):
+            self.assertIn("stopped the model", shown._suspend_for({"suspend": True}))
+        client.suspend.assert_called_once_with("0123456789ABCDEF")
+        self.assertEqual(shown._suspend_for({"suspend": True}), "")    # once for the calls of a round
+        client.suspend.side_effect = chat.GatewayError("busy", 409)
+        shown.suspended = False
+        with mock.patch("builtins.input", return_value="y"):
+            self.assertEqual(shown._suspend_for({"suspend": True}), "not suspended: busy")
 
     def test_events_are_shown_only_when_asked_for(self):
         out = io.StringIO()

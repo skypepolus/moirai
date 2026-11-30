@@ -241,7 +241,7 @@ happen, and prints a timer or alarm that wakes the model in the conversation. `/
 `/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
 and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the variable that holds a bearer token.
 
-**Tools for coding (Qwen models).** `--workspace DIR` gives the model four tools that run on the client's machine, in
+**Tools for coding (Qwen models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
 `DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):
 
 | tool | does | asks you |
@@ -249,13 +249,24 @@ and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the vari
 | `read_file` | a file, whole or by line range (a long one in parts) | no |
 | `search` | a regular expression in the text files, or the files that match a glob (`.git`, `node_modules`, ... skipped) | no |
 | `edit_file` | replaces one exact piece of text (it must occur once), or creates a file | yes, with the diff |
-| `run_command` | a shell command in `DIR`, with a timeout (60 s, at most 600) and capped output | yes |
+| `run_command` | a shell command in `DIR`, with a timeout (60 s, at most 600) and capped output; `suspend: true` asks for the model to be stopped meanwhile (below) | yes |
+| `memory_status` | the free memory of the machine **the model runs on** (the gateway's), as a percentage and a level | no |
 
 Files must lie inside `DIR` (symbolic links are resolved first). A command is **not** confined: it is a shell command
 with your rights, which is why it, like an edit, is approved by you: `y`, `n`, or `a` to approve that tool for the rest
 of the session. `--yes` approves them all; without it and without a terminal (messages on standard input) an edit or
-command is refused, and the model is told so. `--read-only` offers only `read_file` and `search`. The model's tool
+command is refused, and the model is told so. `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
 loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
+
+**The model can decide to be suspended.** A long command (a full build, a large test suite) can need the memory the model
+holds. The model reads `memory_status` and, if it is low, runs the command with `suspend: true`. Its tool description
+says to do so only for commands that take minutes, because restarting the model costs a load and a prefill of the
+conversation. The client decides whether to do it (`--suspend`): `auto` (the default) only when the gateway's memory is
+at warning or critical and the command's timeout is at least 30 s, `ask` to ask you each time, `never`. When it does, it
+asks the gateway to suspend the conversation (below) before the command starts, and the next request, which carries
+the result, starts the model again. Whatever it decided, the model is told in the command's result
+(`[suspend declined: ...]` or `[the gateway stopped the model ...]`); a suspend you were asked about shows in the
+approval line.
 
 The conversation stays open in the gateway while the client runs, because a gateway holds one at a time and delivers a
 wake-up only into the open one; `/quit` releases it (`--keep` leaves it open). Another client's open conversation is
@@ -491,6 +502,10 @@ The Python gateway exposes an opt-in incremental handoff API:
 - `GET /v1/moirai/session` reports the active conversation, title, model and
   engine session ID, or `null`.
 - `POST /v1/moirai/sessions/<id>/release` cleanly shuts down and releases it.
+- `POST /v1/moirai/sessions/<id>/suspend` stops the engine of the open conversation while it waits for the results of the
+  client's tool calls (HTTP 409 at any other time, or when a request is running); the next request starts it again
+  (see "Client-owned tools in a managed conversation" and `client_tool_idle_seconds`). `GET /v1/moirai/session` reports
+  the gateway machine's `memory` (`free_percent` and `level`: normal, warning, critical) in both gateways.
 - `POST /v1/moirai/sessions/<id>/title` with `{"title":"My chat"}` changes its
   title; use an empty string to clear it.
 - Include `"moirai_session_id": "new"` or an existing ID in a chat completion,

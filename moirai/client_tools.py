@@ -3,7 +3,8 @@
     read_file     a file of the workspace, whole or by lines
     search        a regular expression in the workspace's text files, or the files that match a glob
     edit_file     replace one exact piece of text in a file (or create a file)
-    run_command   a shell command in the workspace
+    run_command   a shell command in the workspace (the model may ask for itself to be suspended while it runs)
+    memory_status the free memory of the machine the model runs on (what the model decides to suspend by)
 
 Files are confined to the workspace (symbolic links are resolved first). A command is not confined: it is a shell
 command, run with the client user's rights, so it, like an edit, is for the user to approve. Everything here uses only
@@ -31,7 +32,9 @@ MAX_TIMEOUT = 600
 SKIPPED_DIRECTORIES = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
                        ".pytest_cache", "build", "dist"}
 
-READ_ONLY = ("read_file", "search")
+MIN_SUSPEND_SECONDS = 30    # a command that cannot run this long is not worth restarting the model for
+
+READ_ONLY = ("read_file", "search", "memory_status")
 
 SCHEMAS = {
     "read_file": {
@@ -65,8 +68,18 @@ SCHEMAS = {
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string", "description": "the shell command"},
             "timeout": {"type": "integer", "description": "seconds to wait (default %d, at most %d)"
-                                                          % (DEFAULT_TIMEOUT, MAX_TIMEOUT)}},
+                                                          % (DEFAULT_TIMEOUT, MAX_TIMEOUT)},
+            "suspend": {"type": "boolean", "description": "true: the gateway stops the model while the command runs "
+                        "and starts it again afterwards, which frees the model's memory for the command. Only for a "
+                        "command that runs for minutes (a full build, a big test suite, a benchmark) and only when "
+                        "memory_status shows that memory is low: restarting the model takes a while, so never for a "
+                        "short command. The client may decline; the result says so."}},
             "required": ["command"]}},
+    "memory_status": {
+        "description": "The free memory of the machine the model itself runs on (not the one the commands run on), "
+                       "as a percentage and a level: normal, warning or critical. Call it before you decide whether "
+                       "a long command should be run with suspend.",
+        "parameters": {"type": "object", "properties": {}}},
 }
 
 
@@ -86,6 +99,7 @@ class Workspace:
         if not self.root.is_dir():
             raise ToolError("%s is not a directory" % root)
         self.read_only = read_only
+        self.memory = None    # a function that gives the gateway's memory as text (the chat client sets it)
 
     def tools(self):
         return definitions(self.read_only)
@@ -208,9 +222,16 @@ class Workspace:
             raise ToolError("old_text occurs %d times in %s: include more lines around it" % (count, path))
         return full, text.replace(old_text, new_text, 1), False
 
-    def run_command(self, command, timeout=None):
+    def memory_status(self):
+        if self.memory is None:
+            raise ToolError("the gateway's memory is not available here")
+        return self.memory()
+
+    def run_command(self, command, timeout=None, suspend=None):
         if not isinstance(command, str) or not command.strip():
             raise ToolError("command must be a non-empty string")
+        if suspend is not None and not isinstance(suspend, bool):
+            raise ToolError("suspend must be true or false")    # what it asks for is the client's to do, before this
         seconds = min(_bound(timeout, DEFAULT_TIMEOUT, "timeout"), MAX_TIMEOUT)
         process = subprocess.Popen(command, shell=True, cwd=self.root, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -229,7 +250,8 @@ class Workspace:
     def describe(self, name, arguments):
         """What the user is asked to approve: one line, then (for an edit) the change."""
         if name == "run_command":
-            return "run: %s" % arguments.get("command", ""), ""
+            return "run: %s%s" % (arguments.get("command", ""),
+                                  "   [asks to suspend the model meanwhile]" if arguments.get("suspend") is True else ""), ""
         if name == "edit_file":
             try:
                 full, text, created = self._planned(arguments.get("path"), arguments.get("old_text"),

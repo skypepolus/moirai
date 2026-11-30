@@ -96,8 +96,17 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_a_read_only_workspace_offers_and_runs_only_the_reading_tools(self):
         reading = Workspace(self.root, read_only=True)
-        self.assertEqual([tool["function"]["name"] for tool in reading.tools()], ["read_file", "search"])
+        self.assertEqual([tool["function"]["name"] for tool in reading.tools()], ["read_file", "search", "memory_status"])
         self.assertIn("no tool run_command", reading.call("run_command", {"command": "true"}))
+
+    def test_suspend_is_checked_and_shown_to_the_user_and_the_memory_comes_from_the_client(self):
+        self.assertIn("suspend must be true or false",
+                      self.workspace.call("run_command", {"command": "true", "suspend": "yes"}))
+        self.assertEqual(self.workspace.call("run_command", {"command": "true", "suspend": True}), "exit code 0\n")
+        self.assertIn("asks to suspend", self.workspace.describe("run_command", {"command": "make", "suspend": True})[0])
+        self.assertIn("not available", self.workspace.call("memory_status", {}))
+        self.workspace.memory = lambda: "gateway memory: 9% free (warning)"
+        self.assertEqual(self.workspace.call("memory_status", {}), "gateway memory: 9% free (warning)")
 
     def test_bad_calls_are_results_not_exceptions(self):
         self.assertIn("no tool frob", self.workspace.call("frob", {}))
