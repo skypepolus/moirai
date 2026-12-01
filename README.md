@@ -4,7 +4,7 @@ Coordinator, interface and UI.
 
 The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
+[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) is the design (not yet built) of the gateway's own protocol over a Unix socket, which an OpenAI-compatible proxy would translate to. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Run
 

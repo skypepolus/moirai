@@ -1,0 +1,372 @@
+# Moirai native protocol
+
+Status: **design, version 1. Nothing here is implemented.** It is the first step of the plan in the root `TODO.md`
+("The OpenAI compatibility layer as a separate proxy"): the gateway keeps one lean protocol of its own, and an
+OpenAI-compatible proxy, a separate program, translates to it. Until the gateways serve this protocol, the HTTP
+endpoints described in [README.md](README.md) are the only interface, and no OpenAI-specific behaviour should be added to
+them.
+
+This is not the engine protocol (Moirae's control bytes between a frontend and a backend, in
+[Ananke's PROTOCOL.md](../ananke/docs/PROTOCOL.md)). That one stays inside the gateway. This one is what the gateway
+offers its clients: the proxy, `moirai-chat`, the ananke dashboard and anything else on the same machine.
+
+Parts marked **new** have no counterpart in today's endpoints and need gateway work; everything else carries over a
+behaviour that exists, in the Python and the C gateway alike (`moirai/server.py`, `moirai/coordinator.py`; `src/main.c`,
+`src/coord.c`). Section 11 lists the new parts together.
+
+## 1. Goals and non-goals
+
+Goals:
+
+- Smaller gateways: no HTTP parser, no CORS, no bearer tokens, no OpenAI message, `tool_calls`, finish-reason or error
+  shapes, no server-sent events.
+- One request, one stream of typed events, so that a proxy, a terminal client and the dashboard read the same thing.
+- Nothing that only the OpenAI shape needs. A stateless client's replayed transcript, its `tool_call_id`s, its choice of
+  `tool_choice` and its HTTP status codes are the proxy's business.
+- Both gateways serve it identically, so that one set of recorded exchanges tests both (section 12).
+
+Non-goals for version 1: sampling parameters (the gateway decodes greedily), cancelling a reply (section 4), token
+usage counts (open question, section 13), several requests at once on one connection, any network transport.
+
+## 2. Transport
+
+A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway in place of a TCP port.
+
+- **Path.** `$MOIRAI_PATH/run/moirai.sock` (`MOIRAI_PATH` defaults to `~/.moirai`), or the configuration's `socket`.
+  The directory is created with mode `0700`, the socket has mode `0600`. A socket path may hold 103 bytes on macOS, so a
+  gateway whose path is longer **refuses to start** with a message that says so (the sandbox registry already checks this
+  for the engines' sockets: `SOCKET_LIMIT`, `socket_path_too_long`).
+- **One gateway per socket.** A gateway takes an exclusive `flock` on `<socket>.lock` first, then removes a stale socket
+  file and binds. A held lock means another gateway runs: start-up fails, and the socket is left alone. The file is removed
+  at a clean shutdown.
+- **Who may connect.** The gateway checks every accepted connection's peer with `getpeereid` (`LOCAL_PEERCRED`) and
+  closes one whose effective user is not its own. The modes above are the first line, this is the second; there is no token
+  and no origin, because a web page cannot open a Unix socket. Any client that gets in may use every operation, so
+  anything that listens on the network (the proxy) decides what it passes on (section 10).
+- **Threads.** One connection, one thread, as the C gateway does for TCP now. The generation lock and the queue
+  (`queue_limit`, `queue_wait`) are as they are.
+- **Remote use.** The socket is local. Another machine reaches it through the proxy, or through `ssh -L` forwarding of the
+  socket, not directly. (`moirai-chat` works from another machine today; after the move it needs one of these.)
+
+## 3. Frames
+
+Both directions carry **frames**: a 4-byte unsigned length in network byte order (big endian), then that many bytes of
+one UTF-8 JSON object. The length is 1 to 33,554,432 (32 MiB, which holds a request with the 16 pictures and videos the
+gateway accepts). A frame that is empty, longer, or not a JSON object gets an `invalid_frame` error (if the length was the
+fault, before the body is read) and the connection is closed.
+
+A length prefix rather than a line was chosen so that the gateway can refuse an oversized request before it reads or
+allocates it, and never scans a 32 MiB base64 picture for a newline. The cost is that `nc` cannot talk to it; a small
+`moirai-native` command (send one JSON file, print the frames) is part of the work of section 11.
+
+Every frame is an object. A reader **ignores keys and event types it does not know**, which is how version 1 can grow
+without a version 2.
+
+## 4. Exchanges
+
+A connection carries **one exchange**:
+
+1. The client sends one **request** frame within 10 seconds of connecting (else `timeout` and close).
+2. The gateway answers, and closes the connection after its last frame:
+   - an operation that answers once is **unary**: one reply frame;
+   - an operation that answers over time is **streaming**: event frames, then exactly one **terminal** frame.
+
+A client has no further frames to send. Anything it sends after the request is ignored by a version 1 gateway.
+
+**Closing the connection detaches.** A client that closes (or dies) during a `turn` does not stop the model: the gateway
+finishes the reply and records it, as it drains a disconnected HTTP client today (`disconnects_drained`), so that the
+conversation stays usable; the events are discarded. A new `turn` on that conversation waits behind it in the queue.
+`events.subscribe` and `approval.request` end when the client closes (their sections say what that means).
+
+**Cancel.** A reply cannot be stopped today (README, "Limits": the engine has no interrupt). Version 1 therefore has no
+cancel, and `hello` says `"cancel": false`. The request `{"v": 1, "op": "cancel"}` is **reserved**: a gateway that cannot do
+it answers `unsupported`, and a proxy that sees `cancel: true` in `hello` may send it as a frame on the exchange's own
+connection after the request. The proxy maps an OpenAI client that goes away to a detach.
+
+**Request frame.** `{"v": 1, "op": "<name>", ...}`. `v` is the protocol version the client speaks. A gateway that does not
+speak it answers `unsupported_version` with `"supported": [1]` (`hello` is how a client learns this first).
+
+**Unary reply.** `{"ok": true, ...}` or `{"ok": false, "error": {...}}`.
+
+**Streaming exchange.** Every frame has `"event": "<type>"`. A failure is **always** an `error` frame, also one before the
+first event (an `error` is a terminal frame). That lets a proxy that has not yet written an HTTP status choose one from the
+error; after the first event it can only end the stream.
+
+## 5. Errors
+
+`{"event": "error", "error": {...}}` in a stream, `{"ok": false, "error": {...}}` in a unary reply. The object has `code`
+(from the table) and `message` (a sentence for a person), and may have more fields.
+
+| `code` | Means | Extra fields | Today's HTTP |
+| --- | --- | --- | --- |
+| `invalid_request` | a field is missing, of the wrong type, out of range, or the combination is refused | `param` | 400 |
+| `context_length_exceeded` | the prompt does not fit the model's context (compaction, where configured, did not or could not help) | | 400 with that `code` |
+| `invalid_frame` | the frame is empty, too long, or not a JSON object | | (none) |
+| `unsupported_version` | the gateway does not speak `v` | `supported` | (none) |
+| `unsupported` | an operation or option the gateway does not have (`cancel`, a feature `hello` lacks) | | 404 / 400 |
+| `not_found` | an unknown model, conversation or approval | `param` | 404 |
+| `conversation_busy` | the conversation is open in another process or gateway (ownership), is not waiting for tool results when `suspend` asks, or otherwise cannot take the request now | | 409 |
+| `conflict` | `expect_messages` did not match (section 7.5) | `messages` (what it has) | (none) |
+| `queue_full` | the generation queue is full | `retry_after` (seconds) | 429 |
+| `busy` | the request waited its `queue_wait` and was not admitted, or the engine cannot be reached now | `retry_after` | 503 |
+| `engine_failed` | the engine stopped or failed while generating (`CAN`) or refused for another reason | | 502 |
+| `shutting_down` | the gateway is stopping | | 503 |
+| `timeout` | the client sent no request in time | | (none) |
+| `internal` | anything else | | 500 |
+
+A `message` is for display and may change; a client keys on `code`. Neither a prompt, a reply, a tool argument nor a tool
+result appears in an error, as the metrics do not either.
+
+## 6. Identifiers and shared shapes
+
+- **Conversation ID.** 16 hexadecimal digits. The gateway writes them in capitals and accepts either case. The word `new`
+  asks for a fresh one.
+- **Model ID.** The configured model's ID, as `GET /v1/models` lists them. `model` may be omitted where a request names a
+  new conversation or none: the configured default is used, as now. A conversation's later turns must name its model
+  (today's rule for managed requests), because a different one is a switch with replay.
+- **Content.** A string, or an array of parts: `{"type": "text", "text": "..."}`,
+  `{"type": "image", "url": "data:image/png;base64,..."}` and `{"type": "video", "url": "data:video/mp4;base64,..."}`.
+  Pictures and videos are accepted in user messages of a model whose `capabilities.vision` is true, as now (at most 16 of
+  them, 2 videos, 16 MiB each; data URLs only). The characters a picture marker is made of are removed from text, as
+  `images.clean` does today, and no content can make a protocol control segment.
+- **Message.** `{"role": "system" | "user" | "assistant" | "tool", "content": Content, ...}`. An assistant message may have
+  `tool_calls`: `[{"id": "call_...", "name": "...", "arguments": {...}}]` (`arguments` is an object, not a string of
+  JSON). A `tool` message has `call`, the `id` of the call it answers. There is no `developer` role: the proxy sends
+  `system`, which is how both gateways treat it today.
+- **Tool definition.** `{"name", "description", "parameters"}` (`parameters` is a JSON Schema object). The OpenAI
+  `{"type": "function", "function": {...}}` wrapper is the proxy's.
+- **Tool results.** Each result's `content` is at most 256 KiB, as now.
+
+## 7. `turn`: one reply
+
+The one streaming operation that runs the model.
+
+### 7.1 Request
+
+```json
+{"v": 1, "op": "turn",
+ "model": "qwen3.8-27b-q4_k_m",
+ "conversation": "new",
+ "history": [{"role": "system", "content": "You are terse."}],
+ "input": {"role": "user", "content": "Hello"},
+ "tools": [{"name": "read_file", "description": "...", "parameters": {"type": "object"}}],
+ "thinking": true, "effort": "medium",
+ "expect_messages": 12}
+```
+
+| Field | |
+| --- | --- |
+| `model` | as in section 6 |
+| `conversation` | `"new"`, an ID, or **absent** for an unmanaged turn (7.2) |
+| `history` | **new.** Messages that come before `input`: the whole earlier transcript of an unmanaged turn, or the seed of a `new` conversation. Not allowed with an ID |
+| `input` | what is new: one `user` message, or, for a conversation whose last reply called client tools, `{"role": "tool_results", "results": [{"call": "call_...", "content": "..."}]}`, **all** of the calls' results and nothing else |
+| `tools` | the client's own tools (a model with `capabilities.client_tools`). Empty or absent: none. There is no `tool_choice`: the proxy drops `none` by sending no tools, and the gateway does not force a call |
+| `thinking`, `effort` | for a model with `capabilities.reasoning_control`; `effort` is `low`, `medium` or `xhigh`; the others ignore them. As today, a conversation keeps the effort of its first turn |
+| `expect_messages` | **new.** With an ID: the turn is refused with `conflict` unless the conversation has exactly this many canonical messages now |
+
+### 7.2 Managed and unmanaged
+
+A **managed** turn (`conversation` is `new` or an ID) is what `moirai_session_id` is today: the gateway keeps the
+conversation record, and its history search, compaction, MCP orchestration, wake-ups, replay on another model and
+checkpointed resume all apply. It takes one `input` and, for `new`, an optional `history`.
+
+An **unmanaged** turn has no `conversation`. It is today's plain request: the gateway keeps no record and applies none of
+those (as `compaction` with `managed_only`, history memory and MCP orchestration already refuse or skip a plain
+request); it renders `history` plus `input` and reuses the live engine session when that equals what the session already
+holds, so a client that replays an extending transcript still gets the cheap path. Every refusal of today's plain path
+carries over.
+
+This is what lets the proxy be built in steps: its first version maps **every** OpenAI request to one unmanaged turn
+(`messages[:-1]` as `history`, the last as `input`) and changes no behaviour; its second maps a client's stateless
+requests onto managed conversations (section 9).
+
+**New for a `new` conversation: `history`.** Today a managed turn takes one user message and no system message (the
+default prompt comes from `MOIRAI_DEFAULT_SYSTEM_FILE`), so a proxy cannot start a conversation from a transcript it
+chooses to keep. With `history` the gateway records those messages as the conversation's canonical start, **without**
+running them, and the engine reads them as part of the first turn's prompt (the replay that a model switch already uses). A
+`system` message in `history` replaces the default prompt. `history` needs the model's template to be one the gateway can
+render from roles and text alone (`REPLAY_STYLES`); otherwise `unsupported`.
+
+### 7.3 Events
+
+All events come in this order: `started`, then any mix of `progress`, `warning`, `reasoning`, `text` and `tool_call`, then
+one terminal frame, `end` or `error`.
+
+| Event | Fields | |
+| --- | --- | --- |
+| `started` | `conversation`, `model` | first, for a managed turn only (today's `X-Moirai-Session-Id`). The proxy records the ID here |
+| `progress` | `kind: "compaction"`, `phase`, `mode`, `part`, `parts`, `tokens`?, `seconds` | the fields of today's `compaction_progress` (`summarizing`, `starting`, `reading`, `done`, `failed`); today an SSE comment |
+| `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
+| `reasoning` | `text` | the model's thinking, for a model that has a thinking mode, **new**: today the stream carries `<think>` and `</think>` as text and the client splits at `</think>`. The gateway knows whether the prompt it rendered ended inside an open `<think>` and tracks the boundary, so no client needs to |
+| `text` | `text` | the answer |
+| `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (7.6) |
+| `end` | `finish`, `conversation`?, `messages`? | terminal |
+| `error` | `error` | terminal, section 5 |
+
+`finish` is `stop` (the model ended its reply), `length` (the context ended it: today `ETB`) or `tool_calls` (the reply
+ends in the calls above, which the client runs; its next turn is their results). A reply that ends with the engine's `CAN`
+is an `error` with `engine_failed`, not an `end`. For a managed turn `end` also gives `conversation` and `messages`, the
+number of canonical messages the conversation holds now, which is what `expect_messages` of the next turn compares with.
+(The gateway counts its canonical form, in which an assistant message that called tools is two records; a client cannot
+derive the number, and need not.)
+
+Frames are written as the engine produces text, with no buffering beyond what the engine's own output pieces are.
+
+### 7.4 Admission
+
+A turn waits in the queue as a request does today. It is refused before any event with `queue_full` (the queue is full) or
+`busy` (it waited `queue_wait` and was not admitted), both with `retry_after`. A managed turn on a conversation another
+process has open is `conversation_busy`.
+
+### 7.5 What the proxy can rely on
+
+- A conversation grows only at the end, by turns, and a turn's `end` says how long it now is. `expect_messages` makes an
+  append conditional on that length, so that a proxy never adds to a conversation someone else (a second proxy, a client
+  of the dashboard) changed.
+- An interrupted or failed turn leaves the conversation with a pending user turn, which blocks automatic resume and
+  switching models, as today (README, "Session ownership and handoff").
+
+## 8. The other operations
+
+All are unary unless said otherwise.
+
+### 8.1 Gateway
+
+- **`hello`** `{"v": 1, "op": "hello"}` ->
+  `{"ok": true, "protocol": [1], "gateway": {"implementation": "python" | "c", "version": "..."},
+  "features": {"cancel": false, "history_seed": true, "unmanaged_turns": true, "events": true, "approvals": true},
+  "limits": {"frame_bytes": 33554432, "tool_result_bytes": 262144}}`. The only operation that works whatever `v` says.
+- **`models`** -> `{"ok": true, "default": "...", "models": [{"id": "...", "capabilities": {...}}]}`. `capabilities` is
+  `chat_templates.capabilities` as today: `client_tools`, `mcp_orchestration`, `history_memory`, `compaction`,
+  `reasoning_control`, `vision` (the C gateway serves the same).
+- **`ready`** `{"model"?}` -> today's readiness: `{"ok": true, "ready": bool, "status": "ready" | "not_loaded" |
+  "suspended" | "unhealthy" | "generating" | "busy", "model", "configured"}`. A model that is not ready is not an error.
+- **`metrics`** -> `{"ok": true, "metrics": {...}}`, the aggregate counters of `GET /v1/moirai/metrics`, with the same
+  rule that they never hold prompts, replies, arguments or results.
+- **`session.current`** -> `{"ok": true, "session": {...} | null}`: the open conversation, its model, engine session,
+  title, whether it is managed and suspended, the engine's process tree and the machine's memory.
+
+### 8.2 Conversations
+
+- **`conversation.list`** `{"limit"?}` -> `{"ok": true, "conversations": [{"id", "title", "model", "messages", "modified",
+  "status", "active"}]}`, newest first, `limit` 1 to 500 (default 50): `conversation_api.listing`.
+- **`conversation.get`** `{"id"}` -> `{"ok": true, "id", "title", "model", "status", "active", "modified", "messages":
+  [{"role", "content"}]}`. These are the gateway's **canonical records**: its roles include `tool_calls` (the JSON of the
+  calls) and the system prompt it added, which is not the `history` form of section 6.
+- **`conversation.title`** `{"id", "title"}`: sets it (the open conversation only).
+- **`conversation.release`** `{"id"}`: closes the open conversation cleanly, so another process may take it.
+- **`conversation.suspend`** `{"id"}`: stops the engine of the open conversation while its client runs the tools of the
+  last reply (it must be waiting for their results; else `conversation_busy`). The next `turn` starts it again, from the
+  engine's checkpoint where it has one. Suspending a suspended conversation is fine.
+
+An unknown or invalid ID is `not_found`. `release`, `suspend` and `title` on a conversation this gateway does not have open
+are `conversation_busy`, as today's 409.
+
+### 8.3 `events.subscribe` (streaming)
+
+`{"v": 1, "op": "events.subscribe", "conversation"?: "<ID>"}`. The first frame is `{"event": "subscribed"}` (the
+subscription exists from that moment, so a client may act at once and not miss the result). Then one frame per gateway
+event until the client closes:
+
+`{"event": "gateway", "sequence": 12, "time": "...", "type": "tool_call", ...}`
+
+The fields besides `event` are today's event objects, unchanged, so the dashboard's code for them carries over. `type` is one
+of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result` (a tool the
+gateway runs for the model: arguments and results are cut at a few KiB, with `truncated`), `compaction_progress`,
+`suspended`, `approval_request` and `approval_decided`. `conversation` filters. `sequence` rises by one per event for the
+gateway as a whole, so a gap shows that a slow reader lost the oldest events (the queue keeps 256); there is no replay in
+version 1.
+
+### 8.4 Approvals
+
+A client that runs the model's tools on its own machine (`moirai-chat`) asks, before an edit or a command, whether it may
+run; the dashboard or another client answers. Today's poll (`wait`, a 60-second abandonment timer) goes away:
+
+- **`approval.request`** (streaming) `{"conversation", "tool", "summary", "detail"?, "can_suspend"?}`. Frames: `{"event":
+  "pending", "approval": {"id", "conversation", "tool", "summary", "detail", "can_suspend", "state": "pending"}}`, then
+  the terminal `{"event": "decided", "approval": {..., "state": "approved" | "denied" | "suspend" | "withdrawn", "by"}}`.
+  **Closing the connection while it is pending withdraws it**, which is what an abandoned client and a client that
+  answered at its own terminal ("both") both are. `summary` is cut at 2,000 bytes, `detail` at 8,000, `tool` at 64; at most
+  64 are pending (`queue_full` beyond).
+- **`approval.list`** -> `{"ok": true, "approvals": [...pending...]}`.
+- **`approval.decide`** `{"id", "decision": "approve" | "deny" | "suspend" | "withdraw", "by"?}` -> `{"ok": true,
+  "approval": {...}}`. The first decision wins; a second one is `conflict` with the standing `approval`. `suspend`
+  approves and has the model stopped while the command runs.
+
+## 9. How the proxy uses it
+
+The proxy is outside this protocol's scope, and its own document follows its first version. What the protocol must let it
+do, and does:
+
+- **OpenAI request to a turn.** `messages[:-1]` to `history`, the last to `input` (or a `tool` message to `tool_results`,
+  with every result of the preceding assistant message's calls), `tools` unwrapped, `chat_template_kwargs.enable_thinking`
+  and `reasoning_effort` to `thinking` and `effort`, `stream: false` by reading to `end`.
+- **Reply back.** `text` to `content`, `reasoning` to its own field or the `<think>` text a client expects, `tool_call` to
+  `tool_calls` (arguments serialised), `finish` to `finish_reason`, `error` to a status by section 5's last column.
+- **Stateless to managed.** The proxy fingerprints the messages it sent to a conversation and the ones it received, and a
+  request whose prefix matches continues that conversation with only its new tail; otherwise it starts a `new`
+  conversation with `history`, or goes unmanaged. `expect_messages` and `end.messages` keep the mapping honest.
+- **Filtering a replayed transcript.** The proxy chooses what goes into `history` and what is left out, by a stable rule
+  (once dropped, always dropped, so the text the model sees only grows at its end and the KV cache stays valid). A tool call
+  and its result are kept or dropped together. The gateway sees only what it is given and does not know that anything was
+  left out.
+- **What stays off the network.** See section 10.
+
+## 10. Security
+
+- Reaching the socket needs the gateway's own user (modes, directory, peer check). Within that, every operation is open.
+- The proxy is the one place that listens on the network. It exposes `/v1/chat/completions`, `/v1/models` and a health
+  check and **nothing else of this protocol** unless its operator turns it on, and then behind its own authentication:
+  `conversation.*`, `events.subscribe`, `approval.*`, `metrics` and `session.current` reveal the history, and an approval
+  answer lets a command run on a client's machine. The rule that today's gateway applies to a browser page's origin becomes
+  "the proxy does not forward these without a token".
+- The bearer token, the allowed origins and `Access-Control-*` leave the gateways with HTTP. TLS, if wanted, is the proxy's.
+- Prompts, replies and tool data do not appear in errors, logs or metrics, as now.
+
+## 11. What is new
+
+Gateway work that no endpoint has today, all small beside the HTTP it replaces:
+
+1. The socket, its lock, mode and peer check (section 2), and the 103-byte path check.
+2. Frames and exchanges (3, 4), the `error` table (5), `hello` and versions.
+3. `turn`: `history` for a `new` conversation (7.2), `expect_messages` and `end.messages`, the typed `reasoning`, `warning`
+   and `progress` events, `tool_call` arguments as objects, tools without the OpenAI wrapper.
+4. `approval.request` as a stream whose close withdraws it (8.4).
+5. A `moirai-native` command to send a request and print the frames (3).
+
+Everything else is a re-serialisation of what the coordinator already yields (`session`, `text`, `control`, `warning`,
+`client_tool_call`, `end`; `compaction_progress` and the other bus events), so the coordinators change little: the new code is
+the front of each gateway.
+
+## 12. Testing
+
+One set of recorded exchanges, as files of `request frame -> expected frames` (with the fake engine of `tests/fake_moirae.py`,
+which both gateways' tests already drive), runs against the Python and the C gateway, as `tests/test_parity.py` and
+`tests/test_registry_parity.py` already hold the two together. It covers: every operation; each error `code`; a managed
+turn across tool calls and results; a `new` conversation with `history`; `expect_messages` conflict; a compaction's
+`progress`; a detach (a client that closes mid-reply, then a second turn); frame limits (empty, over 32 MiB, not an object,
+no request); a peer that is not the user (where a test can arrange one); and a second gateway on the same socket.
+
+## 13. Open questions
+
+1. **Usage counts.** OpenAI clients read `usage` (prompt and completion tokens). The gateway counts neither per reply
+   today. A `usage` field in `end` would need the engine's counts; until then the proxy answers without it.
+2. **A `status` event** (queued at position N, loading the model, reading the prompt) would let a proxy answer slow
+   requests sensibly. The gateway knows these and does not publish them. Not in version 1.
+3. **Cancel.** Needs an engine interrupt (Moirae has none); then `hello` says `cancel: true`.
+4. **More than one request on a connection** (frames with an `id`). Not needed while a connection is cheap, which on
+   `AF_UNIX` it is. The "ignore what you do not know" rule leaves room.
+5. **`conversation.get` for a long conversation** returns it whole, as `GET` does today. Paging by `after` and `limit` can
+   be added without changing the reply for those that fit.
+6. **The `reasoning` boundary** for a model whose template does not open `<think>` itself needs a check per template; the
+   catalog says which have a thinking mode (`reasoning_control`).
+7. **Linux.** `getpeereid` is the BSD and macOS call; Linux has `SO_PEERCRED`. The project targets macOS, and the check
+   is one function either way.
+
+## 14. Order of work
+
+As in the root `TODO.md`: this document; the native endpoint **beside** the OpenAI one in both gateways, with the recorded
+exchanges of section 12; the proxy in Python on top of it (first one unmanaged turn per OpenAI request, with the existing
+OpenAI tests run against it; then the stateless-to-managed mapping and the transcript filter); `moirai-chat` and the
+dashboard to the socket; the OpenAI endpoints out of the gateways once the dashboard starts the proxy by default; then the
+proxy in C.
