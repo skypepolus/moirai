@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -251,6 +253,103 @@ class ToolTests(unittest.TestCase):
                         scenario(fixture, Path(workspace).resolve())
                 finally:
                     fixture.close()
+
+    EDIT = ("<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n<parameter=old_text>\nold\n</parameter>\n"
+            "<parameter=new_text>\nnew\n</parameter>\n</function>")
+
+    @staticmethod
+    def answering(fixture, decision, seen):
+        """A thread that answers the first question the gateway is asked, as the dashboard would."""
+        def run():
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(fixture.url + "/v1/moirai/approvals") as response:
+                    pending = json.loads(response.read())["approvals"]
+                if pending:
+                    seen.append(pending[0])
+                    request = urllib.request.Request(
+                        fixture.url + "/v1/moirai/approvals/" + pending[0]["id"],
+                        json.dumps({"decision": decision, "by": "dashboard"}).encode(),
+                        {"Content-Type": "application/json"})
+                    urllib.request.urlopen(request).close()
+                    return
+                time.sleep(0.1)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    def test_the_dashboard_can_answer_the_question_whether_a_tool_may_run(self):
+        for decision, applied in (("approve", "new\n"), ("deny", "old\n")):
+            def scenario(fixture, workspace, decision=decision, applied=applied):
+                (workspace / "f.txt").write_text("old\n")
+                seen = []
+                thread = self.answering(fixture, decision, seen)
+                code, out, err = run_chat(fixture, ["change it", "/quit"], "--model", "qwen", "--workspace",
+                                          str(workspace), "--approvals", "gateway")    # no terminal: only the gateway can
+                thread.join(10)
+                self.assertEqual(code, 0, err)
+                self.assertEqual((workspace / "f.txt").read_text(), applied)
+                self.assertEqual((seen[0]["tool"], seen[0]["summary"], seen[0]["can_suspend"]),
+                                 ("edit_file", "edit f.txt", False))
+                self.assertIn("-old", seen[0]["detail"])    # the dashboard sees the change
+                self.assertIn("waiting for an answer from the dashboard", out)
+                if decision == "deny":
+                    self.assertIn("[not approved]", out)
+            self.each([self.EDIT], scenario)
+
+    def test_the_dashboard_can_approve_a_command_and_have_the_model_stopped_meanwhile(self):
+        command = "<function=run_command>\n<parameter=command>\necho built\n</parameter>\n</function>"
+
+        def scenario(fixture, workspace):
+            seen = []
+            thread = self.answering(fixture, "suspend", seen)
+            code, out, err = run_chat(fixture, ["build it", "/quit"], "--model", "qwen", "--workspace",
+                                      str(workspace), "--approvals", "gateway")
+            thread.join(10)
+            self.assertEqual(code, 0, err)
+            self.assertTrue(seen[0]["can_suspend"])
+            self.assertIn("the gateway stopped the model while this runs", out)
+            self.assertIn("built", out)
+        self.each([command], scenario)
+
+    def test_with_both_the_first_answer_wins(self):
+        import pty
+
+        def at_a_terminal(fixture, workspace, typed):
+            master, slave = pty.openpty()
+            try:
+                if typed:
+                    os.write(master, b"change it\ny\n/quit\n")
+                else:
+                    os.write(master, b"change it\n")
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "moirai.chat", "--url", fixture.url, "--model", "qwen", "--workspace",
+                     str(workspace), "--approvals", "both"], stdin=slave, stdout=subprocess.PIPE, text=True, cwd=ROOT)
+                seen, head = [], ""
+                if not typed:
+                    self.answering(fixture, "approve", seen).join(30)
+                    deadline = time.monotonic() + 30
+                    while "answered in the dashboard" not in head and time.monotonic() < deadline:
+                        head += process.stdout.readline()    # what the client says once it has seen the answer
+                    os.write(master, b"/quit\n")    # typed only now: an earlier line would answer the question
+                out, _ = process.communicate(timeout=60)
+                return process.returncode, head + out, seen
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        def scenario(fixture, workspace):
+            (workspace / "f.txt").write_text("old\n")
+            code, out, _ = at_a_terminal(fixture, workspace, typed=True)    # the terminal answers
+            self.assertEqual(code, 0)
+            self.assertEqual((workspace / "f.txt").read_text(), "new\n")
+            self.assertIn("approve? [y]es", out)
+            (workspace / "f.txt").write_text("old\n")
+            code, out, seen = at_a_terminal(fixture, workspace, typed=False)    # the dashboard answers first
+            self.assertEqual(code, 0)
+            self.assertEqual((workspace / "f.txt").read_text(), "new\n")
+            self.assertIn("answered in the dashboard: approved", out)
+        self.each([self.EDIT], scenario)
 
     def test_the_model_can_read_the_memory_of_the_gateways_machine(self):
         def scenario(fixture, workspace):

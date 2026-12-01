@@ -263,6 +263,15 @@ the gateway stop the model while it runs (see below), whether or not the model a
 command's length: it is your choice. (`--yes` and "always" do not ask.) `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
 loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
 
+**Approvals from the dashboard.** `--approvals gateway` (or `both`) sends the question whether an edit or a command may
+run to the gateway, where the dashboard (Tools tab of the window, `v` in the terminal, `ananke_dash.py approvals`) shows
+it with the command or the diff and answers **Approve**, **Approve and stop the model meanwhile** or **Deny**; with
+`both` this terminal asks as well, and the first answer wins. The default is `terminal`: a client takes answers from the
+gateway only when it is asked to, because an answer lets a command run on the client's machine and the gateway is
+reachable by more than its user. With `gateway` a client with no terminal (a script) can be driven from the dashboard.
+There is no time limit: the client waits, and Ctrl-C refuses and withdraws the question. If the gateway cannot take the
+question, `both` falls back to the terminal and `gateway` refuses. Reading is never asked about.
+
 **The model can decide to be suspended.** A long command (a full build, a large test suite) can need the memory the model
 holds. The model reads `memory_status` and, if it is low, runs the command with `suspend: true`. Its tool description
 says to do so only for commands that take minutes, because restarting the model costs a load and a prefill of the
@@ -511,6 +520,15 @@ The Python gateway exposes an opt-in incremental handoff API:
   client's tool calls (HTTP 409 at any other time, or when a request is running); the next request starts it again
   (see "Client-owned tools in a managed conversation" and `client_tool_idle_seconds`). `GET /v1/moirai/session` reports
   the gateway machine's `memory` (`free_percent` and `level`: normal, warning, critical) in both gateways.
+- `/v1/moirai/approvals` relays a client's question whether one of its tool calls may run to the dashboard, or anything
+  else that reaches the gateway: `POST` with `{"conversation", "tool", "summary", "detail", "can_suspend"}` asks (HTTP
+  201 and the approval with its `id`), `GET` lists the pending ones, `GET /v1/moirai/approvals/<id>?wait=S` waits up to S
+  seconds (at most 30) for the answer, and `POST /v1/moirai/approvals/<id>` with `{"decision": "approve" | "deny" |
+  "suspend" | "withdraw", "by": "..."}` answers (`suspend` approves and has the model stopped while the command runs).
+  The first answer wins (a second is HTTP 409 with the approval as it stands). A question the client has stopped polling
+  for (60 seconds) is dropped. The events stream (`/v1/moirai/events`) carries `approval_request` and `approval_decided`.
+  The state lives in memory, so a restarted gateway has none. A request with an `Origin` header is refused unless the
+  origin is allowed, as for the conversations. Both gateways (`tests/test_approvals.py`).
 - `POST /v1/moirai/sessions/<id>/title` with `{"title":"My chat"}` changes its
   title; use an empty string to clear it.
 - Include `"moirai_session_id": "new"` or an existing ID in a chat completion,

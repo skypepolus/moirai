@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .coordinator import (
     BusyError, ContextLengthError, Coordinator, EngineError, QueueFullError, QueueTimeoutError,
 )
-from . import conversation_api, images, model_registry, settings
+from . import approvals, conversation_api, images, model_registry, settings
 from .chat_templates import CATALOG, QWEN3_5_EFFORT, capabilities
 from .config import load as load_config, validate_host
 from .mcp_orchestration import MAX_RESULT_BYTES
@@ -198,6 +198,7 @@ class Handler(BaseHTTPRequestHandler):
     allowed_origins = None
     auth_token_env = None
     events = None  # the EventBus of GET /v1/moirai/events: wake-ups and tool calls
+    approvals = None  # the ApprovalRegistry of /v1/moirai/approvals
     def log_message(self, fmt, *args):
         sys.stderr.write("moirai: " + fmt % args + "\n")
 
@@ -257,6 +258,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"metrics": self.coordinator.metrics()})
         elif path == "/v1/moirai/events":
             self._events()
+        elif path == "/v1/moirai/approvals" or re.fullmatch(r"/v1/moirai/approvals/[0-9A-Fa-f]{16}", path):
+            self._approval(path, None)
         elif path in ("/ready", "/v1/moirai/readiness"):
             self._readiness()
         else:
@@ -275,6 +278,8 @@ class Handler(BaseHTTPRequestHandler):
         title = re.fullmatch(r"/v1/moirai/sessions/([0-9A-Fa-f]{16})/title", path)
         if title:
             return self._set_title(title.group(1))
+        if path == "/v1/moirai/approvals" or re.fullmatch(r"/v1/moirai/approvals/[0-9A-Fa-f]{16}", path):
+            return self._approval(path, self._small_body())
         if path not in ("/v1/chat/completions", "/chat/completions"):
             return self._error(404, "not found")
         return self._chat_completion()
@@ -316,6 +321,46 @@ class Handler(BaseHTTPRequestHandler):
         if found is None:
             return self._error(404, "no such conversation")
         return self._json(200, found)
+
+    def _small_body(self):
+        """The JSON object of a small POST, or None when it is not one."""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 64 * 1024:
+                return None
+            body = json.loads(self.rfile.read(length))
+        except (ValueError, OSError):
+            return None
+        return body if isinstance(body, dict) else None
+
+    def _approval(self, path, body):
+        """Approvals of a client's tool calls (see approvals.py). The answer lets a command run on the client's machine,
+        so a web page's request is refused unless its origin was allowed."""
+        if self.headers.get("Origin") is not None and not (
+                self.allowed_origins is not None and self.headers.get("Origin") in self.allowed_origins):
+            return self._error(403, "approvals are not served to a browser page whose origin is not allowed")
+        if self.approvals is None:
+            return self._error(404, "approvals are not available")
+        key = path.rsplit("/", 1)[1] if path != "/v1/moirai/approvals" else None
+        try:
+            if self.command == "GET":
+                if key is None:
+                    return self._json(200, {"approvals": self.approvals.pending()})
+                wait = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("wait", ["0"])[0]
+                return self._json(200, self.approvals.get(key, float(wait) if wait.replace(".", "", 1).isdigit() else 0))
+            if body is None:
+                return self._error(400, "bad request: a JSON object is required")
+            if key is None:
+                entry = self.approvals.request(body.get("conversation", ""), body.get("tool", ""),
+                                               body.get("summary", ""), body.get("detail", ""),
+                                               body.get("can_suspend", False))
+                return self._json(201, entry)
+            return self._json(200, self.approvals.decide(key, body.get("decision"), body.get("by", "")))
+        except approvals.ApprovalError as error:
+            if error.entry is not None:
+                return self._json(error.status, {"error": {"message": str(error), "type": "moirai_error"},
+                                                 "approval": error.entry})
+            return self._error(error.status, str(error))
 
     def _events(self):
         """Server-sent events of the gateway: a model's wake-up and what it answered, and each tool call and its
@@ -679,6 +724,7 @@ def main(argv=None):
     Handler.coordinator = coordinator
     from .wakeups import EventBus
     Handler.events = EventBus()    # wake-ups and tool calls are published on GET /v1/moirai/events
+    Handler.approvals = approvals.ApprovalRegistry(Handler.events.publish)
     coordinator.events = Handler.events
     scheduler = None
     if config.get("wakeups"):

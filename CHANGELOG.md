@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added (approvals relayed through the gateway)
+
+- **`/v1/moirai/approvals`** in both gateways: a client that runs the model's tools asks whether a command or an edit may
+  run, and the dashboard (or anything that reaches the gateway) answers approve, deny, or approve-and-suspend; the first
+  answer wins; the events stream carries the question and the answer. `tests/test_approvals.py`.
+- **`moirai-chat --approvals terminal|gateway|both`** (default `terminal`: a client opts in to answers from the gateway).
+  With `both` the terminal and the dashboard can each answer; with `gateway` a client without a terminal is driven from
+  the dashboard.
+
 ### Changed (tool results in managed conversations)
 
 - **A managed conversation takes tool results only for the calls of the reply it ends with, all of them.** Results for a

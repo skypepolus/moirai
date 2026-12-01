@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import sys
 import threading
 import time
@@ -48,9 +49,10 @@ HELP = """Commands:
 
 
 class GatewayError(Exception):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, body=None):
         super().__init__(message)
         self.status = status
+        self.body = body
 
 
 def _printable(text):
@@ -78,17 +80,18 @@ class Client:
         try:
             return urllib.request.urlopen(request, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as error:
-            message = error.reason
+            message, body = error.reason, None
             try:
-                message = json.loads(error.read())["error"]["message"]
+                body = json.loads(error.read())
+                message = body["error"]["message"]
             except (ValueError, KeyError, TypeError):
                 pass
-            raise GatewayError(str(message), error.code) from None
+            raise GatewayError(str(message), error.code, body if isinstance(body, dict) else None) from None
         except (urllib.error.URLError, OSError) as error:
             raise GatewayError("cannot reach the gateway at %s: %s" % (self.url, getattr(error, "reason", error))) from None
 
-    def _json(self, method, path, body=None):
-        with self._open(method, path, body, timeout=60) as response:
+    def _json(self, method, path, body=None, timeout=60):
+        with self._open(method, path, body, timeout=timeout) as response:
             try:
                 return json.loads(response.read())
             except ValueError:
@@ -113,6 +116,25 @@ class Client:
     def suspend(self, session_id):
         """Has the gateway stop the model's engine while the client runs the tools it called; the next request starts it."""
         self._json("POST", "/v1/moirai/sessions/%s/suspend" % session_id, {})
+
+    def ask_approval(self, session_id, tool, summary, detail, can_suspend):
+        """Has the gateway keep the question whether `tool` may run, for the dashboard (or anything else that reaches the
+        gateway) to answer; {"id", "state", ...}."""
+        return self._json("POST", "/v1/moirai/approvals", {
+            "conversation": session_id, "tool": tool, "summary": summary, "detail": detail, "can_suspend": can_suspend})
+
+    def poll_approval(self, approval_id, wait=0):
+        return self._json("GET", "/v1/moirai/approvals/%s?wait=%d" % (approval_id, wait), timeout=wait + 60)
+
+    def answer_approval(self, approval_id, decision, by="terminal"):
+        """The answer of this client's own user. A gateway that was answered first says so with HTTP 409 and the
+        approval as it stands; that one is returned."""
+        try:
+            return self._json("POST", "/v1/moirai/approvals/" + approval_id, {"decision": decision, "by": by})
+        except GatewayError as error:
+            if error.status != 409 or not error.body or "approval" not in error.body:
+                raise
+            return error.body["approval"]
 
     def release(self, session_id):
         self._json("POST", "/v1/moirai/sessions/%s/release" % session_id, {})
@@ -247,6 +269,7 @@ class Chat:
         self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
         self.approval = "ask"    # "ask" the user before an edit or a command, or "yes": approve them all
         self.approved = set()    # the tools the user approved for the rest of the session
+        self.approvals = "terminal"    # who answers the question whether a command or edit may run: terminal, gateway, both
         self.suspend_policy = "auto"    # whether to stop the model when it asks, while a command runs: auto, ask or never
         self.suspended = False    # the model was stopped for the calls of the round that is being run
         self.stop_events = None
@@ -509,23 +532,96 @@ class Chat:
         """"no", "yes", or "suspend" (a command, with the model stopped while it runs: the user's own choice)."""
         if self.approval == "yes" or name in self.approved:
             return "yes"
+        if self.approvals != "terminal" and self.session != "new":
+            return self._decide_at_the_gateway(name, summary, detail)
         if not self.interactive:
             return "no"    # standard input carries the messages: there is no one to ask
         if detail:
             self.say(_printable(detail), style="dim")
-        with self.lock:
-            self.out.write("  approve? [y]es / [n]o / %s[a]lways %s: " % (
-                "[s]uspend the model meanwhile / " if name == "run_command" else "", name))
-            self.out.flush()
+        self._prompt_approval(name)
         try:
             answer = input("").strip().lower()
         except EOFError:
             return "no"
+        return self._terminal_answer(name, answer)[0]
+
+    def _prompt_approval(self, name):
+        with self.lock:
+            self.out.write("  approve? [y]es / [n]o / %s[a]lways %s: " % (
+                "[s]uspend the model meanwhile / " if name == "run_command" else "", name))
+            self.out.flush()
+
+    def _terminal_answer(self, name, answer):
+        """(this client's decision, what to tell the gateway) for what the user typed."""
         if answer in ("a", "always"):
             self.approved.add(name)
         if answer in ("s", "suspend") and name == "run_command":
-            return "suspend"
-        return "yes" if answer in ("y", "yes", "a", "always") else "no"
+            return "suspend", "suspend"
+        return ("yes", "approve") if answer in ("y", "yes", "a", "always") else ("no", "deny")
+
+    STATES = {"approved": "yes", "suspend": "suspend"}    # any other state is a refusal
+
+    def _decide_at_the_gateway(self, name, summary, detail):
+        """The question goes to the gateway, where the dashboard can answer it; with `both` this terminal can as well,
+        and the first answer wins. The wait has no limit (Ctrl-C refuses)."""
+        try:
+            entry = self.client.ask_approval(self.session, name, summary, detail, name == "run_command")
+        except GatewayError as error:
+            self.say("  [the gateway would not take the question: %s]" % _printable(str(error)), style="warn")
+            if self.approvals == "both" and self.interactive:
+                self.approvals = "terminal"    # the terminal alone, from now on
+                return self._decide(name, summary, detail)
+            return "no"
+        both = self.approvals == "both" and self.interactive
+        self.say("  [waiting for an answer from the dashboard%s]" % (" or here" if both else ""), style="dim")
+        if both and detail:
+            self.say(_printable(detail), style="dim")
+        answered = {}
+        stop = threading.Event()
+
+        def poll():
+            while not stop.is_set():
+                try:
+                    current = self.client.poll_approval(entry["id"], 20)
+                except GatewayError as error:
+                    answered["state"] = "gone"    # unknown, or abandoned by a gateway that was not polled
+                    answered["error"] = str(error)
+                    break
+                if current["state"] != "pending":
+                    answered["state"] = current["state"]
+                    answered["by"] = current.get("by", "")
+                    break
+            stop.set()
+
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        try:
+            if both:
+                self._prompt_approval(name)
+                while not stop.is_set():
+                    if select.select([sys.stdin], [], [], 0.25)[0]:
+                        decision, wire = self._terminal_answer(name, input("").strip().lower())
+                        current = self.client.answer_approval(entry["id"], wire)    # the first answer wins
+                        stop.set()
+                        return self.STATES.get(current["state"], "no") if current["state"] != "pending" else decision
+                self.say("\n  [answered in the dashboard: %s]" % answered.get("state", "?"), style="dim")
+            else:
+                thread.join()
+        except (KeyboardInterrupt, EOFError):
+            stop.set()
+            try:
+                self.client.answer_approval(entry["id"], "withdraw")
+            except GatewayError:
+                pass
+            return "no"
+        except GatewayError as error:
+            stop.set()
+            self.say("  [the gateway failed: %s]" % _printable(str(error)), style="warn")
+            return "no"
+        if answered.get("state") == "gone":
+            self.say("  [the gateway has forgotten the question: %s]" % _printable(answered.get("error", "")),
+                     style="warn")
+        return self.STATES.get(answered.get("state"), "no")
 
     def show_tools(self):
         if self.workspace is None:
@@ -695,6 +791,10 @@ def main(argv=None):
     parser.add_argument("--suspend", choices=("auto", "ask", "never"), default="auto",
                         help="with --workspace: when the model asks for itself to be stopped while a long command runs, "
                         "do it under memory pressure (auto, the default), ask you, or never")
+    parser.add_argument("--approvals", choices=("terminal", "gateway", "both"), default="terminal",
+                        help="with --workspace: who answers whether a command or edit may run: this terminal (the "
+                        "default), the gateway (the dashboard, or anything that reaches it, answers), or both (the "
+                        "first answer wins)")
     parser.add_argument("--yes", action="store_true", help="with --workspace: approve every edit and command "
                         "(without it, an edit or command is asked about, or refused when input is not a terminal)")
     parser.add_argument("--no-events", action="store_true", help="do not show tool calls and wake-ups")
@@ -710,6 +810,7 @@ def main(argv=None):
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events
     chat.approval = "yes" if args.yes else "ask"
     chat.suspend_policy = args.suspend
+    chat.approvals = args.approvals
     try:
         if args.workspace:
             chat.workspace = client_tools.Workspace(args.workspace, read_only=args.read_only)

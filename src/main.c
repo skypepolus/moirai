@@ -22,6 +22,7 @@
 #include "buf.h"
 #include "compaction.h"
 #include "conversations.h"
+#include "approvals.h"
 #include "coord.h"
 #include "engine_gc.h"
 #include "events.h"
@@ -2472,6 +2473,74 @@ static void handle_conversations(Conn* c, const char* path, const char* request_
     buf_free(&b);
 }
 
+/* /v1/moirai/approvals (see approvals.h): a client's questions about its tool calls, and the answers. `body` is the
+ * request's body for a POST. A web page's request is refused unless its origin was allowed: an answer lets a command run
+ * on the client's machine. */
+static void handle_approvals(Conn* c, const char* method, const char* path, const char* request_line,
+                             const char* body, size_t body_n) {
+    if (c->origin && (!allowed_origin || strcmp(c->origin, allowed_origin))) {
+        respond_error(c, 403, "Forbidden", "approvals are not served to a browser page whose origin is not allowed");
+        return;
+    }
+    static const char base[] = "/v1/moirai/approvals";
+    const char* id = path[sizeof base - 1] == '/' ? path + sizeof base : NULL;
+    Buf b = {0};
+    char err[256] = "";
+    int rc;
+    if (!strcmp(method, "GET")) {
+        if (!id) {
+            approvals_list(&b);
+            rc = 0;
+        } else {
+            const char* query = strchr(request_line, '?');
+            const char* given = query ? strstr(query, "wait=") : NULL;
+            rc = approvals_get(id, given ? atof(given + strlen("wait=")) : 0, &b, err, sizeof err);
+        }
+    } else {
+        JVal* parsed = json_parse(body, body_n);
+        if (!parsed || parsed->type != J_OBJ || body_n > 64 * 1024) {
+            respond_error(c, 400, "Bad Request", "bad request: a JSON object is required");
+            json_free(parsed);
+            return;
+        }
+        if (!id) {
+            rc = approvals_request(parsed, &b, err, sizeof err);
+            if (rc == 0) {
+                respond(c, 201, "Created", "application/json", b.p, b.n);
+                buf_free(&b);
+                json_free(parsed);
+                return;
+            }
+        } else {
+            const char* decision = json_str(json_get(parsed, "decision"));
+            const JVal* by = json_get(parsed, "by");
+            if (by && by->type != J_STR) {
+                json_free(parsed);
+                respond_error(c, 400, "Bad Request", "by must be a string");
+                return;
+            }
+            rc = approvals_decide(id, decision, by ? by->str : "", &b, err, sizeof err);
+        }
+        json_free(parsed);
+    }
+    if (rc == 0) {
+        respond_json(c, 200, "OK", &b);
+    } else if (rc == 409 && b.n) {    /* already answered: say how */
+        Buf e = {0};
+        buf_puts(&e, "{\"error\":{\"message\":");
+        json_put_string(&e, err, strlen(err));
+        buf_puts(&e, ",\"type\":\"moirai_error\"},\"approval\":");
+        buf_put(&e, b.p, b.n);
+        buf_putc(&e, '}');
+        respond_json(c, 409, "Conflict", &e);
+        buf_free(&e);
+    } else {
+        respond_error(c, rc, rc == 404 ? "Not Found" : rc == 409 ? "Conflict" : rc == 429 ? "Too Many Requests"
+                                                                                           : "Bad Request", err);
+    }
+    buf_free(&b);
+}
+
 static void handle_events(Conn* c, const char* request_line) {
     char wanted[SESSION_ID_LEN + 1] = "";
     int filtered = 0;
@@ -2638,6 +2707,10 @@ static void* serve(void* arg) {
         } else if (strcmp(method, "GET") == 0 &&
                    (!strcmp(path, "/v1/moirai/conversations") || !strncmp(path, "/v1/moirai/conversations/", 25))) {
             handle_conversations(&c, path, in.p);
+        } else if (!strncmp(path, "/v1/moirai/approvals", 20) &&
+                   (path[20] == '\0' || (path[20] == '/' && strlen(path + 21) == 16)) &&
+                   (!strcmp(method, "GET") || !strcmp(method, "POST"))) {
+            handle_approvals(&c, method, path, in.p, in.p + at, len);
         } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/session")) {
             Buf b = {0};
             const char* sid = coord_managed_id(&coord);
