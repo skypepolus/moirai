@@ -4,7 +4,7 @@ Coordinator, interface and UI.
 
 The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
 
-[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) is the design (not yet built) of the gateway's own protocol over a Unix socket, which an OpenAI-compatible proxy would translate to. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
+[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) is the gateway's own protocol over a Unix socket, served by the Python gateway (`--socket`; the C gateway does not yet), which the OpenAI proxy (`python3 -m moirai.proxy`) translates to. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Run
 
@@ -365,8 +365,9 @@ An interrupted or failed turn remains pending and blocks automatic resume;
 an unclean conversation also blocks switching models.
 Existing sessions with ownership metadata but no transcript can resume their
 original engine; their incomplete history cannot be replayed to another model.
-Sessions without ownership metadata are rejected. Direct Moirae processes and
-the C99 gateway do not participate in this Python ownership scheme.
+Sessions without ownership metadata are rejected. Direct Moirae processes
+do not participate in this ownership scheme; the C99 gateway takes the same conversation and owner locks and writes the same
+records.
 
 ### Crash inspection, recovery, and garbage collection
 
@@ -1181,7 +1182,8 @@ rolling summary with the messages after it. Two further options matter for that 
   live session (a summary would only throw their state away), so `compaction` is refused for them;
   `transfer` is used only when a fresh engine session is seeded, after a switch or a restart, and
   never on later turns of a live one. A model has `compaction` or `transfer`, not both. Python
-  gateway only; the C gateway has no managed-session switching.
+  gateway only: the C gateway has no `transfer`, and switches the model of a managed conversation without the Python
+  gateway's replay-style and tool-event checks.
 - **`retrieval`**, a field of `compaction` or `transfer`, also gives a session that is seeded from a
   summary the earlier messages that match the question, as they were said, in the same system message:
 
@@ -1246,11 +1248,11 @@ a longer conversation needs `transfer`.
 - Non-ChatML catalog renderers currently send literal template markers as text, not protocol control tokens; their live compatibility is not established.
 - Continue CLI 1.5.47 has completed a live, read-only workspace-tool round trip
   with Granite-H. The Python adapter also has regression coverage for role
-  context, follow-ups, streaming, and larger text prompts; the C99 gateway does
-  not yet preserve role context or client-owned tools.
+  context, follow-ups, streaming, and larger text prompts, and the C99 gateway answers the
+  same fixtures (`tests/test_parity.py`), including client-owned tools.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
-- Chat-completions bodies are limited to 1 MiB before JSON parsing, including
-  conversation, tool schemas, and tool-result text.
+- Chat-completions bodies are limited to 32 MiB before JSON parsing (room for a few base64 pictures), including
+  conversation, tool schemas, and tool-result text; a larger one is refused with HTTP 400 by the Python gateway and 413 by the C gateway.
 - One generation runs at a time. `queue_limit` (default 2) bounds waiting
   requests and `queue_wait` (default 30 seconds) bounds their wait. A full queue
   receives `429`; a timed-out or disconnected queued request receives `503`.

@@ -65,6 +65,7 @@ test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	python3 -m unittest tests.test_model_registry tests.test_chat_template_oracle
 	python3 -m unittest tests.test_settings tests.test_settings_parity tests.test_tool_events tests.test_qwen_tools
 	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals
+	python3 -m unittest tests.test_native tests.test_proxy
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config
 	python3 -m unittest tests.test_gateway.GatewayTests.test_non_loopback_config_requires_authentication_and_origins

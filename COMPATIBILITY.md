@@ -2,20 +2,21 @@
 
 | Client or path | Chat | Streaming | Client-owned tools | Evidence | Status |
 | --- | --- | --- | --- | --- | --- |
-| OpenAI-compatible request shape | Yes | Yes | Yes, Granite-H | `test_gateway.py` | Supported |
+| OpenAI-compatible request shape | Yes | Yes | Yes: Qwen3.5/3.8, Granite-H, RWKV-7 | `test_gateway.py` | Supported |
 | Chatbox/Qwen | Yes | Yes | N/A | Live Qwen 2.5 32B smoke test | Chat only |
 | Continue CLI 1.5.47 / Granite-H Q4 | Yes | Yes | Read-only `Read` round trip | Live 2026-11-25 validation plus gateway regression | Supported, read-only |
-| RWKV-7 1.5B / Continue Chat | Yes, native smoke | Yes | Read-only round-trip path | Installed-layout coordinator chat, state handoff, strict tool tests | One real model-emitted `Read` round trip through the gateway (FP16 and Q8_0); reliability across prompts unmeasured; Continue application not tested |
+| RWKV-7 1.5B / Continue Chat | Yes, native smoke | Yes | Read-only round-trip path | Installed-layout coordinator chat, state handoff, strict tool tests | One real model-emitted `Read` round trip through the gateway (FP16 and Q8_0); Continue CLI `Read` round trip passed 6 of 6 on FP16 (`tests/e2e_continue.py`); Q8_0, multi-step use and the Continue IDE extension not tested |
 | Every Moirae model: Qwen 2.5 32B/72B, DeepSeek-R1 Qwen/Llama, DeepSeek-V2-Lite, Kanana-2, Granite 4.0 H and 4.2, Mamba-Codestral, Zamba2, Jamba, BitNet, Falcon3 | Yes (system prompt and history rendered per official template) | Yes | No (chat only) | Template oracle against installed models, Python/C frame parity for all 18 catalog templates, discovery tests | Supported for chat; live-checked on Granite 4.2 8B and Mamba-Codestral |
+| Qwen3.8-27B / `moirai-chat --workspace` | Yes | Yes | Yes (read, search, edit, command, memory status) | Live coding sessions (`tests/live_coding_session.py`), `test_qwen_tools.py`, `test_chat_client.py` | Supported |
 | Continue write/terminal actions | Not claimed | Not claimed | Not tested | None | Unsupported |
 | Cline/Roo | Not claimed | Not claimed | Not tested | None | Unsupported |
-| C99 gateway | Yes | Yes | Granite-H call/return round trip | Binary suite and Python/C parity fixtures | Core + client-owned and configured read-only MCP supported; write policy unsupported |
+| C99 gateway | Yes | Yes | Granite-H, RWKV-7 and Qwen3.5/3.8 call/return round trips | Binary suite and Python/C parity fixtures | Core + client-owned and configured read-only MCP supported; write policy unsupported |
 
 The release gate below covers the repeatable local portions of this matrix.
 Live model/client evidence is retained in the roadmap and README; it must be
 repeated when the client, model template, or tool protocol changes.
 
-The C gateway now provides the Phase 8–11 core controls: 1 MiB request limit,
+The C gateway now provides the Phase 8–11 core controls: 32 MiB request limit (room for pictures),
 bounded queued admission, overload responses, readiness, aggregate metrics,
 configuration checks, executable validation, and authenticated/CORS gating.
 Its restricted C release scope accepts exactly one configured origin.

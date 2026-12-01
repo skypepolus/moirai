@@ -1,11 +1,12 @@
-# Current phase: live verification and quality (Phases 15-16)
+# Current phase: live verification and quality (Phases 15-16), and what followed
 
 ## Status
 
 Phase 15 is complete: the C gateway runs with no Python process. It has its own
 MCP stdio client with schema validation, native history search (MiniLM, a
-WordPiece tokenizer and a SQLite vector index), native model discovery, and a C
-reflection-scratchpad MCP server (`build/moirai-reflection`).
+WordPiece tokenizer and a SQLite vector index), native model discovery, and C
+MCP servers for the reflection scratchpad, timers and alarms, and a clock
+(`build/moirai-reflection`, `build/moirai-timers`, `build/moirai-clock`).
 
 Phase 16 is in progress. Continuous integration is defined as Makefile targets (the GitHub workflows that ran them were
 removed for now; commit `f5a5398` has them): a fast tier, a sanitizer tier and a live-model tier, with ASan/UBSan and
@@ -22,12 +23,21 @@ session, shutdown waited on session start-up, and a wrong `session_root` hung
 silently. Open defects and the quality plan are in [ROADMAP.md](ROADMAP.md)
 Phase 16.
 
+Since Phase 16, both gateways (`src/*.c` and `moirai/*.py`, kept equal by `tests/test_parity.py` and the other `*_parity.py`
+tests) serve Qwen3.5/3.8 as a managed coding model: client-owned tools (`src/qwen_tools.c`), thinking and effort options,
+pictures and videos, approvals that the dashboard answers (`src/approvals.c`, `moirai/approvals.py`), timers and wake-ups,
+conversation compaction on by default with a summary the live session writes itself and progress events, and an idle
+suspend whose resume reads the engine's KV checkpoint (moirae) instead of the whole history. `moirai-chat` is the client for
+all of it. The ananke dashboard starts and watches the gateway, shows the tool calls and approvals, and keeps a disk quota.
+The Python gateway alone serves the native protocol on a Unix socket (`moirai/native.py`, opt-in `--socket`;
+[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md)) and has an OpenAI proxy on it (`moirai/proxy.py`); the C gateway does not yet.
+
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real
 Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. The Python
 MCP CLI and managed gateway can discover and orchestrate configured local stdio
 tools with namespaced, allowlisted calls. Client-owned coding-agent tools are
-also supported for Granite-H: Moirai returns OpenAI `tool_calls`, accepts the
+also supported for Qwen3.5/3.8, Granite-H and RWKV-7: Moirai returns OpenAI `tool_calls`, accepts the
 subsequent tool result, and never executes the client-owned action. The Python
 gateway supports catalog-backed chat templates and a role-labeled transcript
 fallback. Continue CLI 1.5.47 completed a live read-only Granite-H
@@ -50,15 +60,16 @@ fork completed history after a crash, explicitly stop a linked engine, and
 guardedly collect unreferenced engine directories. These commands require
 operator checks for non-cooperating users and have isolated fake-engine tests,
 not live crash tests. A live Qwen 32B/72B/32B replay was exercised. The C99
-gateway does not participate.
+gateway takes the same conversation and owner locks and writes the same `conversation.json`, and collects engine
+sessions with `--gc-sessions`; the inspect, fork and stop commands are Python only.
 
 Phase 8 hardened the Python implementation without moving agent or MCP logic
 into Moirae. It adds explicit evidence for malformed model output, disconnect
 and cancellation behavior, concurrent access, prompt-injection framing,
 redaction, aggregate performance measurements, and session recovery. The
 hardening checkpoint is complete; the next phase adds configuration readiness,
-followed by stricter queue and cancellation policy. C99 support is
-deferred until the Python feature set is complete.
+followed by stricter queue and cancellation policy. C99 support was
+deferred until the Python feature set was complete (it followed in Phases 12 and 13, below).
 
 Phase 9 validates gateway configuration without launching Moirae, MCP servers,
 or an HTTP listener. Gateway liveness is separate from selected-model
@@ -194,7 +205,9 @@ flow.
    runs with libFuzzer where available, and fuzzing the engine frontends' parsers.
 5. Extend the live evaluations: Q8_0, multi-step tool use, more models, and the
    Continue IDE extension.
-6. Reduce maintenance cost and start-up time: one source for the Python and C
-   registries and templates, split `main.c`, persist the hash cache, keep MiniLM
-   warm.
-
+6. Reduce maintenance cost and start-up time. Status: the chat templates have one source (`ananke/chat_templates.json`,
+   with the C header `ananke/include/moirae_chat_templates.h`); the registries and everything else are still written twice
+   and kept equal by parity tests; `src/main.c` is not split (2,893 lines, `src/coord.c` 2,864); the history hash cache is in
+   memory only (`src/history.c`), so it is lost at every start; whether MiniLM is kept warm has not been checked. See the
+   root `TODO.md`, "Every feature is written twice".
+7. Open work of the whole project is in the root [TODO.md](../TODO.md); this file keeps the phase history.
