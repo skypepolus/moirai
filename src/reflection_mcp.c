@@ -22,6 +22,7 @@
 
 #include "buf.h"
 #include "json.h"
+#include "suite_path.h"
 
 #define DEFAULT_CANDIDATES 8
 #define DEFAULT_TEXT_CHARS 16000
@@ -686,14 +687,10 @@ int main(int argc, char** argv) {
         if (known == sizeof limits / sizeof *limits) return usage(argv[0]);
     }
     if (!state_file) return usage(argv[0]);
-    char* home = getenv("HOME");
     char* expanded = NULL;
-    if (state_file[0] == '~' && (state_file[1] == '/' || !state_file[1]) && home) {
-        size_t home_n = strlen(home), rest_n = strlen(state_file + 1);
-        expanded = malloc(home_n + rest_n + 1);
-        memcpy(expanded, home, home_n);
-        memcpy(expanded + home_n, state_file + 1, rest_n + 1);
-        state_file = expanded;
+    if (state_file[0] == '~' && (state_file[1] == '/' || !state_file[1])) {
+        expanded = suite_expand(state_file);    /* ~/.moirai/... is under $MYTH_OF_ER_HOME when that is set */
+        if (expanded) state_file = expanded;
     }
     /* Only the directory is resolved: a symlink as the state file itself is refused on open. */
     const char* slash = strrchr(state_file, '/');

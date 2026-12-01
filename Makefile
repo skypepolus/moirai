@@ -96,8 +96,9 @@ clean:
 # Copies what is already built (it never builds) to $(PREFIX)/bin: the gateway and its MCP servers, and the chat
 # client, which is Python (standard library only): its sources go to $(PREFIX)/lib/moirai-chat/moirai_chat and a
 # launcher, moirai-chat, to $(PREFIX)/bin.
-# PREFIX is $MOIRAI_PATH when that is set (an absolute path; empty means the default), else ~/.moirai.
-PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(HOME)/.moirai)
+# PREFIX is $MOIRAI_PATH when that is set (an absolute path; empty means the default), else .moirai under
+# $MYTH_OF_ER_HOME (the suite's stand-in for $HOME), else ~/.moirai.
+PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(if $(MYTH_OF_ER_HOME),$(MYTH_OF_ER_HOME),$(HOME))/.moirai)
 INSTALLED = moirai moirai-reflection moirai-timers moirai-clock
 CLIENT_PY = moirai/chat.py moirai/client_tools.py
 CLIENT_DIR = $(PREFIX)/lib/moirai-chat/moirai_chat

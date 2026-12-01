@@ -324,7 +324,8 @@ The Python gateway and terminal hold an exclusive conversation lock under
 `~/.moirai/session/<16-hex-conversation-id>/` while it is active, including
 engine shutdown and history updates. They also lock each active Moirae session.
 Set `ownership_root` in the configuration to use another private
-directory, or `MOIRAI_PATH` (an absolute path, default `~/.moirai`; the root is `$MOIRAI_PATH/session`) to
+directory, or `MOIRAI_PATH` (an absolute path, default `~/.moirai`, else `.moirai` under `MYTH_OF_ER_HOME`, the suite's stand-in
+for `$HOME`; the root is `$MOIRAI_PATH/session`) to
 move the whole tree for debugging, a sandbox or a test. The engine sessions likewise follow `MOIRAE_PATH`
 (default `~/.moirae`; see the Moirae README) unless `session_root` is set, and both variables reach the
 engines the gateway starts. An empty value means the default; one that is not absolute is a configuration

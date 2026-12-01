@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added (one home for the whole suite)
+
+- **`MYTH_OF_ER_HOME`**, an absolute path that stands in for `$HOME` for the suite's trees: without `MOIRAE_PATH`,
+  `MOIRAI_PATH` or `ANANKE_HOME`, they are `$MYTH_OF_ER_HOME/.moirae`, `.moirai` and `.ananke`, and `~/.moirae`, `~/.moirai`
+  and `~/.ananke` in a configuration mean the same places. Both gateways (`moirai/paths.py`, `src/suite_path.h`), the engines
+  (`moirae/include/moirae_paths.h`), the dashboard (its default installation, process attribution and files), the installer
+  and the Makefiles (`make install`, `make install-app`) read it, so that QUICKSTART.md can be rehearsed in one directory on
+  the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
+  gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
+
 ### Added (OpenAI proxy)
 
 - **`moirai/proxy.py`, an OpenAI-compatible proxy in front of the native socket**: chat completions (streamed or not, the

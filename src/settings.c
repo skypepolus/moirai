@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "suite_path.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -102,7 +103,8 @@ static int in_list(const char* const* list, const char* s) {
     return 0;
 }
 
-/* The root of $MOIRAI_PATH, or "~/.moirai" expanded; NULL with err set when the variable is not absolute. */
+/* The root of $MOIRAI_PATH, else .moirai under $MYTH_OF_ER_HOME, else "~/.moirai" expanded; NULL with err set when
+ * MOIRAI_PATH is not absolute. */
 char* settings_moirai_root(char* err, size_t errlen) {
     const char* set = getenv("MOIRAI_PATH");
     if (set && *set) {
@@ -115,7 +117,8 @@ char* settings_moirai_root(char* err, size_t errlen) {
         while (n > 1 && root[n - 1] == '/') root[--n] = '\0';
         return root;
     }
-    const char* home = getenv("HOME");
+    const char* suite = suite_home();
+    const char* home = suite ? suite : getenv("HOME");
     Buf root = {0};
     buf_puts(&root, home ? home : "");
     buf_puts(&root, "/.moirai");

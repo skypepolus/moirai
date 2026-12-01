@@ -704,9 +704,11 @@ class GatewayTests(GatewayHarness):
         self.assertEqual(self.active(), [])
 
     def test_qwen_configuration_passes_preflight(self):
+        from moirai import paths
         from moirai.config import load
 
-        if not os.path.exists(os.path.expanduser("~/.moirae/bin/qwen2.5/qwen_session_create")):
+        # The example configuration's ~/.moirae is the suite's tree: under $MYTH_OF_ER_HOME when that is set.
+        if not os.path.exists(paths.expand("~/.moirae/bin/qwen2.5/qwen_session_create")):
             self.skipTest("Moirae Qwen executables are not installed")
         config = load(ROOT / "moirai.qwen.json")
         self.assertIn("granite-4.0-h-small-q4", config["models"])

@@ -1,4 +1,5 @@
 #include "wakeups.h"
+#include "suite_path.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -72,9 +73,9 @@ int wake_config_parse(const JVal* section, const McpRegistry* servers, size_t or
     }
     Buf expanded = {0};
     if (path && *path) {
-        const char* home = getenv("HOME");
-        if (path[0] == '~' && (path[1] == '/' || !path[1]) && home) buf_printf(&expanded, "%s%s", home, path + 1);
-        else buf_puts(&expanded, path);
+        char* real = suite_expand(path);
+        buf_puts(&expanded, real ? real : path);
+        free(real);
     } else {
         char why[256];
         char* root = settings_moirai_root(why, sizeof why);

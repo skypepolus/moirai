@@ -1,4 +1,5 @@
 #include "history.h"
+#include "suite_path.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
@@ -75,14 +76,7 @@ static char* path_join(const char* a, const char* b) { return path_join_n(a, str
 #define path_join_lit(a, literal) path_join_n((a), strlen(a), (literal), sizeof(literal) - 1)
 
 static char* absolute_path(const char* path) {
-    const char* home = getenv("HOME");
-    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && home) {
-        size_t home_n = strlen(home), rest_n = strlen(path + 1);
-        char* joined = malloc(home_n + rest_n + 1);
-        memcpy(joined, home, home_n);
-        memcpy(joined + home_n, path + 1, rest_n + 1);
-        return joined;
-    }
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && (suite_home() || getenv("HOME"))) return suite_expand(path);
     if (path[0] != '/') {
         char cwd[4096];
         if (!getcwd(cwd, sizeof cwd)) cwd[0] = '\0';

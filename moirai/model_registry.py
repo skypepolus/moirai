@@ -17,8 +17,8 @@ DEFAULT_PREFIX = "~/.moirae"
 
 def default_prefix():
     """The install prefix: ~/.moirae (kept with its tilde, so a generated configuration is portable),
-    or $MOIRAE_PATH."""
-    return paths.moirae_path() if os.environ.get("MOIRAE_PATH") else DEFAULT_PREFIX
+    or $MOIRAE_PATH, or .moirae under $MYTH_OF_ER_HOME."""
+    return paths.moirae_path() if os.environ.get("MOIRAE_PATH") or os.environ.get("MYTH_OF_ER_HOME") else DEFAULT_PREFIX
 PRECISION_ORDER = ("q4_k_m", "q8_0", "fp16")
 ALL_PRECISIONS = ("fp16", "q8_0", "q4_k_m")
 

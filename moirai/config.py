@@ -21,6 +21,7 @@ MODEL_COMMANDS = (
 def load(path):
     with open(path, encoding="utf-8") as source:
         config = json.load(source)
+    config = paths.expand_config(config)    # ~/.moirae and ~/.moirai under $MYTH_OF_ER_HOME, when it is set
     if isinstance(config, dict) and isinstance(config.get("models"), dict):
         apply_builtin_mcp(config)    # MOIRAI_BUILTIN_MCP, set by the dashboard; validated like the rest
     validate(config)

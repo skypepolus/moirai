@@ -8,8 +8,8 @@ from moirai.coordinator import Coordinator
 
 
 def environment(**values):
-    """The process environment without MOIRAE_PATH and MOIRAI_PATH, then with `values`."""
-    cleaned = {k: v for k, v in os.environ.items() if k not in ("MOIRAE_PATH", "MOIRAI_PATH")}
+    """The process environment without MOIRAE_PATH, MOIRAI_PATH and MYTH_OF_ER_HOME, then with `values`."""
+    cleaned = {k: v for k, v in os.environ.items() if k not in ("MOIRAE_PATH", "MOIRAI_PATH", "MYTH_OF_ER_HOME")}
     cleaned.update(values)
     return mock.patch.dict(os.environ, cleaned, clear=True)
 
@@ -39,6 +39,45 @@ class PathTests(unittest.TestCase):
             with environment(**{variable: "sandbox"}):
                 with self.assertRaisesRegex(ValueError, variable + " must be an absolute path"):
                     function()
+
+    def test_the_suite_home_stands_in_for_the_home_directory(self):
+        with environment(MYTH_OF_ER_HOME="/tmp/er//"):
+            self.assertEqual(paths.suite_home(), "/tmp/er")
+            self.assertEqual(paths.moirae_path(), "/tmp/er/.moirae")
+            self.assertEqual(paths.moirai_path(), "/tmp/er/.moirai")
+            self.assertEqual(paths.engine_session_root(), "/tmp/er/.moirae/session")
+            self.assertEqual(paths.ownership_session_root(), "/tmp/er/.moirai/session")
+            self.assertEqual(model_registry.default_prefix(), "/tmp/er/.moirae", "absolute, so a configuration follows it")
+        with environment(MYTH_OF_ER_HOME="/tmp/er", MOIRAE_PATH="/tmp/sandbox/moirae"):
+            self.assertEqual(paths.moirae_path(), "/tmp/sandbox/moirae", "the specific variable wins")
+            self.assertEqual(paths.moirai_path(), "/tmp/er/.moirai")
+        with environment(MYTH_OF_ER_HOME=""):
+            self.assertIsNone(paths.suite_home())
+            self.assertEqual(paths.moirae_path(), os.path.expanduser("~/.moirae"))
+            self.assertEqual(model_registry.default_prefix(), "~/.moirae")
+
+    def test_a_relative_suite_home_is_an_error_and_not_the_default(self):
+        with environment(MYTH_OF_ER_HOME="er"):
+            for function in (paths.suite_home, paths.moirae_path, paths.moirai_path, paths.engine_session_root):
+                with self.assertRaisesRegex(ValueError, "MYTH_OF_ER_HOME must be an absolute path"):
+                    function()
+
+    def test_the_suites_trees_in_a_path_or_a_configuration_follow_the_suite_home(self):
+        home = os.path.expanduser("~")
+        with environment():
+            self.assertEqual(paths.expand("~/.moirae/bin/x"), os.path.join(home, ".moirae/bin/x"))
+            config = {"models": {"m": {"backend": "~/.moirae/bin/b", "args": ["~/.moirai/x", 3, None]}}}
+            self.assertEqual(paths.expand_config(config), config, "unchanged without the suite home")
+        with environment(MYTH_OF_ER_HOME="/tmp/er"):
+            for tree in (".moirae", ".moirai", ".ananke"):
+                self.assertEqual(paths.expand("~/%s" % tree), "/tmp/er/%s" % tree)
+                self.assertEqual(paths.expand("~/%s/a/b" % tree), "/tmp/er/%s/a/b" % tree)
+            self.assertEqual(paths.expand("~/.moiraeX/b"), os.path.join(home, ".moiraeX/b"), "only the trees")
+            self.assertEqual(paths.expand("~/projects/x"), os.path.join(home, "projects/x"), "another ~ is the real home")
+            self.assertEqual(paths.expand("/abs/.moirae"), "/abs/.moirae")
+            self.assertEqual(paths.expand_config(config), {"models": {"m": {
+                "backend": "/tmp/er/.moirae/bin/b", "args": ["/tmp/er/.moirai/x", 3, None]}}})
+            self.assertEqual(paths.expand_config({"workspace": "~/projects/x"}), {"workspace": "~/projects/x"})
 
     def test_a_coordinator_without_roots_uses_the_trees(self):
         with environment(MOIRAE_PATH="/tmp/sandbox/moirae", MOIRAI_PATH="/tmp/sandbox/moirai"):

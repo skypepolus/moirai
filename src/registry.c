@@ -1,4 +1,5 @@
 #include "registry.h"
+#include "suite_path.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,17 +103,7 @@ typedef struct {
     size_t id_n;
 } Entry;
 
-static char* expand(const char* path) {
-    const char* home = getenv("HOME");
-    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') && home) {
-        size_t home_n = strlen(home), rest_n = strlen(path + 1);
-        char* result = malloc(home_n + rest_n + 1);
-        memcpy(result, home, home_n);
-        memcpy(result + home_n, path + 1, rest_n + 1);
-        return result;
-    }
-    return strdup(path);
-}
+static char* expand(const char* path) { return suite_expand(path); }
 
 /* The number of characters snprintf stored, given what it returned. */
 static size_t stored(int written, size_t size) {

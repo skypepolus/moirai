@@ -29,6 +29,7 @@
 #include "images.h"
 #include "mcp.h"
 #include "proc.h"
+#include "suite_path.h"
 #include "history.h"
 #include "qwen_tools.h"
 #include "registry.h"
@@ -52,17 +53,8 @@ static int wake_enabled;
 
 /* ---- configuration ---------------------------------------------------- */
 
-static char* expand(const char* s) {
-    const char* home = getenv("HOME");
-    if (s[0] == '~' && (s[1] == '/' || s[1] == '\0') && home) {
-        size_t home_n = strlen(home), rest_n = strlen(s + 1);
-        char* r = malloc(home_n + rest_n + 1);
-        memcpy(r, home, home_n);
-        memcpy(r + home_n, s + 1, rest_n + 1);
-        return r;
-    }
-    return strdup(s);
-}
+/* `~` expanded; ~/.moirae, ~/.moirai and ~/.ananke live under $MYTH_OF_ER_HOME when that is set (suite_path.h). */
+static char* expand(const char* s) { return suite_expand(s); }
 
 /* The directory of $MOIRAE_PATH or $MOIRAI_PATH (what python's moirai/paths.py reads): an absolute path, else
  * `fallback` under HOME. NULL, with the reason on stderr, for a value that is not absolute; it is never
@@ -2821,11 +2813,15 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (suite_home_invalid()) {
+        fprintf(stderr, "moirai: MYTH_OF_ER_HOME must be an absolute path, not \"%s\"\n", getenv("MYTH_OF_ER_HOME"));
+        return 2;
+    }
     if (list_models || discover) {
-        /* Like python's default_prefix: ~/.moirae, kept with its tilde, unless MOIRAE_PATH moves it. */
+        /* Like python's default_prefix: ~/.moirae, kept with its tilde, unless MOIRAE_PATH or MYTH_OF_ER_HOME moves it. */
         if (!prefix) {
             const char* moved = getenv("MOIRAE_PATH");
-            prefix = moved && *moved ? tree_root("MOIRAE_PATH", "~/.moirae") : "~/.moirae";
+            prefix = (moved && *moved) || suite_home() ? tree_root("MOIRAE_PATH", "~/.moirae") : "~/.moirae";
             if (!prefix) return 2;
         }
         return list_models ? registry_list(prefix) : registry_discover(prefix);

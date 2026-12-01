@@ -1,4 +1,5 @@
 #include "mcp.h"
+#include "suite_path.h"
 #include "proc.h"
 
 #include <errno.h>
@@ -22,21 +23,7 @@ extern char** environ;
 
 /* ---- configuration ---------------------------------------------------- */
 
-static char* dup_expanded(const char* path) {
-    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
-        const char* home = getenv("HOME");
-        if (home && *home) {
-            size_t home_n = strlen(home), rest_n = strlen(path + 1);
-            char* result = malloc(home_n + rest_n + 1);
-            if (result) {
-                memcpy(result, home, home_n);
-                memcpy(result + home_n, path + 1, rest_n + 1);
-            }
-            return result;
-        }
-    }
-    return strdup(path);
-}
+static char* dup_expanded(const char* path) { return suite_expand(path); }
 
 static int set_err(char* err, size_t errlen, const char* fmt, ...)
     __attribute__((format(printf, 3, 4)));

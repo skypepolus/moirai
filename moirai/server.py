@@ -694,7 +694,7 @@ def main(argv=None):
                         help="validate configuration without starting a model or server")
     parser.add_argument("--prefix",
                         help="Moirae install prefix used by --list-models and --discover "
-                             "(default: $MOIRAE_PATH, else ~/.moirae)")
+                             "(default: $MOIRAE_PATH, else .moirae under $MYTH_OF_ER_HOME, else ~/.moirae)")
     parser.add_argument("--list-models", action="store_true",
                         help="show every supported model and what is installed")
     parser.add_argument("--discover", action="store_true",

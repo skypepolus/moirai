@@ -918,6 +918,46 @@ class ParityTests(unittest.TestCase):
                 finally:
                     explicit.close()
 
+    def test_the_suite_home_moves_both_trees_in_both_gateways(self):
+        """MYTH_OF_ER_HOME stands in for HOME for ~/.moirae and ~/.moirai, and a tree variable still wins."""
+        for implementation in ("python", "c"):
+            with tempfile.TemporaryDirectory(prefix="moirai-suite-", dir="/tmp") as directory:
+                suite = Path(directory) / "er"
+                (suite / ".moirae" / "session").mkdir(parents=True, mode=0o700)
+                env = {"MYTH_OF_ER_HOME": str(suite), "FAKE_MOIRAE_ROOT": str(suite / ".moirae" / "session")}
+                request = {"moirai_session_id": "new", "messages": [{"role": "user", "content": "hi"}]}
+                fixture = GatewayFixture(implementation, env, roots=False)
+                try:
+                    result = fixture.run(request)
+                    with self.subTest(implementation=implementation):
+                        self.assertEqual(result["status"], 200)
+                        self.assertTrue((suite / ".moirai" / "session" / result["body"]["moirai_session_id"]
+                                         / "conversation.json").is_file())
+                        self.assertTrue(any((suite / ".moirae" / "session").iterdir()))
+                finally:
+                    fixture.close()
+                moirai = Path(directory) / "elsewhere"
+                other = GatewayFixture(implementation, dict(env, MOIRAI_PATH=str(moirai)), roots=False)
+                try:
+                    result = other.run(request)
+                    with self.subTest(implementation=implementation, tree="MOIRAI_PATH wins"):
+                        self.assertTrue((moirai / "session" / result["body"]["moirai_session_id"]
+                                         / "conversation.json").is_file())
+                finally:
+                    other.close()
+                # The generated configuration follows it too: nothing is installed in the suite's tree.
+                command = ([sys.executable, "-m", "moirai"] if implementation == "python" else [str(C_GATEWAY)]) + ["--list-models"]
+                listed = subprocess.run(command, cwd=ROOT, env=dict(os.environ, MYTH_OF_ER_HOME=str(suite)),
+                                        capture_output=True, text=True, timeout=60)
+                with self.subTest(implementation=implementation, command="--list-models"):
+                    self.assertIn("models installed under %s" % (suite / ".moirae"), listed.stderr)
+
+    def test_a_suite_home_that_is_not_absolute_is_refused_in_both(self):
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                with self.assertRaisesRegex(AssertionError, "MYTH_OF_ER_HOME must be an absolute path"):
+                    GatewayFixture(implementation, {"MYTH_OF_ER_HOME": "relative/home"}, roots=False)
+
     def test_a_moirae_path_or_moirai_path_that_is_not_absolute_is_refused_in_both(self):
         for implementation in ("python", "c"):
             for variable in ("MOIRAE_PATH", "MOIRAI_PATH"):

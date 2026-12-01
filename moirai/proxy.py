@@ -51,7 +51,10 @@ class BadRequest(Exception):
 # ---- the native protocol, from the client's side ----
 
 def default_socket():
-    root = os.environ.get("MOIRAI_PATH") or "~/.moirai"
+    root = os.environ.get("MOIRAI_PATH")
+    if not root:
+        suite = os.environ.get("MYTH_OF_ER_HOME")
+        root = os.path.join(suite, ".moirai") if suite else "~/.moirai"
     return os.path.join(os.path.expanduser(root), "run", "moirai.sock")
 
 
