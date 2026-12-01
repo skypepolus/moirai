@@ -1,0 +1,87 @@
+{
+ "gateway": {},
+ "steps": [
+  {
+   "note": "version 2",
+   "send": {
+    "v": 2,
+    "op": "models"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "unsupported_version",
+      "supported": [
+       1
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "note": "no version",
+   "send": {
+    "op": "models"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "unsupported_version"
+     }
+    }
+   ]
+  },
+  {
+   "note": "unknown operation",
+   "send": {
+    "v": 1,
+    "op": "nothing"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "unsupported"
+     }
+    }
+   ]
+  },
+  {
+   "note": "op not a string",
+   "send": {
+    "v": 1,
+    "op": 7
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "a streaming operation answers with an error event",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "input": {
+     "role": "user",
+     "content": "x"
+    },
+    "model": "nope"
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "not_found"
+     }
+    }
+   ]
+  }
+ ]
+}

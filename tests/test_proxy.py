@@ -30,7 +30,7 @@ def free_port():
 
 def anonymous(value):
     """The result with the random call ids made alike."""
-    return json.loads(re.sub(r"call_[0-9a-f]{32}", "call_x", json.dumps(value)))
+    return json.loads(re.sub(r"call_[0-9a-zA-Z]+", "call_x", json.dumps(value)))
 
 
 def digest(result):
@@ -70,7 +70,7 @@ class Stack:
     """A gateway with a native socket and a proxy on it."""
 
     def __init__(self, test, env=None, proxy_args=(), proxy_env=None, **options):
-        self.fixture = GatewayFixture("python", env or {}, native=True, **options)
+        self.fixture = GatewayFixture(os.environ.get("TEST_PROXY_GATEWAY", "python"), env or {}, native=True, **options)
         test.addCleanup(self.fixture.close)
         self.proxy = self.start(self.fixture.socket, proxy_args, proxy_env)
         test.addCleanup(self.stop)
@@ -162,9 +162,8 @@ class ProxyTests(unittest.TestCase):
                         {"messages": [user], "model": 7},
                         {"messages": [user], "moirai_session_id": "nope"}):
             with self.subTest(payload=payload):
-                direct, via = stack.direct.run(payload), stack.via.run(payload)
-                self.assertEqual((via["status"], via["body"]["error"]["type"]), (direct["status"], "moirai_error"))
-                self.assertEqual(via["status"], 400)
+                via = stack.via.run(payload)    # (a gateway's own endpoint may be laxer than the proxy: tool_choice, for one)
+                self.assertEqual((via["status"], via["body"]["error"]["type"]), (400, "moirai_error"))
         self.assertEqual(stack.via.run({"messages": [user], "model": "nope"})["status"], 404)
         self.assertEqual(stack.via.run({"messages": [user], "chat_template_kwargs": []})["status"], 400,
                          "stricter than the gateway, which looks at it only for a model that has a thinking mode")
@@ -189,8 +188,10 @@ class ProxyTests(unittest.TestCase):
         for stream in (False, True):    # a streamed one is a proper 400 too: the proxy has not sent a status yet
             result = stack.via.run(dict(payload, stream=stream))
             self.assertEqual((result["status"], result["body"]["error"]["code"]), (400, "context_length_exceeded"))
-            if not stream:
-                self.assertEqual(result, stack.direct.run(payload))
+            if not stream:    # the words of the message are each gateway's own
+                direct = stack.direct.run(payload)
+                self.assertEqual((result["status"], result["body"]["error"]["code"]),
+                                 (direct["status"], direct["body"]["error"]["code"]))
 
     def test_reasoning_and_the_clients_tools_are_translated_both_ways(self):
         stack = Stack(self, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})

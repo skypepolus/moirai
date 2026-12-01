@@ -2843,9 +2843,15 @@ void coord_metrics_json(Coord* c, Buf* out) {
     buf_printf(out,
         "{\"generations_started\":%lu,\"active_generations\":%lu,"
         "\"busy_rejections\":%lu,\"queue_rejections\":%lu,"
-        "\"queue_timeouts\":%lu,\"queued_requests\":%lu}",
+        "\"queue_timeouts\":%lu,\"queued_requests\":%lu,\"disconnects_drained\":%lu}",
         c->generations, c->active, c->busy_rejections, c->queue_rejections,
-        c->queue_timeouts, c->queued);
+        c->queue_timeouts, c->queued, c->disconnects_drained);
+    pthread_mutex_unlock(&c->admission);
+}
+
+void coord_note_disconnect_drained(Coord* c) {
+    pthread_mutex_lock(&c->admission);
+    c->disconnects_drained++;
     pthread_mutex_unlock(&c->admission);
 }
 

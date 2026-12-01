@@ -668,7 +668,7 @@ authentication/origin enforcement. Originally it validated OpenAI tool request
 shape but did not continue client tools; managed ownership, canonical conversation
 replay, compaction, memory, MCP orchestration, client-owned tool calls and SSE,
 and role-aware catalog prompting have since been ported (13.2-13.6). Still
-Python-only: the native protocol socket and the OpenAI proxy, `transfer`, the
+Python-only: the OpenAI proxy, `transfer`, the
 evidence verifier, the maintenance commands (inspect, stop, fork, `gc`), the
 history CLI and history MCP server, `moirai.mcp_cli`, the terminal UI, and
 process diagnostics (Phase 17 lists them). The C and Python gateway suites are both
@@ -1153,18 +1153,20 @@ status is summarized here.
   Qwen models, and keeps one disk quota over conversations, KV caches and
   archives (ananke `ananke_dash.py disk`; caches first, then archive, never
   delete; applied when it starts a gateway or on `--collect`).
-- **Native protocol (Python gateway only):** `python -m moirai --socket [PATH]`
-  serves `NATIVE_PROTOCOL.md` (length-prefixed JSON on a mode-0600 Unix socket:
-  `turn`, conversations, events, approvals, models, readiness, metrics) from
-  `moirai/native.py`, with `tests/test_native.py`. Opt-in; the C gateway does not
-  serve it, no client uses it yet, and `moirai-chat` and the dashboard still use HTTP.
+- **Native protocol (both gateways):** `--socket [PATH]` serves `NATIVE_PROTOCOL.md`
+  (length-prefixed JSON on a mode-0600 Unix socket: `turn`, conversations, events,
+  approvals, models, readiness, metrics) from `moirai/native.py` and `src/native.c`,
+  held to the same recorded exchanges (`tests/native/*.json`,
+  `tests/test_native_recorded.py`) plus `tests/test_native.py`. Opt-in; the proxy is
+  its only client, and `moirai-chat` and the dashboard still use HTTP. The C side
+  adapts `handle_chat` (OpenAI-shaped inside) until the OpenAI endpoints are removed.
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
   (`moirai/proxy.py`) translates OpenAI requests to the socket; every request is
   one unmanaged native turn (`moirai_session_id` makes it managed). Not passed on:
   the `/v1/moirai/*` endpoints. Open: mapping stateless requests onto managed
   conversations, filtering the transcript a client replays, a launcher in
   `make install`, moving `moirai-chat` and the dashboard to the socket, removing the
-  OpenAI endpoints from the gateways, and a C proxy and C native endpoint
+  OpenAI endpoints from the gateways, and a C proxy
   (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
   `make test`.
 - **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python

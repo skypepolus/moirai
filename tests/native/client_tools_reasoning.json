@@ -1,0 +1,344 @@
+{
+ "gateway": {
+  "env": {
+   "FAKE_MOIRAE_QWEN_CALLS": "[\"<function=read_file>\\n<parameter=path>\\nREADME.md\\n</parameter>\\n</function>\"]"
+  }
+ },
+ "steps": [
+  {
+   "note": "reasoning, words, then the call",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "conversation": "new",
+    "tools": [
+     {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ],
+    "input": {
+     "role": "user",
+     "content": "read it"
+    }
+   },
+   "save": {
+    "cid": "0.conversation",
+    "call": "3.id"
+   },
+   "expect": [
+    {
+     "event": "started",
+     "conversation": "~[0-9A-F]{16}"
+    },
+    {
+     "event": "reasoning",
+     "text": "Plan it.\n"
+    },
+    {
+     "event": "text",
+     "text": "Checking.\n\n"
+    },
+    {
+     "event": "tool_call",
+     "index": 0,
+     "id": "~call_[0-9a-zA-Z]+",
+     "name": "read_file",
+     "arguments": {
+      "path": "README.md"
+     }
+    },
+    {
+     "event": "end",
+     "finish": "tool_calls",
+     "conversation": "${cid}"
+    }
+   ]
+  },
+  {
+   "note": "all of the calls' results and nothing else",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "conversation": "${cid}",
+    "tools": [
+     {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ],
+    "input": {
+     "role": "tool_results",
+     "results": [
+      {
+       "call": "${call}",
+       "content": "a"
+      },
+      {
+       "call": "call_x",
+       "content": "b"
+      }
+     ]
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "conversation_busy"
+     }
+    }
+   ]
+  },
+  {
+   "note": "the result",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "conversation": "${cid}",
+    "tools": [
+     {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ],
+    "input": {
+     "role": "tool_results",
+     "results": [
+      {
+       "call": "${call}",
+       "content": "# README"
+      }
+     ]
+    }
+   },
+   "expect": [
+    {
+     "event": "started"
+    },
+    {
+     "event": "reasoning",
+     "text": "~.*# README.*"
+    },
+    {
+     "event": "end",
+     "finish": "stop"
+    }
+   ]
+  },
+  {
+   "note": "results for a new conversation",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "conversation": "new",
+    "tools": [
+     {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ],
+    "input": {
+     "role": "tool_results",
+     "results": [
+      {
+       "call": "call_x",
+       "content": "b"
+      }
+     ]
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "no results",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "tools": [
+     {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ],
+    "input": {
+     "role": "tool_results",
+     "results": []
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "tools for a model without them",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "fake",
+    "tools": [
+     {
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ],
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "tools is an array",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "tools": "read",
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "input is a user message or results",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "input": {
+     "role": "assistant",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "input is an object",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "input": "x"
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "effort is one of three",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "effort": "loud",
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  }
+ ]
+}

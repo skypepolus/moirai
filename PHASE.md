@@ -29,8 +29,9 @@ pictures and videos, approvals that the dashboard answers (`src/approvals.c`, `m
 conversation compaction on by default with a summary the live session writes itself and progress events, and an idle
 suspend whose resume reads the engine's KV checkpoint (moirae) instead of the whole history. `moirai-chat` is the client for
 all of it. The ananke dashboard starts and watches the gateway, shows the tool calls and approvals, and keeps a disk quota.
-The Python gateway alone serves the native protocol on a Unix socket (`moirai/native.py`, opt-in `--socket`;
-[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md)) and has an OpenAI proxy on it (`moirai/proxy.py`); the C gateway does not yet.
+Both gateways serve the native protocol on a Unix socket (`moirai/native.py`, `src/native.c`, opt-in `--socket`;
+[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md)), held to the same recorded exchanges (`tests/native/`); an OpenAI proxy
+(`moirai/proxy.py`, Python only) runs on top of either.
 
 Moirai currently provides a local OpenAI-compatible chat-completions API with
 Python and C99 implementations. Chatbox has been exercised against a real

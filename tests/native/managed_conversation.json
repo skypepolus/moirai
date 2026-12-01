@@ -1,0 +1,340 @@
+{
+ "gateway": {},
+ "steps": [
+  {
+   "note": "a new conversation",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "new",
+    "input": {
+     "role": "user",
+     "content": "hello"
+    }
+   },
+   "save": {
+    "cid": "0.conversation"
+   },
+   "expect": [
+    {
+     "event": "started",
+     "conversation": "~[0-9A-F]{16}",
+     "model": "fake"
+    },
+    {
+     "event": "text",
+     "text": "echo: hello"
+    },
+    {
+     "event": "end",
+     "finish": "stop",
+     "conversation": "~[0-9A-F]{16}",
+     "messages": 2
+    }
+   ]
+  },
+  {
+   "note": "the next turn, conditional, the ID in lower case",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "${cid.lower}",
+    "model": "fake",
+    "input": {
+     "role": "user",
+     "content": "again"
+    },
+    "expect_messages": 2
+   },
+   "expect": [
+    {
+     "event": "started",
+     "conversation": "${cid}"
+    },
+    {
+     "event": "text",
+     "text": "echo: again"
+    },
+    {
+     "event": "end",
+     "finish": "stop",
+     "messages": 4
+    }
+   ]
+  },
+  {
+   "note": "a stale expectation",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "${cid}",
+    "model": "fake",
+    "input": {
+     "role": "user",
+     "content": "late"
+    },
+    "expect_messages": 2
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "conflict",
+      "messages": 4
+     }
+    }
+   ]
+  },
+  {
+   "note": "an existing conversation names its model",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "${cid}",
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "expect_messages is for an existing conversation",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "new",
+    "input": {
+     "role": "user",
+     "content": "x"
+    },
+    "expect_messages": 0
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "a bad conversation ID",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "12345",
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "listed",
+   "send": {
+    "v": 1,
+    "op": "conversation.list",
+    "limit": 5
+   },
+   "expect": [
+    {
+     "ok": true,
+     "conversations": [
+      {
+       "id": "${cid}",
+       "messages": 4,
+       "active": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "note": "read",
+   "send": {
+    "v": 1,
+    "op": "conversation.get",
+    "id": "${cid}"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "id": "${cid}",
+     "messages": [
+      {
+       "role": "user",
+       "content": "hello"
+      },
+      {
+       "role": "assistant"
+      },
+      {
+       "role": "user",
+       "content": "again"
+      },
+      {
+       "role": "assistant"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "note": "unknown",
+   "send": {
+    "v": 1,
+    "op": "conversation.get",
+    "id": "0000000000000000"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "not_found"
+     }
+    }
+   ]
+  },
+  {
+   "note": "invalid ID",
+   "send": {
+    "v": 1,
+    "op": "conversation.get",
+    "id": "zz"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "the open session",
+   "send": {
+    "v": 1,
+    "op": "session.current"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "session": {
+      "session_id": "${cid}"
+     }
+    }
+   ]
+  },
+  {
+   "note": "title",
+   "send": {
+    "v": 1,
+    "op": "conversation.title",
+    "id": "${cid}",
+    "title": "Greetings"
+   },
+   "expect": [
+    {
+     "ok": true
+    }
+   ]
+  },
+  {
+   "note": "titled",
+   "send": {
+    "v": 1,
+    "op": "conversation.list"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "conversations": [
+      {
+       "title": "Greetings"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "note": "title is a string",
+   "send": {
+    "v": 1,
+    "op": "conversation.title",
+    "id": "${cid}",
+    "title": 3
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "release",
+   "send": {
+    "v": 1,
+    "op": "conversation.release",
+    "id": "${cid}"
+   },
+   "expect": [
+    {
+     "ok": true
+    }
+   ]
+  },
+  {
+   "note": "release twice",
+   "send": {
+    "v": 1,
+    "op": "conversation.release",
+    "id": "${cid}"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "conversation_busy"
+     }
+    }
+   ]
+  },
+  {
+   "note": "suspend what is not open",
+   "send": {
+    "v": 1,
+    "op": "conversation.suspend",
+    "id": "${cid}"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "conversation_busy"
+     }
+    }
+   ]
+  }
+ ]
+}

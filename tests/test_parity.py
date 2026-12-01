@@ -145,10 +145,7 @@ class GatewayFixture:
             raise AssertionError("unknown implementation")
         self.command = launch + ["--config", str(config_path), "--port", str(port)]
         self.socket = self.socket_directory = None
-        if native:    # the native protocol (NATIVE_PROTOCOL.md): the Python gateway only, for now
-            if implementation != "python":
-                self.directory.cleanup()
-                raise unittest.SkipTest("the C gateway does not serve the native protocol yet")
+        if native:    # the native protocol (NATIVE_PROTOCOL.md), served by both gateways
             self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")    # a short path: a socket's is limited
             self.socket = os.path.join(self.socket_directory, "s")
             self.command += ["--socket", self.socket]

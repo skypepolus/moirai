@@ -75,6 +75,7 @@ typedef struct {
     int conversation_fd;
     int owner_fd;
     unsigned long generations, active, busy_rejections, queue_rejections, queue_timeouts;
+    unsigned long disconnects_drained; /* replies whose client went away, which went on to the end */
     unsigned long queued;
     pthread_mutex_t admission;
     pthread_cond_t admission_cond;
@@ -197,6 +198,7 @@ int coord_set_managed(Coord* c, const char* session_id, int create);
 int coord_release(Coord* c, const char* session_id);
 int coord_set_title(Coord* c, const char* session_id, const char* title);
 void coord_metrics_json(Coord* c, Buf* out);
+void coord_note_disconnect_drained(Coord* c);
 
 void coord_close(Coord* c);
 

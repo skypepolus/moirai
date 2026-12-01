@@ -29,6 +29,7 @@
 #include "images.h"
 #include "mcp.h"
 #include "proc.h"
+#include "native.h"
 #include "suite_path.h"
 #include "history.h"
 #include "qwen_tools.h"
@@ -50,6 +51,7 @@ static char* config_path;
 static McpRegistry mcp_registry;
 static WakeConfig wake_config;
 static int wake_enabled;
+static char* native_spec; /* the native protocol's socket: a path, "default", or NULL for none (native.c) */
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -424,6 +426,8 @@ static int load_config(const char* path, char** host, int* port) {
         }
         allowed_origin = strdup(origins->items[0]->str);
     }
+    const char* socket_path = json_str(json_get(root, "socket"));
+    if (socket_path && !native_spec) native_spec = strdup(socket_path);
     const char* env = json_str(json_get(root, "auth_token_env"));
     if (env) auth_token = getenv(env) ? strdup(getenv(env)) : strdup("");
     if (!*host) {
@@ -452,9 +456,16 @@ typedef struct {
     void (*on_start)(void*);   /* called when the turn is certain to run */
     void* on_start_context;
     int wake;                  /* the turn is a wake-up's: it may not arm another */
+    void (*sink)(void*, const char*, size_t); /* the response bytes go here instead (the native protocol, native.c) */
+    void* sink_context;
+    int native;                /* the request is a native turn: it may seed a new conversation and expect a length */
 } Conn;
 
 static void write_all(Conn* c, const char* p, size_t n) {
+    if (c->sink) {
+        c->sink(c->sink_context, p, n);
+        return;
+    }
     if (c->capture) {
         buf_put(c->capture, p, n);
         return;
@@ -1702,6 +1713,50 @@ static int parse_reasoning(const JVal* req, Reasoning* out, char* err, size_t er
     return 1;
 }
 
+/* An error that the native protocol names (native.c reads `code`); `extra` is more JSON members, without braces, or NULL. */
+static void respond_coded_error(Conn* c, int status, const char* reason, const char* message, const char* code,
+                                const char* extra) {
+    Buf b = {0};
+    buf_puts(&b, "{\"error\":{\"message\":");
+    json_put_string(&b, message, strlen(message));
+    buf_puts(&b, ",\"type\":\"moirai_error\",\"code\":");
+    json_put_string(&b, code, strlen(code));
+    if (extra && *extra) {
+        buf_putc(&b, ',');
+        buf_puts_dynamic(&b, extra);
+    }
+    buf_puts(&b, "}}");
+    respond_json(c, status, reason, &b);
+    buf_free(&b);
+}
+
+/* The messages the record of conversation `id` holds (0 when it has none), for a native turn's expect_messages. */
+static long stored_messages(const char* id) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json", coord.ownership_root, id);
+    FILE* file = fopen(path, "rb");
+    if (!file) return 0;
+    Buf text = {0};
+    char chunk[4096];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, file)) > 0) buf_put(&text, chunk, got);
+    fclose(file);
+    JVal* root = json_parse(text.p ? text.p : "", text.n);
+    const JVal* messages = json_get(root, "messages");
+    long count = messages && messages->type == J_ARR ? (long)messages->count : 0;
+    json_free(root);
+    buf_free(&text);
+    return count;
+}
+
+/* The styles whose conversations render from roles and text alone (REPLAY_STYLES of moirai/chat_templates.py). */
+static int replay_style(const char* style) {
+    static const char* const styles[] = {"chatml", "chatml_no_system", "granite_h", "devstral", "qwen3_5", "mistral", "rwkv"};
+    for (size_t i = 0; style && i < sizeof styles / sizeof *styles; i++)
+        if (!strcmp(style, styles[i])) return 1;
+    return 0;
+}
+
 static void handle_chat(Conn* c, const char* body, size_t n) {
     JVal* req = json_parse(body, n);
     const JVal* messages = json_get(req, "messages");
@@ -1928,8 +1983,26 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         int results = (qwen_model || granite_tools) && tools_value && tools_value->type == J_ARR && tools_value->count &&
                       nconv > 0 && strcmp(requested, "new");
         for (size_t i = 0; results && i < nconv; i++) results = !strcmp(conversation[i].role, "tool");
+        /* A native turn may start a new conversation from a history: the messages before the new user message. */
+        int seeded = c->native && !strcmp(requested, "new") && nconv > 1 && conversation[nconv - 1].role &&
+                     !strcmp(conversation[nconv - 1].role, "user");
+        if (seeded) {
+            const char* style = model->template_style ? model->template_style : "";
+            if (!replay_style(model->template_style)) {
+                respond_coded_error(c, 400, "Bad Request", "this model cannot start a conversation from a history",
+                                    "unsupported", NULL);
+                return;
+            }
+            if (strcmp(style, "qwen3_5") && !n_client_tools && (model->mcp.nselected || model->history_json)) {
+                respond_coded_error(c, 400, "Bad Request",
+                                    "this model reads only the new message of a conversation when it searches its "
+                                    "history or runs MCP tools",
+                                    "unsupported", NULL);
+                return;
+            }
+        }
         if ((!strcmp(requested, "new") || valid_sid) &&
-            ((nconv == 1 && !strcmp(json_str(json_get(messages->items[0], "role")), "user")) || results)) {
+            ((nconv == 1 && !strcmp(json_str(json_get(messages->items[0], "role")), "user")) || results || seeded)) {
             const char* active = coord_managed_id(&coord);
             if (!strcmp(requested, "new")) {
                 if (active) {
@@ -1942,6 +2015,16 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             } else {
                 snprintf(managed_sid, sizeof managed_sid, "%s", requested);
                 for (char* p = managed_sid; *p; p++) *p = (char)toupper((unsigned char)*p);
+                const JVal* expect = c->native ? json_get(req, "moirai_expect_messages") : NULL;
+                if (expect && expect->type == J_NUM && stored_messages(managed_sid) != (long)expect->num) {
+                    char extra[64], message[160];
+                    long have = stored_messages(managed_sid);
+                    snprintf(extra, sizeof extra, "\"messages\":%ld", have);
+                    snprintf(message, sizeof message, "the conversation has %ld message(s), not the %ld the request expected",
+                             have, (long)expect->num);
+                    respond_coded_error(c, 409, "Conflict", message, "conflict", extra);
+                    return;
+                }
                 if (active && strcmp(active, managed_sid)) {
                     respond_error(c, 409, "Conflict", "session is owned by another gateway");
                     return;
@@ -2222,6 +2305,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             if (rc == COORD_CONTEXT_EXCEEDED)
                 buf_puts(&b, ",\"type\":\"invalid_request_error\",\"param\":\"messages\","
                              "\"code\":\"context_length_exceeded\"");
+            else if (c->native && rc == 4) buf_puts(&b, ",\"code\":\"conversation_busy\"");
+            else if (c->native && rc == 3) buf_puts(&b, ",\"code\":\"busy\"");
+            else if (c->native && rc == 2) buf_puts(&b, ",\"code\":\"queue_full\"");
             buf_puts(&b, "}}\n\n");
             write_all(c, b.p, b.n);
             buf_free(&b);
@@ -2246,6 +2332,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             sse_chunk(&r, "{}", has_tool_call ? "\"tool_calls\""
                                                : end == 0x17 ? "\"length\"" : "\"stop\"");
         write_all(c, "data: [DONE]\n\n", 14);
+        if (!c->alive) coord_note_disconnect_drained(&coord);
     } else if (rc == 2) {
         respond_error(c, 429, "Too Many Requests", err);
     } else if (rc == 3) {
@@ -2425,7 +2512,7 @@ static int deliver_wake(void* context, const WakeEntry* entry, const char* messa
     buf_printf(&body, ",\"moirai_session_id\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":", entry->conversation);
     json_put_string(&body, message, strlen(message));
     buf_puts(&body, "}]}");
-    Conn conn = {-1, 1, NULL, &response, wake_turn_started, outcome, 1};
+    Conn conn = {-1, 1, NULL, &response, wake_turn_started, outcome, 1, NULL, NULL, 0};
     handle_chat(&conn, body.p, body.n);
     buf_free(&body);
     int status = response.p && !strncmp(response.p, "HTTP/1.1 ", 9) ? atoi(response.p + 9) : 0;
@@ -2591,8 +2678,196 @@ static void handle_events(Conn* c, const char* request_line) {
     }
 }
 
+/* Answers one request that has been read: the HTTP routes, in one function so that the native protocol (native.c) can ask
+ * for the same answers. `request_line` is the text of the request line (its query string is read from it), `body` the
+ * request's body. */
+static void route(Conn* c, const char* method, char* path, size_t plen, const char* request_line, const char* body,
+                  size_t len) {
+    static const char release_prefix[] = "/v1/moirai/sessions/";
+    static const char release_suffix[] = "/release";
+    static const char title_suffix[] = "/title";
+    static const char suspend_suffix[] = "/suspend";
+    const size_t prefix_n = sizeof release_prefix - 1;
+    const size_t release_n = sizeof release_suffix - 1;
+    const size_t title_n = sizeof title_suffix - 1;
+    if (strcmp(method, "OPTIONS") == 0) {
+        respond(c, 204, "No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "POST") == 0 &&
+               !strncmp(path, release_prefix, prefix_n) &&
+               plen > prefix_n + release_n &&
+               !strcmp(path + plen - release_n,
+                       release_suffix)) {
+        char sid[17] = "";
+        size_t n = plen - prefix_n - release_n;
+        if (n != 16) {
+            respond_error(c, 404, "Not Found", "not found");
+        } else {
+            memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+            coord_note_engine(&coord);
+            const Model* active_model = NULL;
+            const char* active_name = coord_current_model(&coord);
+            for (size_t i = 0; i < coord.nmodels; i++)
+                if (active_name &&
+                    !strcmp(coord.models[i].name, active_name))
+                    active_model = &coord.models[i];
+            if (coord.engine_id[0] && active_model)
+                persist_engine_link(active_model, coord.engine_id, 1, 0);
+            if (coord_release(&coord, sid) != 0)
+                respond_error(c, 409, "Conflict",
+                              "session is not active in this gateway");
+            else {
+                Buf b = {0};
+                buf_puts(&b, "{\"status\":\"released\"}");
+                respond_json(c, 200, "OK", &b);
+                buf_free(&b);
+            }
+        }
+    } else if (strcmp(method, "POST") == 0 &&
+               !strncmp(path, release_prefix, prefix_n) &&
+               plen == prefix_n + SESSION_ID_LEN + sizeof suspend_suffix - 1 &&
+               !strcmp(path + plen - (sizeof suspend_suffix - 1), suspend_suffix)) {
+        char sid[17] = "", why[160] = "";
+        memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+        int rc_suspend = coord_suspend_waiting(&coord, sid, why, sizeof why);
+        if (rc_suspend != 0) {
+            respond_error(c, 409, "Conflict", why);
+        } else {
+            Buf b = {0};
+            buf_puts(&b, "{\"status\":\"suspended\"}");
+            respond_json(c, 200, "OK", &b);
+            buf_free(&b);
+        }
+    } else if (strcmp(method, "POST") == 0 &&
+                   !strncmp(path, release_prefix, prefix_n) &&
+                   plen > prefix_n + title_n &&
+                   !strcmp(path + plen - title_n,
+                           title_suffix)) {
+            char sid[17] = "";
+            size_t n = plen - prefix_n - title_n;
+            JVal* parsed = json_parse(body, len);
+            const char* title = json_str(json_get(parsed, "title"));
+            if (n != 16 || !title) {
+                respond_error(c, 400, "Bad Request", "bad request: title must be a string");
+            } else {
+                memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+                if (coord_set_title(&coord, sid, title) != 0)
+                    respond_error(c, 409, "Conflict",
+                                  "session is not active in this gateway");
+                else {
+                    Buf b = {0};
+                    buf_puts(&b, "{\"status\":\"updated\"}");
+                    respond_json(c, 200, "OK", &b);
+                    buf_free(&b);
+                }
+            }
+            json_free(parsed);
+    } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/health") || !strcmp(path, "/"))) {
+        Buf b = {0};
+        buf_puts(&b, "{\"status\":\"ok\"}");
+        respond_json(c, 200, "OK", &b);
+        buf_free(&b);
+    } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
+        handle_models(c);
+    } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/events")) {
+        handle_events(c, request_line);
+    } else if (strcmp(method, "GET") == 0 &&
+               (!strcmp(path, "/v1/moirai/conversations") || !strncmp(path, "/v1/moirai/conversations/", 25))) {
+        handle_conversations(c, path, request_line);
+    } else if (!strncmp(path, "/v1/moirai/approvals", 20) &&
+               (path[20] == '\0' || (path[20] == '/' && strlen(path + 21) == 16)) &&
+               (!strcmp(method, "GET") || !strcmp(method, "POST"))) {
+        handle_approvals(c, method, path, request_line, body, len);
+    } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/session")) {
+        Buf b = {0};
+        const char* sid = coord_managed_id(&coord);
+        buf_puts(&b, "{\"session\":");
+        if (sid) {
+            buf_puts(&b, "{\"session_id\":");
+            json_put_string(&b, sid, SESSION_ID_LEN);
+            int free_percent = free_memory_percent();
+            if (free_percent >= 0)
+                buf_printf(&b, ",\"memory\":{\"free_percent\":%d,\"level\":\"%s\"}", free_percent,
+                           free_percent <= 5 ? "critical" : free_percent <= 15 ? "warning" : "normal");
+            else
+                buf_puts(&b, ",\"memory_error\":\"memory_pressure did not report the free percentage\"");
+            buf_puts(&b, ",\"managed\":true}}");
+        } else {
+            buf_puts(&b, "null}");
+        }
+        respond_json(c, 200, "OK", &b);
+        buf_free(&b);
+    } else if (strcmp(method, "GET") == 0 &&
+               (!strcmp(path, "/ready") || !strcmp(path, "/v1/moirai/readiness"))) {
+        int ready = coord_readiness(&coord, NULL);
+        const char* active_model = coord_current_model(&coord);
+        Buf b = {0};
+        buf_printf(&b, "{\"ready\":%s,\"status\":\"%s\"",
+                   ready == 1 ? "true" : "false",
+                   ready == 1 ? "ready" : ready == -1 ? "generating" : ready == -2 ? "suspended" : "not_loaded");
+        if (active_model) {
+            buf_puts(&b, ",\"model\":");
+            json_put_string(&b, active_model, strlen(active_model));
+        }
+        buf_putc(&b, '}');
+        respond_json(c, ready == 1 || ready == -1 ? 200 : 503,
+                     ready == 1 || ready == -1 ? "OK" : "Service Unavailable", &b);
+        buf_free(&b);
+    } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/metrics")) {
+        Buf b = {0};
+        buf_puts(&b, "{\"metrics\":");
+        coord_metrics_json(&coord, &b);
+        buf_putc(&b, '}');
+        respond_json(c, 200, "OK", &b);
+        buf_free(&b);
+    } else if (strcmp(method, "POST") == 0 &&
+               (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/chat/completions"))) {
+        handle_chat(c, body, len);
+    } else {
+        respond_error(c, 404, "Not Found", "not found");
+    }
+}
+
+/* ---- what native.c asks of the gateway ---------------------------------------------------------------------------- */
+
+void host_request(const char* method, const char* target, const char* body, size_t body_n, int native, HostSink sink,
+                  void* context) {
+    Conn c = {-1, 1, NULL, NULL, NULL, NULL, 0, sink, context, native};
+    char path[1024];
+    size_t plen = strcspn(target, "?");
+    if (plen >= sizeof path) plen = sizeof path - 1;
+    memcpy(path, target, plen);
+    path[plen] = '\0';
+    while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
+    Buf line = {0};
+    buf_printf(&line, "%s %s HTTP/1.1\r\n", method, target);
+    route(&c, method, path, plen, line.p, body, body_n);
+    buf_free(&line);
+}
+
+const char* host_default_model(void) { return default_model ? default_model->name : ""; }
+
+int host_model_known(const char* name) {
+    for (size_t i = 0; i < coord.nmodels; i++)
+        if (!strcmp(coord.models[i].name, name)) return 1;
+    return 0;
+}
+
+int host_reasoning_open(const char* name, int thinking) {
+    for (size_t i = 0; i < coord.nmodels; i++) {
+        const Model* model = &coord.models[i];
+        if (!strcmp(model->name, name)) return model_capabilities(model).reasoning_control && (thinking >= 0 ? thinking : model->thinking);
+    }
+    return 0;
+}
+
+int host_stopping(void) { return stop_requested; }
+
+void host_note_disconnect(void) { coord_note_disconnect_drained(&coord); }
+
+const char* host_ownership_root(void) { return coord.ownership_root ? coord.ownership_root : ""; }
+
 static void* serve(void* arg) {
-    Conn c = {(int)(intptr_t)arg, 1, NULL, NULL, NULL, NULL, 0};
+    Conn c = {(int)(intptr_t)arg, 1, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0};
     Buf in = {0};
     char method[16] = "", path[1024] = "";
     size_t at = 0, len = 0;
@@ -2623,148 +2898,7 @@ static void* serve(void* arg) {
     else if (rc == 0) {
         size_t plen = strlen(path);
         while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
-        static const char release_prefix[] = "/v1/moirai/sessions/";
-        static const char release_suffix[] = "/release";
-        static const char title_suffix[] = "/title";
-        static const char suspend_suffix[] = "/suspend";
-        const size_t prefix_n = sizeof release_prefix - 1;
-        const size_t release_n = sizeof release_suffix - 1;
-        const size_t title_n = sizeof title_suffix - 1;
-        if (strcmp(method, "OPTIONS") == 0) {
-            respond(&c, 204, "No Content", "text/plain", "", 0);
-        } else if (strcmp(method, "POST") == 0 &&
-                   !strncmp(path, release_prefix, prefix_n) &&
-                   plen > prefix_n + release_n &&
-                   !strcmp(path + plen - release_n,
-                           release_suffix)) {
-            char sid[17] = "";
-            size_t n = plen - prefix_n - release_n;
-            if (n != 16) {
-                respond_error(&c, 404, "Not Found", "not found");
-            } else {
-                memcpy(sid, path + prefix_n, SESSION_ID_LEN);
-                coord_note_engine(&coord);
-                const Model* active_model = NULL;
-                const char* active_name = coord_current_model(&coord);
-                for (size_t i = 0; i < coord.nmodels; i++)
-                    if (active_name &&
-                        !strcmp(coord.models[i].name, active_name))
-                        active_model = &coord.models[i];
-                if (coord.engine_id[0] && active_model)
-                    persist_engine_link(active_model, coord.engine_id, 1, 0);
-                if (coord_release(&coord, sid) != 0)
-                    respond_error(&c, 409, "Conflict",
-                                  "session is not active in this gateway");
-                else {
-                    Buf b = {0};
-                    buf_puts(&b, "{\"status\":\"released\"}");
-                    respond_json(&c, 200, "OK", &b);
-                    buf_free(&b);
-                }
-            }
-        } else if (strcmp(method, "POST") == 0 &&
-                   !strncmp(path, release_prefix, prefix_n) &&
-                   plen == prefix_n + SESSION_ID_LEN + sizeof suspend_suffix - 1 &&
-                   !strcmp(path + plen - (sizeof suspend_suffix - 1), suspend_suffix)) {
-            char sid[17] = "", why[160] = "";
-            memcpy(sid, path + prefix_n, SESSION_ID_LEN);
-            int rc_suspend = coord_suspend_waiting(&coord, sid, why, sizeof why);
-            if (rc_suspend != 0) {
-                respond_error(&c, 409, "Conflict", why);
-            } else {
-                Buf b = {0};
-                buf_puts(&b, "{\"status\":\"suspended\"}");
-                respond_json(&c, 200, "OK", &b);
-                buf_free(&b);
-            }
-        } else if (strcmp(method, "POST") == 0 &&
-                       !strncmp(path, release_prefix, prefix_n) &&
-                       plen > prefix_n + title_n &&
-                       !strcmp(path + plen - title_n,
-                               title_suffix)) {
-                char sid[17] = "";
-                size_t n = plen - prefix_n - title_n;
-                JVal* body = json_parse(in.p + at, len);
-                const char* title = json_str(json_get(body, "title"));
-                if (n != 16 || !title) {
-                    respond_error(&c, 400, "Bad Request", "bad request: title must be a string");
-                } else {
-                    memcpy(sid, path + prefix_n, SESSION_ID_LEN);
-                    if (coord_set_title(&coord, sid, title) != 0)
-                        respond_error(&c, 409, "Conflict",
-                                      "session is not active in this gateway");
-                    else {
-                        Buf b = {0};
-                        buf_puts(&b, "{\"status\":\"updated\"}");
-                        respond_json(&c, 200, "OK", &b);
-                        buf_free(&b);
-                    }
-                }
-                json_free(body);
-        } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/health") || !strcmp(path, "/"))) {
-            Buf b = {0};
-            buf_puts(&b, "{\"status\":\"ok\"}");
-            respond_json(&c, 200, "OK", &b);
-            buf_free(&b);
-        } else if (strcmp(method, "GET") == 0 && (!strcmp(path, "/v1/models") || !strcmp(path, "/models"))) {
-            handle_models(&c);
-        } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/events")) {
-            handle_events(&c, in.p);
-        } else if (strcmp(method, "GET") == 0 &&
-                   (!strcmp(path, "/v1/moirai/conversations") || !strncmp(path, "/v1/moirai/conversations/", 25))) {
-            handle_conversations(&c, path, in.p);
-        } else if (!strncmp(path, "/v1/moirai/approvals", 20) &&
-                   (path[20] == '\0' || (path[20] == '/' && strlen(path + 21) == 16)) &&
-                   (!strcmp(method, "GET") || !strcmp(method, "POST"))) {
-            handle_approvals(&c, method, path, in.p, in.p + at, len);
-        } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/session")) {
-            Buf b = {0};
-            const char* sid = coord_managed_id(&coord);
-            buf_puts(&b, "{\"session\":");
-            if (sid) {
-                buf_puts(&b, "{\"session_id\":");
-                json_put_string(&b, sid, SESSION_ID_LEN);
-                int free_percent = free_memory_percent();
-                if (free_percent >= 0)
-                    buf_printf(&b, ",\"memory\":{\"free_percent\":%d,\"level\":\"%s\"}", free_percent,
-                               free_percent <= 5 ? "critical" : free_percent <= 15 ? "warning" : "normal");
-                else
-                    buf_puts(&b, ",\"memory_error\":\"memory_pressure did not report the free percentage\"");
-                buf_puts(&b, ",\"managed\":true}}");
-            } else {
-                buf_puts(&b, "null}");
-            }
-            respond_json(&c, 200, "OK", &b);
-            buf_free(&b);
-        } else if (strcmp(method, "GET") == 0 &&
-                   (!strcmp(path, "/ready") || !strcmp(path, "/v1/moirai/readiness"))) {
-            int ready = coord_readiness(&coord, NULL);
-            const char* active_model = coord_current_model(&coord);
-            Buf b = {0};
-            buf_printf(&b, "{\"ready\":%s,\"status\":\"%s\"",
-                       ready == 1 ? "true" : "false",
-                       ready == 1 ? "ready" : ready == -1 ? "generating" : ready == -2 ? "suspended" : "not_loaded");
-            if (active_model) {
-                buf_puts(&b, ",\"model\":");
-                json_put_string(&b, active_model, strlen(active_model));
-            }
-            buf_putc(&b, '}');
-            respond_json(&c, ready == 1 || ready == -1 ? 200 : 503,
-                         ready == 1 || ready == -1 ? "OK" : "Service Unavailable", &b);
-            buf_free(&b);
-        } else if (strcmp(method, "GET") == 0 && !strcmp(path, "/v1/moirai/metrics")) {
-            Buf b = {0};
-            buf_puts(&b, "{\"metrics\":");
-            coord_metrics_json(&coord, &b);
-            buf_putc(&b, '}');
-            respond_json(&c, 200, "OK", &b);
-            buf_free(&b);
-        } else if (strcmp(method, "POST") == 0 &&
-                   (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/chat/completions"))) {
-            handle_chat(&c, in.p + at, len);
-        } else {
-            respond_error(&c, 404, "Not Found", "not found");
-        }
+        route(&c, method, path, plen, in.p, in.p + at, len);
     }
 done:
     free(origin);
@@ -2781,7 +2915,7 @@ static void on_signal(int sig) {
 }
 
 #define GATEWAY_USAGE \
-    "usage: %s --config FILE [--host ADDR] [--port N] [--check-config|--print-config]\n" \
+    "usage: %s --config FILE [--host ADDR] [--port N] [--socket [PATH]] [--check-config|--print-config]\n" \
     "       %s --list-models|--discover [--prefix DIR]\n" \
     "       %s --config FILE --gc-sessions [--delete] [--min-age-days N] [--other-ownership-root DIR]\n"
 
@@ -2806,6 +2940,7 @@ int main(int argc, char** argv) {
                  ngc_roots < sizeof gc_roots / sizeof *gc_roots) gc_roots[ngc_roots++] = expand(argv[++i]);
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = strdup(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--socket")) native_spec = strdup(i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "default");
         else if (!strcmp(argv[i], "--check-config")) check_config = 1;
         else if (!strcmp(argv[i], "--print-config")) show_config = 1;
         else {
@@ -2871,6 +3006,30 @@ int main(int argc, char** argv) {
         return 1;
     }
     fprintf(stderr, "moirai: listening on http://%s:%d/v1\n", host, port);
+    if (native_spec) {    /* the native protocol, beside the HTTP endpoints */
+        char* path = NULL;
+        if (!strcmp(native_spec, "default")) {
+            char why[256] = "";
+            char* root = settings_moirai_root(why, sizeof why);
+            if (root) {
+                Buf b = {0};
+                buf_printf(&b, "%s/run/moirai.sock", root);
+                path = strdup(b.p);
+                buf_free(&b);
+                free(root);
+            } else {
+                fprintf(stderr, "moirai: %s\n", why);
+            }
+        } else {
+            path = expand(native_spec);
+        }
+        if (!path || native_start(path) != 0) {
+            fprintf(stderr, "moirai: cannot serve the native protocol\n");
+            return 1;
+        }
+        fprintf(stderr, "moirai: native protocol on %s\n", path);
+        free(path);
+    }
     if (wake_enabled && !wake_scheduler_start(&wake_config, deliver_wake, NULL, &stop_requested))
         fprintf(stderr, "moirai: cannot start the wake-up scheduler\n");
 
@@ -2884,6 +3043,7 @@ int main(int argc, char** argv) {
         else close(fd);
     }
     close(ls);
+    native_stop();
     coord_close(&coord);
     return 0;
 }

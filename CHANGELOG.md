@@ -12,6 +12,15 @@
   the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
   gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
 
+### Added (native socket in the C gateway)
+
+- **`src/native.c`, the native protocol of `NATIVE_PROTOCOL.md` in the C gateway** (`--socket [PATH]`, config key `socket`):
+  lock file, stale-socket replacement, mode 0600, peer-uid check, a thread per connection, the unary operations, events,
+  approvals, and `turn` (unmanaged or managed, history seed, `expect_messages`, client tools, reasoning split, typed events,
+  errors with codes). `handle_chat` accepts a native history seed and `moirai_expect_messages` (409 `conflict`), and
+  the coordinator counts `disconnects_drained`. Both gateways run the same recorded exchanges
+  (`tests/native/*.json`, `tests/test_native_recorded.py`); the proxy tests run against either (`TEST_PROXY_GATEWAY`).
+
 ### Added (OpenAI proxy)
 
 - **`moirai/proxy.py`, an OpenAI-compatible proxy in front of the native socket**: chat completions (streamed or not, the

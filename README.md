@@ -4,7 +4,7 @@ Coordinator, interface and UI.
 
 The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
 
-[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) is the gateway's own protocol over a Unix socket, served by the Python gateway (`--socket`; the C gateway does not yet), which the OpenAI proxy (`python3 -m moirai.proxy`) translates to. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
+[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) is the gateway's own protocol over a Unix socket, served by both gateways (`--socket`), which the OpenAI proxy (`python3 -m moirai.proxy`) translates to. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Run
 
@@ -222,11 +222,12 @@ fake-engine coverage. A live Qwen terminal-to-gateway handoff and a
 
 ### Native protocol socket
 
-`python3 -m moirai --config FILE --socket [PATH]` (or `"socket"` in the configuration) also serves the gateway's own
+`python3 -m moirai --config FILE --socket [PATH]`, or `build/moirai --config FILE --socket [PATH]` (or `"socket"` in the configuration) also serves the gateway's own
 protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_PATH/run/moirai.sock` without a PATH; mode
 0600 in a directory that only you can use, one gateway per socket, a peer of another user is closed). It runs beside the
-HTTP endpoints, with the same models, conversations, events and approvals. Python gateway only for now (`moirai/native.py`,
-`tests/test_native.py`); nothing uses it yet.
+HTTP endpoints, with the same models, conversations, events and approvals. Both gateways serve it (`moirai/native.py`,
+`src/native.c`), held to the same recorded exchanges (`tests/native/`, `tests/test_native_recorded.py`); the proxy below is
+its first client, and it works against either gateway (`TEST_PROXY_GATEWAY=c` runs its tests against the C one).
 
 ### OpenAI proxy
 

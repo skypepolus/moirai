@@ -1,0 +1,92 @@
+{
+ "gateway": {
+  "env": {
+   "MOIRAI_NATIVE_REQUEST_WAIT": "0.5"
+  }
+ },
+ "steps": [
+  {
+   "note": "empty frame",
+   "raw_hex": "00000000",
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_frame"
+     }
+    }
+   ]
+  },
+  {
+   "note": "longer than 32 MiB",
+   "raw_hex": "ffffffff",
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_frame"
+     }
+    }
+   ]
+  },
+  {
+   "note": "not JSON",
+   "raw_hex": "000000086e6f74206a736f6e",
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_frame"
+     }
+    }
+   ]
+  },
+  {
+   "note": "not an object",
+   "raw_hex": "000000035b315d",
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_frame"
+     }
+    }
+   ]
+  },
+  {
+   "note": "not UTF-8",
+   "raw_hex": "00000002fffe",
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "invalid_frame"
+     }
+    }
+   ]
+  },
+  {
+   "note": "no request in time",
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "timeout"
+     }
+    }
+   ]
+  },
+  {
+   "note": "and the gateway goes on",
+   "send": {
+    "v": 1,
+    "op": "models"
+   },
+   "expect": [
+    {
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

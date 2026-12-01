@@ -1,9 +1,11 @@
 # Moirai native protocol
 
-Status: **version 1. The Python gateway serves it** (`moirai/native.py`, beside the HTTP endpoints, switched on with
-`--socket [PATH]` or the configuration's `socket`; `tests/test_native.py`, and a live run against Qwen3.8-27B). **The C
-gateway does not yet.** The sections below describe the protocol both gateways will serve; where the Python gateway
-differs today, a *Python today* note says so. It is the first step of the plan in the root `TODO.md` ("The
+Status: **version 1. Both gateways serve it** (Python: `moirai/native.py`; C: `src/native.c`; beside the HTTP endpoints,
+switched on with `--socket [PATH]` or the configuration's `socket`). One set of recorded exchanges, `tests/native/*.json`,
+run by `tests/test_native_recorded.py`, passes against both; `tests/test_native.py` holds the concurrency cases (busy and
+detach, events, approvals). The C gateway builds each `turn` as an OpenAI-shaped request, runs its chat handler and turns the
+stream back into frames (the HTTP behaviour stays the single source); it will become a native-shaped core when the OpenAI
+endpoints are removed. Where the gateways differ today, a *Python today* note says so. It is the first step of the plan in the root `TODO.md` ("The
 OpenAI compatibility layer as a separate proxy"): the gateway keeps one lean protocol of its own, and an
 OpenAI-compatible proxy, a separate program, translates to it. Until the OpenAI endpoints are removed, no OpenAI-specific
 behaviour should be added to them.
@@ -355,8 +357,12 @@ the front of each gateway.
 
 ## 12. Testing
 
-*Python today:* `tests/test_native.py` holds the exchanges as code, against the Python gateway and the fake engine; they become
-the shared recorded set when the C gateway joins.
+*Today:* the shared recorded set exists: `tests/native/*.json` (11 exchanges: describes_itself, bad_requests, bad_frames,
+unmanaged_turn, managed_conversation, history_seed, client_tools_reasoning, without_thinking, reply_cut_by_the_context,
+reply_fails, prompt_too_long), run against both gateways with the fake engine by `tests/test_native_recorded.py`
+(`TEST_NATIVE_IMPLEMENTATIONS` defaults to `python,c`). A recording matches objects by subset and lists by exact length,
+accepts `~regex` strings, substitutes `${var}`, and merges consecutive text or reasoning frames. `tests/test_native.py`
+keeps the concurrency cases, for both gateways.
 
 One set of recorded exchanges, as files of `request frame -> expected frames` (with the fake engine of `tests/fake_moirae.py`,
 which both gateways' tests already drive), runs against the Python and the C gateway, as `tests/test_parity.py` and

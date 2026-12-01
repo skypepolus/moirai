@@ -1,0 +1,30 @@
+{
+ "gateway": {
+  "env": {
+   "FAKE_MOIRAE_REPLY_ETB": "1"
+  }
+ },
+ "steps": [
+  {
+   "note": "length",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "input": {
+     "role": "user",
+     "content": "a prompt that is long"
+    }
+   },
+   "expect": [
+    {
+     "event": "text",
+     "text": "~.*"
+    },
+    {
+     "event": "end",
+     "finish": "length"
+    }
+   ]
+  }
+ ]
+}
