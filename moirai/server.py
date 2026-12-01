@@ -687,6 +687,9 @@ def main(argv=None):
     parser.add_argument("--config", help="JSON file; see moirai.example.json")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--socket", nargs="?", const="default", metavar="PATH",
+                        help="also serve the native protocol (NATIVE_PROTOCOL.md) on a Unix socket: PATH, or with no "
+                             "value $MOIRAI_PATH/run/moirai.sock (the configuration's `socket` says the same)")
     parser.add_argument("--check-config", action="store_true",
                         help="validate configuration without starting a model or server")
     parser.add_argument("--prefix",
@@ -750,6 +753,19 @@ def main(argv=None):
     port = args.port or config.get("port", 8080)
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
+    native = None
+    socket_path = args.socket or config.get("socket")
+    if socket_path:
+        from . import native as native_protocol
+        try:
+            native = native_protocol.NativeServer(
+                native_protocol.default_path() if socket_path == "default" else os.path.expanduser(socket_path),
+                coordinator, Handler.events, Handler.approvals, Handler.default_model)
+            native.start()
+        except (OSError, ValueError) as exc:
+            server.server_close()
+            coordinator.close()
+            parser.error("cannot serve the native protocol: %s" % exc)
     stopping = False
 
     def stop(signum, frame):
@@ -763,6 +779,8 @@ def main(argv=None):
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, stop)
         print("moirai: listening on http://%s:%d/v1" % (host, port), file=sys.stderr)
+        if native is not None:
+            print("moirai: native protocol on %s" % native.path, file=sys.stderr)
         if scheduler is not None:
             scheduler.start()
         server.serve_forever()
@@ -773,6 +791,8 @@ def main(argv=None):
         try:
             if scheduler is not None:
                 scheduler.stop()
+            if native is not None:
+                native.close()
             try:
                 server.server_close()
             finally:

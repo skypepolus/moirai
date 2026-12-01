@@ -37,6 +37,14 @@ class ContextLengthError(EngineError):
 PROMPT_TOO_LONG = ("Prompt exceeds", "Prompt is too long", "it is too long")
 
 
+class ConflictError(RuntimeError):
+    """A turn expected a conversation of another length than it has (`messages`, its canonical messages)."""
+
+    def __init__(self, messages, expected):
+        super().__init__("the conversation has %d message(s), not the %d the request expected" % (messages, expected))
+        self.messages = messages
+
+
 class BusyError(EngineError):
     pass
 
@@ -525,7 +533,7 @@ class Coordinator:
                 self._metrics["mcp_tool_seconds_max"], elapsed)
 
     def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False,
-                 thinking=None, effort=None, progress=None):
+                 thinking=None, effort=None, progress=None, expect_messages=None):
         """Yields ("text", s) / ("control", name) events, then ("end", reason).
 
         `thinking` (a bool) and `effort` ("xhigh", "medium" or "low") are per-request choices for a model
@@ -534,7 +542,9 @@ class Coordinator:
         started over, and a managed conversation keeps the effort of its first turn.
 
         `progress(fields)` is called as a compaction goes on (see _note_progress); every generation also publishes
-        the same fields as `compaction_progress` events.
+        the same fields as `compaction_progress` events. `expect_messages` (a managed conversation's ID in `session_id`)
+        refuses the turn with ConflictError, before anything starts, unless the conversation holds that many canonical
+        messages (see conversation_length).
         """
         if model not in self.models:
             raise EngineError("unknown model: " + model)
@@ -566,6 +576,10 @@ class Coordinator:
             raise EngineError("model %s cannot take pictures" % model)
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
+            if expect_messages is not None:
+                count = self._stored_length(session_id)
+                if count != expect_messages:
+                    raise ConflictError(count, expect_messages)
             self._progress = progress
             self._stop_idle_watch()
             if self._session is not None:
@@ -1815,6 +1829,25 @@ class Coordinator:
                 raise OwnershipError("session is not active in this gateway")
             if not self._drop():
                 raise OwnershipError("session did not shut down cleanly")
+
+    def _stored_length(self, session_id):
+        """The canonical messages of conversation `session_id`, from the open one or else from its record (0 when it has
+        none). Called with the generation lock held."""
+        if session_id is None or session_id == "new":
+            return 0
+        if self._conversation is not None and self._session is not None and self._conversation.id == session_id.upper():
+            return len(self._conversation.data["messages"])
+        path = os.path.join(os.path.expanduser(self.ownership_root), session_id.upper(), "conversation.json")
+        try:
+            return len(Conversation.read(path, session_id.upper())["messages"])
+        except (OwnershipError, OSError):
+            return 0
+
+    def conversation_length(self):
+        """The canonical messages of the open conversation, or None. Read it inside the admission of the turn that
+        just ran, before the lock is let go."""
+        conversation = self._conversation
+        return len(conversation.data["messages"]) if conversation is not None and self._session is not None else None
 
     def active_conversation(self):
         """The ID of the conversation this gateway has open, or None (read without the lock, so it never waits)."""

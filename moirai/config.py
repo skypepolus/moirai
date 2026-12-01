@@ -54,7 +54,7 @@ def _validate_top_level(config):
     models = config.get("models")
     if not isinstance(models, dict) or not models:
         raise ValueError("models must be a non-empty object")
-    for key in ("host", "session_root", "ownership_root", "default_model"):
+    for key in ("host", "session_root", "ownership_root", "default_model", "socket"):
         if key in config and not isinstance(config[key], str):
             raise ValueError("%s must be a string" % key)
     auth_env = config.get("auth_token_env")

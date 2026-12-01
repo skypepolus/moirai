@@ -8,6 +8,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -52,7 +53,7 @@ SCENARIOS = [
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
                  session_root=None, compaction=None, templates=(), mcp_tools=("echo",),
-                 compaction_template=None, roots=True):
+                 compaction_template=None, roots=True, native=False):
         """`roots=False` leaves session_root and ownership_root out of the configuration, so the gateway
         takes them from MOIRAE_PATH and MOIRAI_PATH (and the fake engine from FAKE_MOIRAE_ROOT, as given)."""
         self.implementation = implementation
@@ -137,6 +138,14 @@ class GatewayFixture:
         else:
             raise AssertionError("unknown implementation")
         self.command = launch + ["--config", str(config_path), "--port", str(port)]
+        self.socket = self.socket_directory = None
+        if native:    # the native protocol (NATIVE_PROTOCOL.md): the Python gateway only, for now
+            if implementation != "python":
+                self.directory.cleanup()
+                raise unittest.SkipTest("the C gateway does not serve the native protocol yet")
+            self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")    # a short path: a socket's is limited
+            self.socket = os.path.join(self.socket_directory, "s")
+            self.command += ["--socket", self.socket]
         self.process = subprocess.Popen(
             self.command, cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE)
@@ -151,6 +160,8 @@ class GatewayFixture:
             self.process.stderr.close()
             self.process.wait(timeout=30)
             self.directory.cleanup()
+            if self.socket_directory:
+                shutil.rmtree(self.socket_directory, ignore_errors=True)
             raise
 
     def _wait_ready(self):
@@ -186,6 +197,8 @@ class GatewayFixture:
         self.process.terminate()
         self.process.wait(timeout=30)
         self.directory.cleanup()
+        if self.socket_directory:
+            shutil.rmtree(self.socket_directory, ignore_errors=True)
 
     def run(self, payload):
         body = dict(payload)

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added (native protocol, Python gateway)
+
+- **The gateway's own protocol on a Unix socket** (`--socket [PATH]`, or `socket` in the configuration; opt-in for now),
+  as designed in `NATIVE_PROTOCOL.md`: length-prefixed JSON frames, one exchange per connection, `turn` (managed or
+  unmanaged, with typed `reasoning`, `text`, `tool_call`, `warning` and `progress` events, a `history` seed for a new
+  conversation and a conditional `expect_messages`), conversations, events, approvals as a stream, `hello`, models,
+  readiness and metrics. The socket has mode 0600 in a private directory, one gateway holds it, and a peer of another
+  user is closed. Python gateway only (`moirai/native.py`); `tests/test_native.py`. The coordinator gained
+  `expect_messages` (`ConflictError`) and `conversation_length`.
+
 ### Fixed
 
 - **The C gateway refused a turn whose message was over 32 KB when compaction was on** ("compaction could not count the

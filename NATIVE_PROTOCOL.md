@@ -1,18 +1,20 @@
 # Moirai native protocol
 
-Status: **design, version 1. Nothing here is implemented.** It is the first step of the plan in the root `TODO.md`
-("The OpenAI compatibility layer as a separate proxy"): the gateway keeps one lean protocol of its own, and an
-OpenAI-compatible proxy, a separate program, translates to it. Until the gateways serve this protocol, the HTTP
-endpoints described in [README.md](README.md) are the only interface, and no OpenAI-specific behaviour should be added to
-them.
+Status: **version 1. The Python gateway serves it** (`moirai/native.py`, beside the HTTP endpoints, switched on with
+`--socket [PATH]` or the configuration's `socket`; `tests/test_native.py`, and a live run against Qwen3.8-27B). **The C
+gateway does not yet.** The sections below describe the protocol both gateways will serve; where the Python gateway
+differs today, a *Python today* note says so. It is the first step of the plan in the root `TODO.md` ("The
+OpenAI compatibility layer as a separate proxy"): the gateway keeps one lean protocol of its own, and an
+OpenAI-compatible proxy, a separate program, translates to it. Until the OpenAI endpoints are removed, no OpenAI-specific
+behaviour should be added to them.
 
 This is not the engine protocol (Moirae's control bytes between a frontend and a backend, in
 [Ananke's PROTOCOL.md](../ananke/docs/PROTOCOL.md)). That one stays inside the gateway. This one is what the gateway
 offers its clients: the proxy, `moirai-chat`, the ananke dashboard and anything else on the same machine.
 
-Parts marked **new** have no counterpart in today's endpoints and need gateway work; everything else carries over a
-behaviour that exists, in the Python and the C gateway alike (`moirai/server.py`, `moirai/coordinator.py`; `src/main.c`,
-`src/coord.c`). Section 11 lists the new parts together.
+Parts marked **new** have no counterpart in the HTTP endpoints and are new gateway behaviour; everything else carries over a
+behaviour that exists (`moirai/server.py`, `moirai/coordinator.py`; `src/main.c`, `src/coord.c`). Section 11 lists the new
+parts together.
 
 ## 1. Goals and non-goals
 
@@ -32,7 +34,9 @@ usage counts (open question, section 13), several requests at once on one connec
 
 A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway in place of a TCP port.
 
-- **Path.** `$MOIRAI_PATH/run/moirai.sock` (`MOIRAI_PATH` defaults to `~/.moirai`), or the configuration's `socket`.
+- **Path.** `$MOIRAI_PATH/run/moirai.sock` (`MOIRAI_PATH` defaults to `~/.moirai`), or the configuration's `socket` or
+  `--socket PATH`. *Python today:* the socket is **opt-in** (`--socket` with no value, or `"socket": "default"`, means the
+  default path), because the HTTP endpoints are still the interface; it becomes the default when they go.
   The directory is created with mode `0700`, the socket has mode `0600`. A socket path may hold 103 bytes on macOS, so a
   gateway whose path is longer **refuses to start** with a message that says so (the sandbox registry already checks this
   for the engines' sockets: `SOCKET_LIMIT`, `socket_path_too_long`).
@@ -106,7 +110,7 @@ error; after the first event it can only end the stream.
 | `invalid_frame` | the frame is empty, too long, or not a JSON object | | (none) |
 | `unsupported_version` | the gateway does not speak `v` | `supported` | (none) |
 | `unsupported` | an operation or option the gateway does not have (`cancel`, a feature `hello` lacks) | | 404 / 400 |
-| `not_found` | an unknown model, conversation or approval | `param` | 404 |
+| `not_found` | an unknown model, approval, or conversation in `conversation.get` | `param` | 404 |
 | `conversation_busy` | the conversation is open in another process or gateway (ownership), is not waiting for tool results when `suspend` asks, or otherwise cannot take the request now | | 409 |
 | `conflict` | `expect_messages` did not match (section 7.5) | `messages` (what it has) | (none) |
 | `queue_full` | the generation queue is full | `retry_after` (seconds) | 429 |
@@ -187,7 +191,10 @@ default prompt comes from `MOIRAI_DEFAULT_SYSTEM_FILE`), so a proxy cannot start
 chooses to keep. With `history` the gateway records those messages as the conversation's canonical start, **without**
 running them, and the engine reads them as part of the first turn's prompt (the replay that a model switch already uses). A
 `system` message in `history` replaces the default prompt. `history` needs the model's template to be one the gateway can
-render from roles and text alone (`REPLAY_STYLES`); otherwise `unsupported`.
+render from roles and text alone (`REPLAY_STYLES`); otherwise `unsupported`. It is also `unsupported` for a model that
+searches its history or runs MCP tools through a prompt of its own (Granite-H and RWKV-7 with `mcp_orchestration` or
+`history_memory`, and no client tools), because that prompt carries only the new message and the seed would never be read;
+a Qwen3.5/3.8 model renders the whole record and takes it.
 
 ### 7.3 Events
 
@@ -218,7 +225,10 @@ Frames are written as the engine produces text, with no buffering beyond what th
 
 A turn waits in the queue as a request does today. It is refused before any event with `queue_full` (the queue is full) or
 `busy` (it waited `queue_wait` and was not admitted), both with `retry_after`. A managed turn on a conversation another
-process has open is `conversation_busy`.
+process has open is `conversation_busy`, and so is one while this gateway has **another** conversation open: a gateway holds
+one at a time, so a client releases (`conversation.release`) the open one first, as `moirai-chat` does at `/quit`. A turn on an
+ID the gateway has no record of is not `not_found`: as today, it resumes an engine session of that ID if there is one, and
+fails if there is none.
 
 ### 7.5 What the proxy can rely on
 
@@ -235,7 +245,7 @@ All are unary unless said otherwise.
 ### 8.1 Gateway
 
 - **`hello`** `{"v": 1, "op": "hello"}` ->
-  `{"ok": true, "protocol": [1], "gateway": {"implementation": "python" | "c", "version": "..."},
+  `{"ok": true, "protocol": [1], "gateway": {"implementation": "python" | "c"},
   "features": {"cancel": false, "history_seed": true, "unmanaged_turns": true, "events": true, "approvals": true},
   "limits": {"frame_bytes": 33554432, "tool_result_bytes": 262144}}`. The only operation that works whatever `v` says.
 - **`models`** -> `{"ok": true, "default": "...", "models": [{"id": "...", "capabilities": {...}}]}`. `capabilities` is
@@ -341,6 +351,9 @@ Everything else is a re-serialisation of what the coordinator already yields (`s
 the front of each gateway.
 
 ## 12. Testing
+
+*Python today:* `tests/test_native.py` holds the exchanges as code, against the Python gateway and the fake engine; they become
+the shared recorded set when the C gateway joins.
 
 One set of recorded exchanges, as files of `request frame -> expected frames` (with the fake engine of `tests/fake_moirae.py`,
 which both gateways' tests already drive), runs against the Python and the C gateway, as `tests/test_parity.py` and

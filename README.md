@@ -220,6 +220,14 @@ available resources before starting another model. The UI and handoff have
 fake-engine coverage. A live Qwen terminal-to-gateway handoff and a
 32B-to-72B-to-32B replay round trip have also been exercised.
 
+### Native protocol socket
+
+`python3 -m moirai --config FILE --socket [PATH]` (or `"socket"` in the configuration) also serves the gateway's own
+protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_PATH/run/moirai.sock` without a PATH; mode
+0600 in a directory that only you can use, one gateway per socket, a peer of another user is closed). It runs beside the
+HTTP endpoints, with the same models, conversations, events and approvals. Python gateway only for now (`moirai/native.py`,
+`tests/test_native.py`); nothing uses it yet.
+
 ### Chat client for a running gateway
 
 `moirai.chat` is a chat client that talks to a gateway over HTTP and lets the gateway keep the conversation (it needs only
