@@ -46,7 +46,9 @@ A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway i
 - **Threads.** One connection, one thread, as the C gateway does for TCP now. The generation lock and the queue
   (`queue_limit`, `queue_wait`) are as they are.
 - **Remote use.** The socket is local. Another machine reaches it through the proxy, or through `ssh -L` forwarding of the
-  socket, not directly. (`moirai-chat` works from another machine today; after the move it needs one of these.)
+  socket, not directly. Decided: `moirai-chat` is a same-machine client for now. It speaks this protocol over the socket
+  and has no network mode (today's `--url`, `--token-env` and use from another machine go with the HTTP endpoints); a
+  remote chat client is the proxy's OpenAI endpoint, or later work.
 
 ## 3. Frames
 
