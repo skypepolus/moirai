@@ -513,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
             with self.coordinator.admission(self._client_cancelled):
                 generation = self.coordinator.generate(
                     model, messages, session_id, tools or None, _admitted=True,
-                    thinking=thinking, effort=effort)
+                    thinking=thinking, effort=effort, progress=self._send_progress)
                 try:
                     if session_id is not None:
                         try:
@@ -605,17 +605,18 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         alive = True
 
-        def emit(obj):
+        def emit(obj, comment=False):
             nonlocal alive
             if alive:
                 try:
-                    self.wfile.write(b"data: " + (obj if isinstance(obj, bytes)
-                                                  else json.dumps(obj).encode()) + b"\n\n")
+                    self.wfile.write((b"" if comment else b"data: ") + (obj if isinstance(obj, bytes)
+                                                                       else json.dumps(obj).encode()) + b"\n\n")
                     self.wfile.flush()
                 except OSError:
                     alive = False  # keep draining so the session is released
 
         emit(self._chunk(cid, model, {"role": "assistant", "content": ""}))
+        self._stream_progress = lambda fields: emit(b": moirai-progress " + json.dumps(fields).encode(), comment=True)
         try:
             for piece, end in events:
                 if end is not None:
@@ -631,9 +632,17 @@ class Handler(BaseHTTPRequestHandler):
                             "param": "messages", "code": "context_length_exceeded"}})
         except (EngineError, OwnershipError, OSError) as exc:
             emit({"error": {"message": str(exc)}})
+        self._stream_progress = None
         emit(b"[DONE]")
         if not alive:
             self.coordinator.note_disconnect_drained()
+
+    _stream_progress = None
+
+    def _send_progress(self, fields):
+        """Gives a streaming request's client the progress of a compaction (a request that is not streamed has none)."""
+        if self._stream_progress is not None:
+            self._stream_progress(fields)
 
     def _stream_headers(self, session_id):
         headers = [("Cache-Control", "no-cache"), ("Connection", "close")]

@@ -217,6 +217,28 @@ class Client:
             stop.wait(2.0)    # a quiet connection times out and comes back; a refused one is retried
 
 
+def compaction_line(event, said=None):
+    """One line about a compaction's progress event, or "" when `said` (what was last shown) makes another a repeat.
+
+    A summary being written reports itself every second; it is shown again only after a few seconds.
+    """
+    phase, part, parts = event.get("phase"), event.get("part", 1), event.get("parts", 1)
+    if phase == "summarizing":
+        if said and said[0] == phase and said[1] == part and time.monotonic() - said[2] < 5:
+            return ""
+        if event.get("mode") == "runs" and parts > 1:
+            what = "summarizing the older messages, part %d of %d" % (part, parts)
+        else:
+            what = "the model is summarizing the conversation"
+        if event.get("tokens"):
+            what += " (%d pieces so far)" % event["tokens"]
+        return "compacting: " + what
+    return {"starting": "compacting: starting a new session",
+            "reading": "compacting: the new session reads the summary",
+            "done": "compacting: done in %.0f s" % float(event.get("seconds", 0)),
+            "failed": "compacting: failed"}.get(phase, "")
+
+
 class Reasoning:
     """Splits a Qwen3.8 reply into its reasoning and its answer: the reasoning ends at `</think>`."""
 
@@ -265,6 +287,7 @@ class Chat:
         self.thinking = None
         self.show_reasoning = True
         self.show_events = True
+        self._compaction_said = None    # (phase, part, when) of the last line about a compaction
         self.attachments = []
         self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
         self.approval = "ask"    # "ask" the user before an edit or a command, or "yes": approve them all
@@ -306,6 +329,11 @@ class Chat:
             self.say("\n%s wake-up (%s): %s" % (event.get("kind", ""), _printable(str(event.get("note", ""))),
                                                _printable(str(event.get("reply", "")))), style="wake")
             self.prompt()
+        elif kind == "compaction_progress":
+            line = compaction_line(event, self._compaction_said)
+            if line:
+                self.say("  [%s]" % line, style="dim")
+                self._compaction_said = (event.get("phase"), event.get("part"), time.monotonic())
         elif kind == "suspended":
             if not self.suspended:
                 self.say("  [the gateway stopped the model to free memory; your next message starts it again]", style="dim")

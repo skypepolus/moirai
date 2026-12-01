@@ -585,6 +585,18 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
     buf_free(&b);
 }
 
+/* A compaction's progress, as an SSE comment: a client may ignore it, and it keeps the connection alive. */
+static void on_progress(void* ctx, const char* fields, size_t n) {
+    Reply* r = ctx;
+    if (!r->stream) return;
+    Buf b = {0};
+    buf_puts(&b, ": moirai-progress {");
+    buf_put(&b, fields, n);
+    buf_puts(&b, "}\n\n");
+    write_all(r->conn, b.p, b.n);
+    buf_free(&b);
+}
+
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
     if (r->qwen && qwen_frame_piece(&r->frame, is_control, s, n)) return;
@@ -2013,10 +2025,12 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         sse_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
     }
     if (c->on_start) c->on_start(c->on_start_context);
+    coord_set_progress(&coord, on_progress, &r);
     int rc = coord_generate_admitted(
         &coord, model, conversation, nconv,
         client_tools, n_client_tools, reasoning, on_piece, &r, &end, err,
         sizeof err);
+    coord_set_progress(&coord, NULL, NULL);
     int has_tool_call = rc == 0 && (r.qwen ? qwen_called(&r, end, &rc, err, sizeof err) : parse_tool_call(&r));
     int mcp_loop = model->mcp.nselected && !tools_value;
     int history_loop = model->history_json != NULL && !tools_value;

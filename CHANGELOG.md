@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added (progress of a compaction)
+
+- **A compaction reports its progress** (both gateways): `compaction_progress` events on `/v1/moirai/events` and SSE
+  comments (`: moirai-progress {...}`) on the streamed response, with the phase (`summarizing`, `starting`, `reading`,
+  `done`, `failed`), the run being summarized, the pieces of the summary written and the seconds taken. `moirai-chat`
+  prints it, and the dashboard's terminal view lists the compactions that go on. `tests/test_compaction_parity.py`.
+
 ### Added (a live session summarizes itself)
 
 - **`summary_in_session`** (both gateways, on in the Qwen default): a compaction asks the live Qwen session, which holds

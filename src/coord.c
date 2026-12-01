@@ -320,6 +320,34 @@ static unsigned session_context_limit(const Coord* c, const char* id) {
     return meta[48] | meta[49] << 8 | meta[50] << 16 | (unsigned)meta[51] << 24;
 }
 
+void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx) {
+    c->progress = progress;
+    c->progress_ctx = ctx;
+}
+
+/* Tells the client and the event stream how the compaction goes (note_progress in moirai/coordinator.py): `phase` is
+ * "summarizing" (of part `part` of `parts`; `tokens` is how many pieces of the summary the model has written, or -1),
+ * "starting" (the new session), "reading" (it reads the summary and the recent messages), "done" (it began its reply)
+ * or "failed". */
+static void note_progress(Coord* c, const char* phase, long tokens) {
+    if (!c->compacting.active) return;
+    char fields[256];
+    int n = snprintf(fields, sizeof fields, "\"phase\":\"%s\",\"mode\":\"%s\",\"part\":%d,\"parts\":%d", phase,
+                     c->compacting.mode, c->compacting.part, c->compacting.parts);
+    if (tokens >= 0) n += snprintf(fields + n, sizeof fields - (size_t)n, ",\"tokens\":%ld", tokens);
+    n += snprintf(fields + n, sizeof fields - (size_t)n, ",\"seconds\":%.1f",
+                  (double)(now_ms() - c->compacting.started_ms) / 1000.0);
+    events_publish("compaction_progress", c->managed_id, fields);
+    if (c->progress) c->progress(c->progress_ctx, fields, (size_t)n);
+}
+
+static void begin_part(Coord* c, const char* mode, int part, int parts) {
+    c->compacting.mode = mode;
+    c->compacting.part = part;
+    c->compacting.parts = parts;
+    note_progress(c, "summarizing", 0);
+}
+
 static int wait_ready(Coord* c, Session* s, char* err, size_t errlen) {
     char path[1024];
     int ready = 0;
@@ -710,10 +738,16 @@ typedef struct {
     void* ctx;
     Buf text;
     int in_tool_call;
+    Coord* announce; /* the first of the reply ends the compaction that preceded it */
 } TextCollector;
 
 static void collect_reply(void* ctx, int control, const char* text, size_t n) {
     TextCollector* collector = ctx;
+    if (collector->announce) {
+        note_progress(collector->announce, "done", -1);
+        collector->announce->compacting.active = 0;
+        collector->announce = NULL;
+    }
     if (control && n == 11 && !memcmp(text, "<tool_call>", 11)) {
         collector->in_tool_call = 1;
     } else if (control && n == 12 && !memcmp(text, "</tool_call>", 12)) {
@@ -1762,15 +1796,30 @@ int coord_admit(Coord* c, char* err, size_t errlen) {
     return acquire_generation(c, err, errlen);
 }
 
-/* Collects the text of a reply and drops its control tokens. */
-static void collect_summary(void* ctx, int control, const char* text, size_t n) {
-    if (!control) buf_put((Buf*)ctx, text, n);
-}
-
+/* A summary being written: its text, and how the compaction's progress hears of it (once a second). */
 typedef struct {
+    Coord* c;
     Buf text;
     int called; /* the reply holds a tool call */
-} LiveReply;
+    long pieces, noted_ms;
+} SummaryReply;
+
+static void count_piece(SummaryReply* reply) {
+    reply->pieces++;
+    if (now_ms() - reply->noted_ms >= 1000) {
+        reply->noted_ms = now_ms();
+        note_progress(reply->c, "summarizing", reply->pieces);
+    }
+}
+
+/* Collects the text of a reply and drops its control tokens. */
+static void collect_summary(void* ctx, int control, const char* text, size_t n) {
+    SummaryReply* reply = ctx;
+    if (!control) {
+        buf_put(&reply->text, text, n);
+        count_piece(reply);
+    }
+}
 
 static int mentions(const char* text, size_t n, const char* word) {
     size_t length = strlen(word);
@@ -1780,9 +1829,13 @@ static int mentions(const char* text, size_t n, const char* word) {
 }
 
 static void collect_live_summary(void* ctx, int control, const char* text, size_t n) {
-    LiveReply* reply = ctx;
-    if (!control) buf_put(&reply->text, text, n);
-    else if (mentions(text, n, "tool_call")) reply->called = 1;
+    SummaryReply* reply = ctx;
+    if (!control) {
+        buf_put(&reply->text, text, n);
+        count_piece(reply);
+    } else if (mentions(text, n, "tool_call")) {
+        reply->called = 1;
+    }
 }
 
 /* Asks the live session, which holds the conversation, to summarize it (`summary_in_session`): nothing is read
@@ -1796,7 +1849,7 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
     /* The summary is the reply itself, so the model is not left to think first. */
     Reasoning direct = {0, -1};
     int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 0, 0, "", &prompt);
-    LiveReply reply = {{0}, 0};
+    SummaryReply reply = {c, {0}, 0, 0, now_ms()};
     int stop = 0, rc = -1;
     if (session_send(c, c->cur, &prompt, raw, err, errlen) == 0 &&
         session_reply(c, c->cur, collect_live_summary, &reply, &stop, err, errlen) == 0) {
@@ -1825,6 +1878,7 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
 static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_t nold, const Buf* prior,
                      unsigned limit, Buf* summary, char* err, size_t errlen) {
     int size = compaction_chunk_chars(model->compaction, limit);
+    int parts = 0, part = 0;
     for (size_t from = 0; from < nold;) {
         size_t end = compaction_chunk_end(model->compaction, old, from, nold, size);
         if (end == 0) {
@@ -1832,13 +1886,16 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
             return -2;
         }
         from = end;
+        parts++;
     }
     Buf carried = {0};
     if (prior && prior->n) buf_put(&carried, prior->p, prior->n);
     int rc = 0;
     for (size_t from = 0; rc == 0 && from < nold;) {
         size_t end = compaction_chunk_end(model->compaction, old, from, nold, size);
-        Buf request = {0}, prompt = {0}, reply = {0}, text = {0};
+        Buf request = {0}, prompt = {0}, text = {0};
+        SummaryReply reply = {c, {0}, 0, 0, now_ms()};
+        begin_part(c, "runs", ++part, parts);
         compaction_summary_request(model->compaction, old + from, end - from, &carried, size, &request);
         char role[] = "user";
         ChatMessage user = {role, request.p, sizeof role - 1, request.n};
@@ -1852,7 +1909,8 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
             /* ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept. */
             if (stop != 0x03 && stop != 0x17)
                 snprintf(err, errlen, "compaction summary did not complete normally");
-            else if (compaction_summary_text(model->compaction, reply.p ? reply.p : "", reply.n, stop == 0x17, &text) != 0)
+            else if (compaction_summary_text(model->compaction, reply.text.p ? reply.text.p : "", reply.text.n,
+                                             stop == 0x17, &text) != 0)
                 snprintf(err, errlen, "compaction summary is empty or too large");
             else
                 done = 0;
@@ -1868,7 +1926,7 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         }
         buf_free(&request);
         buf_free(&prompt);
-        buf_free(&reply);
+        buf_free(&reply.text);
         buf_free(&text);
     }
     if (rc == 0) *summary = carried;
@@ -1887,8 +1945,13 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
     char original[sizeof c->cur->id] = "";
     Buf asked = {0};
     int have = 0;
+    c->compacting.active = 1;
+    c->compacting.started_ms = now_ms();
+    c->compacting.mode = "session";
+    c->compacting.part = c->compacting.parts = 1;
     if (live && c->cur && model->compaction->summary_in_session) {
         char why[256] = "";
+        begin_part(c, "session", 1, 1);
         have = summarize_live(c, model, &asked, why, sizeof why) == 0;
         if (!have)
             fprintf(stderr, "moirai: the session could not summarize itself (%s); using temporary sessions\n", why);
@@ -1906,13 +1969,18 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
     if (have) *summary = asked;
     else rc = summarize(c, model, old, nold, prior, limit, summary, err, errlen);
     if (rc == 0) {
+        note_progress(c, "starting", -1);
         c->cur = session_open(c, model, err, errlen);
         if (!c->cur) rc = -1;
     }
     if (rc == 0) {
         /* The replaced session is no longer needed once the turn succeeds; the caller removes it then. */
         snprintf(retired, retired_n, "%s", original);
-    } else if (original[0]) {
+    } else {
+        note_progress(c, "failed", -1);
+        c->compacting.active = 0;
+    }
+    if (rc != 0 && original[0]) {
         char ignored[256];
         c->cur = session_resume(c, model, original, ignored, sizeof ignored);
         seed_session_messages(c);
@@ -2295,7 +2363,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     }
 
     Buf prompt = {0};
-    TextCollector collector = {emit, ctx, {0}, 0};
+    TextCollector collector = {emit, ctx, {0}, 0, did_compact ? c : NULL};
     Session* s = NULL;
     int kept = 0;
     if (!compaction_failed) {
@@ -2312,13 +2380,20 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         }
         int raw = render_prompt(model, prompt_messages, prompt_n, tools, ntools, &reasoning, !reuse,
                                 structured_history, s && s->call_id[0] ? s->call_id : "call_1", &prompt);
-        if (did_compact) emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
+        if (did_compact) {
+            note_progress(c, "reading", -1);
+            emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
+        }
         if (s) {
             int sent = session_send(c, s, &prompt, raw, err, errlen);
             if (sent == 0 && session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
                 rc = 0;
             /* The engine took none of a prompt it refused for its size, so a session in use stays good. */
             kept = sent != 0 && reuse && prompt_too_long(err);
+        }
+        if (collector.announce) {   /* no reply began: the new session did not take the prompt */
+            note_progress(c, rc == 0 ? "done" : "failed", -1);
+            c->compacting.active = 0;
         }
     }
     buf_free(&prompt);
@@ -2371,7 +2446,7 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
         snprintf(err, errlen, "no active model session for tool follow-up");
         return -1;
     }
-    TextCollector collector = {emit, ctx, {0}, 0};
+    TextCollector collector = {emit, ctx, {0}, 0, NULL};
     int rc = session_send(c, c->cur, prompt, 1, err, errlen);
     if (rc == 0)
         rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);

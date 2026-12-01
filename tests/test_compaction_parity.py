@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -22,6 +23,7 @@ except ImportError:  # optional: see requirements-test.txt
     raise unittest.SkipTest("the tokenizers package is not installed")
 
 from tests.test_parity import C_GATEWAY, FAKE, ROOT, GatewayFixture, _data_url, _png
+from tests.test_tool_events import Stream
 
 CONVERTER = ROOT.parent / "ananke" / "tools" / "qwen_export" / "convert_vocab_aot.py"
 SPECIAL = ["<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>"]
@@ -245,6 +247,90 @@ class CompactionParityTests(unittest.TestCase):
         for implementation in ("python", "c"):
             with self.subTest(implementation=implementation):
                 self.assertEqual(self.conversation(implementation, turns, {"summary_in_session": True}), plain)
+
+    COMMENT = ": moirai-progress "
+
+    def progress(self, implementation, turns, compaction=None, template=None, **env):
+        """What a client hears while a streamed conversation compacts: the progress comments of each turn's stream
+        and the `compaction_progress` events of the conversation, each as (phase, mode, part, parts), a repeat of
+        the same one dropped (a summary being written reports its pieces, as often as once a second)."""
+        trail = Path(self.directory.name) / ("progress-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
+        fixture = self.fixture(implementation, trail, compaction, template, **env)
+        events, comments, stream, session = [], [], None, "new"
+        try:
+            for text in turns:
+                body = {"model": "granite", "moirai_session_id": session, "stream": True,
+                        "messages": [{"role": "user", "content": text}]}
+                request = urllib.request.Request(fixture.url + "/v1/chat/completions", json.dumps(body).encode(),
+                                                 {"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    session = response.headers["X-Moirai-Session-Id"]
+                    lines = response.read().decode().splitlines()
+                if stream is None:
+                    stream = Stream(fixture.port, "?conversation=" + session)
+                comments.append([json.loads(line[len(self.COMMENT):]) for line in lines if line.startswith(self.COMMENT)])
+            compacted = sum(1 for turn in comments if turn)
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                events = [data for name, data in stream.wait_for(1, 1) if data.get("type") == "compaction_progress"]
+                if sum(1 for event in events if event["phase"] in ("done", "failed")) >= compacted:
+                    break
+            stream.close()
+            raw = [fields for turn in comments for fields in turn]
+            return self.collapsed(events), self.collapsed(raw), events, raw
+        finally:
+            fixture.close()
+
+    @staticmethod
+    def collapsed(items):
+        shapes = []
+        for item in items:
+            shape = (item["phase"], item["mode"], item["part"], item["parts"])
+            if not shapes or shapes[-1] != shape:
+                shapes.append(shape)
+        return shapes
+
+    def test_a_compaction_reports_its_progress_to_the_stream_and_the_events_in_both(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        results = [self.progress(implementation, turns) for implementation in ("python", "c")]
+        events, comments, detailed, raw = results[1]
+        self.assertEqual(events, comments, "the stream hears what the event stream does")
+        self.assertEqual(results[1][:2], results[0][:2])
+        # Each of the two compactions: a summary (one run), then the new session, then it reads, then it replies.
+        one = [("summarizing", "runs", 1, 1), ("starting", "runs", 1, 1), ("reading", "runs", 1, 1),
+               ("done", "runs", 1, 1)]
+        self.assertEqual(events, one + one)
+        for item in detailed + raw:
+            self.assertIn("seconds", item)
+            self.assertEqual("tokens" in item, item["phase"] == "summarizing", item)
+
+    def test_a_live_session_that_summarizes_itself_reports_it_in_both(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        settings = {"context_tokens": 2600, "summary_in_session": True}
+        results = [self.progress(implementation, turns, settings, template="qwen3.8-27b")
+                   for implementation in ("python", "c")]
+        self.assertEqual(results[1][:2], results[0][:2])
+        self.assertEqual(results[1][0], results[1][1])
+        self.assertEqual(results[1][0][0], ("summarizing", "session", 1, 1))
+        self.assertEqual([phase for phase, *_ in results[1][0][:4]], ["summarizing", "starting", "reading", "done"])
+
+    def test_a_long_prefix_reports_each_run_in_both(self):
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 6 for number in range(12)]
+        results = [self.progress(implementation, turns, {"summary_max_chars": 512}) for implementation in ("python", "c")]
+        self.assertEqual(results[1][:2], results[0][:2])
+        events = results[1][0]
+        self.assertEqual(events, results[1][1])
+        parts = [shape[2] for shape in events if shape[0] == "summarizing"]
+        runs = events[0][3]
+        self.assertGreater(runs, 1, "the first compaction took more than one run")
+        self.assertEqual(parts[:runs], list(range(1, runs + 1)), "each run is reported, in order")
+        self.assertTrue(all(shape[3] == runs for shape in events[:runs + 3]))
+
+    def test_a_compaction_that_fails_says_so_in_both(self):
+        turns = [self.message("alpha"), self.message("beta")]
+        results = [self.progress(implementation, turns, FAKE_MOIRAE_SUMMARY_FAIL="1") for implementation in ("python", "c")]
+        self.assertEqual(results[1][:2], results[0][:2])
+        self.assertEqual(results[1][0], [("summarizing", "runs", 1, 1), ("failed", "runs", 1, 1)])
 
     def test_a_session_the_engine_filled_is_compacted_though_the_estimate_fits(self):
         """A reply cut off by the end of the context leaves the engine's session full, and it refuses the

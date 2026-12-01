@@ -485,6 +485,28 @@ class UnitTests(unittest.TestCase):
         self.assertIn("stopped the model to free memory", text)
         self.assertNotIn("hidden", text)
 
+    def test_a_compaction_is_told_in_a_line_for_each_step_and_a_summary_not_every_second(self):
+        out = io.StringIO()
+        shown = chat.Chat(chat.Client("http://x"), out)
+        runs = {"mode": "runs", "parts": 3, "seconds": 1.0}
+        shown._event("compaction_progress", dict(runs, phase="summarizing", part=1, tokens=0))
+        shown._event("compaction_progress", dict(runs, phase="summarizing", part=1, tokens=40))   # a repeat: not shown
+        shown._event("compaction_progress", dict(runs, phase="summarizing", part=2, tokens=0))
+        shown._event("compaction_progress", dict(runs, phase="starting", part=3))
+        shown._event("compaction_progress", dict(runs, phase="reading", part=3))
+        shown._event("compaction_progress", dict(runs, phase="done", part=3, seconds=36.4))
+        lines = out.getvalue().splitlines()
+        self.assertEqual([line.strip() for line in lines], [
+            "[compacting: summarizing the older messages, part 1 of 3]",
+            "[compacting: summarizing the older messages, part 2 of 3]",
+            "[compacting: starting a new session]",
+            "[compacting: the new session reads the summary]",
+            "[compacting: done in 36 s]"])
+        self.assertEqual(chat.compaction_line({"phase": "summarizing", "mode": "session", "part": 1, "parts": 1,
+                                               "tokens": 180}),
+                         "compacting: the model is summarizing the conversation (180 pieces so far)")
+        self.assertEqual(chat.compaction_line({"phase": "failed"}), "compacting: failed")
+
 
 if __name__ == "__main__":
     unittest.main()

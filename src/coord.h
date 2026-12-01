@@ -100,7 +100,24 @@ typedef struct {
         size_t summary_n;
         char engine[64]; /* the engine session seeded with it */
     } rolling;
+    /* What a generation was given to tell its client how a compaction goes (coord_set_progress), and the compaction
+     * under way. */
+    void (*progress)(void* ctx, const char* fields, size_t n);
+    void* progress_ctx;
+    struct {
+        int active;
+        const char* mode; /* "session" or "runs" */
+        int part, parts;
+        long started_ms;
+    } compacting;
 } Coord;
+
+/*
+ * Lets `progress` hear how a compaction goes during the next coord_generate_admitted: it is given the JSON members
+ * (without braces) of a `compaction_progress` event, which are published on the event stream in any case; see
+ * note_progress in coord.c for the phases. Clear it (NULL) when the call returns.
+ */
+void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx);
 
 /* Called for each piece of the reply: text, or a control token name. */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);

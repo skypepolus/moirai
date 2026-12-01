@@ -1083,6 +1083,17 @@ gateway goes on from it, and the C gateway can go on from one the Python gateway
 the digest of the messages it covers still matches the conversation, so a stale, damaged or foreign file
 is ignored and costs one new summary, in runs.
 
+**Progress.** A compaction reports how it goes, in both gateways. Each step is a `compaction_progress` event on
+`/v1/moirai/events` and, for a streamed request, an SSE comment line (`: moirai-progress {...}`) on the response that
+causes it; an OpenAI-compatible client ignores a comment, and it keeps the connection alive through a long
+compaction. The fields: `phase` (`summarizing`, `starting` the new session, `reading` the summary and the recent messages
+into it, `done` when its reply begins, or `failed`), `mode` (`session` when the live session summarizes itself, `runs`
+for temporary sessions), `part` and `parts` (the run being summarized, of how many), `tokens` (the pieces of the summary
+written so far, in `summarizing`, reported about once a second) and `seconds` since the compaction began. `moirai-chat`
+prints a line for each step and the dashboard's terminal view lists the compactions that go on beside the tool calls.
+A request that is not streamed has only the events. There is no percentage: the length of a summary is not known
+beforehand, and the prefill of the new session reports no progress yet (`TODO.md`, item 7).
+
 If summarization or replacement fails, Moirai attempts to resume the original
 clean engine session and reports the error; it does not silently discard the
 pending turn or delete canonical messages. A summary the engine's generation cap cut off (the

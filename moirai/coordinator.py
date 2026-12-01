@@ -387,6 +387,8 @@ class Coordinator:
         self.wakeups = wakeups  # the validated `wakeups` section (wakeups.validate_config), or None
         self._wake_turn = False  # a wake-up's turn is running: its tool calls may not arm another
         self.events = None  # the EventBus of GET /v1/moirai/events, set by the server
+        self._progress = None    # what a generation was given to tell its client how a compaction goes
+        self._compaction = {}    # the compaction under way: its mode, part, parts and start
         self._tool_calls = itertools.count(1)
         self._lock = threading.Lock()
         self._admission = threading.Condition()
@@ -523,13 +525,16 @@ class Coordinator:
                 self._metrics["mcp_tool_seconds_max"], elapsed)
 
     def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False,
-                 thinking=None, effort=None):
+                 thinking=None, effort=None, progress=None):
         """Yields ("text", s) / ("control", name) events, then ("end", reason).
 
         `thinking` (a bool) and `effort` ("xhigh", "medium" or "low") are per-request choices for a model
         whose template has them (capabilities()["reasoning_control"]); other models ignore them. The effort
         is part of the system turn that opens a conversation, so a live session of another effort is
         started over, and a managed conversation keeps the effort of its first turn.
+
+        `progress(fields)` is called as a compaction goes on (see _note_progress); every generation also publishes
+        the same fields as `compaction_progress` events.
         """
         if model not in self.models:
             raise EngineError("unknown model: " + model)
@@ -561,6 +566,7 @@ class Coordinator:
             raise EngineError("model %s cannot take pictures" % model)
         context = contextlib.nullcontext() if _admitted else self.admission()
         with context:
+            self._progress = progress
             self._stop_idle_watch()
             if self._session is not None:
                 self._session.awaiting_results = False
@@ -586,6 +592,7 @@ class Coordinator:
                 keep_live=compaction is None)
             if compacted:
                 session = self._session
+                self._note_progress("reading")
                 yield ("warning", "conversation context compacted; canonical history "
                                  "remains unchanged")
             if (reuse and session_id is not None and (compaction or transfer) is not None and memory is None
@@ -609,10 +616,22 @@ class Coordinator:
             session.thinking = thinking
             input_bytes = len(message)
             self.note_metric_bytes("model_input", input_bytes)
-            yield from self._run_turn(session, conversation, template, messages,
-                                      canonical_messages, message, raw_template, reuse,
-                                      session_id is not None, memory, orchestration,
-                                      client_tools)
+            turn = self._run_turn(session, conversation, template, messages,
+                                  canonical_messages, message, raw_template, reuse,
+                                  session_id is not None, memory, orchestration,
+                                  client_tools)
+            if not compacted:
+                yield from turn
+            else:
+                try:
+                    for event in turn:
+                        if self._compaction:
+                            self._note_progress("done")   # the first of the reply: the new session has read its prompt
+                            self._compaction = {}
+                        yield event
+                finally:
+                    getattr(turn, "close", lambda: None)()   # a generator's cleanup is not left to its collection
+                    self._compaction = {}
 
     def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False):
         """Applies the conversation's summary and, when the result outgrows the budget, refreshes it.
@@ -805,6 +824,34 @@ class Coordinator:
                   history_memory.initial_prompt(user, summary, recent))
         return wire.encode_segments(prompt), True
 
+    def _note_progress(self, phase, tokens=None):
+        """Tells the client and the event stream how the compaction goes.
+
+        `phase` is "summarizing" (of `part` of `parts`; `tokens` is how many pieces of the summary the model has
+        written), "starting" (the new session), "reading" (it reads the summary and the recent messages), "done"
+        (it began its reply) or "failed". The same fields reach the stream of a request as an SSE comment (": moirai-progress
+        {...}", which a client may ignore, and which keeps the connection alive) and the event stream as
+        `compaction_progress`.
+        """
+        state = self._compaction
+        if not state:
+            return
+        fields = {"phase": phase, "mode": state["mode"], "part": state["part"], "parts": state["parts"]}
+        if tokens is not None:
+            fields["tokens"] = tokens
+        fields["seconds"] = round(time.monotonic() - state["started"], 1)
+        if self.events is not None:
+            self.events.publish(dict(fields, type="compaction_progress", conversation=self._conversation_id()))
+        if self._progress is not None:
+            try:
+                self._progress(fields)
+            except OSError:
+                pass    # the client went away; the generation is drained as any is
+
+    def _begin_part(self, mode, part, parts):
+        self._compaction.update(mode=mode, part=part, parts=parts)
+        self._note_progress("summarizing", tokens=0)
+
     def _read_summary(self, session, message, raw, config):
         """Sends `message`, which asks for a summary, to `session` and returns the reply's text."""
         from . import compaction
@@ -813,12 +860,16 @@ class Coordinator:
             session.send(message, raw=raw)
         except ContextLengthError as exc:
             raise EngineError(str(exc)) from exc
-        text, reason, called = [], None, False
+        text, reason, called, pieces, noted = [], None, False, 0, time.monotonic()
         for event in session.events(self.reply_timeout):
             if event[0] == "end":
                 reason = event[1]
             elif event[0] == "text":
                 text.append(event[1])
+                pieces += 1
+                if time.monotonic() - noted >= 1.0:
+                    noted = time.monotonic()
+                    self._note_progress("summarizing", tokens=pieces)
             elif event[0] == "control" and "tool_call" in event[1]:
                 called = True
         if called:
@@ -869,10 +920,12 @@ class Coordinator:
         from . import compaction
 
         session, self._session = self._session, None
+        self._compaction = {"mode": "session", "part": 1, "parts": 1, "started": time.monotonic()}
         try:
             summary = None
             if live and config.get("summary_in_session"):
                 try:
+                    self._begin_part("session", 1, 1)
                     summary = self._summarize_live(session, model, config)
                 except (EngineError, OSError) as exc:
                     print("moirai: the session could not summarize itself (%s); using temporary sessions" % exc,
@@ -882,9 +935,12 @@ class Coordinator:
             size = compaction.chunk_chars(config, limit)
             if summary is None:
                 summary = prior
-                for run in compaction.chunks(old_messages, size):
+                runs = compaction.chunks(old_messages, size)
+                for number, run in enumerate(runs, 1):
+                    self._begin_part("runs", number, len(runs))
                     summary = self._summarize(
                         model, compaction.summary_messages(run, size, summary), config)
+            self._note_progress("starting")
             old_id = session.id
             replacement = Session(
                 model, self.models[model], self.session_root, self.ready_timeout,
@@ -896,6 +952,8 @@ class Coordinator:
             _discard_engine_session(self.session_root, old_id)
             return summary
         except Exception:
+            self._note_progress("failed")
+            self._compaction = {}
             try:
                 self._start_link(model)
             except Exception:
