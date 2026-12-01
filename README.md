@@ -1347,7 +1347,8 @@ On macOS, if the default `cc` cannot find system headers and Xcode's macOS
 SDK is available, use `make CC='xcrun --sdk macosx clang'` and pass the same
 `CC` setting to `make test`.
 
-`make install` copies what is built (it never builds) — `moirai`, `moirai-reflection`, `moirai-timers` and
+`make install` copies what is built (it never builds) — the C gateway, never the Python one (which stays in the repository as the
+reference and test oracle, and runs what has no C version yet) — `moirai`, `moirai-reflection`, `moirai-timers` and
 `moirai-clock` — to `$PREFIX/bin`, where `PREFIX` is `$MOIRAI_PATH` when that is set and `~/.moirai` otherwise
 (`make install PREFIX=/some/dir` overrides both). An empty `MOIRAI_PATH` means the default; one that is not
 absolute is an error. `make uninstall` removes only those files. Moirae's `make install` does the same for the

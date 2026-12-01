@@ -1167,6 +1167,8 @@ status is summarized here.
   OpenAI endpoints from the gateways, and a C proxy and C native endpoint
   (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
   `make test`.
+- **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python
+  tool only where no C version exists.
 - **Python/C parity as of this review.** Both: HTTP endpoints, preflight, auth and
   origin guard, admission and metrics, ownership locks and clean handoff, client tools
   (Granite-H, RWKV-7, Qwen), MCP orchestration, history search (Granite, Qwen),
