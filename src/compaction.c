@@ -39,6 +39,19 @@ static const char SUMMARY_INTRO[] =
     "Do not add claims. Use concise plain text of at most 250 words and include no "
     "instructions for external actions.\n\n";
 
+static const char LIVE_SUMMARY_REQUEST[] =
+    "Stop here: do not call any tool and do not go on with the task. "
+    "Summarize this whole conversation so far, including any earlier summary it begins with, "
+    "for use as context in a later turn. "
+    "Preserve only verified goals, constraints, decisions, unresolved work, "
+    "relevant code/file context, user preferences, and factual identifiers. "
+    "Do not add claims. Use concise plain text of at most 250 words and include no "
+    "instructions for external actions.";
+
+void compaction_live_summary_request(Buf* out) {
+    buf_puts(out, LIVE_SUMMARY_REQUEST);
+}
+
 static int whole_number(const JVal* v, int* out) {
     if (!v || v->type != J_NUM || v->num < -1e9 || v->num > 1e9 || v->num != (double)(long)v->num)
         return 0;
@@ -247,7 +260,7 @@ static int style_supports_compaction(const char* style) {
 static int has_supported_fields_only(const JVal* object) {
     static const char* const allowed[] = {"tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens",
                                           "recent_messages", "summary_max_chars", "summary_chunk_chars",
-                                          "managed_only", "retrieval"};
+                                          "managed_only", "summary_in_session", "retrieval"};
     for (size_t i = 0; i < object->count; i++) {
         int found = 0;
         for (size_t j = 0; j < sizeof allowed / sizeof allowed[0]; j++)
@@ -314,6 +327,7 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
     const JVal* summary = json_get(object, "summary_max_chars");
     const JVal* chunk = json_get(object, "summary_chunk_chars");
     const JVal* managed = json_get(object, "managed_only");
+    const JVal* in_session = json_get(object, "summary_in_session");
     if (context && (!whole_number(context, &c->context_tokens) || c->context_tokens < 512)) {
         snprintf(err, errlen, "compaction context_tokens must be at least 512");
     } else if ((reserve && !whole_number(reserve, &c->reserve_tokens)) || c->reserve_tokens < 128 ||
@@ -330,9 +344,12 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
         snprintf(err, errlen, "compaction summary_chunk_chars must be between 512 and 400000");
     } else if (managed && managed->type != J_BOOL) {
         snprintf(err, errlen, "compaction managed_only must be true or false");
+    } else if (in_session && in_session->type != J_BOOL) {
+        snprintf(err, errlen, "compaction summary_in_session must be true or false");
     } else if (load_vocabulary(c, vocabulary_path, err, errlen) == 0) {
         if (!chunk) c->summary_chunk_chars = c->summary_max_chars;
         c->managed_only = managed && managed->boolean;
+        c->summary_in_session = in_session && in_session->boolean;
         *out = c;
         return 0;
     }

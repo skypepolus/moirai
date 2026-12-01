@@ -1767,6 +1767,58 @@ static void collect_summary(void* ctx, int control, const char* text, size_t n) 
     if (!control) buf_put((Buf*)ctx, text, n);
 }
 
+typedef struct {
+    Buf text;
+    int called; /* the reply holds a tool call */
+} LiveReply;
+
+static int mentions(const char* text, size_t n, const char* word) {
+    size_t length = strlen(word);
+    for (size_t i = 0; i + length <= n; i++)
+        if (!memcmp(text + i, word, length)) return 1;
+    return 0;
+}
+
+static void collect_live_summary(void* ctx, int control, const char* text, size_t n) {
+    LiveReply* reply = ctx;
+    if (!control) buf_put(&reply->text, text, n);
+    else if (mentions(text, n, "tool_call")) reply->called = 1;
+}
+
+/* Asks the live session, which holds the conversation, to summarize it (`summary_in_session`): nothing is read
+ * again, so it costs the reply. Returns 0 with the summary, or -1 with the reason; the session is then not fit
+ * to go on (it was sent a prompt it may not have answered). */
+static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err, size_t errlen) {
+    Buf request = {0}, prompt = {0};
+    compaction_live_summary_request(&request);
+    char role[] = "user";
+    ChatMessage user = {role, request.p, sizeof role - 1, request.n};
+    /* The summary is the reply itself, so the model is not left to think first. */
+    Reasoning direct = {0, -1};
+    int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 0, 0, "", &prompt);
+    LiveReply reply = {{0}, 0};
+    int stop = 0, rc = -1;
+    if (session_send(c, c->cur, &prompt, raw, err, errlen) == 0 &&
+        session_reply(c, c->cur, collect_live_summary, &reply, &stop, err, errlen) == 0) {
+        Buf text = {0};
+        if (reply.called)
+            snprintf(err, errlen, "the model answered the summary request with a tool call");
+        else if (stop != 0x03 && stop != 0x17)
+            snprintf(err, errlen, "compaction summary did not complete normally");
+        else if (compaction_summary_text(model->compaction, reply.text.p ? reply.text.p : "", reply.text.n,
+                                         stop == 0x17, &text) != 0)
+            snprintf(err, errlen, "compaction summary is empty or too large");
+        else {
+            *summary = text;
+            rc = 0;
+        }
+    }
+    buf_free(&request);
+    buf_free(&prompt);
+    buf_free(&reply.text);
+    return rc;
+}
+
 /* Asks temporary sessions of the same model to summarize `old`, a run at a time, each run after the
  * summary of the ones before it and of `prior`; see compaction.h.
  * Returns -2 when a message is too large to summarize, which Python reports as a conflict. */
@@ -1830,9 +1882,17 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
  * fails, it is started again from its saved conversation so the chat can go on.
  */
 static int compact(Coord* c, const Model* model, int continuing, const ChatMessage* old, size_t nold,
-                   const Buf* prior, unsigned limit, Buf* summary, char* retired, size_t retired_n, char* err,
-                   size_t errlen) {
+                   const Buf* prior, unsigned limit, int live, Buf* summary, char* retired, size_t retired_n,
+                   char* err, size_t errlen) {
     char original[sizeof c->cur->id] = "";
+    Buf asked = {0};
+    int have = 0;
+    if (live && c->cur && model->compaction->summary_in_session) {
+        char why[256] = "";
+        have = summarize_live(c, model, &asked, why, sizeof why) == 0;
+        if (!have)
+            fprintf(stderr, "moirai: the session could not summarize itself (%s); using temporary sessions\n", why);
+    }
     if (c->cur) {
         if (continuing) {
             snprintf(original, sizeof original, "%s", c->cur->id);
@@ -1842,7 +1902,9 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
         }
         c->cur = NULL;
     }
-    int rc = summarize(c, model, old, nold, prior, limit, summary, err, errlen);
+    int rc = 0;
+    if (have) *summary = asked;
+    else rc = summarize(c, model, old, nold, prior, limit, summary, err, errlen);
     if (rc == 0) {
         c->cur = session_open(c, model, err, errlen);
         if (!c->cur) rc = -1;
@@ -2193,7 +2255,10 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                 if (nold == 0) {
                     snprintf(err, errlen, "conversation cannot be compacted while preserving recent messages");
                     compaction_failed = 1;
-                } else if ((status = compact(c, model, reuse, raw, nold, rolled ? &prior : NULL, limit, &fresh, retired,
+                } else if ((status = compact(c, model, reuse, raw, nold, rolled ? &prior : NULL, limit,
+                                             reuse && !full && model->template_style &&
+                                                 !strcmp(model->template_style, "qwen3_5"),
+                                             &fresh, retired,
                                              sizeof retired, err, errlen)) != 0) {
                     compaction_failed = 1;
                     conflict = status == -2;

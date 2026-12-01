@@ -204,6 +204,48 @@ class CompactionParityTests(unittest.TestCase):
         self.assertTrue(prompts[2].endswith("<|im_start|>assistant\n<think>\n"), prompts[2])
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
 
+    def test_a_live_session_summarizes_itself_in_both(self):
+        """With summary_in_session a Qwen3.8 session that holds the conversation is asked to summarize it: the
+        compaction is that one reply, and no temporary session reads the conversation again."""
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        settings = {"context_tokens": 2600, "summary_in_session": True}
+        python = self.conversation("python", turns, settings, template="qwen3.8-27b")
+        c = self.conversation("c", turns, settings, template="qwen3.8-27b")
+        self.assertEqual(c, python)
+        replies, prompts, canonical = c
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        warned = [WARNING in r["body"]["choices"][0]["message"]["content"] for r in replies]
+        self.assertTrue(any(warned) and not warned[0], warned)
+        asked = [prompt for prompt in prompts if "Summarize this whole conversation so far" in prompt]
+        self.assertEqual(len(asked), sum(warned), "each compaction is one request to the live session")
+        self.assertFalse(any("<earlier_conversation>" in prompt for prompt in prompts))
+        # It continues the live session: the open turn is closed, and the reply is not left to think first.
+        self.assertTrue(asked[0].startswith("<|im_end|>\n<|im_start|>user\nStop here"), asked[0])
+        self.assertTrue(asked[0].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"), asked[0])
+        seeded = [prompt for prompt in prompts if SUMMARY in prompt and prompt not in asked]
+        self.assertEqual(len(seeded), sum(warned))
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
+
+    def test_a_live_session_that_answers_with_a_tool_call_is_summarized_in_runs_instead_in_both(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        settings = {"context_tokens": 2600, "summary_in_session": True}
+        results = [self.conversation(implementation, turns, settings, template="qwen3.8-27b",
+                                     FAKE_MOIRAE_SUMMARY_CALL="1") for implementation in ("python", "c")]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, canonical = results[1]
+        self.assertEqual([r["status"] for r in replies], [200, 200, 200])
+        self.assertTrue(any(WARNING in r["body"]["choices"][0]["message"]["content"] for r in replies))
+        self.assertTrue(any("<earlier_conversation>" in prompt for prompt in prompts), "the runs took over")
+        self.assertTrue(any(SUMMARY in prompt for prompt in prompts))
+        self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
+
+    def test_a_template_that_cannot_continue_a_live_session_summarizes_in_runs_in_both(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        plain = self.conversation("python", turns)
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                self.assertEqual(self.conversation(implementation, turns, {"summary_in_session": True}), plain)
+
     def test_a_session_the_engine_filled_is_compacted_though_the_estimate_fits(self):
         """A reply cut off by the end of the context leaves the engine's session full, and it refuses the
         next prompt. The gateways read that from the session metadata and compact instead of failing."""
@@ -546,6 +588,7 @@ class CompactionParityTests(unittest.TestCase):
             (dict(valid, summary_max_chars=100), "compaction summary_max_chars must be between 512 and 100000"),
             (dict(valid, summary_chunk_chars=100), "compaction summary_chunk_chars must be between 512 and 400000"),
             (dict(valid, managed_only="yes"), "compaction managed_only must be true or false"),
+            (dict(valid, summary_in_session=1), "compaction summary_in_session must be true or false"),
         ]
         for implementation in ("python", "c"):
             self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",

@@ -22,6 +22,7 @@ typedef struct Compaction {
     int reserve_tokens, recent_messages, summary_max_chars;
     int summary_chunk_chars; /* the conversation one summary request takes; summary_max_chars when not set */
     int managed_only;        /* compact managed conversations only; other requests are left as they are */
+    int summary_in_session;  /* a live session that holds the conversation is asked to summarize it */
     void* vocabulary; /* read-only mapping of the AOT vocabulary */
     size_t vocabulary_size;
     struct Retrieval* retrieval; /* the earlier messages that match the question; NULL when not configured */
@@ -73,6 +74,9 @@ size_t compaction_chunk_end(const Compaction* compaction, const ChatMessage* mes
 
 /* Identifies messages[0..n) (64 hex digits), so a stored summary is used only for the history it covers. */
 void compaction_digest(const ChatMessage* messages, size_t n, char out[65]);
+
+/* The request that asks a live session, which holds the conversation, to summarize all of it. */
+void compaction_live_summary_request(Buf* out);
 
 /* The summary with surrounding whitespace removed, or -1 when it is empty or too large. */
 int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, int cut_off, Buf* out);

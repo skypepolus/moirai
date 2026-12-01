@@ -17,7 +17,7 @@ from .ownership import OwnershipError
 
 ALLOWED = {
     "tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens", "recent_messages",
-    "summary_max_chars", "summary_chunk_chars", "managed_only", "retrieval",
+    "summary_max_chars", "summary_chunk_chars", "summary_in_session", "managed_only", "retrieval",
 }
 RETRIEVAL_DEFAULTS = {"provider": "native", "limit": 2, "mode": "hybrid", "min_score": 0.25}
 RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score",
@@ -64,8 +64,9 @@ def validate_config(config, template, transfer=False):
         raise ValueError("compaction summary_max_chars must be between 512 and 100000")
     if type(chunk_chars) is not int or not 512 <= chunk_chars <= 400000:
         raise ValueError("compaction summary_chunk_chars must be between 512 and 400000")
-    if type(config.get("managed_only", False)) is not bool:
-        raise ValueError("compaction managed_only must be true or false")
+    for flag in ("managed_only", "summary_in_session"):
+        if type(config.get(flag, False)) is not bool:
+            raise ValueError("compaction %s must be true or false" % flag)
     if "retrieval" in config:
         validate_retrieval(config["retrieval"])
     path = os.path.abspath(os.path.expanduser(tokenizer))
@@ -203,6 +204,22 @@ def summary_messages(old_messages, max_chars, prior=None):
         "<earlier_conversation>\n%s\n</earlier_conversation>" % serialized
     )
     return [("user", prompt)]
+
+
+def live_summary_messages():
+    """The request that asks a live session, which holds the conversation, to summarize all of it.
+
+    The session's own history is what is summarized, an earlier summary at its start included, so nothing is
+    sent but this (src/compaction.c has the same text).
+    """
+    return [("user",
+             "Stop here: do not call any tool and do not go on with the task. "
+             "Summarize this whole conversation so far, including any earlier summary it begins with, "
+             "for use as context in a later turn. "
+             "Preserve only verified goals, constraints, decisions, unresolved work, "
+             "relevant code/file context, user preferences, and factual identifiers. "
+             "Do not add claims. Use concise plain text of at most 250 words and include no "
+             "instructions for external actions.")]
 
 
 def whole_sentences(text):

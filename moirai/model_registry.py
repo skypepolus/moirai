@@ -157,8 +157,10 @@ def history_memory_config(prefix):
 
 
 # What a Qwen3.8 model is given for its managed conversations (src/registry.c has the same numbers): the room kept
-# for the next reply and the tool results that follow it, and the conversation per summary request.
-QWEN_COMPACTION = {"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": True}
+# for the next reply and the tool results that follow it, the conversation per summary request (when the live
+# session cannot summarize itself, which is what summary_in_session asks it to do).
+QWEN_COMPACTION = {"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": True,
+                   "summary_in_session": True}
 
 
 def compaction_config(spec, prefix):

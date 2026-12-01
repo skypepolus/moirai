@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added (a live session summarizes itself)
+
+- **`summary_in_session`** (both gateways, on in the Qwen default): a compaction asks the live Qwen session, which holds
+  the conversation in its KV cache, to summarize it, instead of reading the older messages again in temporary sessions.
+  A session that is not running or is full, a model that answers with a tool call, or a failed reply falls back to the
+  runs. `tests/test_compaction_parity.py`.
+
 ### Added (compaction on by default for Qwen)
 
 - **A Qwen3.5/3.8 model discovered with its `tokenizer.json` and `qwen_vocab_aot.bin` installed gets compaction** for

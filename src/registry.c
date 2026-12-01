@@ -321,7 +321,7 @@ int registry_discover(const char* prefix) {
             tool_path(vocabulary, sizeof vocabulary, prefix, s, "qwen_vocab_aot.bin");
             if (regular(tokenizer) && regular(vocabulary)) {
                 buf_puts(&out, ",\n      \"compaction\": {\"reserve_tokens\": 6000, \"summary_chunk_chars\": 36000, "
-                               "\"managed_only\": true, \"tokenizer\": ");
+                               "\"managed_only\": true, \"summary_in_session\": true, \"tokenizer\": ");
                 json_put_string(&out, tokenizer, strlen(tokenizer));
                 buf_puts(&out, ", \"aot_vocabulary\": ");
                 json_put_string(&out, vocabulary, strlen(vocabulary));

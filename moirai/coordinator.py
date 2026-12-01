@@ -653,7 +653,9 @@ class Coordinator:
         old, recent = compaction.split(config, raw)
         if not old:
             raise EngineError("conversation cannot be compacted while preserving recent messages")
-        summary = self._compact(model, old, config, state["summary"] if state else None, limit)
+        live = (reuse and not full and self._session is not None
+                and CATALOG.get(template, {}).get("style") == "qwen3_5")
+        summary = self._compact(model, old, config, state["summary"] if state else None, limit, live)
         covers = (state["covers"] if state else 0) + len(old)
         self._rolling = {"conversation": self._conversation.id, "covers": covers,
                          "digest": compaction.digest(prompt_messages[:covers]),
@@ -803,10 +805,47 @@ class Coordinator:
                   history_memory.initial_prompt(user, summary, recent))
         return wire.encode_segments(prompt), True
 
-    def _summarize(self, model, request, config):
-        """Runs one summary request in a temporary session and returns its text."""
+    def _read_summary(self, session, message, raw, config):
+        """Sends `message`, which asks for a summary, to `session` and returns the reply's text."""
         from . import compaction
 
+        try:
+            session.send(message, raw=raw)
+        except ContextLengthError as exc:
+            raise EngineError(str(exc)) from exc
+        text, reason, called = [], None, False
+        for event in session.events(self.reply_timeout):
+            if event[0] == "end":
+                reason = event[1]
+            elif event[0] == "text":
+                text.append(event[1])
+            elif event[0] == "control" and "tool_call" in event[1]:
+                called = True
+        if called:
+            raise EngineError("the model answered the summary request with a tool call")
+        # ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept.
+        if reason not in ("ETX", "ETB"):
+            raise EngineError("compaction summary did not complete normally")
+        summary = "".join(text)
+        if reason == "ETB":
+            summary = compaction.whole_sentences(summary)
+        summary = summary.strip()
+        if not summary or len(summary) > compaction.option(config, "summary_max_chars"):
+            raise EngineError("compaction summary is empty or too large")
+        return summary
+
+    def _summarize_live(self, session, model, config):
+        """Asks the live session, which holds the conversation, to summarize it; nothing is read again."""
+        from . import compaction
+
+        # The summary is the reply itself, so the model is not left to think first.
+        message, raw = _frame_prompt(
+            self.models[model].get("chat_template", model), compaction.live_summary_messages(), True,
+            thinking=False)
+        return self._read_summary(session, message, raw, config)
+
+    def _summarize(self, model, request, config):
+        """Runs one summary request in a temporary session and returns its text."""
         session = Session(
             model, self.models[model], self.session_root, self.ready_timeout,
             ownership_root=self.ownership_root)
@@ -814,45 +853,38 @@ class Coordinator:
             # The summary is the reply itself, so the model is not left to think first.
             message, raw = _frame_prompt(
                 self.models[model].get("chat_template", model), request, False, thinking=False)
-            try:
-                session.send(message, raw=raw)
-            except ContextLengthError as exc:
-                raise EngineError(str(exc)) from exc
-            text, reason = [], None
-            for event in session.events(self.reply_timeout):
-                if event[0] == "end":
-                    reason = event[1]
-                elif event[0] == "text":
-                    text.append(event[1])
-            # ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept.
-            if reason not in ("ETX", "ETB"):
-                raise EngineError("compaction summary did not complete normally")
-            summary = "".join(text)
-            if reason == "ETB":
-                summary = compaction.whole_sentences(summary)
-            summary = summary.strip()
-            if not summary or len(summary) > compaction.option(config, "summary_max_chars"):
-                raise EngineError("compaction summary is empty or too large")
-            return summary
+            return self._read_summary(session, message, raw, config)
         finally:
             if session.close():
                 _discard_engine_session(self.session_root, session.id)
             else:
                 raise OwnershipError("summary session did not shut down cleanly")
 
-    def _compact(self, model, old_messages, config, prior=None, limit=None):
-        """Summarizes `old_messages` after the summary `prior` and moves the chat to a new session."""
+    def _compact(self, model, old_messages, config, prior=None, limit=None, live=False):
+        """Summarizes `old_messages` after the summary `prior` and moves the chat to a new session.
+
+        `live`: the session still holds the conversation and may be asked to summarize it (`summary_in_session`),
+        which costs the reply and nothing else; if it cannot, the older messages are summarized in temporary sessions.
+        """
         from . import compaction
 
         session, self._session = self._session, None
         try:
+            summary = None
+            if live and config.get("summary_in_session"):
+                try:
+                    summary = self._summarize_live(session, model, config)
+                except (EngineError, OSError) as exc:
+                    print("moirai: the session could not summarize itself (%s); using temporary sessions" % exc,
+                          file=sys.stderr)
             if not session.close():
                 raise OwnershipError("session did not shut down cleanly before compaction")
             size = compaction.chunk_chars(config, limit)
-            summary = prior
-            for run in compaction.chunks(old_messages, size):
-                summary = self._summarize(
-                    model, compaction.summary_messages(run, size, summary), config)
+            if summary is None:
+                summary = prior
+                for run in compaction.chunks(old_messages, size):
+                    summary = self._summarize(
+                        model, compaction.summary_messages(run, size, summary), config)
             old_id = session.id
             replacement = Session(
                 model, self.models[model], self.session_root, self.ready_timeout,

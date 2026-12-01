@@ -1107,12 +1107,21 @@ Three more options suit a model with a long context:
   12,000 characters stalls the chat for minutes where four requests of 36,000 do not. It is capped to what fits the
   engine's context with the summary before it, counting a token for each character, and never below `summary_max_chars`.
   A single message longer than the request is still refused (HTTP 409).
+- **`summary_in_session: true`** (Qwen3.5/3.8) asks the live session, which already holds the conversation in its KV
+  cache, to summarize it, so a compaction costs the summary's reply (a few hundred tokens, about 20 s on Qwen3.8-27B)
+  and the small prefill of the new session, where the runs above have to read the whole prefix again. The request is
+  one more user turn, with thinking off, that asks for a summary of the whole conversation so far, the earlier summary
+  included; it is not written into the conversation record, and the session is replaced afterwards. It applies only
+  while the engine session is running and not full; after an idle suspend or a restart, with another template, or when
+  the model answers with a tool call or the reply fails, the older messages are summarized in temporary sessions as
+  before. The summary covers more than the older messages (the recent ones too, which are also kept as they were).
 - **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
   otherwise an error for a request that is not a managed conversation.
 
 Discovery (`--discover`, which the dashboard's gateway start uses) gives each installed Qwen3.5/3.8 model this
 configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_vocab_aot.bin` are installed:
-`{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "tokenizer": ..., "aot_vocabulary": ...}`.
+`{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
+"tokenizer": ..., "aot_vocabulary": ...}`.
 So a long managed Qwen conversation compacts, at any context limit the engine was built with, instead of ending at it.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`

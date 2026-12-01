@@ -129,7 +129,7 @@ class RegistryParityTests(unittest.TestCase):
                     # No context_tokens: the context is the one the installed engine was built with.
                     self.assertEqual(models["qwen3.8-27b-q4_k_m"]["compaction"], {
                         "tokenizer": tokenizer, "aot_vocabulary": vocabulary, "reserve_tokens": 6000,
-                        "summary_chunk_chars": 36000, "managed_only": True})
+                        "summary_chunk_chars": 36000, "managed_only": True, "summary_in_session": True})
 
     def test_list_matches_ids_state_and_missing_files(self):
         populate(self.prefix, {"qwen2.5-32b-q8_0", "rwkv7-1.5b-20260805"})

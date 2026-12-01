@@ -233,7 +233,13 @@ elif role == "output":
                           b'\x1a\x1d</tool_call>\x1a\x03')
                 out.flush()
                 continue
-            if os.environ.get("FAKE_MOIRAE_SUMMARY") is not None and "<earlier_conversation>" in text:
+            live_request = "Summarize this whole conversation so far" in text
+            if live_request and os.environ.get("FAKE_MOIRAE_SUMMARY_CALL"):
+                # A model that answers the request to summarize itself with a tool call, as one may when it has tools.
+                out.write(b'\x02\x1d<tool_call>\x1a\x1e{"name":"read_file","arguments":{}}\x1a\x1d</tool_call>\x1a\x03')
+                out.flush()
+                continue
+            if os.environ.get("FAKE_MOIRAE_SUMMARY") is not None and ("<earlier_conversation>" in text or live_request):
                 # A summarization request gets a short fixed answer instead of an echo of the whole prompt.
                 # FAKE_MOIRAE_SUMMARY_FAIL=1 ends it with CAN every time, "once" only the first time.
                 # FAKE_MOIRAE_SUMMARY_CUT=1 ends it with ETB, as the engine's generation cap does.
