@@ -55,6 +55,37 @@ class CompactionTests(unittest.TestCase):
             self.assertFalse(compaction.needed(
                 self.config, "granite-4.0-h-small", [("user", "hello")]))
 
+    def test_without_context_tokens_the_engines_limit_is_the_context(self):
+        auto = {"tokenizer": self.config["tokenizer"], "reserve_tokens": 6000, "summary_max_chars": 12000}
+        with mock.patch.dict(compaction.CATALOG, {"test-template": {"style": "chatml"}}):
+            compaction.validate_config(auto, "test-template")
+            for bad, message in ((dict(auto, reserve_tokens=100), "reserve_tokens"),
+                                 (dict(auto, summary_chunk_chars=100), "summary_chunk_chars"),
+                                 (dict(auto, managed_only="yes"), "managed_only")):
+                with self.assertRaisesRegex(ValueError, message):
+                    compaction.validate_config(bad, "test-template")
+        self.assertEqual(compaction.budget(auto, 65536), 59536)
+        self.assertIsNone(compaction.budget(auto, None), "an engine that does not say its limit is not judged")
+        self.assertIsNone(compaction.budget(auto, 6400), "a context too small to judge is left alone")
+        self.assertEqual(compaction.budget(dict(auto, context_tokens=1000, reserve_tokens=200), 65536), 800)
+        tokenizer = mock.Mock()
+        tokenizer.encode.return_value.ids = list(range(59537))
+        with mock.patch.object(compaction, "tokenizer_instance", return_value=tokenizer), \
+                mock.patch.object(compaction, "render_chat_template", return_value="rendered"):
+            self.assertTrue(compaction.needed(auto, "granite-4.0-h-small", [("user", "hello")], 65536))
+            self.assertFalse(compaction.needed(auto, "granite-4.0-h-small", [("user", "hello")], None))
+            tokenizer.encode.return_value.ids = list(range(59536))
+            self.assertFalse(compaction.needed(auto, "granite-4.0-h-small", [("user", "hello")], 65536))
+
+    def test_a_summary_request_takes_what_fits_the_context_with_the_summary_before_it(self):
+        config = {"summary_max_chars": 12000, "summary_chunk_chars": 36000}
+        self.assertEqual(compaction.chunk_chars({"summary_max_chars": 12000}, 65536), 12000, "not set: one summary's worth")
+        self.assertEqual(compaction.chunk_chars(config, 65536), 36000)
+        self.assertEqual(compaction.chunk_chars(config, 50000), 50000 - 2 * 12000 - 4096)
+        self.assertEqual(compaction.chunk_chars(config, 32768), 12000, "never below what one summary takes")
+        self.assertEqual(compaction.chunk_chars(dict(config, context_tokens=50000), 65536), 50000 - 2 * 12000 - 4096)
+        self.assertEqual(compaction.chunk_chars(config), 36000, "an unknown limit leaves the configured size")
+
     def test_optional_fields_take_their_documented_defaults(self):
         minimal = {"tokenizer": self.config["tokenizer"], "context_tokens": 4096}
         with mock.patch.dict(compaction.CATALOG, {"test-template": {"style": "chatml"}}):

@@ -17,12 +17,14 @@ from .ownership import OwnershipError
 
 ALLOWED = {
     "tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens", "recent_messages",
-    "summary_max_chars", "retrieval",
+    "summary_max_chars", "summary_chunk_chars", "managed_only", "retrieval",
 }
 RETRIEVAL_DEFAULTS = {"provider": "native", "limit": 2, "mode": "hybrid", "min_score": 0.25}
 RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score",
                      "per_turn"}
 DEFAULTS = {"reserve_tokens": 2048, "recent_messages": 6, "summary_max_chars": 12000}
+# The room the engine must keep for a summary request, besides the text to summarize and the summary before it.
+SUMMARY_OVERHEAD_TOKENS = 4096
 
 
 def option(config, name):
@@ -46,18 +48,24 @@ def validate_config(config, template, transfer=False):
             raise ValueError("transfer requires a replayable template")
     elif not capabilities(template)["compaction"]:
         raise ValueError("compaction requires a replayable ChatML-style, granite_h, devstral or qwen3_5 template")
-    context = config.get("context_tokens")
+    # Without context_tokens the engine's own limit, read from its session, is the context.
+    context = config.get("context_tokens", 512)
     reserve = option(config, "reserve_tokens")
     recent = option(config, "recent_messages")
     summary_chars = option(config, "summary_max_chars")
+    chunk_chars = config.get("summary_chunk_chars", summary_chars)
     if type(context) is not int or context < 512:
         raise ValueError("compaction context_tokens must be at least 512")
-    if type(reserve) is not int or not 128 <= reserve < context:
+    if type(reserve) is not int or not 128 <= reserve or ("context_tokens" in config and reserve >= context):
         raise ValueError("compaction reserve_tokens must be between 128 and context_tokens")
     if type(recent) is not int or not 2 <= recent <= 50:
         raise ValueError("compaction recent_messages must be between 2 and 50")
     if type(summary_chars) is not int or not 512 <= summary_chars <= 100000:
         raise ValueError("compaction summary_max_chars must be between 512 and 100000")
+    if type(chunk_chars) is not int or not 512 <= chunk_chars <= 400000:
+        raise ValueError("compaction summary_chunk_chars must be between 512 and 400000")
+    if type(config.get("managed_only", False)) is not bool:
+        raise ValueError("compaction managed_only must be true or false")
     if "retrieval" in config:
         validate_retrieval(config["retrieval"])
     path = os.path.abspath(os.path.expanduser(tokenizer))
@@ -110,9 +118,36 @@ def estimate_tokens(config, template, messages):
     return len(tokenizer.encode(rendered, add_special_tokens=False).ids) + media_tokens
 
 
-def needed(config, template, messages):
-    budget = config["context_tokens"] - option(config, "reserve_tokens")
-    return estimate_tokens(config, template, messages) > budget
+def budget(config, limit=None):
+    """The tokens a prompt may take, or None when the context is not known (or too small to judge).
+
+    `limit` is the engine's context limit, used when the configuration gives no context_tokens.
+    """
+    reserve = option(config, "reserve_tokens")
+    if "context_tokens" in config:
+        return config["context_tokens"] - reserve
+    if not limit or limit - reserve < 512:
+        return None
+    return limit - reserve
+
+
+def needed(config, template, messages, limit=None):
+    room = budget(config, limit)
+    return room is not None and estimate_tokens(config, template, messages) > room
+
+
+def chunk_chars(config, limit=None):
+    """The most characters one summary request takes of the conversation.
+
+    A larger request means fewer requests (each one costs the time of its reply), but it has to fit the engine's
+    context with the summary before it, counting a token for each character.
+    """
+    summary = option(config, "summary_max_chars")
+    size = config.get("summary_chunk_chars", summary)
+    context = config.get("context_tokens", limit)
+    if context:
+        size = min(size, max(summary, context - 2 * summary - SUMMARY_OVERHEAD_TOKENS))
+    return size
 
 
 def split(config, messages):

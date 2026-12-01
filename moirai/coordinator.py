@@ -51,6 +51,7 @@ class QueueTimeoutError(BusyError):
 
 # The engine marks a session whose context or history is full in its metadata (PROTOCOL.md).
 _META_MAGIC, _META_VERSION, _META_STATUS = b"MOIRAE01", 4, 52
+_META_CONTEXT_LIMIT = 48
 _STATUS_FULL = (4, 5)  # context full, history full
 
 
@@ -67,6 +68,22 @@ def _session_is_full(session_root, session_id):
     return (len(meta) == _META_STATUS + 4 and meta[:8] == _META_MAGIC
             and int.from_bytes(meta[8:12], "little") == _META_VERSION
             and int.from_bytes(meta[_META_STATUS:_META_STATUS + 4], "little") in _STATUS_FULL)
+
+
+def _session_context_limit(session_root, session_id):
+    """The context limit the engine wrote into the session's metadata, or None."""
+    if not isinstance(session_id, str):
+        return None
+    path = os.path.join(os.path.expanduser(session_root), session_id, "context.meta")
+    try:
+        with open(path, "rb") as source:
+            meta = source.read(_META_CONTEXT_LIMIT + 4)
+    except OSError:
+        return None
+    if (len(meta) != _META_CONTEXT_LIMIT + 4 or meta[:8] != _META_MAGIC
+            or int.from_bytes(meta[8:12], "little") != _META_VERSION):
+        return None
+    return int.from_bytes(meta[_META_CONTEXT_LIMIT:_META_CONTEXT_LIMIT + 4], "little") or None
 
 
 def _discard_engine_session(session_root, session_id):
@@ -530,6 +547,8 @@ class Coordinator:
             raise EngineError("MCP orchestration requires a managed conversation")
         compaction = self.models[model].get("compaction")
         transfer = self.models[model].get("transfer")
+        if compaction is not None and compaction.get("managed_only") and session_id is None:
+            compaction = None   # a default for managed conversations; other requests are left as they are
         if (compaction is not None or transfer is not None) and session_id is None:
             raise EngineError("compaction requires a managed conversation")
         if client_tools and not capabilities(
@@ -606,10 +625,11 @@ class Coordinator:
             # A model that keeps its own state (`transfer`) is never compacted while its session lives.
             return prompt_messages, reuse, None, False
         from . import compaction
+        limit = _session_context_limit(self.session_root, self._session.id) if self._session else None
         state = self._rolling_summary(prompt_messages)
         if (state is not None and self._conversation.made_for_other_model(
                 state["engine"], model, self.models[model], self.session_root)
-                and not compaction.needed(config, template, prompt_messages)):
+                and not compaction.needed(config, template, prompt_messages, limit)):
             # The summary was made for another model (this is a switch). The whole conversation fits
             # here, so replay it as it was said; the summary stays for when it stops fitting.
             return prompt_messages, reuse, None, False
@@ -619,7 +639,7 @@ class Coordinator:
         # (tool prompts, for one, take room it does not count). Compact then, if there is anything to.
         full = (reuse and self._session is not None and compaction.split(config, raw)[0] != []
                 and _session_is_full(self.session_root, self._session.id))
-        if not full and not compaction.needed(config, template, effective):
+        if not full and not compaction.needed(config, template, effective, limit):
             if state is None:
                 return prompt_messages, reuse, None, False
             live = self._session is not None and self._session.id == state["engine"]
@@ -633,7 +653,7 @@ class Coordinator:
         old, recent = compaction.split(config, raw)
         if not old:
             raise EngineError("conversation cannot be compacted while preserving recent messages")
-        summary = self._compact(model, old, config, state["summary"] if state else None)
+        summary = self._compact(model, old, config, state["summary"] if state else None, limit)
         covers = (state["covers"] if state else 0) + len(old)
         self._rolling = {"conversation": self._conversation.id, "covers": covers,
                          "digest": compaction.digest(prompt_messages[:covers]),
@@ -820,7 +840,7 @@ class Coordinator:
             else:
                 raise OwnershipError("summary session did not shut down cleanly")
 
-    def _compact(self, model, old_messages, config, prior=None):
+    def _compact(self, model, old_messages, config, prior=None, limit=None):
         """Summarizes `old_messages` after the summary `prior` and moves the chat to a new session."""
         from . import compaction
 
@@ -828,11 +848,11 @@ class Coordinator:
         try:
             if not session.close():
                 raise OwnershipError("session did not shut down cleanly before compaction")
-            limit = compaction.option(config, "summary_max_chars")
+            size = compaction.chunk_chars(config, limit)
             summary = prior
-            for run in compaction.chunks(old_messages, limit):
+            for run in compaction.chunks(old_messages, size):
                 summary = self._summarize(
-                    model, compaction.summary_messages(run, limit, summary), config)
+                    model, compaction.summary_messages(run, size, summary), config)
             old_id = session.id
             replacement = Session(
                 model, self.models[model], self.session_root, self.ready_timeout,

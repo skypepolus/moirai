@@ -156,6 +156,24 @@ def history_memory_config(prefix):
     return {"model_dir": model_dir, "provider": "native", "native_bin": program, "native_weights": weights}
 
 
+# What a Qwen3.8 model is given for its managed conversations (src/registry.c has the same numbers): the room kept
+# for the next reply and the tool results that follow it, and the conversation per summary request.
+QWEN_COMPACTION = {"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": True}
+
+
+def compaction_config(spec, prefix):
+    """The `compaction` setting for a Qwen3.8 model, or None while its tokenizer or AOT vocabulary is missing.
+
+    It has no context_tokens, so the context is whatever the installed engine was built with. Only managed
+    conversations are compacted; other requests are left as they are.
+    """
+    tokenizer = os.path.join(prefix, "models", spec["template"], "tokenizer.json")
+    vocabulary = os.path.join(prefix, "bin", spec["tools_dir"], "qwen_vocab_aot.bin")
+    if not all(os.path.isfile(os.path.expanduser(path)) for path in (tokenizer, vocabulary)):
+        return None
+    return dict(QWEN_COMPACTION, tokenizer=tokenizer, aot_vocabulary=vocabulary)
+
+
 def model_config(spec, precision, prefix=None):
     """Gateway configuration for one model at one precision."""
     prefix = prefix or default_prefix()
@@ -174,6 +192,9 @@ def model_config(spec, precision, prefix=None):
         memory = history_memory_config(prefix)
         if memory:
             config["history_memory"] = memory
+        compaction = compaction_config(spec, prefix)
+        if compaction:
+            config["compaction"] = compaction
     return config
 
 

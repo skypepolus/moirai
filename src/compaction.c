@@ -112,8 +112,21 @@ long compaction_wire_tokens(const Compaction* c, const char* wire, size_t n) {
     return total;
 }
 
-int compaction_needed(const Compaction* c, long tokens) {
-    return tokens > (long)c->context_tokens - c->reserve_tokens;
+int compaction_needed(const Compaction* c, long tokens, unsigned limit) {
+    if (c->context_tokens) return tokens > (long)c->context_tokens - c->reserve_tokens;
+    if (!limit || (long)limit - c->reserve_tokens < 512) return 0;
+    return tokens > (long)limit - c->reserve_tokens;
+}
+
+int compaction_chunk_chars(const Compaction* c, unsigned limit) {
+    long size = c->summary_chunk_chars;
+    long context = c->context_tokens ? c->context_tokens : (long)limit;
+    if (context) {
+        long fits = context - 2L * c->summary_max_chars - 4096;
+        if (fits < c->summary_max_chars) fits = c->summary_max_chars;
+        if (size > fits) size = fits;
+    }
+    return (int)size;
 }
 
 size_t compaction_split(const Compaction* c, const ChatMessage* messages, size_t n) {
@@ -124,7 +137,8 @@ size_t compaction_split(const Compaction* c, const ChatMessage* messages, size_t
 }
 
 int compaction_summary_request(const Compaction* c, const ChatMessage* messages, size_t n,
-                               const Buf* prior, Buf* out) {
+                               const Buf* prior, int max_chars, Buf* out) {
+    (void)c;
     Buf serialized = {0};
     for (size_t i = 0; i < n; i++) {
         if (i) buf_puts(&serialized, "\n\n");
@@ -133,7 +147,7 @@ int compaction_summary_request(const Compaction* c, const ChatMessage* messages,
         buf_puts(&serialized, "]\n");
         picture_placeholder(&serialized, messages[i].content, messages[i].content_n);  /* the summarizer cannot see them */
     }
-    int too_large = characters(serialized.p ? serialized.p : "", serialized.n) > (size_t)c->summary_max_chars;
+    int too_large = characters(serialized.p ? serialized.p : "", serialized.n) > (size_t)max_chars;
     if (!too_large) {
         buf_puts(out, SUMMARY_INTRO);
         buf_puts(out, "<earlier_conversation>\n");
@@ -157,12 +171,14 @@ static size_t serialized_chars(const ChatMessage* message) {
            2 * video_count(message->content, message->content_n);
 }
 
-size_t compaction_chunk_end(const Compaction* c, const ChatMessage* messages, size_t from, size_t n) {
+size_t compaction_chunk_end(const Compaction* c, const ChatMessage* messages, size_t from, size_t n,
+                            int max_chars) {
+    (void)c;
     size_t total = 0, end = from;
     for (; end < n; end++) {
         size_t size = serialized_chars(&messages[end]);
-        if (size > (size_t)c->summary_max_chars) return 0;
-        if (end > from && total + 2 + size > (size_t)c->summary_max_chars) break;
+        if (size > (size_t)max_chars) return 0;
+        if (end > from && total + 2 + size > (size_t)max_chars) break;
         total += (end > from ? 2 : 0) + size;
     }
     return end;
@@ -230,7 +246,8 @@ static int style_supports_compaction(const char* style) {
 
 static int has_supported_fields_only(const JVal* object) {
     static const char* const allowed[] = {"tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens",
-                                          "recent_messages", "summary_max_chars", "retrieval"};
+                                          "recent_messages", "summary_max_chars", "summary_chunk_chars",
+                                          "managed_only", "retrieval"};
     for (size_t i = 0; i < object->count; i++) {
         int found = 0;
         for (size_t j = 0; j < sizeof allowed / sizeof allowed[0]; j++)
@@ -295,10 +312,12 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
     const JVal* reserve = json_get(object, "reserve_tokens");
     const JVal* recent = json_get(object, "recent_messages");
     const JVal* summary = json_get(object, "summary_max_chars");
-    if (!whole_number(context, &c->context_tokens) || c->context_tokens < 512) {
+    const JVal* chunk = json_get(object, "summary_chunk_chars");
+    const JVal* managed = json_get(object, "managed_only");
+    if (context && (!whole_number(context, &c->context_tokens) || c->context_tokens < 512)) {
         snprintf(err, errlen, "compaction context_tokens must be at least 512");
     } else if ((reserve && !whole_number(reserve, &c->reserve_tokens)) || c->reserve_tokens < 128 ||
-               c->reserve_tokens >= c->context_tokens) {
+               (c->context_tokens && c->reserve_tokens >= c->context_tokens)) {
         snprintf(err, errlen, "compaction reserve_tokens must be between 128 and context_tokens");
     } else if ((recent && !whole_number(recent, &c->recent_messages)) || c->recent_messages < 2 ||
                c->recent_messages > 50) {
@@ -306,7 +325,14 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
     } else if ((summary && !whole_number(summary, &c->summary_max_chars)) || c->summary_max_chars < 512 ||
                c->summary_max_chars > 100000) {
         snprintf(err, errlen, "compaction summary_max_chars must be between 512 and 100000");
+    } else if (chunk && (!whole_number(chunk, &c->summary_chunk_chars) || c->summary_chunk_chars < 512 ||
+                         c->summary_chunk_chars > 400000)) {
+        snprintf(err, errlen, "compaction summary_chunk_chars must be between 512 and 400000");
+    } else if (managed && managed->type != J_BOOL) {
+        snprintf(err, errlen, "compaction managed_only must be true or false");
     } else if (load_vocabulary(c, vocabulary_path, err, errlen) == 0) {
+        if (!chunk) c->summary_chunk_chars = c->summary_max_chars;
+        c->managed_only = managed && managed->boolean;
         *out = c;
         return 0;
     }

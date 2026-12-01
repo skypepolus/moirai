@@ -70,8 +70,9 @@ class CompactionParityTests(unittest.TestCase):
 
     def fixture(self, implementation, trail, compaction=None, template=None, **env):
         env.update(FAKE_MOIRAE_TRAIL=str(trail), FAKE_MOIRAE_SUMMARY=env.pop("summary", SUMMARY))
-        return GatewayFixture(implementation, env, compaction=dict(self.compaction, **(compaction or {})),
-                              compaction_template=template)
+        settings = {key: value for key, value in dict(self.compaction, **(compaction or {})).items()
+                    if value is not None}   # None leaves a setting out
+        return GatewayFixture(implementation, env, compaction=settings, compaction_template=template)
 
     @staticmethod
     def without_ids(reply):
@@ -218,6 +219,50 @@ class CompactionParityTests(unittest.TestCase):
         self.assertIn(SUMMARY, prompts[2])
         self.assertIn("beta", prompts[2])
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 2)
+
+    def test_without_context_tokens_the_engines_own_limit_is_the_context_in_both(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        explicit = self.conversation("python", turns)
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                auto = self.conversation(implementation, turns, {"context_tokens": None},
+                                         FAKE_MOIRAE_CONTEXT_LIMIT="1024")
+                self.assertEqual(auto, explicit, "the engine's 1024 is the context the explicit setting names")
+                self.assertEqual([WARNING in r["body"]["choices"][0]["message"]["content"] for r in auto[0]],
+                                 [False, True, True])
+                # An engine that does not say its limit leaves nothing to judge by.
+                unknown = self.conversation(implementation, turns, {"context_tokens": None})
+                self.assertFalse(any(WARNING in r["body"]["choices"][0]["message"]["content"] for r in unknown[0]))
+                self.assertEqual(len(unknown[1]), 3)
+
+    def test_a_larger_summary_request_means_fewer_requests_in_both(self):
+        turns = ["note %d: " % number + "lorem ipsum dolor " * 26 for number in range(30)]
+        settings = {"context_tokens": 20000, "summary_max_chars": 2000}
+        results = {}
+        for chunk in (None, 8000):
+            pair = [self.conversation(implementation, turns, dict(settings, summary_chunk_chars=chunk))
+                    for implementation in ("python", "c")]
+            self.assertEqual(pair[1], pair[0])
+            self.assertEqual([r["status"] for r in pair[1][0]], [200] * 30)
+            results[chunk] = [prompt for prompt in pair[1][1] if "<earlier_conversation>" in prompt]
+        self.assertTrue(results[None] and results[8000])
+        self.assertLess(len(results[8000]), len(results[None]))
+        self.assertGreater(max(len(prompt) for prompt in results[8000]), 2000 + 800, "a request takes more than one summary's worth")
+        self.assertLess(max(len(prompt) for prompt in results[8000]), 8000 + 2000 + 800)
+
+    def test_a_default_for_managed_conversations_leaves_other_requests_alone_in_both(self):
+        turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
+        plain = self.conversation("python", turns)
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                self.assertEqual(self.conversation(implementation, turns, {"managed_only": True}), plain)
+                fixture = self.fixture(implementation, Path(self.directory.name) / ("managed-only-" + implementation),
+                                       {"managed_only": True})
+                try:
+                    result = fixture.run({"model": "granite", "messages": [{"role": "user", "content": "hello"}]})
+                    self.assertEqual(result["status"], 200)
+                finally:
+                    fixture.close()
 
     def test_a_conversation_that_fits_is_not_compacted(self):
         turns = ["alpha", "beta"]
@@ -499,10 +544,17 @@ class CompactionParityTests(unittest.TestCase):
             (dict(valid, reserve_tokens=1024), "compaction reserve_tokens must be between 128 and context_tokens"),
             (dict(valid, recent_messages=1), "compaction recent_messages must be between 2 and 50"),
             (dict(valid, summary_max_chars=100), "compaction summary_max_chars must be between 512 and 100000"),
+            (dict(valid, summary_chunk_chars=100), "compaction summary_chunk_chars must be between 512 and 400000"),
+            (dict(valid, managed_only="yes"), "compaction managed_only must be true or false"),
         ]
         for implementation in ("python", "c"):
             self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",
                                                                 "compaction": valid})[0], 0, implementation)
+            without_context = {key: value for key, value in valid.items() if key != "context_tokens"}
+            self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",
+                                                                "compaction": dict(without_context, managed_only=True,
+                                                                                   summary_chunk_chars=40000)})[0],
+                             0, implementation)
             for compaction, message in cases:
                 with self.subTest(implementation=implementation, expected=message):
                     status, stderr = self.check_config(implementation, {"chat_template": "granite-4.0-h-small",

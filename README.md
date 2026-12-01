@@ -1095,6 +1095,26 @@ A thinking model's summary is requested with its thinking off, so the summary is
 and take the values shown above when left out. The tokenizer and configured
 limits are preflighted at startup.
 
+Three more options suit a model with a long context:
+
+- **`context_tokens` may be left out.** The context is then the limit the installed engine was built with, which it writes
+  into every session's metadata (`context.meta`, offset 48), and both gateways read it from the session. An engine
+  that does not say its limit, or a limit too small to judge (under `reserve_tokens` + 512), is not compacted. The
+  default `reserve_tokens` is 2048, but a model that takes tool results wants more: the dashboard's Qwen configuration
+  keeps 6000 tokens for the next reply and the results that follow it.
+- **`summary_chunk_chars`** (default `summary_max_chars`) is how much of the conversation one summary request takes. Each
+  request costs its own reply (about 20 s of generation on Qwen3.8-27B), so a prefix summarized in twelve requests of
+  12,000 characters stalls the chat for minutes where four requests of 36,000 do not. It is capped to what fits the
+  engine's context with the summary before it, counting a token for each character, and never below `summary_max_chars`.
+  A single message longer than the request is still refused (HTTP 409).
+- **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
+  otherwise an error for a request that is not a managed conversation.
+
+Discovery (`--discover`, which the dashboard's gateway start uses) gives each installed Qwen3.5/3.8 model this
+configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_vocab_aot.bin` are installed:
+`{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "tokenizer": ..., "aot_vocabulary": ...}`.
+So a long managed Qwen conversation compacts, at any context limit the engine was built with, instead of ending at it.
+
 #### Moving a conversation to another model: `transfer` and `retrieval`
 
 A conversation can be moved to another model (the switch is described under session ownership above).

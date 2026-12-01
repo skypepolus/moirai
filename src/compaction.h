@@ -18,7 +18,10 @@
 #include "json.h"
 
 typedef struct Compaction {
-    int context_tokens, reserve_tokens, recent_messages, summary_max_chars;
+    int context_tokens; /* 0: the context limit the engine wrote into the session's metadata */
+    int reserve_tokens, recent_messages, summary_max_chars;
+    int summary_chunk_chars; /* the conversation one summary request takes; summary_max_chars when not set */
+    int managed_only;        /* compact managed conversations only; other requests are left as they are */
     void* vocabulary; /* read-only mapping of the AOT vocabulary */
     size_t vocabulary_size;
     struct Retrieval* retrieval; /* the earlier messages that match the question; NULL when not configured */
@@ -39,8 +42,17 @@ void compaction_free(Compaction* compaction);
 /* Tokens of a prompt framed by wire.h, counted as its frontend tokenizes it; -1 on failure. */
 long compaction_wire_tokens(const Compaction* compaction, const char* wire, size_t n);
 
-/* Whether `tokens` exceeds context_tokens - reserve_tokens. */
-int compaction_needed(const Compaction* compaction, long tokens);
+/*
+ * Whether `tokens` exceeds context_tokens - reserve_tokens. `limit` is the engine's context limit (0 if unknown),
+ * used when no context_tokens is configured; with neither, or a context too small to judge, nothing is needed.
+ */
+int compaction_needed(const Compaction* compaction, long tokens, unsigned limit);
+
+/*
+ * The most characters one summary request takes of the conversation. It has to fit the engine's context with the
+ * summary before it, counting a token for each character (compaction_chunk_chars in moirai/compaction.py).
+ */
+int compaction_chunk_chars(const Compaction* compaction, unsigned limit);
 
 /* How many leading messages to summarize; 0 when none can be without losing the recent ones. */
 size_t compaction_split(const Compaction* compaction, const ChatMessage* messages, size_t n);
@@ -50,13 +62,14 @@ size_t compaction_split(const Compaction* compaction, const ChatMessage* message
  * before it (NULL or empty for none). -1 when the messages are too large for one request.
  */
 int compaction_summary_request(const Compaction* compaction, const ChatMessage* messages, size_t n,
-                               const Buf* prior, Buf* out);
+                               const Buf* prior, int max_chars, Buf* out);
 
 /*
  * Where the run of messages that starts at `from` and fits one summary request ends (exclusive), so
  * a long prefix is summarized in turns; 0 when messages[from..n) holds a message too large for one.
  */
-size_t compaction_chunk_end(const Compaction* compaction, const ChatMessage* messages, size_t from, size_t n);
+size_t compaction_chunk_end(const Compaction* compaction, const ChatMessage* messages, size_t from, size_t n,
+                            int max_chars);
 
 /* Identifies messages[0..n) (64 hex digits), so a stored summary is used only for the history it covers. */
 void compaction_digest(const ChatMessage* messages, size_t n, char out[65]);

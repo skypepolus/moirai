@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added (compaction on by default for Qwen)
+
+- **A Qwen3.5/3.8 model discovered with its `tokenizer.json` and `qwen_vocab_aot.bin` installed gets compaction** for
+  its managed conversations (both gateways, `--discover` and the dashboard's gateway start). A conversation that outgrew
+  the engine's context used to end there: every later request was refused. The context is the limit the engine was
+  built with, so a 64K and a 256K build both work.
+- **`context_tokens` is optional**: left out, the limit comes from the engine's session metadata. **`summary_chunk_chars`**
+  sets how much of the conversation one summary request takes (capped to what fits the context), so a long prefix is
+  summarized in few requests. **`managed_only`** leaves requests that are not managed conversations alone. Parity tests
+  in `tests/test_compaction_parity.py`, `tests/test_registry_parity.py`.
+
 ### Added (approvals relayed through the gateway)
 
 - **`/v1/moirai/approvals`** in both gateways: a client that runs the model's tools asks whether a command or an edit may

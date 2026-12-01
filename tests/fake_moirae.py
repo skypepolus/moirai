@@ -33,6 +33,15 @@ if role == "session_create":
     sid = "%016X" % random.getrandbits(48)  # the clock repeats within a millisecond
     os.makedirs(os.path.join(root, sid), mode=0o700)
     print(sid)
+    if os.environ.get("FAKE_MOIRAE_CONTEXT_LIMIT"):
+        # The engine writes its build's context limit into the metadata (include/qwen_session.h: offset 48).
+        meta = bytearray(296)
+        meta[0:8] = b"MOIRAE01"
+        meta[8:12] = (4).to_bytes(4, "little")
+        meta[12:16] = (296).to_bytes(4, "little")
+        meta[48:52] = int(os.environ["FAKE_MOIRAE_CONTEXT_LIMIT"]).to_bytes(4, "little")
+        with open(os.path.join(root, sid, "context.meta"), "wb") as f:
+            f.write(meta)
 elif role == "backend":
     try:
         # A stop file left by the shutdown of an earlier run of this session must not stop this one.
@@ -50,7 +59,11 @@ elif role == "input":
         sys.stdout.buffer.write(b"\x15")
     else:
         meta_path = os.path.join(d, "context.meta")
+        marked = False
         if os.path.exists(meta_path):
+            with open(meta_path, "rb") as f:
+                marked = int.from_bytes(f.read(56)[52:56].ljust(4, b"\0"), "little") in (4, 5)
+        if marked:
             # The engine marked this session full after a reply (see FAKE_MOIRAE_FULL_AFTER below).
             print("[Input Frontend] Prompt exceeds the context window: the session's context is full "
                   "(status 4).", file=sys.stderr)
@@ -67,8 +80,9 @@ elif role == "input":
             meta[0:8] = b"MOIRAE01"
             meta[8:12] = (4).to_bytes(4, "little")
             meta[12:16] = (296).to_bytes(4, "little")
+            meta[48:52] = int(os.environ.get("FAKE_MOIRAE_CONTEXT_LIMIT", "0")).to_bytes(4, "little")
             meta[52:56] = (4).to_bytes(4, "little")
-            with os.fdopen(os.open(meta_path, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as f:
+            with os.fdopen(os.open(meta_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
                 f.write(meta)
         with open(frames_path, "ab") as f:
             f.write(data)

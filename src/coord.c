@@ -305,6 +305,21 @@ static int session_is_full(const Coord* c, const char* id) {
     return version == 4 && (status == 4 || status == 5);
 }
 
+/* The context limit the engine wrote into the session's metadata (at offset 48), or 0. */
+static unsigned session_context_limit(const Coord* c, const char* id) {
+    char path[1024];
+    unsigned char meta[56];
+    snprintf(path, sizeof path, "%s/%s/context.meta", c->root, id);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t got = fread(meta, 1, sizeof meta, f);
+    fclose(f);
+    if (got != sizeof meta || memcmp(meta, "MOIRAE01", 8) != 0) return 0;
+    unsigned version = meta[8] | meta[9] << 8 | meta[10] << 16 | (unsigned)meta[11] << 24;
+    if (version != 4) return 0;
+    return meta[48] | meta[49] << 8 | meta[50] << 16 | (unsigned)meta[51] << 24;
+}
+
 static int wait_ready(Coord* c, Session* s, char* err, size_t errlen) {
     char path[1024];
     int ready = 0;
@@ -1756,9 +1771,10 @@ static void collect_summary(void* ctx, int control, const char* text, size_t n) 
  * summary of the ones before it and of `prior`; see compaction.h.
  * Returns -2 when a message is too large to summarize, which Python reports as a conflict. */
 static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_t nold, const Buf* prior,
-                     Buf* summary, char* err, size_t errlen) {
+                     unsigned limit, Buf* summary, char* err, size_t errlen) {
+    int size = compaction_chunk_chars(model->compaction, limit);
     for (size_t from = 0; from < nold;) {
-        size_t end = compaction_chunk_end(model->compaction, old, from, nold);
+        size_t end = compaction_chunk_end(model->compaction, old, from, nold, size);
         if (end == 0) {
             snprintf(err, errlen, "conversation prefix is too large to summarize safely in one request");
             return -2;
@@ -1769,9 +1785,9 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
     if (prior && prior->n) buf_put(&carried, prior->p, prior->n);
     int rc = 0;
     for (size_t from = 0; rc == 0 && from < nold;) {
-        size_t end = compaction_chunk_end(model->compaction, old, from, nold);
+        size_t end = compaction_chunk_end(model->compaction, old, from, nold, size);
         Buf request = {0}, prompt = {0}, reply = {0}, text = {0};
-        compaction_summary_request(model->compaction, old + from, end - from, &carried, &request);
+        compaction_summary_request(model->compaction, old + from, end - from, &carried, size, &request);
         char role[] = "user";
         ChatMessage user = {role, request.p, sizeof role - 1, request.n};
         /* The summary is the reply itself, so the model is not left to think first. */
@@ -1814,7 +1830,7 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
  * fails, it is started again from its saved conversation so the chat can go on.
  */
 static int compact(Coord* c, const Model* model, int continuing, const ChatMessage* old, size_t nold,
-                   const Buf* prior, Buf* summary, char* retired, size_t retired_n, char* err,
+                   const Buf* prior, unsigned limit, Buf* summary, char* retired, size_t retired_n, char* err,
                    size_t errlen) {
     char original[sizeof c->cur->id] = "";
     if (c->cur) {
@@ -1826,7 +1842,7 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
         }
         c->cur = NULL;
     }
-    int rc = summarize(c, model, old, nold, prior, summary, err, errlen);
+    int rc = summarize(c, model, old, nold, prior, limit, summary, err, errlen);
     if (rc == 0) {
         c->cur = session_open(c, model, err, errlen);
         if (!c->cur) rc = -1;
@@ -1936,7 +1952,8 @@ static void rolling_load(Coord* c) {
     json_free(root);
 }
 
-static int over_budget(const Model* model, ChatMessage* messages, size_t n, char* err, size_t errlen) {
+static int over_budget(const Model* model, ChatMessage* messages, size_t n, unsigned limit, char* err,
+                       size_t errlen) {
     Buf framed = {0};
     render_prompt(model, messages, n, NULL, 0, NULL, 1, 0, "", &framed);
     long tokens = compaction_wire_tokens(model->compaction, framed.p ? framed.p : "", framed.n);
@@ -1945,7 +1962,7 @@ static int over_budget(const Model* model, ChatMessage* messages, size_t n, char
         snprintf(err, errlen, "compaction could not count the tokens of the conversation");
         return -1;
     }
-    return compaction_needed(model->compaction, tokens);
+    return compaction_needed(model->compaction, tokens, limit);
 }
 
 /*
@@ -2090,7 +2107,10 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     Buf summary = {0}, summary_message = {0}, turn = {0};
     char retired[sizeof c->cur->id] = ""; /* the session compaction replaced, removed after a good turn */
     int compaction_failed = 0, did_compact = 0, conflict = 0;
-    if (model->compaction) {
+    int opened = 0;
+    if (model->compaction && !c->managed && model->compaction->managed_only) {
+        /* A default for managed conversations; other requests are left as they are. */
+    } else if (model->compaction) {
         if (!c->managed) {
             snprintf(err, errlen, "compaction requires a managed conversation");
             compaction_failed = 1;
@@ -2125,7 +2145,19 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
              * see; compact then, if there is anything to compact. */
             int full = reuse && c->cur && compaction_split(model->compaction, raw, raw_n) > 0 &&
                        session_is_full(c, c->cur->id);
-            int needed = full ? 1 : over_budget(model, measured, measured_n, err, errlen);
+            if (!model->compaction->context_tokens && !reuse && !full) {
+                /* The engine tells its context limit through a session; the one this turn needs is opened now. */
+                Session* fresh_session = NULL;
+                session_discard(c, c->cur);
+                c->cur = NULL;
+                fresh_session = session_open(c, model, err, errlen);
+                if (fresh_session) {
+                    c->cur = fresh_session;
+                    opened = 1;
+                }
+            }
+            unsigned limit = c->cur ? session_context_limit(c, c->cur->id) : 0;
+            int needed = full ? 1 : over_budget(model, measured, measured_n, limit, err, errlen);
             if (needed < 0) {
                 compaction_failed = 1;
             } else if (!needed) {
@@ -2161,7 +2193,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                 if (nold == 0) {
                     snprintf(err, errlen, "conversation cannot be compacted while preserving recent messages");
                     compaction_failed = 1;
-                } else if ((status = compact(c, model, reuse, raw, nold, rolled ? &prior : NULL, &fresh, retired,
+                } else if ((status = compact(c, model, reuse, raw, nold, rolled ? &prior : NULL, limit, &fresh, retired,
                                              sizeof retired, err, errlen)) != 0) {
                     compaction_failed = 1;
                     conflict = status == -2;
@@ -2202,7 +2234,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     Session* s = NULL;
     int kept = 0;
     if (!compaction_failed) {
-        if (!reuse && !did_compact) {
+        if (!reuse && !did_compact && !opened) {
             session_discard(c, c->cur);
             c->cur = session_open(c, model, err, errlen);
         }

@@ -105,6 +105,32 @@ class RegistryParityTests(unittest.TestCase):
                     if os.path.exists(os.path.join(self.prefix, *path.split("/"))):
                         os.remove(os.path.join(self.prefix, *path.split("/")))
 
+    def test_a_qwen_model_gets_compaction_for_managed_conversations_when_its_tokenizers_are_installed(self):
+        populate(self.prefix, {"qwen3.8-27b-q4_k_m", "qwen3.5-27b-fp16", "granite-4.0-h-small-q4_k_m"})
+        args = ("--discover", "--prefix", self.prefix)
+        tokenizer = os.path.join(self.prefix, "models", "qwen3.8-27b", "tokenizer.json")
+        vocabulary = os.path.join(self.prefix, "bin", "qwen3.8-27b", "qwen_vocab_aot.bin")
+        for installed, expected in (((), False), ((tokenizer,), False), ((vocabulary,), False),
+                                    ((tokenizer, vocabulary), True)):
+            with self.subTest(installed=[os.path.basename(path) for path in installed]):
+                for path in (tokenizer, vocabulary):
+                    if os.path.exists(path):
+                        os.remove(path)
+                for path in installed:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    open(path, "w").close()
+                py, c = python_output(*args), c_output(*args)
+                self.assertEqual(json.loads(c[1]), json.loads(py[1]))
+                models = json.loads(py[1])["models"]
+                self.assertEqual("compaction" in models["qwen3.8-27b-q4_k_m"], expected)
+                self.assertNotIn("compaction", models["qwen3.5-27b-fp16"], "its own files are not installed")
+                self.assertNotIn("compaction", models["granite-4.0-h-small-q4_k_m"])
+                if expected:
+                    # No context_tokens: the context is the one the installed engine was built with.
+                    self.assertEqual(models["qwen3.8-27b-q4_k_m"]["compaction"], {
+                        "tokenizer": tokenizer, "aot_vocabulary": vocabulary, "reserve_tokens": 6000,
+                        "summary_chunk_chars": 36000, "managed_only": True})
+
     def test_list_matches_ids_state_and_missing_files(self):
         populate(self.prefix, {"qwen2.5-32b-q8_0", "rwkv7-1.5b-20260805"})
         os.remove(os.path.join(self.prefix, "bin", "qwen2.5", "32b", "q8_0",

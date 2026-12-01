@@ -314,6 +314,19 @@ int registry_discover(const char* prefix) {
                 json_put_string(&out, weights, strlen(weights));
                 buf_putc(&out, '}');
             }
+            /* Compaction for managed conversations (compaction_config in moirai/model_registry.py): without
+             * context_tokens the context is whatever the installed engine was built with. */
+            char tokenizer[1536], vocabulary[1536];
+            snprintf(tokenizer, sizeof tokenizer, "%s/models/%s/tokenizer.json", prefix, s->template_id);
+            tool_path(vocabulary, sizeof vocabulary, prefix, s, "qwen_vocab_aot.bin");
+            if (regular(tokenizer) && regular(vocabulary)) {
+                buf_puts(&out, ",\n      \"compaction\": {\"reserve_tokens\": 6000, \"summary_chunk_chars\": 36000, "
+                               "\"managed_only\": true, \"tokenizer\": ");
+                json_put_string(&out, tokenizer, strlen(tokenizer));
+                buf_puts(&out, ", \"aot_vocabulary\": ");
+                json_put_string(&out, vocabulary, strlen(vocabulary));
+                buf_putc(&out, '}');
+            }
         }
         buf_puts(&out, "\n    }");
     }
