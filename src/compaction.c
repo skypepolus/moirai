@@ -25,8 +25,11 @@
 #define FRAME_RS 0x1E
 #define FRAME_US 0x1F
 
-/* A segment longer than this is counted in pieces, so one static work buffer serves every prompt. */
+/* A segment longer than this is counted in pieces, so one static work buffer serves every prompt. The tokenizer takes
+ * a little less text than the buffer was sized for (about 5 bytes: it carves the buffer into arrays of codepoints and
+ * keeps a margin), so a piece may not use the whole of it. */
 #define CHUNK_BYTES 32768
+#define PIECE_BYTES (CHUNK_BYTES - 64)
 
 static pthread_mutex_t tokenizer_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t token_buffer[4 * CHUNK_BYTES];
@@ -72,16 +75,16 @@ static long text_tokens(const Compaction* c, const char* text, size_t n) {
     long total = 0;
     size_t from = 0;
     while (from < n) {
-        size_t end = from + CHUNK_BYTES < n ? from + CHUNK_BYTES : n;
+        size_t end = from + PIECE_BYTES < n ? from + PIECE_BYTES : n;
         if (end < n) {
             /* Cut where a token boundary is likely: after a line or word, else before a character. */
-            size_t cut = end, lowest = from + CHUNK_BYTES - CHUNK_BYTES / 8;
+            size_t cut = end, lowest = from + PIECE_BYTES - PIECE_BYTES / 8;
             while (cut > lowest && text[cut - 1] != '\n' && text[cut - 1] != ' ') cut--;
             if (cut > lowest) {
                 end = cut;
             } else {
                 while (end > from && ((unsigned char)text[end] & 0xC0) == 0x80) end--;
-                if (end == from) end = from + CHUNK_BYTES;
+                if (end == from) end = from + PIECE_BYTES;
             }
         }
         int count = ananke_bpe_tokenize(c->vocabulary, c->vocabulary_size, text + from, (int)(end - from),

@@ -125,10 +125,21 @@ def model_id(spec, precision):
     return "%s-%s" % (spec["template"], precision)
 
 
+def _tool(spec, precision, bin_root, name):
+    """Where a session tool or frontend is. A Qwen3.5/3.8 precision has its own, built with its context limit beside
+    its backend (`make qwen3_5_all` in moirae); an install from before that has one set for every precision, which
+    is used while the precision has none."""
+    shared = os.path.join(bin_root, spec["tools_dir"], name)
+    if CATALOG.get(spec["template"], {}).get("style") != "qwen3_5":
+        return shared
+    own = os.path.join(bin_root, spec["backend_dir"], precision, name)
+    return own if _executable(own) or not _executable(shared) else shared
+
+
 def _paths(spec, precision, prefix):
     """The model's commands and files, with *prefix* left as given."""
     bin_root = os.path.join(prefix, "bin")
-    tools = {role: os.path.join(bin_root, spec["tools_dir"], name)
+    tools = {role: _tool(spec, precision, bin_root, name)
              for role, name in spec["tools"].items()}
     if spec.get("backend_in_precision_dir", True):
         backend = os.path.join(bin_root, spec["backend_dir"], precision,

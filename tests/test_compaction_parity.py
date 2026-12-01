@@ -392,6 +392,18 @@ class CompactionParityTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_a_message_longer_than_the_tokenizer_takes_at_once_is_counted_in_pieces_in_both(self):
+        """The C gateway counts a long message in pieces of a bounded size; a piece a few bytes over what its tokenizer
+        takes made it refuse the turn ("compaction could not count the tokens"), for any message over 32 KB."""
+        # 42,000 characters, a space at every odd one: the first piece would end at exactly 32,768 bytes
+        turns = ["a " * 21000, "and about beta"]
+        settings = {"context_tokens": 200000}
+        python = self.conversation("python", turns, settings)
+        c = self.conversation("c", turns, settings)
+        self.assertEqual(c, python)
+        self.assertEqual([r["status"] for r in c[0]], [200, 200])
+        self.assertFalse(any(WARNING in r["body"]["choices"][0]["message"]["content"] for r in c[0]))
+
     def test_a_conversation_that_fits_is_not_compacted(self):
         turns = ["alpha", "beta"]
         python = self.conversation("python", turns)

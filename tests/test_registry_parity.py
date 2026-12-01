@@ -131,6 +131,53 @@ class RegistryParityTests(unittest.TestCase):
                         "tokenizer": tokenizer, "aot_vocabulary": vocabulary, "reserve_tokens": 6000,
                         "summary_chunk_chars": 36000, "managed_only": True, "summary_in_session": True})
 
+    def test_a_qwen_precision_uses_its_own_tools_and_an_older_install_the_shared_ones(self):
+        """moirae builds each Qwen3.5/3.8 precision's session tools with its context limit beside its backend; an install
+        from before that has one set for every precision."""
+        populate(self.prefix, {"qwen3.8-27b-q4_k_m", "qwen3.8-27b-fp16"})
+        args = ("--discover", "--prefix", self.prefix)
+        names = ("qwen3_5_session_create", "qwen3_5_input_frontend", "qwen3_5_output_frontend", "qwen3_5_shutdown")
+        family = os.path.join(self.prefix, "bin", "qwen3.8-27b")
+
+        def tool_paths(output):
+            model = json.loads(output)["models"]["qwen3.8-27b-q4_k_m"]
+            return [model["session_create"], model["input_frontend"], model["output_frontend"], model["shutdown"]]
+
+        for layout in ("own", "shared", "both"):
+            with self.subTest(layout=layout):
+                for name in names:
+                    for path in (os.path.join(family, name), os.path.join(family, "q4_k_m", name)):
+                        if os.path.exists(path):
+                            os.remove(path)
+                if layout in ("shared", "both"):
+                    for name in names:
+                        with open(os.path.join(family, name), "w") as handle:
+                            handle.write("#!/bin/sh\n")
+                        os.chmod(os.path.join(family, name), 0o755)
+                if layout in ("own", "both"):
+                    for name in names:
+                        with open(os.path.join(family, "q4_k_m", name), "w") as handle:
+                            handle.write("#!/bin/sh\n")
+                        os.chmod(os.path.join(family, "q4_k_m", name), 0o755)
+                py, c = python_output(*args), c_output(*args)
+                self.assertEqual(json.loads(c[1]), json.loads(py[1]))
+                found = tool_paths(py[1])
+                expected = ({"own": "q4_k_m", "both": "q4_k_m", "shared": None}[layout])
+                for name, path in zip(names, found):
+                    self.assertEqual(path, os.path.join(family, expected, name) if expected else os.path.join(family, name))
+
+    def test_a_qwen_precision_without_tools_in_either_place_is_missing_them(self):
+        populate(self.prefix, {"qwen3.8-27b-q4_k_m"})
+        family = os.path.join(self.prefix, "bin", "qwen3.8-27b", "q4_k_m")
+        os.remove(os.path.join(family, "qwen3_5_input_frontend"))
+        args = ("--list-models", "--prefix", self.prefix)
+        py, c = python_output(*args), c_output(*args)
+        self.assertEqual(c[2], py[2])
+        line = [line for line in py[1].splitlines() if line.startswith("qwen3.8-27b-q4_k_m")][0]
+        self.assertIn("missing qwen3_5_input_frontend", line)
+        self.assertEqual([l.split("  [")[0] for l in c[1].splitlines() if l.startswith("qwen3.8-27b-q4_k_m")],
+                         [line.split("  [")[0]])    # the C gateway lists fewer features
+
     def test_list_matches_ids_state_and_missing_files(self):
         populate(self.prefix, {"qwen2.5-32b-q8_0", "rwkv7-1.5b-20260805"})
         os.remove(os.path.join(self.prefix, "bin", "qwen2.5", "32b", "q8_0",

@@ -150,6 +150,24 @@ static size_t tool_path(char* out, size_t size, const char* prefix, const ModelS
     return join(out, size, bin, s->tools_dir, name, NULL);
 }
 
+/* Where a session tool or frontend is. A Qwen3.5/3.8 precision has its own, built with its context limit beside its
+ * backend (`make qwen3_5_all` in moirae); an install from before that has one set for every precision, which is used
+ * while the precision has none (_tool in moirai/model_registry.py). */
+static size_t precision_tool_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
+                                  const char* precision, const char* name) {
+    size_t shared = tool_path(out, size, prefix, s, name);
+    if (strncmp(s->template_id, "qwen3.", 6) != 0) return shared;
+    char own[1536];
+    char bin[1024];
+    snprintf(bin, sizeof bin, "%s/bin", prefix);
+    size_t own_n = join(own, sizeof own, bin, s->backend_dir, precision, name);
+    if (executable(own) || !executable(out)) {
+        snprintf(out, size, "%s", own);
+        return own_n;
+    }
+    return shared;
+}
+
 static size_t backend_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
                            const char* precision, const char* file) {
     char bin[1024];
@@ -184,7 +202,7 @@ static int collect(const char* prefix, Entry** out) {
             char path[1536];
             const char* tools[] = {s->create, s->input, s->output, s->shutdown};
             for (int t = 0; t < 4; t++) {
-                tool_path(path, sizeof path, prefix, s, tools[t]);
+                precision_tool_path(path, sizeof path, prefix, s, ORDER[o].name, tools[t]);
                 if (!executable(path)) note_missing(e, path);
             }
             backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->backend);
@@ -273,19 +291,19 @@ int registry_discover(const char* prefix) {
         json_put_string(&out, e->id, e->id_n);
         buf_puts(&out, ": {\n      \"chat_template\": ");
         json_put_string(&out, s->template_id, strlen(s->template_id));
-        path_n = tool_path(path, sizeof path, prefix, s, s->create);
+        path_n = precision_tool_path(path, sizeof path, prefix, s, e->precision, s->create);
         buf_puts(&out, ",\n      \"session_create\": ");
         json_put_string(&out, path, path_n);
         path_n = backend_path(path, sizeof path, prefix, s, e->precision, s->backend);
         buf_puts(&out, ",\n      \"backend\": ");
         json_put_string(&out, path, path_n);
-        path_n = tool_path(path, sizeof path, prefix, s, s->shutdown);
+        path_n = precision_tool_path(path, sizeof path, prefix, s, e->precision, s->shutdown);
         buf_puts(&out, ",\n      \"shutdown\": ");
         json_put_string(&out, path, path_n);
         const char* frontends[] = {s->input, s->output};
         const char* keys[] = {"input_frontend", "output_frontend"};
         for (int f = 0; f < 2; f++) {
-            path_n = tool_path(path, sizeof path, prefix, s, frontends[f]);
+            path_n = precision_tool_path(path, sizeof path, prefix, s, e->precision, frontends[f]);
             buf_printf(&out, ",\n      \"%s\": ", keys[f]);
             if (s->external) {
                 char tokenizer[1536];

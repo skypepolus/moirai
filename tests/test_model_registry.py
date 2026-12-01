@@ -103,14 +103,18 @@ class RegistryTests(unittest.TestCase):
             self.skipTest("moirae build tree not available")
         checked = 0
         for spec in model_registry.MODELS:
-            tools_dir = build / spec["tools_dir"]
-            # Only families that were actually built are checked.
-            if not any((tools_dir / name).is_file() for name in spec["tools"].values()):
-                continue
-            for name in spec["tools"].values():
-                with self.subTest(template=spec["template"], program=name):
-                    self.assertTrue((tools_dir / name).is_file())
-                    checked += 1
+            qwen = model_registry.CATALOG.get(spec["template"], {}).get("style") == "qwen3_5"
+            # A Qwen3.5/3.8 precision has its own tools, built with its context limit beside its backend.
+            tool_dirs = ([build / spec["backend_dir"] / precision for precision in spec["precisions"]] if qwen
+                         else [build / spec["tools_dir"]])
+            for tools_dir in tool_dirs:
+                # Only families that were actually built are checked.
+                if not any((tools_dir / name).is_file() for name in spec["tools"].values()):
+                    continue
+                for name in spec["tools"].values():
+                    with self.subTest(template=spec["template"], dir=str(tools_dir), program=name):
+                        self.assertTrue((tools_dir / name).is_file())
+                        checked += 1
         self.assertGreater(checked, 0)
 
 

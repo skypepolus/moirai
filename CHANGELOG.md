@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The C gateway refused a turn whose message was over 32 KB when compaction was on** ("compaction could not count the
+  tokens of the conversation", HTTP 502). Its pieces for the tokenizer were a few bytes longer than the tokenizer takes.
+  A pre-existing bug, found with the 256K build and a 300 KB prompt; `tests/test_compaction_parity.py`.
+
+### Changed (Qwen3.5/3.8 session tools per precision)
+
+- **A Qwen3.5/3.8 precision has its own session tools and frontends**, beside its backend (`bin/qwen3.8-27b/<precision>/`),
+  because moirae now compiles a context limit chosen for the precision into all of them. Both gateways' discovery uses
+  them, and an older install's shared tools in `bin/qwen3.8-27b/` for a precision that has none of its own.
+  `tests/test_registry_parity.py`.
+
 ### Added (progress of a compaction)
 
 - **A compaction reports its progress** (both gateways): `compaction_progress` events on `/v1/moirai/events` and SSE
