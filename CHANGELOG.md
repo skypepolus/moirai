@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added (OpenAI proxy)
+
+- **`moirai/proxy.py`, an OpenAI-compatible proxy in front of the native socket**: chat completions (streamed or not, the
+  client's tools, pictures, `moirai_session_id`), models, health and readiness, the bearer token, allowed origins and CORS.
+  Every request is one unmanaged native turn. It imports nothing from the gateway. `tests/test_proxy.py`; the fixture of
+  `tests/test_parity.py` has a `proxy` implementation. The native `turn` now takes tool results as the input of an unmanaged
+  turn, as a plain request does.
+
 ### Added (native protocol, Python gateway)
 
 - **The gateway's own protocol on a Unix socket** (`--socket [PATH]`, or `socket` in the configuration; opt-in for now),

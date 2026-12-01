@@ -298,10 +298,15 @@ class Turn:
                     effort = None
         except ValueError as error:
             raise NativeError("invalid_request", str(error)) from None
-        if results:
-            if not tools or style not in ("qwen3_5", "granite_h", "rwkv") or conversation in (None, "new"):
-                raise NativeError("invalid_request", "tool results belong to a conversation whose last reply called the "
-                                                     "client's tools", param="input")
+        if results and (conversation == "new" or (existing and (
+                not tools or style not in ("qwen3_5", "granite_h", "rwkv")))):
+            # An unmanaged turn may continue a transcript with them, as a plain request does; a managed one only
+            # answers the calls its conversation's last reply made.
+            raise NativeError("invalid_request",
+                              "the results of tool calls belong to a conversation that made the calls, not to a new one"
+                              if conversation == "new" else
+                              "managed sessions require a model and one new user message "
+                              "(or, with the client's tools, the results of the calls the model made)", param="input")
         if tools and not features["client_tools"]:
             raise NativeError("invalid_request", "client-owned tools are not supported by model " + self.model,
                               param="tools")

@@ -129,6 +129,12 @@ class GatewayFixture:
             config["models"]["t-" + template] = dict(model, chat_template=template)
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
+        if implementation == "proxy":    # the Python gateway with its native socket, and the OpenAI proxy on it
+            implementation = "python"
+            native = True
+            self.proxied = True
+        else:
+            self.proxied = False
         if implementation == "python":
             launch = [sys.executable, "-m", "moirai"]
         elif implementation == "c":
@@ -153,9 +159,14 @@ class GatewayFixture:
         self.config_path = config_path
         self.port = port
         self.url = "http://127.0.0.1:%d" % port
+        self.proxy = None
         try:
             self._wait_ready()
+            if self.proxied:
+                self._start_proxy()
         except AssertionError:
+            if self.proxy:
+                self.proxy.terminate()
             self.process.terminate()
             self.process.stderr.close()
             self.process.wait(timeout=30)
@@ -163,6 +174,17 @@ class GatewayFixture:
             if self.socket_directory:
                 shutil.rmtree(self.socket_directory, ignore_errors=True)
             raise
+
+    def _start_proxy(self):
+        """Serves the OpenAI endpoints from the proxy: `url` is the proxy's from here on (`gateway_url` the gateway's)."""
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.proxy = subprocess.Popen(
+            [sys.executable, "-m", "moirai.proxy", "--socket", self.socket, "--port", str(port)], cwd=ROOT, env=self.env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.gateway_url, self.url = self.url, "http://127.0.0.1:%d" % port
+        self._wait_ready()
 
     def _wait_ready(self):
         for _ in range(100):
@@ -192,6 +214,9 @@ class GatewayFixture:
         self._wait_ready()
 
     def close(self):
+        if self.proxy:
+            self.proxy.terminate()
+            self.proxy.wait(timeout=30)
         if self.process.stderr:
             self.process.stderr.close()
         self.process.terminate()
@@ -283,7 +308,8 @@ def _normalize_chunk(value):
 class ParityTests(unittest.TestCase):
     def _results(self, payload, env=None, chat_template=None):
         results = []
-        for implementation in ("python", "c"):
+        # PARITY_IMPLEMENTATIONS=python,proxy holds the OpenAI proxy to what the Python gateway answers
+        for implementation in os.environ.get("PARITY_IMPLEMENTATIONS", "python,c").split(","):
             fixture = GatewayFixture(implementation, env, chat_template)
             try:
                 result = fixture.run(payload)

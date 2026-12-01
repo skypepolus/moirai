@@ -307,11 +307,14 @@ run; the dashboard or another client answers. Today's poll (`wait`, a 60-second 
 
 ## 9. How the proxy uses it
 
+*Python today:* the first proxy, `moirai/proxy.py`, does the first of the two steps of section 14: every OpenAI request is one
+unmanaged turn. The stateless-to-managed mapping and the transcript filter below are not built.
+
 The proxy is outside this protocol's scope, and its own document follows its first version. What the protocol must let it
 do, and does:
 
-- **OpenAI request to a turn.** `messages[:-1]` to `history`, the last to `input` (or a `tool` message to `tool_results`,
-  with every result of the preceding assistant message's calls), `tools` unwrapped, `chat_template_kwargs.enable_thinking`
+- **OpenAI request to a turn.** `messages[:-1]` to `history`, the last to `input` (or the run of `tool` messages at the end to
+  `tool_results`, which an unmanaged turn may continue a transcript with), `tools` unwrapped, `chat_template_kwargs.enable_thinking`
   and `reasoning_effort` to `thinking` and `effort`, `stream: false` by reading to `end`.
 - **Reply back.** `text` to `content`, `reasoning` to its own field or the `<think>` text a client expects, `tool_call` to
   `tool_calls` (arguments serialised), `finish` to `finish_reason`, `error` to a status by section 5's last column.

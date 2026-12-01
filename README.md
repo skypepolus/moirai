@@ -228,6 +228,29 @@ protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_P
 HTTP endpoints, with the same models, conversations, events and approvals. Python gateway only for now (`moirai/native.py`,
 `tests/test_native.py`); nothing uses it yet.
 
+### OpenAI proxy
+
+`python3 -m moirai.proxy --socket PATH --port 8080` (`moirai/proxy.py`, standard library only, importing nothing from the
+gateway) is an OpenAI-compatible HTTP server in front of the native socket above. It is the program that listens on the
+network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, errors and HTTP statuses), `--auth-token-env`,
+`--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway's
+`host`, `port`, `allowed_origins`, `auth_token_env` and `socket`. It serves `POST /v1/chat/completions`, `GET /v1/models`,
+`/health` (503 when the gateway is gone) and `/ready`; the gateway's conversation, event, approval and metrics endpoints are
+**not** passed on (they reveal the history; `moirai-chat` and the dashboard are to use the socket for them).
+
+This first version maps every request to one **unmanaged** native turn (`messages[:-1]` as the history, the last message, or
+the run of tool messages at the end, as the input), which is what the gateway's plain request is, so a client that replays
+its transcript is served as before; `moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and
+in `X-Moirai-Session-Id` as on the gateway. Mapping stateless requests onto managed conversations and filtering what a client
+replays come next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a
+`chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
+a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
+finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by
+`</think>`, as the gateway does, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
+the next chunk written, so while the model is silent its reply runs on (the gateway drains it). `tests/test_proxy.py`
+compares the proxy with the gateway's own answers; `TEST_IMPLEMENTATIONS=proxy` and `PARITY_IMPLEMENTATIONS=python,proxy`
+run the existing OpenAI tests against it (what they need from `/v1/moirai/*` fails there by design).
+
 ### Chat client for a running gateway
 
 `moirai.chat` is a chat client that talks to a gateway over HTTP and lets the gateway keep the conversation (it needs only
