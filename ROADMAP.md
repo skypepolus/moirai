@@ -1157,12 +1157,16 @@ status is summarized here.
   (length-prefixed JSON on a mode-0600 Unix socket: `turn`, conversations, events,
   approvals, models, readiness, metrics) from `moirai/native.py` and `src/native.c`,
   held to the same recorded exchanges (`tests/native/*.json`,
-  `tests/test_native_recorded.py`) plus `tests/test_native.py`. Opt-in; the proxy is
+  `tests/test_native_recorded.py`) plus `tests/test_native.py`. It is the gateways' only interface (the HTTP endpoints were removed, see below); the proxy is
   its first client; `moirai-chat` (`moirai/native_client.py`, `native_wire.py`) and the dashboard
-  (`ananke/tools/dashboard/native.py`, `NativeSocket.swift`: events, approvals) use it too, with HTTP only as the
-  fallback for a gateway that serves none (`tests/test_chat_client.py` runs both transports, `tests/test_dashboard_socket.py`
-  the dashboard against both gateways). The C side
-  adapts `handle_chat` (OpenAI-shaped inside) until the OpenAI endpoints are removed.
+  (`ananke/tools/dashboard/native.py`, `NativeSocket.swift`: events, approvals) use it too (`tests/test_chat_client.py`,
+  `tests/test_dashboard_socket.py` the dashboard against both gateways). The C side
+  still adapts `handle_chat` (OpenAI-shaped inside) behind `src/native.c`.
+- **The OpenAI endpoints are removed from both gateways.** `moirai --socket [PATH]` serves the socket and nothing else
+  (no `--host`/`--port`, `/v1/*`, `/health`, `/ready`, bearer token or CORS); the proxy is the only network listener and
+  reads `host`, `port`, `allowed_origins` and `auth_token_env` from the configuration; `moirai-chat` is socket-only; the
+  dashboard starts the proxy beside the gateway by default on port 8080. The parity and gateway tests drive the gateways
+  through the native protocol and the proxy (`GatewayFixture`).
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
   (`moirai/proxy.py`) translates OpenAI requests to the socket; every request is
   one unmanaged native turn (`moirai_session_id` makes it managed). Not passed on:
@@ -1190,18 +1194,16 @@ status is summarized here.
   fingerprints, and the conversation it left open, in `proxy-mapping.json` beside the gateway's
   socket, so that a restart goes on with its chats). Not yet run: idle-suspend resume, a
   compaction in a tool-heavy chat, a real OpenAI client. Open: filtering
-  the transcript a client replays, removing the
-  OpenAI endpoints from the gateways, and a C proxy
+  the transcript a client replays, and a C proxy
   (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
   `make test`.
 - **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python
   tool only where no C version exists.
-- **Python/C parity as of this review.** Both: HTTP endpoints, preflight, auth and
-  origin guard, admission and metrics, ownership locks and clean handoff, client tools
+- **Python/C parity as of this review.** Both: the native protocol, preflight, admission and metrics, ownership locks and clean handoff, client tools
   (Granite-H, RWKV-7, Qwen), MCP orchestration, history search (Granite, Qwen),
   compaction and `retrieval`, wake-ups, approvals, events, idle suspend, settings,
   vision, `--discover`/`--list-models`, engine-session collection. Python only:
-  native socket and proxy; `transfer` and the replay-style/tool-event guards on a
+  the proxy; `transfer` and the replay-style/tool-event guards on a
   model switch; the TinyRoBERTa evidence verifier (C accepts and validates the
   `evidence_*` keys but nothing in `src/` runs it); `moirai.maintenance` (inspect,
   stop, fork, `gc list/delete`); history CLI (FTS5) and `history_mcp`; `mcp_cli`;

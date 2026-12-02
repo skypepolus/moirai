@@ -8,12 +8,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import shutil
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from moirai.native_wire import Gateway, Unavailable  # noqa: E402
+
 FAKE = str(ROOT / "tests" / "fake_moirae.py")
 
 
@@ -37,6 +41,10 @@ class OwnershipTests(unittest.TestCase):
         self.env = dict(os.environ, FAKE_MOIRAE_ROOT=str(self.sessions))
         self.processes = []
         self.addCleanup(self.cleanup_processes)
+        self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")    # a socket's path is limited
+        self.addCleanup(shutil.rmtree, self.socket_directory, ignore_errors=True)
+        self.socket = os.path.join(self.socket_directory, "s")
+        self.gateway = Gateway(self.socket)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
@@ -81,19 +89,45 @@ class OwnershipTests(unittest.TestCase):
 
     def start_gateway(self):
         proc = subprocess.Popen([sys.executable, "-m", "moirai", "--config", str(self.config),
-                                 "--port", str(self.port)],
+                                 "--socket", self.socket],
                                 cwd=ROOT, env=self.env, stderr=subprocess.DEVNULL)
         self.processes.append(proc)
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
+        while True:
             if proc.poll() is not None:
                 self.fail("gateway exited during startup")
             try:
-                with urllib.request.urlopen(self.url + "/health", timeout=1):
-                    return
+                if self.gateway.unary({"op": "hello"}).get("ok"):
+                    break
+            except (Unavailable, OSError):
+                pass
+            if time.monotonic() > deadline:
+                self.fail("gateway did not start")
+            time.sleep(0.05)
+        proxy = subprocess.Popen([sys.executable, "-m", "moirai.proxy", "--socket", self.socket,
+                                  "--port", str(self.port), "--stateless", "unmanaged"],
+                                 cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.processes.append(proxy)
+        while True:
+            if proxy.poll() is not None:
+                self.fail("proxy exited during startup")
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                return
             except OSError:
+                if time.monotonic() > deadline:
+                    self.fail("proxy did not start")
                 time.sleep(0.05)
-        self.fail("gateway did not start")
+
+    def native(self, op, **fields):
+        return self.gateway.unary(dict(fields, op=op))
+
+    def release(self, session_id):
+        reply = self.native("conversation.release", id=session_id)
+        self.assertTrue(reply["ok"], reply)
+
+    def current(self):
+        return self.native("session.current")["session"]
 
     def request(self, path, body):
         request = urllib.request.Request(self.url + path, json.dumps(body).encode(),
@@ -128,8 +162,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertNotEqual(competing.returncode, 0)
         self.assertIn("owned by another", stderr)
 
-        with self.request("/v1/moirai/sessions/%s/release" % session_id, {}) as response:
-            self.assertEqual(json.load(response)["status"], "released")
+        self.release(session_id)
         resumed = self.terminal("--resume", session_id)
         stdout, stderr = resumed.communicate(input="third\n/quit\n", timeout=10)
         self.assertEqual(resumed.returncode, 0, stderr)
@@ -157,8 +190,7 @@ class OwnershipTests(unittest.TestCase):
             self.request("/v1/chat/completions",
                          {"model": "fake", "messages": [{"role": "user", "content": "ordinary"}]})
         self.assertEqual(conflict.exception.code, 409)
-        with self.request("/v1/moirai/sessions/%s/release" % session_id, {}) as response:
-            self.assertEqual(response.status, 200)
+        self.release(session_id)
 
     def test_managed_request_rejects_full_transcript(self):
         self.start_gateway()
@@ -177,12 +209,10 @@ class OwnershipTests(unittest.TestCase):
         with self.request("/v1/chat/completions",
                           {"model": "fake", "messages": [{"role": "user", "content": "first"}]}) as response:
             self.assertIn("first", json.load(response)["choices"][0]["message"]["content"])
-        with urllib.request.urlopen(self.url + "/v1/moirai/session", timeout=10) as response:
-            current = json.load(response)["session"]
+        current = self.current()
         session_id = current["session_id"]
         self.assertEqual((current["model"], current["managed"]), ("fake", False))
-        with self.request("/v1/moirai/sessions/%s/release" % session_id, {}) as response:
-            self.assertEqual(response.status, 200)
+        self.release(session_id)
         terminal = self.terminal("--resume", session_id)
         stdout, stderr = terminal.communicate(input="second\n/quit\n", timeout=10)
         self.assertEqual(terminal.returncode, 0, stderr)
@@ -256,12 +286,10 @@ class OwnershipTests(unittest.TestCase):
             first = json.load(response)
         sid = first["moirai_session_id"]
         answer = first["choices"][0]["message"]["content"]
-        with self.request("/v1/moirai/sessions/%s/title" % sid, {"title": "Cobalt"}) as response:
-            self.assertEqual(response.status, 200)
+        self.assertTrue(self.native("conversation.title", id=sid, title="Cobalt")["ok"])
         with self.completion(sid, "what did I say?", model="other") as response:
             self.assertEqual(json.load(response)["moirai_session_id"], sid)
-        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
-            current = json.load(response)["session"]
+        current = self.current()
         target_id = current["engine_session_id"]
         self.assertNotEqual(target_id, sid)
         self.assertEqual(current["title"], "Cobalt")
@@ -276,8 +304,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertIn("what did I say?", prompt)
         with self.completion(sid, "continue", model="fake") as response:
             self.assertEqual(json.load(response)["moirai_session_id"], sid)
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
         self.assertEqual((self.sessions / sid / "input_modes").read_text(), "raw\n")
         record_path = self.ownership / sid / "conversation.json"
         conversation = json.loads(record_path.read_text())
@@ -302,15 +329,13 @@ class OwnershipTests(unittest.TestCase):
         answer = first["choices"][0]["message"]["content"]
         with self.completion(sid, "what did I say?", model="other") as response:
             self.assertEqual(json.load(response)["moirai_session_id"], sid)
-        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
-            target = json.load(response)["session"]["engine_session_id"]
+        target = self.current()["engine_session_id"]
         prompt = (self.sessions / target / "log").read_text()
         for text in ("remember cobalt", answer, "what did I say?", marker):
             self.assertIn(text, prompt)
         with self.completion(sid, "and now?", model="fake") as response:
             self.assertEqual(json.load(response)["moirai_session_id"], sid)
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
 
     def test_a_conversation_can_move_into_a_mamba_model(self):
         self.replay_into("mamba-codestral-7b", "what did I say?[/INST]")
@@ -329,8 +354,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertTrue(record["replayable"])
         with self.completion(sid, "what did I say?", model="other") as response:
             self.assertEqual(response.status, 200)
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
 
     def test_a_conversation_can_move_to_a_devstral_model(self):
         self.replay_into("devstral-2-123b-instruct-2512", "[INST]what did I say?[/INST]")
@@ -353,8 +377,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertTrue(record["replayable"])
         with self.completion(sid, "what did I say?", model="other") as response:
             self.assertEqual(response.status, 200)
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
 
     def switch_after_compaction(self, target_context, retrieval=None, opening="", question="what did I say?",
                                 target_template=None):
@@ -391,11 +414,9 @@ class OwnershipTests(unittest.TestCase):
                         "the small model had to summarize")
         with self.completion(sid, question, model="other") as response:
             self.assertEqual(response.status, 200)
-        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
-            target = json.load(response)["session"]["engine_session_id"]
+        target = self.current()["engine_session_id"]
         prompt = (self.sessions / target / "log").read_text()
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
         return prompt
 
     def test_a_switch_replays_everything_when_the_new_model_has_room(self):
@@ -453,11 +474,9 @@ class OwnershipTests(unittest.TestCase):
             with self.completion(sid, text) as response:
                 self.assertEqual(response.status, 200)
         self.assertTrue((self.ownership / sid / "compaction.json").exists(), "the conversation was compacted")
-        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
-            engine = json.load(response)["session"]["engine_session_id"]
+        engine = self.current()["engine_session_id"]
         log = (self.sessions / engine / "log").read_text()
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
         return log
 
     def test_a_live_session_gets_the_earlier_message_that_matches_each_question_when_asked_to(self):
@@ -523,8 +542,7 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         record = json.loads((self.ownership / sid / "conversation.json").read_text())
         self.assertEqual(record["messages"][2]["controls"], ["think"])
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
 
     def test_unsupported_target_template_does_not_stop_source(self):
         config = json.loads(self.config.read_text())
@@ -539,8 +557,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(conflict.exception.code, 409)
         self.assertIn("supported lossless replay template", conflict.exception.read().decode())
         self.assertTrue((self.sessions / sid / "backend.sock").exists())
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
 
     def test_changed_conversation_does_not_reuse_engine_by_length(self):
         terminal, sid = self.start_terminal()
@@ -555,12 +572,10 @@ class OwnershipTests(unittest.TestCase):
         self.start_gateway()
         with self.completion(sid, "next") as response:
             self.assertEqual(response.status, 200)
-        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
-            target_id = json.load(response)["session"]["engine_session_id"]
+        target_id = self.current()["engine_session_id"]
         self.assertNotEqual(target_id, sid)
         self.assertIn("changed", (self.sessions / target_id / "log").read_text())
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        self.release(sid)
 
     def test_gateway_hands_off_switched_engine_to_terminal(self):
         self.start_gateway()
@@ -568,10 +583,8 @@ class OwnershipTests(unittest.TestCase):
             sid = json.load(response)["moirai_session_id"]
         with self.completion(sid, "second", model="other"):
             pass
-        with urllib.request.urlopen(self.url + "/v1/moirai/session") as response:
-            engine_id = json.load(response)["session"]["engine_session_id"]
-        with self.request("/v1/moirai/sessions/%s/release" % sid, {}):
-            pass
+        engine_id = self.current()["engine_session_id"]
+        self.release(sid)
         terminal = self.terminal("--model", "other", "--resume", sid)
         stdout, stderr = terminal.communicate(input="third\n/quit\n", timeout=10)
         self.assertEqual(terminal.returncode, 0, stderr)

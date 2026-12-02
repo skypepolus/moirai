@@ -2,22 +2,25 @@
 
 Coordinator, interface and UI.
 
-The first milestone is an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
+The first milestone was an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
 
-[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) is the gateway's own protocol over a Unix socket, served by both gateways (`--socket`), which the OpenAI proxy (`python3 -m moirai.proxy`) translates to. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
+The gateways (a Python reference and a C99 runtime) speak only their own protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), over a Unix socket; they have no HTTP endpoints. The OpenAI proxy (`python3 -m moirai.proxy`, `moirai-proxy`) is the program that listens on the network and translates to it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Run
 
 ```bash
 cp moirai.example.json moirai.json     # point it at your built moirae binaries
-python3 -m moirai --config moirai.json # http://127.0.0.1:8080/v1
+python3 -m moirai --config moirai.json --socket    # the gateway: the native socket $MOIRAI_PATH/run/moirai.sock
+python3 -m moirai.proxy --port 8080                # the OpenAI endpoint: http://127.0.0.1:8080/v1
 ```
 
-In the chat UI add an OpenAI-compatible connection with base URL `http://127.0.0.1:8080/v1` and any API key.
+In the chat UI add an OpenAI-compatible connection with base URL `http://127.0.0.1:8080/v1` and any API key. (The ananke
+dashboard starts both, the proxy on port 8080 unless you turn it off or choose another port.)
 
-Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `GET /health`.
+The proxy's endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `GET /health`, `GET /ready`.
+The gateway itself has none: it listens on its socket only, and `moirai-chat` and the dashboard use that socket.
 
-Validate configuration without launching a model or HTTP listener:
+Validate configuration without launching a model or a socket:
 
 ```bash
 python3 -m moirai --config moirai.qwen.json --check-config
@@ -91,10 +94,9 @@ HTTP 400. Summaries and searches see "[picture]" or "[video]" where a message ha
 decode it, and the engine refuses one that does not fit its window); a conversation whose pictures the gateway no longer
 holds (after a restart) cannot be replayed into a new engine session, and the client sends them again.
 
-`/health` reports gateway liveness. `/ready` and `/v1/moirai/readiness` report
-active or selected model readiness; both accept `?model=MODEL_ID`. Not-loaded or
-unhealthy models return HTTP 503. Readiness responses do not expose configured
-command arguments or paths.
+The native `hello` reports gateway liveness, and `ready` (with an optional `model`) reports active or selected model
+readiness. The proxy's `/health` and `/ready` are those, with HTTP 503 for a gateway that is gone or a model that is not
+loaded or unhealthy. Readiness responses do not expose configured command arguments or paths.
 
 ## Continuous integration
 
@@ -163,8 +165,11 @@ gateway process, so the first search after a start reads the weights once
 (about 90 MB). The WordPiece vocabulary, a radix trie, is built once and shared
 until `vocab.txt` or `tokenizer.json` changes.
 
-The default loopback configuration does not require authentication. To bind
-outside localhost, set a secret environment variable and explicit origins:
+The gateway has no network listener and so no authentication of its own: reaching its socket needs its own user (the
+directory is `0700`, the socket `0600`, and a peer of another user is closed). Whatever listens on the network is the
+proxy, which binds to loopback by default and refuses another host without a bearer token (`--auth-token-env`) and explicit
+origins (`--allowed-origin`). It reads `host`, `port`, `allowed_origins` and `auth_token_env` from the same configuration
+file a gateway reads (the gateway ignores them):
 
 ```json
 {
@@ -174,16 +179,13 @@ outside localhost, set a secret environment variable and explicit origins:
 }
 ```
 
-Start with `MOIRAI_BEARER_TOKEN` already present in the gateway environment and
-send `Authorization: Bearer ...`. Configuration preflight refuses a non-loopback
-host when the token or origin allowlist is missing. This is an HTTP trust
-boundary only; place the service behind appropriate transport encryption when
-crossing untrusted networks.
+Start the proxy with `MOIRAI_BEARER_TOKEN` already present in its environment and send `Authorization: Bearer ...`. This is
+an HTTP trust boundary only; place the proxy behind appropriate transport encryption when crossing untrusted networks.
 
 ## Native terminal chat
 
 The Python terminal UI runs a dedicated local Moirae session directly, without
-the HTTP gateway or third-party packages. Its selected model must have a
+the gateway or third-party packages. Its selected model must have a
 configured shutdown command:
 
 ```sh
@@ -222,25 +224,24 @@ fake-engine coverage. A live Qwen terminal-to-gateway handoff and a
 
 ### Native protocol socket
 
-`python3 -m moirai --config FILE --socket [PATH]`, or `build/moirai --config FILE --socket [PATH]` (or `"socket"` in the configuration) also serves the gateway's own
-protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_PATH/run/moirai.sock` without a PATH; mode
-0600 in a directory that only you can use, one gateway per socket, a peer of another user is closed). It runs beside the
-HTTP endpoints, with the same models, conversations, events and approvals. Both gateways serve it (`moirai/native.py`,
-`src/native.c`), held to the same recorded exchanges (`tests/native/`, `tests/test_native_recorded.py`); the proxy below is
-its first client, and it works against either gateway (`TEST_PROXY_GATEWAY=c` runs its tests against the C one).
+`python3 -m moirai --config FILE [--socket [PATH]]`, or `build/moirai --config FILE [--socket [PATH]]`, serves the gateway's own
+protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_PATH/run/moirai.sock` without a PATH, or
+`"socket"` in the configuration; mode 0600 in a directory that only you can use, one gateway per socket, a peer of another
+user is closed). The socket is the only way in: there are no HTTP endpoints, no `--host`/`--port`, and no bearer token or
+CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), held to the same recorded exchanges
+(`tests/native/`, `tests/test_native_recorded.py`); the proxy below is its first client, and it works against either gateway.
 
 ### OpenAI proxy
 
 `moirai-proxy --port 8081` (`make install` puts it in `$MOIRAI_PATH/bin`, default `~/.moirai/bin`, beside `moirai-chat`; from a
 checkout, `python3 -m moirai.proxy`; the socket is the default one unless `--socket PATH` says another; `moirai/proxy.py`,
 standard library only) is an OpenAI-compatible HTTP server in front of the native socket above. The port is yours to
-choose: a gateway that was started with `--port 8080` still serves HTTP there, and the proxy says so when it cannot
-listen. The installed copy is `moirai-proxy.sh`, a launcher like `moirai-chat`'s that runs `proxy.py` and `native_wire.py`
+choose (the dashboard uses 8080 by default), and the proxy says so when it cannot listen. The installed copy is `moirai-proxy.sh`, a launcher like `moirai-chat`'s that runs `proxy.py` and `native_wire.py`
 under `lib/moirai-proxy` with `python3` (`$MOIRAI_PROXY_PYTHON` names another); `make install-proxy` installs just that. It is the program that listens on the
 network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, errors and HTTP statuses), `--auth-token-env`,
-`--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway's
+`--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway configuration's
 `host`, `port`, `allowed_origins`, `auth_token_env`, `socket` and `stateless`. It serves `POST /v1/chat/completions`, `GET /v1/models`,
-`/health` (503 when the gateway is gone) and `/ready`; the gateway's conversation, event, approval and metrics endpoints are
+`/health` (503 when the gateway is gone) and `/ready`; the native protocol's conversation, event, approval and metrics operations are
 **not** passed on (they reveal the history; `moirai-chat` and the dashboard use the socket for them).
 
 `moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and in `X-Moirai-Session-Id` as on the
@@ -263,26 +264,23 @@ mode 0600, only hashes, conversation IDs and counts), so that a restarted proxy 
 left open; keep one proxy per gateway. Because a managed conversation adds the gateway's default
 system prompt and runs its memory and MCP tools, replies can differ a little from an unmanaged turn (a Qwen3.8 answered
 "The secret ticket is TKT-4471." where the unmanaged turn said "TKT-4471"). It was run against real Qwen3.8-27B (Q4_K_M)
-through the C gateway before it became the default; see ROADMAP, Phase 17, for what that showed. Filtering what a client replays comes next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a
+through the C gateway before it became the default; see ROADMAP, Phase 17, for what that showed. Filtering what a client replays comes next. Notes on the OpenAI shapes: the `developer` role is always a system message; a
 `chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
 finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by
-`</think>`, as the gateway does, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
-the next chunk written, so while the model is silent its reply runs on (the gateway drains it). `tests/test_proxy.py`
-compares the proxy with the gateway's own answers; `TEST_IMPLEMENTATIONS=proxy` and `PARITY_IMPLEMENTATIONS=python,proxy`
-run the existing OpenAI tests against it (what they need from `/v1/moirai/*` fails there by design).
+`</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
+the next chunk written, so while the model is silent its reply runs on (the gateway drains it). `tests/test_proxy.py` runs
+the proxy against a gateway, and `tests/test_parity.py` and the other gateway tests drive both gateways through it.
 
 ### Chat client for a running gateway
 
 `moirai.chat` is a chat client that lets the gateway keep the conversation (it needs only the Python standard library). It
 talks to the gateway's native protocol on its Unix socket, on the same machine: `--socket PATH`, or `$MOIRAI_SOCKET`, or
-without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`) when it exists; the gateway serves it when
-started with `--socket` (the dashboard starts its gateways so). `--url` (or `$MOIRAI_URL`) uses the gateway's OpenAI-style
-HTTP endpoints instead, which also reach another machine, and is what it falls back to when there is no socket:
+without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`); it says so when there is none. There is no
+HTTP mode, so a chat client on another machine is an OpenAI client of the proxy:
 
 ```bash
 python3 -m moirai.chat --model qwen3.8-27b-q4_k_m                               # a new conversation
-python3 -m moirai.chat --url http://127.0.0.1:8080 --model qwen3.8-27b-q4_k_m   # the same, over HTTP
 python3 -m moirai.chat --list                                                   # the newest conversations
 python3 -m moirai.chat --last                                                   # go on with the newest
 python3 -m moirai.chat --resume 09B4                                            # or one, by a prefix of its ID
@@ -570,31 +568,25 @@ Failed or interrupted rebuilds do not replace the previous index; interruption
 may leave private `.history-vectors-*.sqlite3` temporary files. Treat the model
 directory as trusted, since loading a model uses the installed ML libraries.
 
-The Python gateway exposes an opt-in incremental handoff API:
+Both gateways serve these operations of the native protocol (NATIVE_PROTOCOL.md, section 8; the proxy does not pass them on):
 
-- `GET /v1/moirai/conversations[?limit=N]` lists the newest conversations of the gateway's ownership root (default 50,
-  at most 500): `id`, `title`, `model`, `messages`, `modified`, `status` and whether this gateway has it `active`.
-  `GET /v1/moirai/conversations/<ID>` returns one with its messages (`role` and `content`). Both gateways serve the
-  same JSON (`moirai/conversation_api.py`, `src/conversations.c`). The history is private, so a request that carries an
-  `Origin` header (a browser page) is refused with 403 unless the gateway's `allowed_origins` has it.
-- `GET /v1/moirai/session` reports the active conversation, title, model and
-  engine session ID, or `null`.
-- `POST /v1/moirai/sessions/<id>/release` cleanly shuts down and releases it.
-- `POST /v1/moirai/sessions/<id>/suspend` stops the engine of the open conversation while it waits for the results of the
-  client's tool calls (HTTP 409 at any other time, or when a request is running); the next request starts it again
-  (see "Client-owned tools in a managed conversation" and `client_tool_idle_seconds`). `GET /v1/moirai/session` reports
-  the gateway machine's `memory` (`free_percent` and `level`: normal, warning, critical) in both gateways.
-- `/v1/moirai/approvals` relays a client's question whether one of its tool calls may run to the dashboard, or anything
-  else that reaches the gateway: `POST` with `{"conversation", "tool", "summary", "detail", "can_suspend"}` asks (HTTP
-  201 and the approval with its `id`), `GET` lists the pending ones, `GET /v1/moirai/approvals/<id>?wait=S` waits up to S
-  seconds (at most 30) for the answer, and `POST /v1/moirai/approvals/<id>` with `{"decision": "approve" | "deny" |
-  "suspend" | "withdraw", "by": "..."}` answers (`suspend` approves and has the model stopped while the command runs).
-  The first answer wins (a second is HTTP 409 with the approval as it stands). A question the client has stopped polling
-  for (60 seconds) is dropped. The events stream (`/v1/moirai/events`) carries `approval_request` and `approval_decided`.
-  The state lives in memory, so a restarted gateway has none. A request with an `Origin` header is refused unless the
-  origin is allowed, as for the conversations. Both gateways (`tests/test_approvals.py`).
-- `POST /v1/moirai/sessions/<id>/title` with `{"title":"My chat"}` changes its
-  title; use an empty string to clear it.
+- `conversation.list` (`limit`, default 50, at most 500) lists the newest conversations of the gateway's ownership root:
+  `id`, `title`, `model`, `messages`, `modified`, `status` and whether this gateway has it `active`. `conversation.get`
+  returns one with its messages (`role` and `content`) (`moirai/conversation_api.py`, `src/conversations.c`).
+- `session.current` reports the active conversation, title, model and engine session ID, or `null`, and the gateway
+  machine's `memory` (`free_percent` and `level`: normal, warning, critical).
+- `conversation.release` cleanly shuts down and releases it.
+- `conversation.suspend` stops the engine of the open conversation while it waits for the results of the client's tool
+  calls (`conversation_busy` at any other time, or when a request is running); the next request starts it again (see
+  "Client-owned tools in a managed conversation" and `client_tool_idle_seconds`).
+- `approval.request`, `approval.list` and `approval.decide` relay a client's question whether one of its tool calls may run
+  to the dashboard, or anything else that reaches the gateway: `approval.request` (a stream, with `conversation`, `tool`,
+  `summary`, `detail`, `can_suspend`) asks and reports the answer as it comes, `approval.list` lists the pending ones, and
+  `approval.decide` with `decision` `approve`, `deny`, `suspend` or `withdraw` and `by` answers (`suspend` approves and has
+  the model stopped while the command runs). The first answer wins (a second is `conflict` with the approval as it
+  stands). A question whose request stream closes is withdrawn. The `events.subscribe` stream carries `approval_request`
+  and `approval_decided`. The state lives in memory, so a restarted gateway has none (`tests/test_approvals.py`).
+- `conversation.title` with `title` changes its title; use an empty string to clear it.
 - Include `"moirai_session_id": "new"` or an existing ID in a chat completion,
   along with an explicit `model` and **exactly one new user message**. A
   different model switches the conversation using the replay rules above.
@@ -891,10 +883,9 @@ while another process owns the conversation; after `grace_seconds` it is dropped
 named in the wake-up when it is armed, and that model answers. This needs a managed conversation
 (`moirai_session_id`) with a model that has `mcp_orchestration` (Granite 4.0 H Small, RWKV-7 and Qwen3.8/3.5 today).
 
-`GET /v1/moirai/events` is a server-sent event stream (`?conversation=ID` follows one conversation). Each event
+`events.subscribe` is a stream of events (`conversation` follows one conversation). Each event
 has `type` `wakeup` (`id`, `kind`, `conversation`, `model`, `note`, `due`, the model's `reply` and its `finish`)
-or `wakeup_failed` (the same and an `error`), and a `sequence` number; a comment line every 15 seconds keeps the
-connection open. A client that is not connected misses the event but the reply is in the conversation. Both
+or `wakeup_failed` (the same and an `error`), and a `sequence` number. A client that is not connected misses the event but the reply is in the conversation. Both
 gateways have wake-ups and publish tool calls (below).
 
 **Tool calls.** Whenever a model calls an MCP tool or searches the conversation history, both gateways publish two
@@ -904,7 +895,7 @@ events, sharing a `call` number: `tool_call` (`conversation`, `model`, `tool` as
 tool reported `isError`. `arguments` and `result` are cut to 2,000 bytes (never inside a UTF-8 character), with
 `truncated` set. A gateway publishes to whoever is connected and keeps nothing; the events are in the stream only
 while a client reads it, and the full record is in the conversation (`tool_events`). The stream carries tool
-arguments and results, so with `auth_token_env` it needs the same bearer token as everything else.
+arguments and results, so it is native-only: the proxy does not pass the events on.
 `tests/test_tool_events.py` runs both gateways against a real MCP server and compares the events.
 
 ### Read-only conversation history MCP server
@@ -1124,7 +1115,7 @@ last checkpoint (a few seconds, whatever the length of the conversation: 2.2 s a
 conversation, and 3 to 7 s for the first token after each of 15 suspends of a coding session); an engine without
 one (the other models, or Qwen with a picture in the conversation) prefills the whole conversation again. The gateway sends
 only the new turn and does not render or tokenize the record again. With other tools, or another model, the record is rendered into a new
-session instead. While suspended, `/ready` reports `"status": "suspended"` (HTTP 503), the
+session instead. While suspended, `ready` reports `"status": "suspended"` (the proxy's `/ready` is HTTP 503), the
 event stream carries a `suspended` event, and the chat client says so. A request that arrives while the engine is being
 stopped gets HTTP 429 (the chat client waits and sends it again). Releasing a suspended conversation needs no engine.
 Python and C gateways both do this; the setting is not used by other kinds of requests. The ananke dashboard switches
@@ -1283,23 +1274,23 @@ a longer conversation needs `transfer`.
   context, follow-ups, streaming, and larger text prompts, and the C99 gateway answers the
   same fixtures (`tests/test_parity.py`), including client-owned tools.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
-- Chat-completions bodies are limited to 32 MiB before JSON parsing (room for a few base64 pictures), including
-  conversation, tool schemas, and tool-result text; a larger one is refused with HTTP 400 by the Python gateway and 413 by the C gateway.
+- Native frames are limited to 32 MiB (room for a few base64 pictures), including conversation, tool schemas, and
+  tool-result text; the proxy refuses a larger request body before it forwards it.
 - One generation runs at a time. `queue_limit` (default 2) bounds waiting
   requests and `queue_wait` (default 30 seconds) bounds their wait. A full queue
   receives `429`; a timed-out or disconnected queued request receives `503`.
-  Both responses include `Retry-After: 1`. Requests already generating continue
+  Through the proxy both responses include `Retry-After: 1`. Requests already generating continue
   to completion if the client disconnects so the model session can be reused.
 - Client-owned tool results are limited to 256 KiB and encoded as text data;
   control-looking content cannot create protocol control segments.
-- `GET /v1/moirai/metrics` exposes aggregate-only admission, first-visible-event,
+- The native `metrics` operation exposes aggregate-only admission, first-visible-event,
   generation, engine-start, disconnect-drain, and MCP timing counters. It does
   not include prompts, model output, tool arguments, or tool results.
 - Python gateway shutdown waits for active generation and is not an immediate
   cancellation mechanism. A stuck frontend or engine can delay shutdown; forced
   termination of the gateway itself cannot guarantee child cleanup.
 - UIs that send side requests (chat titles, tag suggestions) look like new chats and reset the session; disable those features for now.
-- Local only: it binds to 127.0.0.1 and has no authentication.
+- Local only: the gateways serve a Unix socket for their own user; the proxy binds to 127.0.0.1 unless it is given a token and origins.
 
 ## Aider smoke test
 
@@ -1365,12 +1356,12 @@ Run them with the MCP environment using
 ## C99 version
 
 `src/` holds the same gateway in C99 with POSIX (fork/exec, poll, pthreads, sockets) and no
-third-party dependencies. It reads the same config file and offers the same endpoints, session
+third-party dependencies. It reads the same config file and serves the same native protocol, with the same session
 reuse rules and limits.
 
 ```sh
 make                      # builds build/moirai; needs ../ananke (include/moirae_wire.h)
-build/moirai --config moirai.json [--host 127.0.0.1] [--port 8080]
+build/moirai --config moirai.json [--socket [PATH]]
 make test                 # runs the test suite against the Python and the C gateway
 ```
 
@@ -1385,4 +1376,3 @@ reference and test oracle, and runs what has no C version yet) — `moirai`, `mo
 absolute is an error. `make uninstall` removes only those files. Moirae's `make install` does the same for the
 engines, under `$MOIRAE_PATH`.
 
-Chunked request bodies are refused with HTTP 411; send a `Content-Length`.

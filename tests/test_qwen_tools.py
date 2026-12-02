@@ -3,8 +3,6 @@ import importlib.util
 import json
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -263,9 +261,7 @@ class RecordTests(unittest.TestCase):
             reply = fixture.run({"model": model, "moirai_session_id": "new",
                                  "messages": [{"role": "user", "content": "use echo"}]})
             session = reply["body"]["moirai_session_id"]
-            urllib.request.urlopen(urllib.request.Request(
-                fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
-                {"Content-Type": "application/json"})).close()
+            fixture.release(session)
             data = json.loads((fixture.root / "ownership" / session / "conversation.json").read_text())
             return [(m["role"], m["content"]) for m in data["messages"]], reply["body"]["choices"][0]["message"]["content"]
         finally:
@@ -596,9 +592,7 @@ class ClientToolTests(unittest.TestCase):
                 first = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": "new",
                                      "messages": [{"role": "user", "content": "weather?"}]})
                 session = first["body"]["moirai_session_id"]
-                urllib.request.urlopen(urllib.request.Request(
-                    fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
-                    {"Content-Type": "application/json"})).close()
+                fixture.release(session)
                 call = first["body"]["choices"][0]["message"]["tool_calls"][0]
                 second = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": session,
                                       "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}]})
@@ -629,11 +623,7 @@ class ClientToolTests(unittest.TestCase):
 
     @staticmethod
     def readiness(fixture):
-        try:
-            with urllib.request.urlopen(fixture.url + "/ready") as response:
-                return json.loads(response.read())["status"]
-        except urllib.error.HTTPError as error:
-            return json.loads(error.read())["status"]
+        return fixture.native("ready")["status"]
 
     def suspended(self, fixture):
         return self.wait_until(lambda: self.readiness(fixture) == "suspended")
@@ -670,25 +660,18 @@ class ClientToolTests(unittest.TestCase):
                 try:
                     session, _ = self.first_calls(fixture)
                     kinds = []
-                    with urllib.request.urlopen(fixture.url + "/v1/moirai/events?conversation=" + session,
-                                                timeout=20) as events:
-                        for raw in events:
-                            line = raw.decode().strip()
-                            if line.startswith("event:"):
-                                kinds.append(line[6:].strip())
-                            if "suspended" in kinds:
+                    events = fixture.stream("events.subscribe", conversation=session)
+                    try:
+                        while "suspended" not in kinds and events.wait(20):
+                            frame = events.frame()
+                            if frame is None:
                                 break
+                            kinds.append(frame.get("type") or frame.get("event"))
+                    finally:
+                        events.close()
                     self.assertIn("suspended", kinds)
                 finally:
                     fixture.close()
-
-    def post(self, fixture, path):
-        request = urllib.request.Request(fixture.url + path, b"{}", {"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request) as response:
-                return response.status, json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
 
     def test_the_client_can_suspend_a_conversation_that_waits_for_its_results(self):
         for implementation in self.MANAGED:
@@ -696,20 +679,20 @@ class ClientToolTests(unittest.TestCase):
                 fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL])})
                 try:
                     session, call = self.first_calls(fixture)
-                    path = "/v1/moirai/sessions/%s/suspend" % session
-                    self.assertEqual(self.post(fixture, path), (200, {"status": "suspended"}))
+                    suspend = lambda conversation: fixture.native("conversation.suspend", id=conversation)
+                    self.assertTrue(suspend(session)["ok"])
                     self.assertEqual(self.readiness(fixture), "suspended")
                     self.assertEqual(fixture.state(), [])
-                    self.assertEqual(self.post(fixture, path)[0], 200)    # again: nothing to do
+                    self.assertTrue(suspend(session)["ok"])    # again: nothing to do
                     second = self.results(fixture, session, call)
                     self.assertEqual(second["status"], 200, second)
                     [state] = fixture.state()
                     self.assertEqual(bytes.fromhex(state["input_frames"]).count(b"# Tools"), 1)
                     # The conversation has its answer now: nothing is waited for.
-                    status, body = self.post(fixture, path)
-                    self.assertEqual(status, 409, body)
-                    self.assertIn("not waiting", body["error"]["message"])
-                    self.assertEqual(self.post(fixture, "/v1/moirai/sessions/0123456789ABCDEF/suspend")[0], 409)
+                    reply = suspend(session)
+                    self.assertEqual(reply["error"]["code"], "conversation_busy", reply)
+                    self.assertIn("not waiting", reply["error"]["message"])
+                    self.assertEqual(suspend("0123456789ABCDEF")["error"]["code"], "conversation_busy")
                 finally:
                     fixture.close()
 
@@ -720,8 +703,7 @@ class ClientToolTests(unittest.TestCase):
                                                           "MOIRAI_LIFECYCLE_FORCE_PRESSURE": "1"})
                 try:
                     self.first_calls(fixture)
-                    with urllib.request.urlopen(fixture.url + "/v1/moirai/session") as response:
-                        memory = json.loads(response.read())["session"]["memory"]
+                    memory = fixture.native("session.current")["session"]["memory"]
                     self.assertEqual(memory, {"free_percent": 3, "level": "critical"})
                 finally:
                     fixture.close()
@@ -750,15 +732,10 @@ class ClientToolTests(unittest.TestCase):
                                           "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}]})
                     self.assertEqual(second["status"], 200, second)
                     self.assertIn(b"get_time", bytes.fromhex(fixture.state()[-1]["input_frames"]))
-                    urllib.request.urlopen(urllib.request.Request(
-                        fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
-                        {"Content-Type": "application/json"})).close()
+                    fixture.release(session)
                     session, call = self.first_calls(fixture)
                     self.assertTrue(self.suspended(fixture))
-                    released = urllib.request.Request(
-                        fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
-                        {"Content-Type": "application/json"})
-                    urllib.request.urlopen(released).close()    # released while suspended: no engine to stop
+                    fixture.release(session)    # released while suspended: no engine to stop
                 finally:
                     fixture.close()
 

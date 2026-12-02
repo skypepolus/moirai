@@ -1,5 +1,4 @@
-"""Both gateways publish a model's tool calls on GET /v1/moirai/events, with the same events."""
-import http.client
+"""Both gateways publish a model's tool calls on `events.subscribe`, with the same events."""
 import importlib.util
 import json
 import subprocess
@@ -11,39 +10,35 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from moirai.native_wire import Unavailable
 from tests.test_parity import GatewayFixture
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class Stream:
-    """A client of GET /v1/moirai/events that keeps what it receives."""
+    """A subscriber to the gateway's events (`events.subscribe`) that keeps what it receives, as (type, event)."""
 
-    def __init__(self, port, query=""):
+    def __init__(self, fixture, conversation=None):
         self.events = []
         self.changed = threading.Condition()
-        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-        self.connection.request("GET", "/v1/moirai/events" + query)
-        self.response = self.connection.getresponse()
-        self.status = self.response.status
-        if self.status == 200:
+        fields = {"conversation": conversation} if conversation else {}
+        self.exchange = fixture.stream("events.subscribe", **fields)
+        self.first = self.exchange.frame()
+        self.subscribed = self.first == {"event": "subscribed"}
+        if self.subscribed:
             threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
-        name = data = None
         try:
-            for raw in self.response:
-                line = raw.decode().rstrip("\n")
-                if line.startswith("event: "):
-                    name = line[7:]
-                elif line.startswith("data: "):
-                    data = json.loads(line[6:])
-                elif not line and data is not None:
-                    with self.changed:
-                        self.events.append((name, data))
-                        self.changed.notify_all()
-                    name = data = None
-        except (OSError, ValueError, http.client.HTTPException):
+            while True:
+                frame = self.exchange.frame()
+                if frame is None:
+                    return
+                with self.changed:
+                    self.events.append((frame.get("type"), {k: v for k, v in frame.items() if k != "event"}))
+                    self.changed.notify_all()
+        except (OSError, ValueError, Unavailable):
             pass
 
     def wait_for(self, count, seconds=20):
@@ -57,7 +52,7 @@ class Stream:
             return list(self.events)
 
     def close(self):
-        self.connection.close()
+        self.exchange.close()
 
 
 def shape(event):
@@ -68,13 +63,13 @@ def shape(event):
 
 @unittest.skipUnless(importlib.util.find_spec("mcp"), "MCP dependencies required")
 class ToolEventTests(unittest.TestCase):
-    def run_both(self, env, tools=("echo",), session="new", message="use echo", stream_query=""):
+    def run_both(self, env, tools=("echo",), session="new", message="use echo", conversation=None):
         outcomes = []
         for implementation in ("python", "c"):
             fixture = GatewayFixture(implementation, env, mcp=True, mcp_tools=tools)
-            stream = Stream(fixture.port, stream_query)
+            stream = Stream(fixture, conversation)
             try:
-                self.assertEqual(stream.status, 200, implementation)
+                self.assertTrue(stream.subscribed, (implementation, stream.first))
                 result = fixture.run({"model": "granite", "moirai_session_id": session,
                                       "messages": [{"role": "user", "content": message}]})
                 self.assertEqual(result["status"], 200, (implementation, result))
@@ -125,7 +120,7 @@ class ToolEventTests(unittest.TestCase):
             fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_MCP_TOOL": "1"}, mcp=True)
             home = tempfile.TemporaryDirectory()
             follower = subprocess.Popen(
-                [sys.executable, str(dashboard), "--home", home.name, "tools", "default", "--url", fixture.url,
+                [sys.executable, str(dashboard), "--home", home.name, "tools", "default", "--url", "unix:" + fixture.socket,
                  "--count", "2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 self.assertIn("following", follower.stderr.readline(), implementation)   # connected before the call
@@ -145,7 +140,7 @@ class ToolEventTests(unittest.TestCase):
                 home.cleanup()
                 fixture.close()
 
-    def test_the_dashboard_finds_the_gateway_by_its_port(self):
+    def test_the_dashboard_finds_the_gateway_by_its_socket(self):
         sys.path.insert(0, str(ROOT.parent / "ananke" / "tools"))
         from dashboard import tools
         for implementation in ("python", "c"):
@@ -154,23 +149,26 @@ class ToolEventTests(unittest.TestCase):
                 from dashboard import procs
                 tree = {"moirae": ROOT / "none", "moirai": ROOT / "none"}
                 with mock.patch.object(procs, "_environment", return_value={}):
-                    found = [g for g in tools.gateways("default", tree) if g["port"] == fixture.port]
-                self.assertEqual([g["url"] for g in found], [fixture.url], implementation)
+                    found = [g for g in tools.gateways("default", tree) if g["socket"] == fixture.socket]
+                self.assertEqual([g["target"] for g in found], ["unix:" + fixture.socket], implementation)
             finally:
                 fixture.close()
 
     def test_a_stream_can_follow_one_conversation(self):
-        fixture = GatewayFixture("c", {"FAKE_MOIRAE_MCP_TOOL": "1"}, mcp=True)
-        other = Stream(fixture.port, "?conversation=0000000000000001")
-        try:
-            self.assertEqual(other.status, 200)
-            self.assertEqual(Stream(fixture.port, "?conversation=bad").status, 400)
-            fixture.run({"model": "granite", "moirai_session_id": "new",
-                         "messages": [{"role": "user", "content": "use echo"}]})
-            self.assertEqual(other.wait_for(1, seconds=1.5), [])
-        finally:
-            other.close()
-            fixture.close()
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_MCP_TOOL": "1"}, mcp=True)
+            other = Stream(fixture, "0000000000000001")
+            bad = Stream(fixture, "bad")
+            try:
+                self.assertTrue(other.subscribed, implementation)
+                self.assertEqual((bad.first["event"], bad.first["error"]["code"]), ("error", "invalid_request"))
+                fixture.run({"model": "granite", "moirai_session_id": "new",
+                             "messages": [{"role": "user", "content": "use echo"}]})
+                self.assertEqual(other.wait_for(1, seconds=1.5), [], implementation)
+            finally:
+                other.close()
+                bad.close()
+                fixture.close()
 
 
 if __name__ == "__main__":

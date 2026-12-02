@@ -121,6 +121,7 @@ typedef struct {
 void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx);
 
 /* Called for each piece of the reply: text, or a control token name. */
+/* is_control: 0 text, 1 a control token, 2 a warning for the client (the text is its message) */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 
 /* A request's choices for a model with a switchable reasoning mode (capabilities "reasoning_control").

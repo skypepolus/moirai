@@ -248,10 +248,8 @@ class CompactionParityTests(unittest.TestCase):
             with self.subTest(implementation=implementation):
                 self.assertEqual(self.conversation(implementation, turns, {"summary_in_session": True}), plain)
 
-    COMMENT = ": moirai-progress "
-
     def progress(self, implementation, turns, compaction=None, template=None, **env):
-        """What a client hears while a streamed conversation compacts: the progress comments of each turn's stream
+        """What a client hears while a streamed conversation compacts: the `progress` frames of each turn's stream
         and the `compaction_progress` events of the conversation, each as (phase, mode, part, parts), a repeat of
         the same one dropped (a summary being written reports its pieces, as often as once a second)."""
         trail = Path(self.directory.name) / ("progress-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
@@ -259,16 +257,23 @@ class CompactionParityTests(unittest.TestCase):
         events, comments, stream, session = [], [], None, "new"
         try:
             for text in turns:
-                body = {"model": "granite", "moirai_session_id": session, "stream": True,
-                        "messages": [{"role": "user", "content": text}]}
-                request = urllib.request.Request(fixture.url + "/v1/chat/completions", json.dumps(body).encode(),
-                                                 {"Content-Type": "application/json"})
-                with urllib.request.urlopen(request, timeout=60) as response:
-                    session = response.headers["X-Moirai-Session-Id"]
-                    lines = response.read().decode().splitlines()
-                if stream is None:
-                    stream = Stream(fixture.port, "?conversation=" + session)
-                comments.append([json.loads(line[len(self.COMMENT):]) for line in lines if line.startswith(self.COMMENT)])
+                exchange = fixture.stream("turn", conversation=session, model="granite",
+                                          input={"role": "user", "content": text})
+                frames = []
+                try:
+                    while exchange.wait(60):
+                        frame = exchange.frame()
+                        if frame is None or frame["event"] in ("end", "error"):
+                            break
+                        if frame["event"] == "started":
+                            session = frame["conversation"]
+                            if stream is None:
+                                stream = Stream(fixture, session)
+                        elif frame["event"] == "progress":
+                            frames.append(frame)
+                finally:
+                    exchange.close()
+                comments.append(frames)
             compacted = sum(1 for turn in comments if turn)
             deadline = time.time() + 20
             while time.time() < deadline:
@@ -546,10 +551,7 @@ class CompactionParityTests(unittest.TestCase):
                     mark[number] = len(trail.read_text().split("\n--\n")) - 1
                     self.assertTrue((fixture.root / "ownership" / session / "compaction.json").exists())
                     if restarts[number] != implementation:
-                        # A handoff to the other gateway starts with the session released.
-                        urllib.request.urlopen(urllib.request.Request(
-                            "%s/v1/moirai/sessions/%s/release" % (fixture.url, session), b"", method="POST"),
-                            timeout=30).close()
+                        fixture.release(session)    # a handoff to the other gateway starts with the session released
                     fixture.restart(restarts[number])
                 result = fixture.run({"model": "granite", "moirai_session_id": session,
                                       "messages": [{"role": "user", "content": text}]})

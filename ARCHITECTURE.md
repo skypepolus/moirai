@@ -15,8 +15,10 @@ tool loop also runs in Moirai.
 
 ```mermaid
 flowchart LR
-    UI["Chat UI<br/>e.g. Chatbox"] -->|HTTP / OpenAI-compatible API| HTTP
-    HTTP["Moirai HTTP server"] --> COORD["Coordinator<br/>one active generation"]
+    UI["Chat UI<br/>e.g. Chatbox"] -->|HTTP / OpenAI-compatible API| PROXY["Moirai proxy"]
+    PROXY -->|native protocol, Unix socket| NATIVE["Moirai gateway"]
+    CHAT["moirai-chat, dashboard"] -->|native protocol, Unix socket| NATIVE
+    NATIVE --> COORD["Coordinator<br/>one active generation"]
     COORD --> CODEC["Wire encoder / reply parser"]
     CODEC -->|stdin / stdout| INPUT["Moirae input frontend"]
     INPUT -->|session protocol| SESSION["Moirae session"]
@@ -34,27 +36,26 @@ Moirai does not link against Moirae internals or invoke model code directly.
 
 The repository currently has two gateway implementations:
 
-- **Python:** `moirai/server.py` handles HTTP and OpenAI response formatting;
+- **Python:** `moirai/server.py` is the entry point and `moirai/native.py` serves the native protocol on the Unix socket
+  (the gateway has no HTTP; `moirai/proxy.py` is the OpenAI-compatible HTTP server in front of it);
   `moirai/coordinator.py` owns Moirae process/session lifecycle and
   serialization; `moirai/wire.py` encodes prompts and parses reply events.
   Baseline chat uses the Python standard library; optional history memory
   requires the MCP and embedding dependencies.
-- **C99:** `src/main.c` handles configuration, HTTP, and response formatting;
+- **C99:** `src/main.c` handles configuration and the chat handler, and `src/native.c` serves the native protocol;
   `src/coord.c` owns process/session lifecycle; `src/wire.c` handles the
   protocol; `src/json.c` and `src/buf.c` provide JSON and buffer utilities.
   It uses POSIX processes, pipes, polling, sockets, and pthreads, plus
   `ananke/include/moirae_wire.h`.
 
-The two implementations provide baseline chat endpoints and session lifecycle,
-but are not at feature parity: Python also supports managed conversations,
-handoff and recovery. The C server limits request bodies to
-8 MiB and rejects chunked transfer encoding; clients must send
-`Content-Length`.
+The two implementations serve the same native protocol (held to the same recorded exchanges) and the
+OpenAI shapes are the proxy's, which works against either.
 
 ## Request path
 
 1. A client requests `GET /v1/models`, `GET /health`, or
-   `POST /v1/chat/completions`. The Python gateway accepts `system`,
+   `POST /v1/chat/completions` of the proxy, which turns it into a native `turn`; the steps below describe what the
+   gateway does with that request (the OpenAI-shaped internals remain behind the native front). The Python gateway accepts `system`,
    `developer`, `user`, and `assistant` messages with string content or text
    parts in a content array. The last message must be from the user. Tool
    roles and non-text content are rejected.
@@ -86,20 +87,19 @@ handoff and recovery. The C server limits request bodies to
 
 If a client disconnects during generation, the reply is drained so the
 session can finish in a consistent state. Requests are serialized even though
-the HTTP servers can handle connections concurrently.
+the socket server can handle connections concurrently.
 
 ## Configuration and process boundary
 
 Each configured model has commands for `session_create`, `backend`,
 `input_frontend`, and `output_frontend`; `shutdown` is optional. A command may
-be a path or an argv array. Configuration also supplies the listener host and
-port, default model, session root, and startup/reply timeouts. See
+be a path or an argv array. Configuration also supplies the socket, default model, session root, and startup/reply timeouts. See
 [`moirai.example.json`](./moirai.example.json).
 
 Moirai launches the configured commands as child processes and communicates
-with them using stdin/stdout and the session protocol. The API listener binds
-to `127.0.0.1` by default, has no authentication, and is intended for local
-use.
+with them using stdin/stdout and the session protocol. The gateway listens
+on a Unix socket for its own user only; the proxy's HTTP listener binds to `127.0.0.1` by default and takes its
+`host`, `port`, `allowed_origins` and `auth_token_env` from the same file.
 
 ## Conversations and ownership
 

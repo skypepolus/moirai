@@ -1,21 +1,22 @@
 # Moirai native protocol
 
-Status: **version 1. Both gateways serve it** (Python: `moirai/native.py`; C: `src/native.c`; beside the HTTP endpoints,
-switched on with `--socket [PATH]` or the configuration's `socket`). One set of recorded exchanges, `tests/native/*.json`,
-run by `tests/test_native_recorded.py`, passes against both; `tests/test_native.py` holds the concurrency cases (busy and
-detach, events, approvals). The C gateway builds each `turn` as an OpenAI-shaped request, runs its chat handler and turns the
-stream back into frames (the HTTP behaviour stays the single source); it will become a native-shaped core when the OpenAI
-endpoints are removed. Where the gateways differ today, a *Python today* note says so. It is the first step of the plan in the root `TODO.md` ("The
-OpenAI compatibility layer as a separate proxy"): the gateway keeps one lean protocol of its own, and an
-OpenAI-compatible proxy, a separate program, translates to it. Until the OpenAI endpoints are removed, no OpenAI-specific
-behaviour should be added to them.
+Status: **version 1. Both gateways serve it, and it is all they serve** (Python: `moirai/native.py`; C: `src/native.c`).
+The gateways have no HTTP endpoints, no TCP port, no bearer token and no CORS: they listen on this socket only
+(`--socket [PATH]`, or the configuration's `socket`; the socket is always on), and the OpenAI-compatible proxy
+(`moirai/proxy.py`, `moirai-proxy`) is the one program that listens on the network. One set of recorded exchanges,
+`tests/native/*.json`, run by `tests/test_native_recorded.py`, passes against both; `tests/test_native.py` holds the
+concurrency cases (busy and detach, events, approvals). The C gateway still builds each `turn` as an OpenAI-shaped request,
+runs its chat handler and turns the stream back into frames (it will become a native-shaped core in a later refactor; the
+shape is internal now). Where the gateways differ, a *Python today* note says so. It is the outcome of the plan in the root
+`TODO.md` ("The OpenAI compatibility layer as a separate proxy"): the gateway keeps one lean protocol of its own, and the proxy
+translates to it.
 
 This is not the engine protocol (Moirae's control bytes between a frontend and a backend, in
 [Ananke's PROTOCOL.md](../ananke/docs/PROTOCOL.md)). That one stays inside the gateway. This one is what the gateway
 offers its clients: the proxy, `moirai-chat`, the ananke dashboard and anything else on the same machine.
 
-Parts marked **new** have no counterpart in the HTTP endpoints and are new gateway behaviour; everything else carries over a
-behaviour that exists (`moirai/server.py`, `moirai/coordinator.py`; `src/main.c`, `src/coord.c`). Section 11 lists the new
+Parts marked **new** had no counterpart in the HTTP endpoints the gateways used to have and are new gateway behaviour;
+everything else carries over a behaviour that existed (`moirai/server.py`, `moirai/coordinator.py`; `src/main.c`, `src/coord.c`). Section 11 lists the new
 parts together.
 
 ## 1. Goals and non-goals
@@ -37,8 +38,7 @@ usage counts (open question, section 13), several requests at once on one connec
 A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway in place of a TCP port.
 
 - **Path.** `$MOIRAI_PATH/run/moirai.sock` (`MOIRAI_PATH` defaults to `~/.moirai`), or the configuration's `socket` or
-  `--socket PATH`. *Python today:* the socket is **opt-in** (`--socket` with no value, or `"socket": "default"`, means the
-  default path), because the HTTP endpoints are still the interface; it becomes the default when they go.
+  `--socket PATH`. The socket is always served: with no value, `--socket` and `"socket": "default"` mean the default path.
   The directory is created with mode `0700`, the socket has mode `0600`. A socket path may hold 103 bytes on macOS, so a
   gateway whose path is longer **refuses to start** with a message that says so (the sandbox registry already checks this
   for the engines' sockets: `SOCKET_LIMIT`, `socket_path_too_long`).
@@ -53,9 +53,9 @@ A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway i
   (`queue_limit`, `queue_wait`) are as they are.
 - **Remote use.** The socket is local. Another machine reaches it through the proxy, or through `ssh -L` forwarding of the
   socket, not directly. Decided: `moirai-chat` is a same-machine client for now. It speaks this protocol over the socket
-  and has no network mode (today's `--url`, `--token-env` and use from another machine go with the HTTP endpoints); a
-  remote chat client is the proxy's OpenAI endpoint, or later work. *Today:* `moirai-chat` (`moirai/native_client.py`) and
-  the dashboard (terminal, command line and window) already use the socket, and use HTTP only for a gateway that has none.
+  and has no network mode (the former `--url`, `--token-env` and use from another machine went with the HTTP endpoints); a
+  remote chat client is the proxy's OpenAI endpoint, or later work. `moirai-chat` (`moirai/native_client.py`) and the
+  dashboard (terminal, command line and window) use the socket only.
 
 ## 3. Frames
 
@@ -106,7 +106,7 @@ error; after the first event it can only end the stream.
 `{"event": "error", "error": {...}}` in a stream, `{"ok": false, "error": {...}}` in a unary reply. The object has `code`
 (from the table) and `message` (a sentence for a person), and may have more fields.
 
-| `code` | Means | Extra fields | Today's HTTP |
+| `code` | Means | Extra fields | HTTP status (the proxy's, formerly the gateway's) |
 | --- | --- | --- | --- |
 | `invalid_request` | a field is missing, of the wrong type, out of range, or the combination is refused | `param` | 400 |
 | `context_length_exceeded` | the prompt does not fit the model's context (compaction, where configured, did not or could not help) | | 400 with that `code` |
@@ -340,7 +340,7 @@ do, and does:
 - The proxy is the one place that listens on the network. It exposes `/v1/chat/completions`, `/v1/models` and a health
   check and **nothing else of this protocol** unless its operator turns it on, and then behind its own authentication:
   `conversation.*`, `events.subscribe`, `approval.*`, `metrics` and `session.current` reveal the history, and an approval
-  answer lets a command run on a client's machine. The rule that today's gateway applies to a browser page's origin becomes
+  answer lets a command run on a client's machine. The rule the gateways used to apply to a browser page's origin is now
   "the proxy does not forward these without a token".
 - The bearer token, the allowed origins and `Access-Control-*` leave the gateways with HTTP. TLS, if wanted, is the proxy's.
 - Prompts, replies and tool data do not appear in errors, logs or metrics, as now.

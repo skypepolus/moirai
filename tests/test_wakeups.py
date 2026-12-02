@@ -2,14 +2,13 @@
 
 The model arms a timer with the real `moirai-timers` MCP server (through the fake engine, whose model calls the
 tool it is told to), the gateway's scheduler notices that it is due, wakes the conversation with the note and
-publishes what the model answered on /v1/moirai/events.
+publishes what the model answered on the native `events.subscribe` stream.
 """
 from __future__ import annotations
 
-import http.client
 import json
 import os
-import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from moirai.native_wire import Exchange, Gateway, Unavailable  # noqa: E402
+
 FAKE = ROOT / "tests" / "fake_moirae.py"
 TIMERS = ROOT / "build" / "moirai-timers"
 C_GATEWAY = ROOT / (os.environ.get("MOIRAI_BIN") or "build/moirai")
@@ -182,40 +183,37 @@ class SchedulerTests(unittest.TestCase):
 
 
 class Stream:
-    """A client of GET /v1/moirai/events."""
+    """A client of the native `events.subscribe`: the gateway's events as they arrive."""
 
-    def __init__(self, port, query=""):
+    def __init__(self, path, conversation=None):
         self.events = []
         self.changed = threading.Condition()
-        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-        self.connection.request("GET", "/v1/moirai/events" + query)
-        self.response = self.connection.getresponse()
+        fields = {"v": 1, "op": "events.subscribe"}
+        if conversation:
+            fields["conversation"] = conversation
+        self.exchange = Exchange(path, fields)
+        self.subscribed = self.exchange.frame()    # from here on the gateway keeps what happens
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
 
     def _read(self):
-        name, data = None, None
         try:
-            for raw in self.response:
-                line = raw.decode().rstrip("\n")
-                if line.startswith("event: "):
-                    name = line[7:]
-                elif line.startswith("data: "):
-                    data = json.loads(line[6:])
-                elif not line and data is not None:
-                    with self.changed:
-                        self.events.append((name, data))
-                        self.changed.notify_all()
-                    name = data = None
-        except (OSError, ValueError, http.client.HTTPException):
+            while True:
+                frame = self.exchange.frame()
+                if frame is None:
+                    return
+                with self.changed:
+                    self.events.append(frame)
+                    self.changed.notify_all()
+        except (Unavailable, OSError, ValueError):
             pass
 
     def wait(self, kind, seconds=30):
         deadline = time.time() + seconds
         with self.changed:
             while True:
-                for name, data in self.events:
-                    if name == kind:
+                for data in self.events:
+                    if data.get("type") == kind:
                         return data
                 left = deadline - time.time()
                 if left <= 0:
@@ -223,7 +221,7 @@ class Stream:
                 self.changed.wait(left)
 
     def close(self):
-        self.connection.close()
+        self.exchange.close()
 
 
 @unittest.skipUnless(TIMERS.exists(), "run `make build/moirai-timers` first")
@@ -247,9 +245,10 @@ class GatewayCase(unittest.TestCase):
         model.update(input_frontend=command("input"), output_frontend=command("output"),
                      chat_template="granite-4.0-h-small",
                      mcp_orchestration={"tools": ["timers/timer", "timers/alarm"], "max_rounds": 2})
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
+        self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")    # a socket's path is limited
+        self.addCleanup(shutil.rmtree, self.socket_directory, ignore_errors=True)
+        self.socket = os.path.join(self.socket_directory, "s")
+        self.gateway = Gateway(self.socket)
         config = {
             "models": {"granite": model}, "ready_timeout": 20, "reply_timeout": 20, "queue_limit": 0,
             "session_root": str(self.root / "sessions"), "ownership_root": str(self.root / "ownership"),
@@ -270,41 +269,50 @@ class GatewayCase(unittest.TestCase):
         else:
             launch = [sys.executable, "-m", "moirai"]
         self.process = subprocess.Popen(
-            launch + ["--config", str(self.root / "config.json"), "--port", str(self.port)],
+            launch + ["--config", str(self.root / "config.json"), "--socket", self.socket],
             cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.stop)
         for _ in range(150):
             if self.process.poll() is not None:
                 self.fail("the gateway exited: " + self.process.stderr.read().decode())
             try:
-                self.request("GET", "/health")
-                break
-            except OSError:
-                time.sleep(0.1)
+                if self.native("hello").get("ok"):
+                    break
+            except (Unavailable, OSError):
+                pass
+            time.sleep(0.1)
 
     def stop(self):
         self.process.stderr.close()
         self.process.terminate()
         self.process.wait(timeout=30)
 
-    def request(self, method, path, body=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        try:
-            connection.request(method, path, json.dumps(body) if body is not None else None,
-                               {"Content-Type": "application/json"})
-            response = connection.getresponse()
-            return response.status, json.loads(response.read() or b"null")
-        except http.client.RemoteDisconnected:
-            self.process.terminate()
-            self.fail("the gateway closed the connection:\n" + self.process.stderr.read().decode()[-2000:])
-        finally:
-            connection.close()
+    def native(self, op, **fields):
+        return self.gateway.unary(dict(fields, op=op))
+
+    def events(self, conversation=None):
+        stream = Stream(self.socket, conversation)
+        self.addCleanup(stream.close)
+        return stream
 
     def chat(self, text, session="new"):
-        status, body = self.request("POST", "/v1/chat/completions", {
-            "model": "granite", "moirai_session_id": session, "messages": [{"role": "user", "content": text}]})
-        self.assertEqual(status, 200, body)
-        return body
+        """One managed turn on the native socket: the conversation, the reply and the frames."""
+        request = {"v": 1, "op": "turn", "conversation": session, "model": "granite",
+                   "input": {"role": "user", "content": text}}
+        exchange = Exchange(self.socket, request)
+        frames = []
+        try:
+            while True:
+                frame = exchange.frame()
+                if frame is None or frame.get("event") in ("end", "error"):
+                    break
+                frames.append(frame)
+        finally:
+            exchange.close()
+        self.assertIsNotNone(frame, frames)
+        self.assertEqual(frame["event"], "end", frame)
+        return {"conversation": frames[0]["conversation"],
+                "text": "".join(f["text"] for f in frames if f.get("event") == "text")}
 
     def record(self, conversation):
         return json.loads((self.root / "ownership" / conversation / "conversation.json").read_text())
@@ -314,11 +322,10 @@ class GatewayCase(unittest.TestCase):
 
 class GatewayWakeupTests(GatewayCase):
     def test_the_model_arms_a_timer_and_is_woken_with_its_note(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
+        stream = self.events()
         reply = self.chat("please set a timer for the build")
-        self.assertEqual(reply["choices"][0]["message"]["content"], "MCP remembered answer")
-        conversation = reply["moirai_session_id"]
+        self.assertEqual(reply["text"], "MCP remembered answer")
+        conversation = reply["conversation"]
         (armed,) = self.entries()
         self.assertEqual((armed["conversation"], armed["model"], armed["note"], armed["state"]),
                          (conversation, "granite", "check the build", "pending"))
@@ -340,40 +347,38 @@ class GatewayWakeupTests(GatewayCase):
             self.assertIn("being answered", json.dumps(refused))
 
     def test_a_conversation_that_was_released_is_reopened_for_its_wakeup(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
-        conversation = self.chat("set a timer")["moirai_session_id"]
-        status, _ = self.request("POST", "/v1/moirai/sessions/%s/release" % conversation)
-        self.assertEqual(status, 200)
+        stream = self.events()
+        conversation = self.chat("set a timer")["conversation"]
+        self.assertTrue(self.native("conversation.release", id=conversation)["ok"])
         event = stream.wait("wakeup")
         self.assertIsNotNone(event)
         self.assertEqual(event["conversation"], conversation)
         self.assertEqual(len(self.record(conversation)["messages"]), 4)
 
     def test_a_stream_can_follow_one_conversation(self):
-        first = self.chat("set a timer")["moirai_session_id"]
-        other = Stream(self.port, "?conversation=" + OTHER)
-        self.addCleanup(other.close)
-        mine = Stream(self.port, "?conversation=" + first.lower())
-        self.addCleanup(mine.close)
+        first = self.chat("set a timer")["conversation"]
+        other = self.events(OTHER)
+        mine = self.events(first.lower())
         self.assertIsNotNone(mine.wait("wakeup"))
         self.assertIsNone(other.wait("wakeup", seconds=0.5))
-        self.assertEqual(self.request("GET", "/v1/moirai/events?conversation=bad")[0], 400)
+        bad = Exchange(self.socket, {"v": 1, "op": "events.subscribe", "conversation": "bad"})
+        self.addCleanup(bad.close)
+        frame = bad.frame()
+        self.assertEqual(frame["error"]["code"], "invalid_request", frame)
 
 
 class DeferralTests(GatewayCase):
     seconds = 6  # long enough to start another conversation before the timer is due
 
     def test_a_wakeup_waits_while_another_conversation_is_active(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
-        first = self.chat("set a timer")["moirai_session_id"]
-        self.request("POST", "/v1/moirai/sessions/%s/release" % first)
-        second = self.chat("something else", session="new")["moirai_session_id"]  # active now
+        stream = self.events()
+        first = self.chat("set a timer")["conversation"]
+        self.native("conversation.release", id=first)
+        second = self.chat("something else", session="new")["conversation"]  # active now
         time.sleep(8)  # the timer is due; the other conversation is in the way
         self.assertIsNone(stream.wait("wakeup", seconds=0.1))
         self.assertEqual(self.entries()[0]["state"], "pending")
-        self.request("POST", "/v1/moirai/sessions/%s/release" % second)
+        self.native("conversation.release", id=second)
         event = stream.wait("wakeup", seconds=20)
         self.assertIsNotNone(event, "the wake-up was not delivered once the gateway was free")
         self.assertEqual(event["conversation"], first)
@@ -401,8 +406,7 @@ class ScheduleScenarioTests(GatewayCase):
         return False
 
     def test_the_daily_limit_drops_a_wakeup_without_waking_anyone(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
+        stream = self.events()
         now = time.time()
         woken = [entry("f%d" % i, state="fired", finished=now - 60, created=now - 100) for i in range(5)]
         self.write_schedule(*woken, entry("w1"))
@@ -413,8 +417,7 @@ class ScheduleScenarioTests(GatewayCase):
         self.assertEqual(self.state_of("w1"), "dropped")
 
     def test_a_wakeup_that_is_too_late_is_dropped(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
+        stream = self.events()
         self.write_schedule(entry("w1", due=time.time() - 120))    # the grace time is 30 seconds
         event = stream.wait("wakeup_failed")
         self.assertIsNotNone(event)
@@ -422,8 +425,7 @@ class ScheduleScenarioTests(GatewayCase):
         self.assertEqual(self.state_of("w1"), "dropped")
 
     def test_a_model_that_is_not_configured_drops_the_wakeup(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
+        stream = self.events()
         self.write_schedule(entry("w1", model="nobody"))
         event = stream.wait("wakeup_failed")
         self.assertIsNotNone(event)
@@ -431,8 +433,7 @@ class ScheduleScenarioTests(GatewayCase):
         self.assertEqual(self.state_of("w1"), "dropped")
 
     def test_a_cancelled_or_future_wakeup_is_left_alone(self):
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
+        stream = self.events()
         self.write_schedule(entry("w1", state="cancelled", finished=time.time()), entry("w2", due=time.time() + 3600))
         time.sleep(1.5)
         self.assertEqual(stream.events, [])
@@ -443,10 +444,9 @@ class ScheduleScenarioTests(GatewayCase):
         self.write_schedule(entry("w1", due=time.time() + 3600))
         os.chmod(self.state, 0o644)
         time.sleep(0.5)
-        self.assertEqual(self.request("GET", "/health")[0], 200)
+        self.assertTrue(self.native("hello")["ok"])
         os.chmod(self.state, 0o600)
-        stream = Stream(self.port)
-        self.addCleanup(stream.close)
+        stream = self.events()
         self.write_schedule(entry("w2", model="nobody"))
         self.assertIsNotNone(stream.wait("wakeup_failed"))    # it is read again once it is private
 

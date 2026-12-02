@@ -29,8 +29,11 @@ import json
 import os
 import random
 import re
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -39,7 +42,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from moirai import compaction, retrieval  # noqa: E402
+from moirai import compaction, native_wire, retrieval  # noqa: E402
 
 # (key, what the user says, the question, words the answer needs, where in the conversation)
 FACTS = [
@@ -122,18 +125,30 @@ def conversation(tokens, counter, rng):
 
 
 class Gateway:
+    """A Python gateway on a Unix socket and, in front of it, the proxy that plain requests go through (each one an unmanaged turn)."""
+
     def __init__(self, config, env):
         self.config = json.loads(Path(config).expanduser().read_text())
-        self.port = self.config.get("port", 8080)
+        environment = dict(os.environ, **dict(item.split("=", 1) for item in env))
+        self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")
+        self.socket = os.path.join(self.socket_directory, "s")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "moirai", "--config", config], cwd=ROOT,
-            env=dict(os.environ, **dict(item.split("=", 1) for item in env)),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            [sys.executable, "-m", "moirai", "--config", config, "--socket", self.socket], cwd=ROOT,
+            env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proxy = subprocess.Popen(
+            [sys.executable, "-m", "moirai.proxy", "--socket", self.socket, "--port", str(self.port),
+             "--stateless", "unmanaged"], cwd=ROOT, env=environment, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        wire = native_wire.Gateway(self.socket)
         for _ in range(100):
             try:
-                urllib.request.urlopen("http://127.0.0.1:%d/health" % self.port, timeout=1).close()
-                return
-            except OSError:
+                if wire.unary({"op": "hello"}).get("ok"):
+                    socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                    return
+            except (native_wire.Unavailable, OSError):
                 time.sleep(0.1)
         self.close()
         raise SystemExit("gateway did not start")
@@ -154,8 +169,10 @@ class Gateway:
             return "", time.monotonic() - started, "%s %s" % (error.code, detail.get("code") or detail.get("message"))
 
     def close(self):
-        self.process.terminate()
-        self.process.wait(timeout=60)
+        for process in (self.proxy, self.process):
+            process.terminate()
+            process.wait(timeout=60)
+        shutil.rmtree(self.socket_directory, ignore_errors=True)
 
 
 def ledger_messages(old, limit, prior=None):

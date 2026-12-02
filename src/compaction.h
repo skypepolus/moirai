@@ -29,8 +29,8 @@ typedef struct Compaction {
 } Compaction;
 
 /* The visible notice that precedes a reply whose conversation was compacted. */
-#define COMPACTION_WARNING \
-    "\n[Memory warning: conversation context compacted; canonical history remains unchanged]\n"
+#define COMPACTION_WARNING_MESSAGE "conversation context compacted; canonical history remains unchanged"
+#define COMPACTION_WARNING "\n[Memory warning: " COMPACTION_WARNING_MESSAGE "]\n"
 
 /*
  * Checks the model's "compaction" object as the Python gateway does and maps the vocabulary at

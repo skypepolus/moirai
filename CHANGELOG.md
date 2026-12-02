@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Removed (the gateways have no OpenAI/HTTP endpoints)
+
+- **Both gateways serve the native protocol on a Unix socket and nothing else.** The TCP listener, `/v1/*`, `/health`,
+  `/ready`, `/v1/moirai/*`, the bearer token, CORS and origin checks, `--host` and `--port` are gone from `moirai/server.py`
+  and `src/main.c` (`moirai --socket [PATH]`; the socket is always on). The OpenAI proxy (`moirai.proxy`, `moirai-proxy`) is the
+  only network listener: `host`, `port`, `allowed_origins` and `auth_token_env` in a configuration are its keys now, and the
+  gateway no longer validates them. The OpenAI message and tool helpers moved to `moirai/messages.py`. A native error carries
+  its message without the old `bad request: ` prefix. `moirai-chat` is socket-only (`--url`, `--token-env` and `$MOIRAI_URL`
+  are gone; with no socket it says so). Tests drive the gateways through `GatewayFixture` (native operations, and the proxy
+  for OpenAI shapes).
+- **The dashboard** starts the proxy beside the gateway by default, on port 8080 (a saved `0` turns it off); it no longer
+  asks for a gateway port and follows a gateway by its socket only.
+
 ### Added (one home for the whole suite)
 
 - **`MYTH_OF_ER_HOME`**, an absolute path that stands in for `$HOME` for the suite's trees: without `MOIRAE_PATH`,

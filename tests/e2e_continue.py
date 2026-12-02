@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=280)
     args = parser.parse_args()
     config = json.loads(Path(args.gateway_config).expanduser().read_text())
-    port = config.get("port", 8080)
+    port = config.get("port", 8080)    # the proxy's, which reads the same configuration
     env = dict(os.environ, **dict(item.split("=", 1) for item in args.env))
     results = []
     with tempfile.TemporaryDirectory(prefix="moirai-continue-") as directory:
@@ -77,8 +77,12 @@ def main():
             "    apiBase: http://127.0.0.1:%d/v1\n    apiKey: not-needed\n"
             "    capabilities:\n      - tool_use\n    roles:\n      - chat\n" % (args.model, args.model, port))
         launch = [sys.executable, "-m", "moirai"] if args.gateway == "python" else [str(ROOT / "build" / "moirai")]
-        gateway = subprocess.Popen(launch + ["--config", args.gateway_config],
+        socket_path = os.path.join(directory, "g.sock")
+        gateway = subprocess.Popen(launch + ["--config", args.gateway_config, "--socket", socket_path],
                                    cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proxy = subprocess.Popen([sys.executable, "-m", "moirai.proxy", "--config", args.gateway_config,
+                                  "--socket", socket_path, "--port", str(port)],
+                                 cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 try:
@@ -117,6 +121,8 @@ def main():
                         with open(args.output, "a") as sink:
                             sink.write(json.dumps(record) + "\n")
         finally:
+            proxy.terminate()
+            proxy.wait(timeout=60)
             gateway.terminate()
             gateway.wait(timeout=60)
     passed = sum(r["passed"] for r in results)

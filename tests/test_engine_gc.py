@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import time
 import unittest
-import urllib.request
 
 from tests.test_parity import C_GATEWAY, GatewayFixture
 
@@ -85,9 +84,7 @@ class GatewayCollectsItsSessions(unittest.TestCase):
             value = json.loads(record.read_text())
             value["links"] = [{"id": engine}]
             record.write_text(json.dumps(value))
-            release = urllib.request.Request(
-                "%s/v1/moirai/sessions/%s/release" % (fixture.url, conversation), b"", method="POST")
-            urllib.request.urlopen(release, timeout=30).close()
+            fixture.release(conversation)
             self.assertEqual(self.sessions(fixture), [engine])
         finally:
             fixture.close()

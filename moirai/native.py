@@ -2,7 +2,7 @@
 
 The protocol is length-prefixed JSON frames, one exchange per connection: a request frame, then a reply frame (unary
 operations) or typed event frames ending in one terminal frame (`turn`, `events.subscribe`, `approval.request`). It
-runs beside the OpenAI-compatible HTTP endpoints of server.py and uses the same Coordinator, event bus and approvals.
+is the gateway's only interface (server.py); the OpenAI-compatible HTTP layer is the proxy's (proxy.py).
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from .coordinator import (
 )
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
-from .server import chat_messages, client_tools, reasoning_options
+from .messages import chat_messages, client_tools, reasoning_options
 
 PROTOCOL = 1
 MAX_FRAME = 32 * 1024 * 1024
@@ -206,7 +206,7 @@ def _calls(calls):
 
 
 def openai_message(message):
-    """A native message in the shape server.chat_messages reads (the checks and the framing stay in one place)."""
+    """A native message in the shape messages.chat_messages reads."""
     if not isinstance(message, dict):
         raise ValueError("each message must be an object")
     role = message.get("role")

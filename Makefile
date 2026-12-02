@@ -69,8 +69,6 @@ test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	TEST_PROXY_GATEWAY=c python3 -m unittest tests.test_proxy
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config
-	python3 -m unittest tests.test_gateway.GatewayTests.test_non_loopback_config_requires_authentication_and_origins
-	python3 -m unittest tests.test_gateway.GatewayTests.test_authentication_and_origin_allowlist_are_enforced
 	python3 -m unittest tests.test_gateway.GatewayTests.test_non_managed_continue_tool_round_trip_reuses_session
 	python3 -m unittest tests.test_gateway.GatewayTests.test_stream_disconnect_drains_all_generation_events
 	python3 -m unittest discover -s tests -p 'test_mcp_orchestration.py'

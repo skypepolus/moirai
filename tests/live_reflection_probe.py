@@ -2,7 +2,7 @@
 
     python3 tests/live_reflection_probe.py --out reflection-probe.jsonl [--repeats 1] [--conditions A B C D]
 
-Granite 4.0 H Small (no reasoning mode of its own) runs through `build/moirai` with the reflection scratchpad as its one
+Granite 4.0 H Small (no reasoning mode of its own) runs through `build/moirai` (on a Unix socket, chat through the OpenAI proxy) with the reflection scratchpad as its one
 MCP tool. Each run is a new managed conversation with one user message, under one of these system prompts (the
 gateway's default system prompt, MOIRAI_DEFAULT_SYSTEM_FILE, which opens a new managed conversation):
 
@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from moirai import native_wire  # noqa: E402
 from tests.e2e_granite import (MODEL, ROOT, Gateway, base_config, finish, read_drafts,  # noqa: E402
                                remove_engine_sessions)
 
@@ -149,31 +150,31 @@ TASKS = [
 class Events(threading.Thread):
     """The gateway's tool-call events, by conversation."""
 
-    def __init__(self, port):
+    def __init__(self, gateway):
         super().__init__(daemon=True)
-        self.port = port
+        self.gateway = gateway
         self.by_conversation = defaultdict(list)
         self.lock = threading.Lock()
-        self.response = None
+        self.exchange = gateway.stream("events.subscribe")
+        subscribed = self.exchange.frame()
+        if not subscribed or subscribed.get("event") != "subscribed":
+            raise SystemExit("could not subscribe to the gateway's events: %r" % (subscribed,))
         self.start()
 
     def run(self):
-        request = urllib.request.Request("http://127.0.0.1:%d/v1/moirai/events" % self.port,
-                                         headers={"Accept": "text/event-stream"})
         try:
-            with urllib.request.urlopen(request, timeout=3600) as response:
-                for raw in response:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if line.startswith("data:"):
-                        try:
-                            event = json.loads(line[5:])
-                        except ValueError:
-                            continue
-                        if event.get("type") == "tool_call":
-                            with self.lock:
-                                self.by_conversation[event.get("conversation")].append(event)
-        except OSError:
+            while True:
+                frame = self.exchange.frame()
+                if frame is None:
+                    return
+                if frame.get("event") == "gateway" and frame.get("type") == "tool_call":
+                    with self.lock:
+                        self.by_conversation[frame.get("conversation")].append(frame)
+        except (native_wire.Unavailable, OSError):
             pass
+
+    def close(self):
+        self.exchange.close()
 
     def calls(self, conversation):
         time.sleep(0.3)    # the last event may still be on its way
@@ -182,7 +183,9 @@ class Events(threading.Thread):
         result = []
         for event in found:
             try:
-                arguments = json.loads(event.get("arguments") or "{}")
+                arguments = event.get("arguments") or {}
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments or "{}")
             except ValueError:
                 arguments = {}
             result.append({"tool": event.get("tool"), "operation": arguments.get("operation"),
@@ -273,7 +276,7 @@ def main():
             system_file = work / "system.txt"
             os.environ["MOIRAI_DEFAULT_SYSTEM_FILE"] = str(system_file)
             gateway = Gateway(args.gateway, config, work)
-            events = Events(gateway.port)
+            events = Events(gateway)
             try:
                 for repeat in range(args.repeats):
                     for task in TASKS:
@@ -290,6 +293,7 @@ def main():
                                 record["puts"], record["seconds"], "  ERROR " + record["error"][:80]
                                 if "error" in record else ""), flush=True)
             finally:
+                events.close()
                 gateway.stop()
         finally:
             remove_engine_sessions(work, args.prefix)

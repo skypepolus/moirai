@@ -169,6 +169,7 @@ static void send_http_error(Peer* peer, int stream, const Http* http, int confli
     const char* code = "internal";
     Buf extra = {0};
     if (!message) message = "the gateway failed";
+    if (!strncmp(message, "bad request: ", 13)) message += 13;    /* a native error is not an HTTP one */
     if (named && (!strcmp(named, "context_length_exceeded") || !strcmp(named, "unsupported") || !strcmp(named, "conflict"))) {
         code = named;
     } else if (http->status == 400 || http->status == 413) {
@@ -621,6 +622,19 @@ static void handle_event_block(Turn* t, char* block) {
         if (next) *next++ = '\0';
         if (!strncmp(line, ": moirai-progress ", 18)) {
             emit_progress(t, line + 18);
+        } else if (!strncmp(line, ": moirai-warning ", 17)) {
+            JVal* message = json_parse(line + 17, strlen(line + 17));
+            if (message && message->type == J_STR && !t->terminal) {
+                split_flush(t);
+                ensure_started(t);
+                Buf b = {0};
+                buf_puts(&b, "{\"event\":\"warning\",\"message\":");
+                json_put_string(&b, message->str, message->len);
+                buf_putc(&b, '}');
+                send_buf(t->peer, &b);
+                buf_free(&b);
+            }
+            json_free(message);
         } else if (!strncmp(line, "data: ", 6) && strcmp(line + 6, "[DONE]")) {
             JVal* root = json_parse(line + 6, strlen(line + 6));
             if (root && !t->terminal) handle_chunk(t, root);

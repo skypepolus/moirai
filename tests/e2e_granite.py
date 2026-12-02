@@ -1,7 +1,7 @@
 """Live end-to-end evaluation of the C gateway with a real model.
 
 Starts build/moirai against an installed Granite 4.0 H Small, runs a fixed set
-of history-search and reflection-scratchpad cases through the HTTP API, and
+of history-search and reflection-scratchpad cases through the gateway's socket (chat through the OpenAI proxy), and
 records one JSON line per case with its checks. Unlike the fake-engine tests it
 needs the real weights, so it is run by hand:
 
@@ -31,6 +31,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from moirai import native_wire  # noqa: E402
+
 MODEL = "granite-4.0-h-small-q4_k_m"
 INDEX = "history-vectors.sqlite3"
 
@@ -73,8 +76,9 @@ def free_port():
 
 
 class Gateway:
+    """The gateway on a Unix socket, and the OpenAI proxy in front of it that `chat` talks to."""
+
     def __init__(self, binary, config, work):
-        self.port = config["port"] = free_port()
         self.config_path = work / "config.json"
         self.config_path.write_text(json.dumps(config, indent=1))
         self.log = open(work / "gateway.log", "w")
@@ -82,19 +86,43 @@ class Gateway:
                                capture_output=True, text=True)
         if check.returncode:
             raise SystemExit("invalid configuration: " + check.stderr.strip())
-        self.process = subprocess.Popen([binary, "--config", str(self.config_path)],
+        self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")
+        self.socket = os.path.join(self.socket_directory, "s")
+        self.wire = native_wire.Gateway(self.socket)
+        self.proxy = None
+        self.process = subprocess.Popen([binary, "--config", str(self.config_path), "--socket", self.socket],
                                         stdout=self.log, stderr=subprocess.STDOUT)
+        try:
+            self._start()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _start(self):
+        for _ in range(100):
+            if self.process.poll() is None:
+                try:
+                    if self.wire.unary({"op": "hello"}).get("ok"):
+                        break
+                except (native_wire.Unavailable, OSError):
+                    pass
+                time.sleep(0.1)
+        else:
+            raise SystemExit("gateway did not start")
+        self.port = free_port()
+        self.proxy = subprocess.Popen(
+            [sys.executable, "-m", "moirai.proxy", "--socket", self.socket, "--port", str(self.port)],
+            cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(100):
             try:
-                self.get("/health")
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
                 return
             except OSError:
                 time.sleep(0.1)
-        raise SystemExit("gateway did not start")
+        raise SystemExit("proxy did not start")
 
-    def get(self, path):
-        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.port, path), timeout=5) as reply:
-            return json.load(reply)
+    def native(self, op, **fields):
+        return self.wire.unary(dict(fields, op=op))
 
     def chat(self, content, session=None, timeout=300):
         body = {"model": "granite", "max_tokens": 400, "temperature": 0,
@@ -110,18 +138,22 @@ class Gateway:
             raise OSError("HTTP %d: %s" % (exc.code, exc.read().decode("utf-8", "replace").strip())) from exc
 
     def release(self, session):
-        request = urllib.request.Request(
-            "http://127.0.0.1:%d/v1/moirai/sessions/%s/release" % (self.port, session), b"", method="POST")
-        with urllib.request.urlopen(request, timeout=120) as reply:
-            return json.load(reply)
+        reply = self.native("conversation.release", id=session)
+        if not reply.get("ok"):
+            raise OSError("release failed: %s" % json.dumps(reply.get("error")))
+        return reply
 
     def stop(self):
-        self.process.send_signal(signal.SIGTERM)
-        try:
-            self.process.wait(timeout=90)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
+        for process in (self.proxy, self.process):
+            if process is None:
+                continue
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                process.kill()
         self.log.close()
+        shutil.rmtree(self.socket_directory, ignore_errors=True)
 
 
 def base_config(binary, prefix, work):
@@ -168,13 +200,13 @@ def finish(gateway, session, record):
     """
     try:
         if not session:
-            active = (gateway.get("/v1/moirai/session") or {}).get("session")
+            active = gateway.native("session.current").get("session")
             session = active and active.get("session_id")
             if session:
                 record["orphaned_session"] = session
         if session:
             gateway.release(session)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, native_wire.Unavailable) as exc:
         record["release_error"] = str(exc)
 
 

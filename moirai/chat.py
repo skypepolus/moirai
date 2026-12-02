@@ -1,6 +1,6 @@
 """A chat client for a running gateway, with the conversation kept by the gateway.
 
-    python -m moirai.chat [--socket PATH | --url http://127.0.0.1:8080] [--model ID] [--resume ID | --last] [--list]
+    python -m moirai.chat [--socket PATH] [--model ID] [--resume ID | --last] [--list]
 
 It sends each message as the one new user message of a managed conversation, so the gateway holds the history, its search,
 compaction, replay and wake-ups, and it reads the conversation list and a conversation's messages from the gateway. It
@@ -8,8 +8,7 @@ also shows the tool calls and wake-ups of its conversation as they happen. It ne
 
 It talks to the gateway's native protocol (NATIVE_PROTOCOL.md) on its Unix socket, on this machine: `--socket PATH`, or
 $MOIRAI_SOCKET, or without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`) when it is there (a gateway
-serves it with `--socket`). `--url` (or $MOIRAI_URL) uses the gateway's OpenAI-style HTTP endpoints instead, which also
-reaches a gateway on another machine, and is what it falls back to when there is no socket.
+serves it). There is no HTTP mode: a gateway has no HTTP endpoints, and the OpenAI proxy is for other clients.
 
 The conversation stays open in the gateway while the client runs (a gateway holds one at a time, and a wake-up is
 delivered only into the open one); `/quit` releases it unless `--keep` is given.
@@ -23,8 +22,6 @@ import select
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from . import client_tools
@@ -57,163 +54,6 @@ HELP = """Commands:
 def _printable(text):
     return "".join(ch if (ord(ch) >= 32 and not 127 <= ord(ch) <= 159) or ch in "\n\t" else "\\x%02x" % ord(ch)
                    for ch in text)
-
-
-class Client:
-    """The gateway's HTTP API: what a conversation needs and nothing else."""
-
-    def __init__(self, url, token=None, timeout=900):
-        self.url = url.rstrip("/")
-        self.token = token
-        self.timeout = timeout
-
-    def _open(self, method, path, body=None, timeout=None):
-        headers = {"Accept": "application/json"}
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        if self.token:
-            headers["Authorization"] = "Bearer " + self.token
-        request = urllib.request.Request(self.url + path, data, headers, method=method)
-        try:
-            return urllib.request.urlopen(request, timeout=timeout or self.timeout)
-        except urllib.error.HTTPError as error:
-            message, body = error.reason, None
-            try:
-                body = json.loads(error.read())
-                message = body["error"]["message"]
-            except (ValueError, KeyError, TypeError):
-                pass
-            raise GatewayError(str(message), error.code, body if isinstance(body, dict) else None) from None
-        except (urllib.error.URLError, OSError) as error:
-            raise GatewayError("cannot reach the gateway at %s: %s" % (self.url, getattr(error, "reason", error))) from None
-
-    def _json(self, method, path, body=None, timeout=60):
-        with self._open(method, path, body, timeout=timeout) as response:
-            try:
-                return json.loads(response.read())
-            except ValueError:
-                raise GatewayError("the gateway's answer is not JSON") from None
-
-    def models(self):
-        """[{"id", "capabilities"}] for the models the gateway serves."""
-        return [{"id": item["id"], "capabilities": item.get("moirai", {}).get("capabilities", {})}
-                for item in self._json("GET", "/v1/models")["data"]]
-
-    def conversations(self, limit=50):
-        return self._json("GET", "/v1/moirai/conversations?limit=%d" % limit)["conversations"]
-
-    def conversation(self, session_id):
-        return self._json("GET", "/v1/moirai/conversations/" + session_id)
-
-    def memory(self):
-        """The gateway machine's {"free_percent", "level"}, or None when it reports none."""
-        session = self._json("GET", "/v1/moirai/session").get("session") or {}
-        return session.get("memory")
-
-    def suspend(self, session_id):
-        """Has the gateway stop the model's engine while the client runs the tools it called; the next request starts it."""
-        self._json("POST", "/v1/moirai/sessions/%s/suspend" % session_id, {})
-
-    def ask_approval(self, session_id, tool, summary, detail, can_suspend):
-        """Has the gateway keep the question whether `tool` may run, for the dashboard (or anything else that reaches the
-        gateway) to answer; {"id", "state", ...}."""
-        return self._json("POST", "/v1/moirai/approvals", {
-            "conversation": session_id, "tool": tool, "summary": summary, "detail": detail, "can_suspend": can_suspend})
-
-    def poll_approval(self, approval_id, wait=0):
-        return self._json("GET", "/v1/moirai/approvals/%s?wait=%d" % (approval_id, wait), timeout=wait + 60)
-
-    def answer_approval(self, approval_id, decision, by="terminal"):
-        """The answer of this client's own user. A gateway that was answered first says so with HTTP 409 and the
-        approval as it stands; that one is returned."""
-        try:
-            return self._json("POST", "/v1/moirai/approvals/" + approval_id, {"decision": decision, "by": by})
-        except GatewayError as error:
-            if error.status != 409 or not error.body or "approval" not in error.body:
-                raise
-            return error.body["approval"]
-
-    def release(self, session_id):
-        self._json("POST", "/v1/moirai/sessions/%s/release" % session_id, {})
-
-    def set_title(self, session_id, title):
-        self._json("POST", "/v1/moirai/sessions/%s/title" % session_id, {"title": title})
-
-    def send(self, model, session, text, effort=None, thinking=None, tools=None, results=None):
-        """Sends `text` as the new message of conversation `session` ("new" for a new one), or, when the model called
-        the client's `tools`, the `results` ([{"role": "tool", "tool_call_id", "content"}] for all its calls); yields
-        what the gateway streams back: ("session", ID), ("text", words), ("calls", [{"id", "name", "arguments"}]) and
-        ("finish", reason). Raises GatewayError."""
-        body = {"model": model, "moirai_session_id": session, "stream": True,
-                "messages": results if results is not None else [{"role": "user", "content": text}]}
-        if tools:
-            body["tools"] = tools
-        calls = {}
-        if effort:
-            body["reasoning_effort"] = effort
-        if thinking is not None:
-            body["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
-        with self._open("POST", "/v1/chat/completions", body) as response:
-            sid = response.headers.get("X-Moirai-Session-Id")
-            if sid:
-                yield ("session", sid)
-            for raw in response:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(payload)
-                except ValueError:
-                    continue
-                if "error" in chunk:
-                    raise GatewayError(chunk["error"].get("message", "the gateway failed"))
-                for choice in chunk.get("choices", []):
-                    content = choice.get("delta", {}).get("content")
-                    if content:
-                        yield ("text", content)
-                    for part in choice.get("delta", {}).get("tool_calls") or []:
-                        call = calls.setdefault(part.get("index", len(calls)), {"id": "", "name": "", "arguments": ""})
-                        function = part.get("function") or {}
-                        call["id"] = part.get("id") or call["id"]
-                        call["name"] += function.get("name") or ""
-                        call["arguments"] += function.get("arguments") or ""
-                    if choice.get("finish_reason"):
-                        if calls:
-                            yield ("calls", [calls[index] for index in sorted(calls)])
-                            calls = {}
-                        yield ("finish", choice["finish_reason"])
-        if calls:
-            yield ("calls", [calls[index] for index in sorted(calls)])
-
-    def follow_events(self, session_id, handle, stop):
-        """Calls handle(event) for each event of conversation `session_id` until `stop` is set; reconnects after a drop."""
-        while not stop.is_set():
-            try:
-                with self._open("GET", "/v1/moirai/events?conversation=" + session_id, timeout=60) as response:
-                    kind = None
-                    for raw in response:
-                        if stop.is_set():
-                            return
-                        line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                        if line.startswith("event:"):
-                            kind = line[6:].strip()
-                        elif line.startswith("data:"):
-                            try:
-                                event = json.loads(line[5:].strip())
-                            except ValueError:
-                                continue
-                            if isinstance(event, dict):
-                                handle(kind or event.get("type", ""), event)
-                        elif not line:
-                            kind = None
-            except (GatewayError, OSError, ValueError):
-                pass
-            stop.wait(2.0)    # a quiet connection times out and comes back; a refused one is retried
 
 
 def compaction_line(event, said=None):
@@ -798,27 +638,20 @@ def _lines(interactive):
             return
 
 
-def choose_client(args, token=None):
-    """The client for the gateway the options name: a socket, an HTTP address, or the default socket if it exists, else
-    the default address."""
-    path = args.socket or (None if args.url else os.environ.get("MOIRAI_SOCKET"))
-    if path is None and not args.url and not os.environ.get("MOIRAI_URL"):
-        default = default_socket()
-        if os.path.exists(default):
-            path = default
-    if path is not None:
-        return NativeClient(os.path.expanduser(path))
-    return Client(args.url or os.environ.get("MOIRAI_URL", "http://127.0.0.1:8080"), token)
+def choose_client(args):
+    """The client for the gateway the options name: a socket, $MOIRAI_SOCKET, or the default socket."""
+    path = args.socket or os.environ.get("MOIRAI_SOCKET")
+    if path is None:
+        path = default_socket()
+        if not os.path.exists(path):
+            raise GatewayError("no gateway is listening at %s (start one, or give --socket PATH)" % path)
+    return NativeClient(os.path.expanduser(path))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="moirai.chat", description=__doc__.split("\n")[0])
-    where = parser.add_mutually_exclusive_group()
-    where.add_argument("--socket", metavar="PATH", help="the gateway's native socket (default $MOIRAI_SOCKET, else the "
-                       "gateway's default socket when it exists)")
-    where.add_argument("--url", help="the gateway's HTTP address instead (default $MOIRAI_URL, else "
-                       "http://127.0.0.1:8080 when there is no socket)")
-    parser.add_argument("--token-env", metavar="VAR", help="the environment variable that holds the gateway's bearer token")
+    parser.add_argument("--socket", metavar="PATH", help="the gateway's native socket (default $MOIRAI_SOCKET, else the "
+                        "gateway's default socket)")
     parser.add_argument("--model", help="the model of a new conversation (default: the gateway's first)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--resume", metavar="ID", help="go on with a conversation (a prefix of its ID will do)")
@@ -842,12 +675,13 @@ def main(argv=None):
                         "(without it, an edit or command is asked about, or refused when input is not a terminal)")
     parser.add_argument("--no-events", action="store_true", help="do not show tool calls and wake-ups")
     args = parser.parse_args(argv)
-    token = os.environ.get(args.token_env) if args.token_env else None
-    if args.token_env and not token:
-        print("moirai.chat: $%s is not set" % args.token_env, file=sys.stderr)
-        return 2
     interactive = sys.stdin.isatty()
-    chat = Chat(choose_client(args, token), interactive=interactive,
+    try:
+        client = choose_client(args)
+    except GatewayError as error:
+        print("moirai.chat: %s" % error, file=sys.stderr)
+        return 1
+    chat = Chat(client, interactive=interactive,
                 color=sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     chat.effort, chat.thinking = args.effort, False if args.no_think else None
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events

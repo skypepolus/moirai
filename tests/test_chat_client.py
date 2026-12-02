@@ -1,4 +1,4 @@
-"""The chat client (moirai/chat.py) against both gateways, with the fake engine."""
+"""The chat client (moirai/chat.py) against both gateways over their native socket, with the fake engine."""
 import io
 import json
 import os
@@ -8,26 +8,23 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.request
 from pathlib import Path
 
 from moirai import chat
+from moirai.native_client import NativeClient
 from tests.test_parity import GatewayFixture
 
 ROOT = Path(__file__).resolve().parents[1]
 IMPLEMENTATIONS = ("python", "c")
-TRANSPORTS = tuple(os.environ.get("TEST_CHAT_TRANSPORTS", "socket,http").split(","))
-COMBOS = [(implementation, transport) for implementation in IMPLEMENTATIONS for transport in TRANSPORTS]
 
 
-def open_fixture(implementation, transport, env=None):
-    """A gateway that the chat reaches by its native socket or by its HTTP address."""
-    return GatewayFixture(implementation, env, native=transport == "socket")
+def open_fixture(implementation, env=None):
+    return GatewayFixture(implementation, env)
 
 
 def where(fixture):
     """The options that point the chat at the fixture's gateway."""
-    return ["--socket", fixture.socket] if getattr(fixture, "socket", None) else ["--url", fixture.url]
+    return ["--socket", fixture.socket]
 
 
 def run_chat(fixture, lines, *args, env=None):
@@ -40,15 +37,18 @@ def run_chat(fixture, lines, *args, env=None):
 
 
 def conversations(fixture):
-    with urllib.request.urlopen(fixture.url + "/v1/moirai/conversations") as response:
-        return json.loads(response.read())["conversations"]
+    return fixture.native("conversation.list")["conversations"]
+
+
+def roles_of(fixture, session_id):
+    return [m["role"] for m in fixture.native("conversation.get", id=session_id)["messages"]]
 
 
 class ClientTests(unittest.TestCase):
     def each(self, scenario):
-        for implementation, transport in COMBOS:
-            with self.subTest(implementation=implementation, transport=transport):
-                fixture = open_fixture(implementation, transport)
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = open_fixture(implementation)
                 try:
                     scenario(fixture)
                 finally:
@@ -64,9 +64,7 @@ class ClientTests(unittest.TestCase):
             [item] = conversations(fixture)
             self.assertEqual((item["title"], item["messages"], item["active"]), ("My chat", 4, False))
             # The second message went to the same conversation as one new user message (the fake echoes the prompt).
-            with urllib.request.urlopen(fixture.url + "/v1/moirai/conversations/" + item["id"]) as response:
-                roles = [m["role"] for m in json.loads(response.read())["messages"]]
-            self.assertEqual(roles, ["user", "assistant", "user", "assistant"])
+            self.assertEqual(roles_of(fixture, item["id"]), ["user", "assistant", "user", "assistant"])
         self.each(scenario)
 
     def test_resume_shows_the_history_and_goes_on(self):
@@ -103,8 +101,9 @@ class ClientTests(unittest.TestCase):
             code, out, _ = run_chat(fixture, ["//not a command", "/quit"])
             self.assertIn("echo: /not a command", out)
         self.each(scenario)
-        done = subprocess.run([sys.executable, "-m", "moirai.chat", "--url", "http://127.0.0.1:9", "--list"],
-                              capture_output=True, text=True, cwd=ROOT, timeout=60)
+        with tempfile.TemporaryDirectory(prefix="mn-", dir="/tmp") as nowhere:
+            done = subprocess.run([sys.executable, "-m", "moirai.chat", "--socket", nowhere + "/s", "--list"],
+                                  capture_output=True, text=True, cwd=ROOT, timeout=60)
         self.assertEqual(done.returncode, 1)
         self.assertIn("cannot reach the gateway", done.stderr)
 
@@ -113,10 +112,7 @@ class ClientTests(unittest.TestCase):
             other = fixture.run({"messages": [{"role": "user", "content": "other"}], "moirai_session_id": "new"})
             code, out, err = run_chat(fixture, ["hello", "/quit"])
             self.assertIn("! release the active", out)    # refused, not retried
-            request = urllib.request.Request(
-                fixture.url + "/v1/moirai/sessions/%s/release" % other["body"]["moirai_session_id"], b"{}",
-                {"Content-Type": "application/json"})
-            urllib.request.urlopen(request).close()
+            fixture.release(other["body"]["moirai_session_id"])
         self.each(scenario)
 
     def test_file_attachments_and_multiline_paste(self):
@@ -134,9 +130,9 @@ class ToolTests(unittest.TestCase):
     """The model's tools run in the client's workspace: the gateway only ever sees the calls and their results."""
 
     def each(self, calls, scenario, env=None):
-        for implementation, transport in COMBOS:
-            with self.subTest(implementation=implementation, transport=transport):
-                fixture = open_fixture(implementation, transport, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)))
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = open_fixture(implementation, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)))
                 try:
                     with tempfile.TemporaryDirectory() as workspace:
                         scenario(fixture, Path(workspace).resolve())
@@ -145,8 +141,7 @@ class ToolTests(unittest.TestCase):
 
     def roles(self, fixture):
         [item] = conversations(fixture)
-        with urllib.request.urlopen(fixture.url + "/v1/moirai/conversations/" + item["id"]) as response:
-            return [m["role"] for m in json.loads(response.read())["messages"]]
+        return roles_of(fixture, item["id"])
 
     def test_the_model_reads_a_file_of_the_workspace_and_answers_from_it(self):
         def scenario(fixture, workspace):
@@ -257,9 +252,9 @@ class ToolTests(unittest.TestCase):
             self.assertIn("[read_file ", out)
             self.assertIn("the secret is 42", out)
             self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "assistant"])
-        for implementation, transport in COMBOS:
-            with self.subTest(implementation=implementation, transport=transport):
-                fixture = open_fixture(implementation, transport, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = open_fixture(implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
                 try:
                     with tempfile.TemporaryDirectory() as workspace:
                         scenario(fixture, Path(workspace).resolve())
@@ -275,15 +270,10 @@ class ToolTests(unittest.TestCase):
         def run():
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
-                with urllib.request.urlopen(fixture.url + "/v1/moirai/approvals") as response:
-                    pending = json.loads(response.read())["approvals"]
+                pending = fixture.native("approval.list")["approvals"]
                 if pending:
                     seen.append(pending[0])
-                    request = urllib.request.Request(
-                        fixture.url + "/v1/moirai/approvals/" + pending[0]["id"],
-                        json.dumps({"decision": decision, "by": "dashboard"}).encode(),
-                        {"Content-Type": "application/json"})
-                    urllib.request.urlopen(request).close()
+                    fixture.native("approval.decide", id=pending[0]["id"], decision=decision, by="dashboard")
                     return
                 time.sleep(0.1)
         thread = threading.Thread(target=run, daemon=True)
@@ -396,9 +386,9 @@ class InstalledLauncherTests(unittest.TestCase):
             (elsewhere / "moirai_chat" / "chat.py").write_text("raise SystemExit('the wrong client')")
             link = elsewhere / "mc"
             link.symlink_to(prefix / "bin" / "moirai-chat")
-            for implementation, transport in COMBOS:
-                with self.subTest(implementation=implementation, transport=transport):
-                    fixture = open_fixture(implementation, transport)
+            for implementation in IMPLEMENTATIONS:
+                with self.subTest(implementation=implementation):
+                    fixture = open_fixture(implementation)
                     try:
                         done = subprocess.run([str(link), *where(fixture), "--model", "fake"],
                                               input="hello\n/quit\n", capture_output=True, text=True,
@@ -413,30 +403,28 @@ class InstalledLauncherTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
-    def test_the_client_is_chosen_by_the_options_the_environment_and_the_default_socket(self):
+    def test_the_client_is_chosen_by_the_option_the_environment_and_the_default_socket(self):
         import argparse
         from unittest import mock
         with tempfile.TemporaryDirectory() as home:
             default = Path(home) / ".moirai" / "run" / "moirai.sock"
             env = {"MYTH_OF_ER_HOME": home}
 
-            def pick(socket=None, url=None, **more):
+            def pick(socket=None, **more):
                 with mock.patch.dict(os.environ, dict(env, **more)):
-                    for name in ("MOIRAI_PATH", "MOIRAI_SOCKET", "MOIRAI_URL"):
+                    for name in ("MOIRAI_PATH", "MOIRAI_SOCKET"):
                         if name not in more:
                             os.environ.pop(name, None)
-                    return chat.choose_client(argparse.Namespace(socket=socket, url=url))
+                    return chat.choose_client(argparse.Namespace(socket=socket))
 
-            self.assertEqual(pick().url, "http://127.0.0.1:8080", "no socket yet: HTTP, as before")
+            with self.assertRaises(chat.GatewayError):
+                pick()    # no socket named and none at the default place: there is no other way to reach a gateway
             default.parent.mkdir(parents=True)
             default.touch()
             self.assertEqual(pick().path, str(default), "the gateway's default socket, once it is there")
-            self.assertEqual(pick(url="http://h:1").url, "http://h:1")
-            self.assertEqual(pick(MOIRAI_URL="http://e:2").url, "http://e:2", "an address in the environment wins")
             self.assertEqual(pick(socket="/s/x.sock").path, "/s/x.sock")
             self.assertEqual(pick(MOIRAI_SOCKET="/s/y.sock").path, "/s/y.sock")
-            self.assertEqual(pick(url="http://h:1", MOIRAI_SOCKET="/s/y.sock").url, "http://h:1", "an option beats a variable")
-
+            self.assertEqual(pick(socket="/s/x.sock", MOIRAI_SOCKET="/s/y.sock").path, "/s/x.sock", "an option beats a variable")
 
     def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
         text = "I think so.\n</think>\n\nThe answer."
@@ -456,7 +444,7 @@ class UnitTests(unittest.TestCase):
 
     def test_the_user_approves_a_tool_once_or_always(self):
         from unittest import mock
-        shown = chat.Chat(chat.Client("http://x"), io.StringIO(), interactive=True)
+        shown = chat.Chat(NativeClient("/nowhere"), io.StringIO(), interactive=True)
         for answer, expected in (("y", "yes"), ("n", "no"), ("", "no"), ("s", "suspend"), ("a", "yes")):
             shown.approved.clear()
             with mock.patch("builtins.input", return_value=answer):
@@ -508,7 +496,7 @@ class UnitTests(unittest.TestCase):
 
     def test_events_are_shown_only_when_asked_for(self):
         out = io.StringIO()
-        shown = chat.Chat(chat.Client("http://x"), out)
+        shown = chat.Chat(NativeClient("/nowhere"), out)
         shown._event("tool_call", {"tool": "clock/now", "arguments": "{}"})
         shown._event("tool_result", {"tool": "clock/now", "ok": True, "seconds": 0.02, "result": "12:00"})
         shown._event("wakeup", {"kind": "timer", "note": "tea", "reply": "Your tea is ready."})
@@ -524,7 +512,7 @@ class UnitTests(unittest.TestCase):
 
     def test_a_compaction_is_told_in_a_line_for_each_step_and_a_summary_not_every_second(self):
         out = io.StringIO()
-        shown = chat.Chat(chat.Client("http://x"), out)
+        shown = chat.Chat(NativeClient("/nowhere"), out)
         runs = {"mode": "runs", "parts": 3, "seconds": 1.0}
         shown._event("compaction_progress", dict(runs, phase="summarizing", part=1, tokens=0))
         shown._event("compaction_progress", dict(runs, phase="summarizing", part=1, tokens=40))   # a repeat: not shown

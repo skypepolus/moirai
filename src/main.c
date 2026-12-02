@@ -45,8 +45,6 @@
 static Coord coord;
 static const Model* default_model;
 static volatile sig_atomic_t stop_requested;
-static char* allowed_origin;
-static char* auth_token;
 static char* config_path;
 static McpRegistry mcp_registry;
 static WakeConfig wake_config;
@@ -207,7 +205,7 @@ static int print_config(const char* path) {
     return 0;
 }
 
-static int load_config(const char* path, char** host, int* port) {
+static int load_config(const char* path) {
     config_path = strdup(path);
     JVal* catalog = load_catalog();
     Buf text = {0};
@@ -406,7 +404,6 @@ static int load_config(const char* path, char** host, int* port) {
         fprintf(stderr, "moirai: invalid timeout or queue setting\n");
         return -1;
     }
-    const JVal* origins = json_get(root, "allowed_origins");
     const JVal* wakeups = json_get(root, "wakeups");
     if (wakeups) {
         size_t orchestrating = 0;
@@ -418,40 +415,17 @@ static int load_config(const char* path, char** host, int* port) {
         }
         wake_enabled = 1;
     }
-    if (origins) {
-        if (origins->type != J_ARR || origins->count != 1 ||
-            origins->items[0]->type != J_STR) {
-            fprintf(stderr, "moirai: C gateway currently requires exactly one allowed origin\n");
-            return -1;
-        }
-        allowed_origin = strdup(origins->items[0]->str);
-    }
+    /* `host`, `port`, `allowed_origins` and `auth_token_env` belong to the proxy, which reads the same file. */
     const char* socket_path = json_str(json_get(root, "socket"));
     if (socket_path && !native_spec) native_spec = strdup(socket_path);
-    const char* env = json_str(json_get(root, "auth_token_env"));
-    if (env) auth_token = getenv(env) ? strdup(getenv(env)) : strdup("");
-    if (!*host) {
-        v = json_str(json_get(root, "host"));
-        *host = strdup(v ? v : "127.0.0.1");
-    }
-    if (!*port) {
-        t = json_get(root, "port");
-        *port = t && t->type == J_NUM ? (int)t->num : 8080;
-    }
-    if (strcmp(*host, "127.0.0.1") && strcmp(*host, "localhost") &&
-        (!env || !auth_token || !auth_token[0] || !allowed_origin)) {
-        fprintf(stderr, "moirai: non-loopback host requires auth_token_env and allowed_origins\n");
-        return -1;
-    }
     return 0;
 }
 
-/* ---- HTTP ------------------------------------------------------------- */
+/* ---- requests (the native protocol turns them into these; there is no HTTP listener) ---- */
 
 typedef struct {
     int fd;
     int alive;
-    const char* origin;
     Buf* capture;              /* the response goes here instead of to fd (a wake-up has no client) */
     void (*on_start)(void*);   /* called when the turn is certain to run */
     void* on_start_context;
@@ -482,24 +456,11 @@ static void write_all(Conn* c, const char* p, size_t n) {
     }
 }
 
-/* A literal, not a pointer: buf_puts takes the length of a literal from sizeof, which for a pointer is 8. */
-#define CORS \
-    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n" \
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-
 static void respond(Conn* c, int status, const char* reason, const char* ctype, const char* body,
                     size_t n) {
     Buf h = {0};
     buf_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n",
                status, reason, ctype, n);
-    if (allowed_origin) {
-        if (c->origin && !strcmp(c->origin, allowed_origin))
-            buf_printf(&h, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", allowed_origin);
-        buf_puts(&h, "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-    } else {
-        buf_puts(&h, CORS);
-    }
     buf_puts(&h, "Connection: close\r\n\r\n");
     write_all(c, h.p, h.n);
     write_all(c, body, n);
@@ -602,6 +563,21 @@ static void on_progress(void* ctx, const char* fields, size_t n) {
 
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
+    if (is_control == 2) {
+        if (r->stream && !r->hold) {
+            Buf b = {0};
+            buf_puts(&b, ": moirai-warning ");
+            json_put_string(&b, s, n);
+            buf_puts(&b, "\n\n");
+            write_all(r->conn, b.p, b.n);
+            buf_free(&b);
+        } else {
+            buf_puts(&r->text, "\n[Memory warning: ");
+            buf_put(&r->text, s, n);
+            buf_puts(&r->text, "]\n");
+        }
+        return;
+    }
     if (r->qwen && qwen_frame_piece(&r->frame, is_control, s, n)) return;
     if (is_control && n == 11 && !memcmp(s, "<tool_call>", 11)) {
         r->tool_state = 1;
@@ -1443,18 +1419,6 @@ static void tool_call_json(Buf* out, Reply* reply, int indexed) {
     buf_puts(out, "}}");
 }
 
-static int token_equal(const char* a, const char* b) {
-    size_t an = strlen(a), bn = strlen(b);
-    unsigned char diff = (unsigned char)(an ^ bn);
-    size_t n = an > bn ? an : bn;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char ac = i < an ? (unsigned char)a[i] : 0;
-        unsigned char bc = i < bn ? (unsigned char)b[i] : 0;
-        diff |= (unsigned char)(ac ^ bc);
-    }
-    return diff == 0;
-}
-
 /* Returns the text of one message's content: a string, or its parts (message_text of moirai/server.py).
  * With `pictures`, an image_url part (a base64 data URL) is a marker (images.h). NULL, with the reason in
  * *why, when a part is not allowed. */
@@ -2122,10 +2086,6 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         Buf head = {0};
         buf_puts(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                         "Cache-Control: no-cache\r\n");
-        if (allowed_origin && c->origin && !strcmp(c->origin, allowed_origin))
-            buf_printf(&head, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n",
-                       allowed_origin);
-        if (!allowed_origin) buf_puts(&head, CORS);
         if (managed)
             buf_printf(&head, "X-Moirai-Session-Id: %s\r\n", managed);
         buf_puts(&head, "Connection: close\r\n\r\n");
@@ -2461,65 +2421,6 @@ static void handle_models(Conn* c) {
 
 
 
-/* Reads one request; returns 0 and the body in *body, or an HTTP status. */
-static int read_request(int fd, char* method, size_t mlen, char* path, size_t plen, Buf* in,
-                        size_t* body_at, size_t* body_len, char** origin,
-                        char** authorization) {
-    size_t head_end = 0;
-    char tmp[4096];
-    for (;;) {
-        if (in->n >= 4) {
-            const char* e = strstr(in->p, "\r\n\r\n");
-            if (e) {
-                head_end = (size_t)(e - in->p) + 4;
-                break;
-            }
-        }
-        if (in->n > MAX_HEADER) return 431;
-        ssize_t r = read(fd, tmp, sizeof tmp);
-        if (r <= 0) return -1;
-        buf_put(in, tmp, (size_t)r);
-    }
-    char* line_end = strstr(in->p, "\r\n");
-    char target[1024];
-    char proto[16];
-    *line_end = '\0';
-    if (sscanf(in->p, "%15s %1023s %15s", method, target, proto) != 3) return 400;
-    (void)mlen;
-    snprintf(path, plen, "%s", target);
-    char* q = strchr(path, '?');
-    if (q) *q = '\0';
-    size_t clen = 0;
-    int chunked = 0;
-    for (char* h = line_end + 2; h < in->p + head_end - 2;) {
-        char* eol = strstr(h, "\r\n");
-        if (strncasecmp(h, "origin:", 7) == 0) {
-            char* value = h + 7;
-            while (value < eol && (*value == ' ' || *value == '\t')) value++;
-            *origin = strndup(value, (size_t)(eol - value));
-        }
-        if (strncasecmp(h, "authorization:", 14) == 0) {
-            char* value = h + 14;
-            while (value < eol && (*value == ' ' || *value == '\t')) value++;
-            *authorization = strndup(value, (size_t)(eol - value));
-        }
-        *eol = '\0';
-        if (strncasecmp(h, "content-length:", 15) == 0) clen = (size_t)strtoull(h + 15, NULL, 10);
-        if (strncasecmp(h, "transfer-encoding:", 18) == 0 && strcasestr(h + 18, "chunked")) chunked = 1;
-        h = eol + 2;
-    }
-    if (chunked) return 411;
-    if (clen > MAX_BODY) return 413;
-    while (in->n < head_end + clen) {
-        ssize_t r = read(fd, tmp, sizeof tmp);
-        if (r <= 0) return -1;
-        buf_put(in, tmp, (size_t)r);
-    }
-    *body_at = head_end;
-    *body_len = clen;
-    return 0;
-}
-
 /* ---- wake-ups ---- */
 
 static void wake_turn_started(void* context) {
@@ -2546,7 +2447,7 @@ static int deliver_wake(void* context, const WakeEntry* entry, const char* messa
     buf_printf(&body, ",\"moirai_session_id\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":", entry->conversation);
     json_put_string(&body, message, strlen(message));
     buf_puts(&body, "}]}");
-    Conn conn = {-1, 1, NULL, &response, wake_turn_started, outcome, 1, NULL, NULL, 0};
+    Conn conn = {-1, 1, &response, wake_turn_started, outcome, 1, NULL, NULL, 0};
     handle_chat(&conn, body.p, body.n);
     buf_free(&body);
     int status = response.p && !strncmp(response.p, "HTTP/1.1 ", 9) ? atoi(response.p + 9) : 0;
@@ -2574,13 +2475,8 @@ static int deliver_wake(void* context, const WakeEntry* entry, const char* messa
 
 /* GET /v1/moirai/events: server-sent events; ?conversation=ID follows one conversation (see events.h). `request_line`
  * is the request's first line ("GET /v1/moirai/events?conversation=ID HTTP/1.1"), which keeps the query. */
-/* GET /v1/moirai/conversations[?limit=N] and /v1/moirai/conversations/<ID> (see conversations.h). A web page's request
- * is refused unless its origin was allowed: the history is private, and a page can reach a local gateway. */
+/* GET /v1/moirai/conversations[?limit=N] and /v1/moirai/conversations/<ID> (see conversations.h). */
 static void handle_conversations(Conn* c, const char* path, const char* request_line) {
-    if (c->origin && (!allowed_origin || strcmp(c->origin, allowed_origin))) {
-        respond_error(c, 403, "Forbidden", "conversations are not served to a browser page whose origin is not allowed");
-        return;
-    }
     const char* active = coord_managed_id(&coord);
     const char* root = coord.ownership_root ? coord.ownership_root : "";
     Buf b = {0};
@@ -2601,14 +2497,9 @@ static void handle_conversations(Conn* c, const char* path, const char* request_
 }
 
 /* /v1/moirai/approvals (see approvals.h): a client's questions about its tool calls, and the answers. `body` is the
- * request's body for a POST. A web page's request is refused unless its origin was allowed: an answer lets a command run
- * on the client's machine. */
+ * request's body for a POST. */
 static void handle_approvals(Conn* c, const char* method, const char* path, const char* request_line,
                              const char* body, size_t body_n) {
-    if (c->origin && (!allowed_origin || strcmp(c->origin, allowed_origin))) {
-        respond_error(c, 403, "Forbidden", "approvals are not served to a browser page whose origin is not allowed");
-        return;
-    }
     static const char base[] = "/v1/moirai/approvals";
     const char* id = path[sizeof base - 1] == '/' ? path + sizeof base : NULL;
     Buf b = {0};
@@ -2688,7 +2579,6 @@ static void handle_events(Conn* c, const char* request_line) {
     Buf head = {0};
     buf_puts(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                     "Connection: close\r\n");
-    buf_puts(&head, CORS);
     buf_puts(&head, "\r\n: moirai events\n\n");
     write_all(c, head.p, head.n);
     buf_free(&head);
@@ -2856,7 +2746,7 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
 
 void host_request(const char* method, const char* target, const char* body, size_t body_n, int native, HostSink sink,
                   void* context) {
-    Conn c = {-1, 1, NULL, NULL, NULL, NULL, 0, sink, context, native};
+    Conn c = {-1, 1, NULL, NULL, NULL, 0, sink, context, native};
     char path[1024];
     size_t plen = strcspn(target, "?");
     if (plen >= sizeof path) plen = sizeof path - 1;
@@ -2891,48 +2781,6 @@ void host_note_disconnect(void) { coord_note_disconnect_drained(&coord); }
 
 const char* host_ownership_root(void) { return coord.ownership_root ? coord.ownership_root : ""; }
 
-static void* serve(void* arg) {
-    Conn c = {(int)(intptr_t)arg, 1, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0};
-    Buf in = {0};
-    char method[16] = "", path[1024] = "";
-    size_t at = 0, len = 0;
-    char* origin = NULL;
-    char* authorization = NULL;
-    int rc = read_request(c.fd, method, sizeof method, path, sizeof path, &in, &at, &len,
-                          &origin, &authorization);
-    c.origin = origin;
-    if (allowed_origin && origin && strcmp(origin, allowed_origin)) {
-        respond_error(&c, 403, "Forbidden", "origin is not allowed");
-        goto done;
-    }
-    if (auth_token) {
-        Str prefix = STR("Bearer ");
-        if (!authorization || strncmp(authorization, prefix.p, prefix.n) ||
-            !token_equal(authorization + prefix.n, auth_token)) {
-            respond_error(&c, authorization ? 403 : 401,
-                          authorization ? "Forbidden" : "Unauthorized",
-                          authorization ? "invalid bearer token"
-                                        : "bearer authentication required");
-            goto done;
-        }
-    }
-    if (rc == 400) respond_error(&c, 400, "Bad Request", "bad request");
-    else if (rc == 411) respond_error(&c, 411, "Length Required", "chunked bodies are not supported");
-    else if (rc == 413) respond_error(&c, 413, "Payload Too Large", "request too large");
-    else if (rc == 431) respond_error(&c, 431, "Request Header Fields Too Large", "headers too large");
-    else if (rc == 0) {
-        size_t plen = strlen(path);
-        while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
-        route(&c, method, path, plen, in.p, in.p + at, len);
-    }
-done:
-    free(origin);
-    free(authorization);
-    buf_free(&in);
-    close(c.fd);
-    return NULL;
-}
-
 static void on_signal(int sig) {
     (void)sig;
     stop_requested = 1;
@@ -2940,15 +2788,13 @@ static void on_signal(int sig) {
 }
 
 #define GATEWAY_USAGE \
-    "usage: %s --config FILE [--host ADDR] [--port N] [--socket [PATH]] [--check-config|--print-config]\n" \
+    "usage: %s --config FILE [--socket PATH] [--check-config|--print-config]\n" \
     "       %s --list-models|--discover [--prefix DIR]\n" \
     "       %s --config FILE --gc-sessions [--delete] [--min-age-days N] [--other-ownership-root DIR]\n"
 
 int main(int argc, char** argv) {
     const char* config = NULL;
     int check_config = 0, show_config = 0;
-    char* host = NULL;
-    int port = 0;
     const char* prefix = NULL;
     int list_models = 0, discover = 0, gc_sessions = 0, gc_remove = 0, min_age_days = 1;
     const char* gc_roots[9];
@@ -2963,9 +2809,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--min-age-days") && i + 1 < argc) min_age_days = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--other-ownership-root") && i + 1 < argc &&
                  ngc_roots < sizeof gc_roots / sizeof *gc_roots) gc_roots[ngc_roots++] = expand(argv[++i]);
-        else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = strdup(argv[++i]);
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--socket")) native_spec = strdup(i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "default");
+        else if (!strcmp(argv[i], "--socket") && i + 1 < argc) native_spec = strdup(argv[++i]);
         else if (!strcmp(argv[i], "--check-config")) check_config = 1;
         else if (!strcmp(argv[i], "--print-config")) show_config = 1;
         else {
@@ -2996,7 +2840,7 @@ int main(int argc, char** argv) {
     pthread_cond_init(&coord.admission_cond, NULL);
     coord.conversation_fd = -1;
     coord.owner_fd = -1;
-    if (load_config(config, &host, &port) != 0) return 1;
+    if (load_config(config) != 0) return 1;
     if (check_config) {
         printf("configuration is valid: %s\n", config);
         return 0;
@@ -3018,22 +2862,9 @@ int main(int argc, char** argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
-        bind(ls, (struct sockaddr*)&addr, sizeof addr) != 0 || listen(ls, 16) != 0) {
-        fprintf(stderr, "moirai: cannot listen on %s:%d: %s\n", host, port, strerror(errno));
-        return 1;
-    }
-    fprintf(stderr, "moirai: listening on http://%s:%d/v1\n", host, port);
-    if (native_spec) {    /* the native protocol, beside the HTTP endpoints */
+    {    /* the native protocol: the gateway's only interface */
         char* path = NULL;
-        if (!strcmp(native_spec, "default")) {
+        if (!native_spec || !strcmp(native_spec, "default")) {
             char why[256] = "";
             char* root = settings_moirai_root(why, sizeof why);
             if (root) {
@@ -3058,16 +2889,7 @@ int main(int argc, char** argv) {
     if (wake_enabled && !wake_scheduler_start(&wake_config, deliver_wake, NULL, &stop_requested))
         fprintf(stderr, "moirai: cannot start the wake-up scheduler\n");
 
-    while (!stop_requested) {
-        struct pollfd pfd = {ls, POLLIN, 0};
-        if (poll(&pfd, 1, 500) <= 0) continue;
-        int fd = accept(ls, NULL, NULL);
-        if (fd < 0) continue;
-        pthread_t t;
-        if (pthread_create(&t, NULL, serve, (void*)(intptr_t)fd) == 0) pthread_detach(t);
-        else close(fd);
-    }
-    close(ls);
+    while (!stop_requested) poll(NULL, 0, 500);
     native_stop();
     {
         const char* open_conversation = coord_managed_id(&coord);

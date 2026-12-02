@@ -5,8 +5,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-import urllib.error
-import urllib.request
 
 from tests.test_parity import GatewayFixture
 
@@ -53,15 +51,6 @@ class ManagedClientToolTests(unittest.TestCase):
     def frames(fixture):
         return [bytes.fromhex(state["input_frames"]) for state in fixture.state()]
 
-    @staticmethod
-    def post(fixture, path):
-        request = urllib.request.Request(fixture.url + path, b"{}", {"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request) as response:
-                return response.status
-        except urllib.error.HTTPError as error:
-            return error.code
-
     def test_a_tool_round_and_a_follow_up_go_to_the_live_session(self):
         def scenario(fixture, model):
             session, call = self.first(fixture, model)
@@ -91,7 +80,7 @@ class ManagedClientToolTests(unittest.TestCase):
     def test_a_released_conversation_is_written_again_into_a_new_engine_session(self):
         def scenario(fixture, model):
             session, call = self.first(fixture, model)
-            self.assertEqual(self.post(fixture, "/v1/moirai/sessions/%s/release" % session), 200)
+            fixture.release(session)
             answer = self.results(fixture, model, session, call)
             self.assertEqual(answer["status"], 200, answer)
             text = answer["body"]["choices"][0]["message"]["content"]
@@ -113,7 +102,7 @@ class ManagedClientToolTests(unittest.TestCase):
     def test_a_conversation_that_waits_for_its_results_can_be_suspended_and_goes_on(self):
         def scenario(fixture, model):
             session, call = self.first(fixture, model)
-            self.assertEqual(self.post(fixture, "/v1/moirai/sessions/%s/suspend" % session), 200)
+            self.assertTrue(fixture.native("conversation.suspend", id=session)["ok"])
             self.assertEqual(fixture.state(), [])
             answer = self.results(fixture, model, session, call)
             self.assertEqual(answer["status"], 200, answer)
@@ -150,7 +139,7 @@ class ManagedClientToolTests(unittest.TestCase):
                     try:
                         session, call = self.first(fixture, model)
                         if release:    # a new engine session reads the record
-                            self.post(fixture, "/v1/moirai/sessions/%s/release" % session)
+                            fixture.release(session)
                         answer = self.results(fixture, model, session, call)
                         text = answer["body"]["choices"][0]["message"]["content"].replace(call["id"], "<call>")
                         frames = [frame.replace(call["id"].encode(), b"<call>") for frame in self.frames(fixture)]
@@ -211,7 +200,7 @@ class ManagedClientToolTests(unittest.TestCase):
                                                               "MOIRAI_DEFAULT_SYSTEM_FILE": str(prompt)})
                     try:
                         session, call = self.first(fixture, model)
-                        self.post(fixture, "/v1/moirai/sessions/%s/release" % session)    # written again, whole
+                        fixture.release(session)    # written again, whole
                         answer = self.results(fixture, model, session, call)
                         text = answer["body"]["choices"][0]["message"]["content"]
                         self.assertLess(text.index("Answer in French."), text.index("You may call only the listed tools"))

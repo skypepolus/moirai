@@ -60,9 +60,7 @@ def request(url, payload):
 def release(fixture, result):
     session_id = result.get("response", {}).get("moirai_session_id")
     if session_id:
-        urllib.request.urlopen(urllib.request.Request(
-            fixture.url + "/v1/moirai/sessions/" + session_id + "/release",
-            b"{}", {"Content-Type": "application/json"}), timeout=30).close()
+        fixture.release(session_id)
 
 
 def workload(fixture, name, iteration):
@@ -148,8 +146,7 @@ def workload(fixture, name, iteration):
         response.close()
         for _ in range(100):
             try:
-                metrics = json.load(urllib.request.urlopen(
-                    fixture.url + "/v1/moirai/metrics", timeout=2))["metrics"]
+                metrics = fixture.native("metrics")["metrics"]
                 if not metrics.get("active_generations"):
                     break
             except Exception:
@@ -215,7 +212,7 @@ def main():
                 fixture.process = subprocess.Popen(
                     fixture.launch + [
                         "--config", str(fixture.config_path),
-                        "--port", str(fixture.port)],
+                        "--socket", fixture.socket],
                     cwd=ROOT, env=allocator_env,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 fixture._wait_ready()

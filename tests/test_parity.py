@@ -20,6 +20,9 @@ import unittest
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from moirai.native_wire import Exchange, Gateway, Unavailable  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = ROOT / "tests" / "fake_moirae.py"
@@ -53,7 +56,7 @@ SCENARIOS = [
 class GatewayFixture:
     def __init__(self, implementation, env=None, chat_template=None, mcp=False,
                  session_root=None, compaction=None, templates=(), mcp_tools=("echo",),
-                 compaction_template=None, roots=True, native=False):
+                 compaction_template=None, roots=True, native=True, proxy_args=()):
         """`roots=False` leaves session_root and ownership_root out of the configuration, so the gateway
         takes them from MOIRAE_PATH and MOIRAI_PATH (and the fake engine from FAKE_MOIRAE_ROOT, as given)."""
         self.implementation = implementation
@@ -129,12 +132,6 @@ class GatewayFixture:
             config["models"]["t-" + template] = dict(model, chat_template=template)
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
-        if implementation == "proxy":    # the Python gateway with its native socket, and the OpenAI proxy on it
-            implementation = "python"
-            native = True
-            self.proxied = True
-        else:
-            self.proxied = False
         if implementation == "python":
             launch = [sys.executable, "-m", "moirai"]
         elif implementation == "c":
@@ -143,24 +140,22 @@ class GatewayFixture:
             launch = [str(C_GATEWAY)]
         else:
             raise AssertionError("unknown implementation")
-        self.command = launch + ["--config", str(config_path), "--port", str(port)]
-        self.socket = self.socket_directory = None
-        if native:    # the native protocol (NATIVE_PROTOCOL.md), served by both gateways
-            self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")    # a short path: a socket's is limited
-            self.socket = os.path.join(self.socket_directory, "s")
-            self.command += ["--socket", self.socket]
+        # The gateway has no HTTP: it serves the native protocol on a socket (a short path: a socket's is limited), and an
+        # OpenAI proxy in front of it is what `url` is. `native()` talks to the gateway itself.
+        self.socket_directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")
+        self.socket = os.path.join(self.socket_directory, "s")
+        self.command = launch + ["--config", str(config_path), "--socket", self.socket]
         self.process = subprocess.Popen(
             self.command, cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE)
         self.launch = launch
         self.config_path = config_path
-        self.port = port
-        self.url = "http://127.0.0.1:%d" % port
         self.proxy = None
+        self.proxy_args = tuple(proxy_args)
+        self.gateway = Gateway(self.socket)
         try:
             self._wait_ready()
-            if self.proxied:
-                self._start_proxy()
+            self._start_proxy()
         except AssertionError:
             if self.proxy:
                 self.proxy.terminate()
@@ -168,44 +163,68 @@ class GatewayFixture:
             self.process.stderr.close()
             self.process.wait(timeout=30)
             self.directory.cleanup()
-            if self.socket_directory:
-                shutil.rmtree(self.socket_directory, ignore_errors=True)
+            shutil.rmtree(self.socket_directory, ignore_errors=True)
             raise
 
     def _start_proxy(self):
-        """Serves the OpenAI endpoints from the proxy: `url` is the proxy's from here on (`gateway_url` the gateway's)."""
+        """The OpenAI proxy in front of the gateway: unmanaged unless `proxy_args` say otherwise, so that a request is the
+        plain turn it was before the gateway lost its HTTP."""
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+            self.port = sock.getsockname()[1]
+        self.url = "http://127.0.0.1:%d" % self.port
+        args = self.proxy_args or ("--stateless", "unmanaged")
         self.proxy = subprocess.Popen(
-            [sys.executable, "-m", "moirai.proxy", "--socket", self.socket, "--port", str(port)], cwd=ROOT, env=self.env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.gateway_url, self.url = self.url, "http://127.0.0.1:%d" % port
-        self._wait_ready()
+            [sys.executable, "-m", "moirai.proxy", "--socket", self.socket, "--port", str(self.port), *args], cwd=ROOT,
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                return
+            except OSError:
+                if self.proxy.poll() is not None:
+                    raise AssertionError("the proxy exited")
+                time.sleep(0.05)
+        raise AssertionError("the proxy did not start")
 
     def _wait_ready(self):
-        for _ in range(100):
+        for _ in range(200):
             if self.process.poll() is not None:
                 detail = self.process.stderr.read().decode("utf-8", "replace")
                 raise AssertionError("%s gateway exited: %s" % (
                     self.implementation, detail))
             try:
-                urllib.request.urlopen(self.url + "/health", timeout=1).close()
-                return
-            except OSError:
-                time.sleep(0.05)
+                if self.gateway.unary({"op": "hello"}).get("ok"):
+                    return
+            except (Unavailable, OSError):
+                pass
+            time.sleep(0.05)
         raise AssertionError("%s gateway did not start" % self.implementation)
+
+    def native(self, op, **fields):
+        """The gateway's own reply to a unary operation of the native protocol (the frame, `ok` and all)."""
+        return self.gateway.unary(dict(fields, op=op))
+
+    def stream(self, op, **fields):
+        """An Exchange for a streaming operation (`turn`, `events.subscribe`, `approval.request`): read its frames with
+        `frame()`, and `close()` it."""
+        return Exchange(self.socket, dict({"v": 1}, **dict(fields, op=op)))
+
+    def release(self, session_id):
+        reply = self.native("conversation.release", id=session_id)
+        assert reply.get("ok"), reply
+        return reply
 
     def restart(self, implementation=None):
         """Stops the gateway and starts it again on the same configuration and state, as the other
-        implementation when one is named."""
+        implementation when one is named. The proxy stays: it finds the gateway again by its socket."""
         self.process.stderr.close()
         self.process.terminate()
         self.process.wait(timeout=30)
         if implementation:
             self.implementation = implementation
             self.launch = [sys.executable, "-m", "moirai"] if implementation == "python" else [str(C_GATEWAY)]
-            self.command = self.launch + ["--config", str(self.config_path), "--port", str(self.port)]
+            self.command = self.launch + ["--config", str(self.config_path), "--socket", self.socket]
         self.process = subprocess.Popen(
             self.command, cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self._wait_ready()
@@ -219,8 +238,7 @@ class GatewayFixture:
         self.process.terminate()
         self.process.wait(timeout=30)
         self.directory.cleanup()
-        if self.socket_directory:
-            shutil.rmtree(self.socket_directory, ignore_errors=True)
+        shutil.rmtree(self.socket_directory, ignore_errors=True)
 
     def run(self, payload):
         body = dict(payload)
@@ -391,15 +409,24 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(c["body"]["error"]["code"], "context_length_exceeded")
 
     def test_a_streamed_prompt_that_does_not_fit_reports_the_code(self):
-        payload = {"stream": True, "messages": [{"role": "user", "content": "word " * 200}]}
         for implementation in ("python", "c"):
             fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_MAX_PROMPT": "300"})
             try:
-                result = fixture.run(payload)
-                errors = [chunk["error"] for chunk in result["body"]
-                          if isinstance(chunk, dict) and "error" in chunk]
+                exchange = fixture.stream("turn", input={"role": "user", "content": "word " * 200})
+                try:
+                    frames = []
+                    while True:
+                        frame = exchange.frame()
+                        if frame is None:
+                            break
+                        frames.append(frame)
+                finally:
+                    exchange.close()
+                errors = [frame["error"] for frame in frames if frame.get("event") == "error"]
                 self.assertEqual([error.get("code") for error in errors],
-                                 ["context_length_exceeded"], (implementation, result))
+                                 ["context_length_exceeded"], (implementation, frames))
+                result = fixture.run({"stream": True, "messages": [{"role": "user", "content": "word " * 200}]})
+                self.assertEqual(result["status"], 400, (implementation, result))
             finally:
                 fixture.close()
 
@@ -629,7 +656,6 @@ class ParityTests(unittest.TestCase):
             with self.subTest(request=bad[index]):
                 self.assertEqual(results["python", index], results["c", index])
                 self.assertEqual(results["c", index]["status"], 400)
-                self.assertTrue(results["c", index]["body"]["error"]["message"].startswith("bad request: "))
         self.assertEqual((results["python", "granite"], results["c", "granite"]), (200, 200))
 
     def test_qwen3_5_goes_on_in_the_live_session_and_starts_over_for_another_effort(self):
@@ -1201,9 +1227,7 @@ class ParityTests(unittest.TestCase):
                 self.assertEqual(result["status"], 200, result)
                 session = result["body"]["moirai_session_id"]
                 ids.append(session)
-                released = urllib.request.Request(
-                    "%s/v1/moirai/sessions/%s/release" % (fixture.url, session), b"", method="POST")
-                urllib.request.urlopen(released, timeout=30).close()
+                fixture.release(session)
             self.assertEqual(len(set(ids)), len(ids))
             ownership = fixture.root / "ownership"
             for number, session in enumerate(ids):
@@ -1219,16 +1243,25 @@ class ParityTests(unittest.TestCase):
         """The client used to get no ID, and every later request failed with 409."""
         fixture = GatewayFixture("c", {"FAKE_MOIRAE_REPLY_FAIL": "1"})
         try:
-            payload = {"model": "granite", "moirai_session_id": "new",
-                       "messages": [{"role": "user", "content": "hello"}]}
-            failed = fixture.run(payload)
-            self.assertEqual(failed["status"], 502, failed)
-            session = failed["body"]["error"]["moirai_session_id"]
+            def attempt(conversation):
+                exchange = fixture.stream("turn", conversation=conversation, model="granite",
+                                          input={"role": "user", "content": "hello"})
+                try:
+                    frames = []
+                    while True:
+                        frame = exchange.frame()
+                        if frame is None or frame.get("event") in ("end", "error"):
+                            return frames + [frame]
+                        frames.append(frame)
+                finally:
+                    exchange.close()
+            frames = attempt("new")
+            self.assertEqual(frames[0]["event"], "started", frames)
+            self.assertEqual(frames[-1]["error"]["code"], "engine_failed", frames)
+            session = frames[0]["conversation"]
             self.assertRegex(session, r"^[0-9A-F]{16}$")
-            released = urllib.request.Request(
-                "%s/v1/moirai/sessions/%s/release" % (fixture.url, session), b"", method="POST")
-            urllib.request.urlopen(released, timeout=30).close()
-            self.assertEqual(fixture.run(payload)["status"], 502)  # not 409
+            fixture.release(session)
+            self.assertEqual(attempt("new")[-1]["error"]["code"], "engine_failed")  # not conflict
         finally:
             fixture.close()
 

@@ -2457,7 +2457,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                                 structured_history, s && s->call_id[0] ? s->call_id : "call_1", &prompt);
         if (did_compact) {
             note_progress(c, "reading", -1);
-            emit(ctx, 0, COMPACTION_WARNING, sizeof COMPACTION_WARNING - 1);
+            emit(ctx, 2, COMPACTION_WARNING_MESSAGE, sizeof COMPACTION_WARNING_MESSAGE - 1);    /* 2: a warning, not text */
         }
         if (s) {
             int sent = session_send(c, s, &prompt, raw, err, errlen);

@@ -4,8 +4,6 @@ reads only what came after it)."""
 import json
 import shutil
 import unittest
-import urllib.error
-import urllib.request
 
 from tests.test_parity import GatewayFixture
 
@@ -13,9 +11,7 @@ IMPLEMENTATIONS = ("python", "c")
 
 
 def release(fixture, session):
-    request = urllib.request.Request(fixture.url + "/v1/moirai/sessions/%s/release" % session, b"{}",
-                                     {"Content-Type": "application/json"})
-    urllib.request.urlopen(request).close()
+    return fixture.native("conversation.release", id=session)
 
 
 def engines(fixture):
@@ -92,10 +88,7 @@ class SwitchTests(unittest.TestCase):
             [engine] = engines(fixture)
             failed, _ = self.turn(fixture, "this one fails", session)
             self.assertNotEqual(failed["status"], 200)
-            try:
-                release(fixture, session)
-            except urllib.error.HTTPError:
-                pass    # the Python gateway holds the interrupted conversation until it is handled
+            release(fixture, session)    # the Python gateway may hold the interrupted conversation until it is handled
             if fixture.implementation == "python":
                 return
             reply, again = self.turn(fixture, "after the failure", session)
