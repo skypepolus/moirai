@@ -12,6 +12,13 @@
   the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
   gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
 
+### Changed (the Qwen3.8 engine bounds its cache file on disk)
+
+- **`moirae_kv_release_tail`**: at each checkpoint and when it resumes, the Qwen3.8 backend punches out the part of the cache
+  file that lies beyond the checkpoint's positions when it takes more than 256 MiB more disk than they need, and says so.
+  A live run once found caches of 8 to 16 GiB for 22,000 tokens (1.3 GiB when sparse) that pushed the others out of the 32 GiB
+  limit; not reproduced since, see root `TODO.md` item 13. `make test_kv_cache_limit`; `make test_qwen3_5_checkpoint`.
+
 ### Added (the proxy keeps its chats across a restart)
 
 - **`moirai.proxy` writes its fingerprints, and the conversation it left open, to `proxy-mapping.json`** beside the
