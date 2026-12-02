@@ -235,15 +235,26 @@ its first client, and it works against either gateway (`TEST_PROXY_GATEWAY=c` ru
 gateway) is an OpenAI-compatible HTTP server in front of the native socket above. It is the program that listens on the
 network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, errors and HTTP statuses), `--auth-token-env`,
 `--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway's
-`host`, `port`, `allowed_origins`, `auth_token_env` and `socket`. It serves `POST /v1/chat/completions`, `GET /v1/models`,
+`host`, `port`, `allowed_origins`, `auth_token_env`, `socket` and `stateless`. It serves `POST /v1/chat/completions`, `GET /v1/models`,
 `/health` (503 when the gateway is gone) and `/ready`; the gateway's conversation, event, approval and metrics endpoints are
 **not** passed on (they reveal the history; `moirai-chat` and the dashboard are to use the socket for them).
 
-This first version maps every request to one **unmanaged** native turn (`messages[:-1]` as the history, the last message, or
-the run of tool messages at the end, as the input), which is what the gateway's plain request is, so a client that replays
-its transcript is served as before; `moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and
-in `X-Moirai-Session-Id` as on the gateway. Mapping stateless requests onto managed conversations and filtering what a client
-replays come next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a
+`moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and in `X-Moirai-Session-Id` as on the
+gateway. Any other request replays its transcript, and `--stateless` (or `"stateless"` in the configuration) says what
+becomes of it. `unmanaged` (the default for now) runs one **unmanaged** native turn (`messages[:-1]` as the history, the last
+message, or the run of tool messages at the end, as the input), which is what the gateway's plain request is. `managed` maps
+it onto a managed conversation, so that a client that knows nothing of sessions gets the conversation record, compaction,
+memory and the checkpointed resume: the proxy fingerprints (model, then each message) the transcript it sent to a
+conversation and the reply it got, and a request whose earlier messages match continues that conversation with only its
+new tail and `expect_messages`; otherwise it starts a `new` conversation seeded with the transcript (`history`; a tool
+result that has no conversation to continue is not seeded); and when the gateway refuses either (a conversation that
+changed, a restart, a model that cannot take a seed, a conversation open elsewhere) it runs the request unmanaged as it
+did. A reply's reasoning and surrounding blank space do not matter to the match, and a fingerprint is used once, so a
+regenerated or edited request starts a conversation of its own. The gateway holds one conversation open: the proxy
+releases the one it left before it uses another (never one that is answering), and answers `429` with `Retry-After` when
+another chat's reply is in progress; a managed reply has `X-Moirai-Session-Id`. Because a managed conversation adds the
+gateway's default system prompt and runs its memory and MCP tools, replies can differ from an unmanaged turn, which is why it
+is opt-in until it has run against a real model. Filtering what a client replays comes next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a
 `chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
 finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by

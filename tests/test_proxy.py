@@ -15,6 +15,7 @@ import unittest
 import urllib.error
 import urllib.request
 
+from moirai.proxy import Gateway
 from tests.test_parity import SCENARIOS, GatewayFixture, ROOT, _data_url, _png
 
 CALL = "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
@@ -70,6 +71,8 @@ class Stack:
     """A gateway with a native socket and a proxy on it."""
 
     def __init__(self, test, env=None, proxy_args=(), proxy_env=None, **options):
+        proxy_args = tuple(proxy_args) or (("--stateless", os.environ["TEST_PROXY_STATELESS"])
+                                           if os.environ.get("TEST_PROXY_STATELESS") else ())
         self.fixture = GatewayFixture(os.environ.get("TEST_PROXY_GATEWAY", "python"), env or {}, native=True, **options)
         test.addCleanup(self.fixture.close)
         self.proxy = self.start(self.fixture.socket, proxy_args, proxy_env)
@@ -296,6 +299,128 @@ class ProxyTests(unittest.TestCase):
                                                                      {"messages": [{"role": "user", "content": "hi"}]})):
             with self.subTest(path=path):
                 self.assertEqual(http_call(url, path, body)[0], 503)
+
+
+class StatelessTests(unittest.TestCase):
+    """`--stateless managed`: a client that replays its transcript is served from managed conversations."""
+
+    def stack(self, env=None):
+        stack = Stack(self, env, proxy_args=("--stateless", "managed"))
+        stack.gateway = Gateway(stack.fixture.socket)
+        return stack
+
+    @staticmethod
+    def ask(stack, messages, stream=False, **extra):
+        """(the assistant message, the conversation the proxy used or None)."""
+        body = dict({"model": "qwen", "messages": messages, "stream": stream}, **extra)
+        if not stream:
+            status, headers, raw = http_call(stack.url, "/v1/chat/completions", body)
+            assert status == 200, raw
+            return json.loads(raw)["choices"][0]["message"], headers.get("X-Moirai-Session-Id")
+        connection = http.client.HTTPConnection("127.0.0.1", int(stack.url.rsplit(":", 1)[1]), timeout=30)
+        connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        assert response.status == 200, response.read()
+        deltas = [json.loads(line[6:])["choices"][0]["delta"] for line in response.read().decode().splitlines()
+                  if line.startswith("data: {")]
+        connection.close()
+        return ({"role": "assistant", "content": "".join(d.get("content", "") for d in deltas)},
+                response.getheader("X-Moirai-Session-Id"))
+
+    @staticmethod
+    def conversations(stack):
+        listing = stack.gateway.unary({"op": "conversation.list"})
+        return {item["id"]: item["messages"] for item in listing["conversations"]}
+
+    def test_a_transcript_continues_its_conversation(self):
+        stack = self.stack()
+        transcript = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "one"}]
+        reply, session = self.ask(stack, transcript)
+        self.assertRegex(session, "^[0-9A-F]{16}$")
+        for index, (stream, text) in enumerate(((False, "two"), (True, "three"), (False, "four"))):
+            transcript += [reply, {"role": "user", "content": text}]
+            reply, again = self.ask(stack, transcript, stream)
+            self.assertEqual(again, session, "step %d" % index)
+        counts = self.conversations(stack)
+        self.assertEqual(list(counts), [session], "one conversation, not one per request")
+        self.assertEqual(counts[session], 9, "the system message, then each request added its tail and the reply, and no earlier message again")
+
+    def test_a_reply_sent_back_without_its_reasoning_still_continues(self):
+        stack = self.stack()
+        transcript = [{"role": "user", "content": "one"}]
+        reply, session = self.ask(stack, transcript)
+        stripped = {"role": "assistant", "content": reply["content"].rsplit("</think>", 1)[-1].strip() + "\n"}
+        reply, again = self.ask(stack, transcript + [stripped, {"role": "user", "content": "two"}])
+        self.assertEqual(again, session)
+
+    def test_a_changed_transcript_starts_a_conversation_seeded_with_it(self):
+        stack = self.stack()
+        transcript = [{"role": "user", "content": "one"}]
+        reply, first = self.ask(stack, transcript)
+        edited = dict(reply, content="something else")
+        again, second = self.ask(stack, transcript + [edited, {"role": "user", "content": "two"}])
+        self.assertRegex(second, "^[0-9A-F]{16}$")
+        self.assertNotEqual(first, second)
+        regenerated, third = self.ask(stack, transcript)
+        self.assertNotIn(third, (first, second), "a replayed request starts afresh: the conversation moved on")
+        self.assertEqual(set(self.conversations(stack)), {first, second, third})
+
+    def test_two_chats_take_turns(self):
+        stack = self.stack()
+        chats = {name: [{"role": "user", "content": name}] for name in "AB"}
+        sessions = {}
+        for name in "AB":
+            reply, sessions[name] = self.ask(stack, chats[name])
+            chats[name] += [reply]
+        self.assertNotEqual(*sessions.values())
+        for name in "ABA":
+            chats[name].append({"role": "user", "content": name + "2"})
+            reply, session = self.ask(stack, chats[name])
+            self.assertEqual(session, sessions[name], name)
+            chats[name] += [reply]
+
+    def test_a_conversation_that_changed_meanwhile_is_not_appended_to(self):
+        stack = self.stack()
+        transcript = [{"role": "user", "content": "one"}]
+        reply, session = self.ask(stack, transcript)
+        stack.gateway.unary({"op": "conversation.release", "id": session})
+        exchange = stack.gateway.turn({"model": "qwen", "conversation": session, "input": {"role": "user", "content": "other"}})
+        while (frame := exchange.frame()) and frame.get("event") not in ("end", "error"):
+            pass
+        exchange.close()
+        self.assertEqual(frame["event"], "end", frame)
+        stack.gateway.unary({"op": "conversation.release", "id": session})
+        again, second = self.ask(stack, transcript + [reply, {"role": "user", "content": "two"}])
+        self.assertNotIn(second, (None, session), "expect_messages refused the append: a new conversation takes the transcript")
+
+    def test_tool_results_continue_the_conversation_that_made_the_calls(self):
+        stack = self.stack({"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        transcript = [{"role": "user", "content": "read it"}]
+        reply, session = self.ask(stack, transcript, tools=TOOLS)
+        self.assertEqual(len(reply["tool_calls"]), 1)
+        transcript += [reply, {"role": "tool", "tool_call_id": reply["tool_calls"][0]["id"], "content": "# README"}]
+        _, again = self.ask(stack, transcript, tools=TOOLS)
+        self.assertEqual(again, session)
+
+    def test_tool_results_of_an_unknown_conversation_run_unmanaged(self):
+        stack = self.stack({"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        call = {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"x\"}"}}
+        messages = [{"role": "user", "content": "read it"}, {"role": "assistant", "content": None, "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "# README"}]
+        _, session = self.ask(stack, messages, tools=TOOLS)
+        self.assertIsNone(session)
+
+    def test_what_the_gateway_cannot_seed_is_run_unmanaged(self):
+        stack = self.stack()
+        messages = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
+        reply, session = self.ask(stack, messages, model="fake")
+        self.assertIsNone(session)
+        self.assertIn("Conversation transcript", reply["content"], "answered, as an unmanaged turn")
+
+    def test_a_named_conversation_is_not_remapped(self):
+        stack = self.stack()
+        first = stack.via.run({"moirai_session_id": "new", "messages": [{"role": "user", "content": "hello"}]})
+        self.assertRegex(first["body"]["moirai_session_id"], "^[0-9A-F]{16}$")
 
 
 if __name__ == "__main__":

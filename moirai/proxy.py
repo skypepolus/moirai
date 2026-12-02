@@ -7,18 +7,23 @@ OpenAI chat-completions request into one native `turn` and the turn's events int
 and answers `/v1/models`, `/health` and `/ready`. It owns the OpenAI shapes (messages, `tool_calls`, finish reasons,
 errors and HTTP statuses), the bearer token, the allowed origins and CORS.
 
-This first version maps every request to an **unmanaged** turn (`messages[:-1]` as the history, the last message as the
-input), which is what the gateway's plain request is, so a client that replays its transcript is served as it was. A
-request that names `moirai_session_id` ("new" or a 16-digit ID) is a managed turn, as it is on the gateway. Mapping a
-client's stateless requests onto managed conversations, and filtering what it replays, come later. The gateway's other
-endpoints (conversations, events, approvals, metrics) are not passed on: they reveal the history, and the native socket
-is where `moirai-chat` and the dashboard use them.
+A request that names `moirai_session_id` ("new" or a 16-digit ID) is a managed turn, as it is on the gateway. Any other
+request is stateless: the client replays its transcript. With `--stateless unmanaged` (the default for now) it is one
+**unmanaged** turn (`messages[:-1]` as the history, the last message as the input), which is what the gateway's plain request
+is. With `--stateless managed` the proxy maps it onto a managed conversation (class `Mapping`): it fingerprints the
+transcript it sent to each conversation and the reply it got, and a request whose earlier messages match continues that
+conversation with only its new tail; otherwise it starts a new conversation seeded with the transcript, and when the
+gateway refuses that, it runs the request unmanaged as before. Filtering what a client replays comes later. The gateway's
+other endpoints (conversations, events, approvals, metrics) are not passed on: they reveal the history, and the native
+socket is where `moirai-chat` and the dashboard use them.
 
 It imports nothing from the gateway: the frames below are the whole interface, so that it can be ported to C as it is.
 """
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -28,6 +33,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -38,6 +44,7 @@ MAX_FRAME = 32 * 1024 * 1024
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 SESSION_ID = re.compile(r"^[0-9A-Fa-f]{16}$")
 REASONING_MODES = ("think", "field")
+STATELESS_MODES = ("unmanaged", "managed")
 
 
 class Unavailable(Exception):
@@ -73,6 +80,7 @@ class Exchange:
     detaches (the gateway finishes the reply on its own)."""
 
     def __init__(self, path, request, timeout=None):
+        self.pending = []
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.settimeout(10)
@@ -88,8 +96,13 @@ class Exchange:
                 raise
             raise Unavailable("the gateway is not available: %s" % error) from None
 
+    def unread(self, frame):
+        self.pending.append(frame)
+
     def frame(self):
         """The next frame, or None when the gateway has closed the connection."""
+        if self.pending:
+            return self.pending.pop()
         try:
             header = self.sock.recv(4)
             if not header:
@@ -307,6 +320,142 @@ def native_turn(body):
     return request, managed
 
 
+# ---- stateless requests onto managed conversations ----
+
+def _canonical(message):
+    """What identifies a native message when a client replays it: the parts a client does not change. A reply's reasoning
+    (everything up to the last `</think>`) and its surrounding blank space are dropped, since clients differ in whether
+    they send them back, and a text-only list of parts is its text."""
+    role = message["role"]
+    if role == "user":
+        content = message["content"]
+        if isinstance(content, list) and all(part["type"] == "text" for part in content):
+            content = "".join(part["text"] for part in content)
+        return [role, content]
+    if role == "assistant":
+        text = message["content"].rsplit("</think>", 1)[-1].strip()
+        return [role, text, [[call.get("id"), call["name"], call["arguments"]] for call in message.get("tool_calls", [])]]
+    if role == "tool":
+        return [role, message["call"], message["content"]]
+    return [role, message["content"]]
+
+
+def _feed(hasher, message):
+    hasher.update(json.dumps(_canonical(message), ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8") + b"\n")
+
+
+class Mapping:
+    """A client that sends its whole transcript each time, served from managed conversations.
+
+    `known` maps the fingerprint of a conversation as the client will replay it (model, then every message) to the
+    conversation's ID and the number of canonical messages it holds. A request's earlier messages, fingerprinted the same
+    way, find the conversation it continues; `expect_messages` makes the gateway refuse an append to one that changed since
+    (another client, a restart), and every refusal falls back one step: continue, start a new conversation seeded with the
+    transcript, run unmanaged. A fingerprint is used once: the conversation moves on with the reply, and a replayed or
+    edited transcript starts a conversation of its own."""
+
+    FALLBACK = ("conflict", "conversation_busy", "not_found", "unsupported", "invalid_request")
+
+    def __init__(self, gateway, limit=1024):
+        self.gateway = gateway
+        self.limit = limit
+        self.known = collections.OrderedDict()
+        self.opened = None      # the conversation this proxy last used, which the gateway may still hold open
+        self.running = set()    # conversations with a turn in flight: releasing one would wait for the reply
+        self.attempts = 0       # requests sent to the gateway that have not been answered or given up
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def transcript(request):
+        """The messages of an unmanaged turn's request, as the client sent them: the history, then the input."""
+        entry = request["input"]
+        if entry["role"] == "tool_results":
+            tail = [{"role": "tool", "call": result["call"], "content": result["content"]} for result in entry["results"]]
+        else:
+            tail = [entry]
+        return request.get("history", []), tail
+
+    def plan(self, request, model):
+        """The requests to try, in order, and the `Tracked` that records the outcome of a managed one."""
+        history, tail = self.transcript(request)
+        hasher = hashlib.sha256(json.dumps(model).encode("utf-8") + b"\n")
+        for message in history:
+            _feed(hasher, message)
+        with self.lock:
+            found = self.known.pop(hasher.hexdigest(), None)
+        base = {key: value for key, value in request.items() if key != "history"}
+        base["model"] = model
+        attempts = []
+        if found:
+            attempts.append(dict(base, conversation=found[0], expect_messages=found[1]))
+        if request["input"]["role"] != "tool_results":
+            attempts.append(dict(base, conversation="new", **({"history": history} if history else {})))
+        attempts.append(request)
+        return attempts, Tracked(self, hasher, tail)
+
+    def prepare(self, attempt):
+        """A gateway holds one conversation open: release the one this proxy left there before another is used."""
+        target = attempt.get("conversation")
+        with self.lock:
+            self.attempts += 1
+            previous = self.opened
+            if previous in self.running:
+                previous = None
+            else:
+                self.opened = None
+        if previous and previous != target:
+            try:
+                self.gateway.unary({"op": "conversation.release", "id": previous})
+            except (Unavailable, BadRequest):
+                pass    # not open any more (the gateway restarted, or another client took it)
+
+    def started(self, conversation):
+        with self.lock:
+            self.opened = conversation
+            self.running.add(conversation)
+
+    def generating(self):
+        """Whether a request other than the one asking is with the gateway."""
+        with self.lock:
+            return self.attempts > 1
+
+    def finished(self, conversation):
+        with self.lock:
+            self.attempts -= 1
+            self.running.discard(conversation)
+
+    def remember(self, key, conversation, messages):
+        with self.lock:
+            self.known[key] = (conversation, messages)
+            self.known.move_to_end(key)
+            while len(self.known) > self.limit:
+                self.known.popitem(last=False)
+
+
+class Tracked:
+    """The fingerprint of a managed turn's transcript so far, to finish with the reply."""
+
+    def __init__(self, mapping, hasher, tail):
+        self.mapping = mapping
+        self.hasher = hasher
+        self.tail = tail
+
+    def done(self, reply, end):
+        """The conversation now holds the tail and `reply` (an OpenAI assistant message): find it by that next time."""
+        conversation, messages = end.get("conversation"), end.get("messages")
+        if not isinstance(conversation, str) or not isinstance(messages, int):
+            return
+        try:
+            assistant = native_message(reply)
+        except BadRequest:
+            return
+        hasher = self.hasher.copy()
+        for message in self.tail + [assistant]:
+            _feed(hasher, message)
+        self.mapping.remember(hasher.hexdigest(), conversation, messages)
+
+
 # ---- native events to the OpenAI response ----
 
 def finish_reason(finish):
@@ -334,6 +483,8 @@ class Reply:
         self.mode = reasoning
         self.thinking = False
         self.calls = 0
+        self.sent = []          # what the client was sent, to know the reply it will replay
+        self.sent_calls = []
 
     def content(self, kind, text):
         """The delta for a reasoning or text event, as a dict (possibly with several keys' worth in "think" mode)."""
@@ -341,16 +492,32 @@ class Reply:
             if self.mode == "field":
                 return {"reasoning_content": text}
             self.thinking = True
-            return {"content": text}
-        if self.thinking:
+            delta = {"content": text}
+        elif self.thinking:
             self.thinking = False
-            return {"content": "</think>\n\n" + text}
+            delta = {"content": "</think>\n\n" + text}
+        else:
+            delta = {"content": text}
+        self.sent.append(delta["content"])
+        return delta
+
+    def warning(self, message):
+        text = "\n[Memory warning: %s]\n" % message
+        self.sent.append(text)
         return {"content": text}
+
+    def message(self):
+        """The assistant message a client replays for what it was sent."""
+        message = {"role": "assistant", "content": "".join(self.sent) or None}
+        if self.sent_calls:
+            message["tool_calls"] = self.sent_calls
+        return message
 
     def call(self, frame):
         entry = {"index": self.calls, "id": frame["id"], "type": "function",
                  "function": {"name": frame["name"], "arguments": json.dumps(frame["arguments"], ensure_ascii=True)}}
         self.calls += 1
+        self.sent_calls.append({key: value for key, value in entry.items() if key != "index"})
         return entry
 
 
@@ -360,6 +527,7 @@ class Handler(BaseHTTPRequestHandler):
     allowed_origins = None
     auth_token_env = None
     reasoning = "think"
+    mapping = None      # a Mapping, with --stateless managed
 
     def log_message(self, fmt, *args):
         sys.stderr.write("moirai-proxy: " + fmt % args + "\n")
@@ -489,22 +657,50 @@ class Handler(BaseHTTPRequestHandler):
         except (BadRequest, ValueError) as error:
             return self._error(400, "bad request: %s" % error)
         model = body.get("model") or self.gateway.default_model()
-        try:
-            exchange = self.gateway.turn(request)
-        except BadRequest as error:
-            return self._error(400, "bad request: %s" % error)
-        try:
-            first = exchange.frame()
-            if first is None:
-                raise Unavailable("the gateway closed the connection")
-            if first.get("event") == "error":
-                return self._native_error(first["error"])
-            if body.get("stream"):
-                self._stream(exchange, first, model, managed)
-            else:
-                self._complete(exchange, first, model, managed)
-        finally:
-            exchange.close()    # before the end, this detaches: the gateway finishes the reply on its own
+        mapping = self.mapping if self.mapping is not None and not managed else None
+        attempts, tracked = mapping.plan(request, model) if mapping else ([request], None)
+        for index, attempt in enumerate(attempts):
+            last = index == len(attempts) - 1
+            if mapping:
+                mapping.prepare(attempt)
+            exchange = conversation = None
+            try:
+                exchange = self.gateway.turn(attempt)
+                first = exchange.frame()
+                if first is None:
+                    raise Unavailable("the gateway closed the connection")
+                if first.get("event") == "error":
+                    error = first["error"]
+                    if mapping and error.get("code") == "conversation_busy" and mapping.generating():
+                        # The gateway holds one conversation at a time and is answering another chat: wait, as for a queue.
+                        error = {"code": "queue_full", "retry_after": 1, "message": "the gateway is answering another conversation"}
+                    elif not last and error.get("code") in Mapping.FALLBACK:
+                        continue
+                    return self._native_error(error)
+                conversation = first.get("conversation") if first.get("event") == "started" else None
+                if conversation and mapping:
+                    mapping.started(conversation)
+                if conversation:
+                    # A turn can fail right after it started (a prompt that does not fit): that is still a status.
+                    second = exchange.frame()
+                    if second is None:
+                        raise Unavailable("the gateway closed the connection before the end of the reply")
+                    if second.get("event") == "error":
+                        return self._native_error(second["error"])
+                    exchange.unread(second)
+                tracking = tracked if conversation and mapping else None
+                if body.get("stream"):
+                    self._stream(exchange, first, model, managed or bool(tracking), tracking)
+                else:
+                    self._complete(exchange, first, model, managed, tracking)
+                return
+            except BadRequest as error:
+                return self._error(400, "bad request: %s" % error)
+            finally:
+                if exchange:
+                    exchange.close()    # before the end, this detaches: the gateway finishes the reply on its own
+                if mapping:
+                    mapping.finished(conversation)
 
     @staticmethod
     def _frames(exchange, first):
@@ -516,9 +712,9 @@ class Handler(BaseHTTPRequestHandler):
             frame = exchange.frame()
         raise Unavailable("the gateway closed the connection before the end of the reply")
 
-    def _complete(self, exchange, first, model, managed):
+    def _complete(self, exchange, first, model, managed, tracking=None):
         reply = Reply(self.reasoning)
-        text, reasoning, calls, session, finish = [], [], [], None, "stop"
+        text, reasoning, calls, session, finish, end = [], [], [], None, "stop", None
         try:
             for frame in self._frames(exchange, first):
                 event = frame.get("event")
@@ -533,7 +729,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif event == "tool_call":
                     calls.append({key: value for key, value in reply.call(frame).items() if key != "index"})
                 elif event == "end":
-                    finish = frame["finish"]
+                    finish, end = frame["finish"], frame
                 elif event == "error":
                     return self._native_error(frame["error"])
         except Unavailable as error:
@@ -552,15 +748,21 @@ class Handler(BaseHTTPRequestHandler):
         response = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()),
                     "model": model, "choices": [{"index": 0, "message": message,
                                                  "finish_reason": "tool_calls" if calls else finish_reason(finish)}]}
-        if managed and session is not None:
-            response["moirai_session_id"] = session
-        self._json(200, response)
+        extra = []
+        if session is not None:
+            if tracking:
+                extra.append(("X-Moirai-Session-Id", session))
+            elif managed:
+                response["moirai_session_id"] = session
+        if tracking and end:
+            tracking.done(message, end)
+        self._json(200, response, extra)
 
     def _chunk(self, cid, model, delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-    def _stream(self, exchange, first, model, managed):
+    def _stream(self, exchange, first, model, managed, tracking=None):
         cid = "chatcmpl-" + uuid.uuid4().hex
         extra = [("Cache-Control", "no-cache"), ("Connection", "close")]
         if first.get("event") == "started" and managed:
@@ -583,13 +785,15 @@ class Handler(BaseHTTPRequestHandler):
                     if frame["text"]:
                         emit(self._chunk(cid, model, reply.content(event, frame["text"])))
                 elif event == "warning":
-                    emit(self._chunk(cid, model, {"content": "\n[Memory warning: %s]\n" % frame["message"]}))
+                    emit(self._chunk(cid, model, reply.warning(frame["message"])))
                 elif event == "tool_call":
                     emit(self._chunk(cid, model, {"tool_calls": [reply.call(frame)]}))
                 elif event == "progress":
                     emit(b": moirai-progress " + json.dumps({k: v for k, v in frame.items()
                                                               if k not in ("event", "kind")}).encode(), comment=True)
                 elif event == "end":
+                    if tracking:
+                        tracking.done(reply.message(), frame)
                     emit(self._chunk(cid, model, {}, finish_reason(frame["finish"])))
                 elif event == "error":
                     emit(error_response(frame["error"])[1] or {"error": {"message": frame["error"].get("message", "")}})
@@ -622,13 +826,17 @@ def _validate_exposure(host, auth_env, allowed_origins):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="moirai-proxy", description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", help="a gateway's JSON configuration, for its host, port, allowed_origins, "
-                                         "auth_token_env and socket")
+                                         "auth_token_env, socket and stateless")
     parser.add_argument("--socket", help="the gateway's native socket (default: $MOIRAI_PATH/run/moirai.sock)")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--allowed-origin", action="append", dest="origins", metavar="ORIGIN",
                         help="an origin a web page may call from (repeatable; none: any origin on a loopback host)")
     parser.add_argument("--auth-token-env", metavar="VAR", help="the environment variable that holds the bearer token")
+    parser.add_argument("--stateless", choices=STATELESS_MODES,
+                        help="how a request that replays its transcript is run: unmanaged (default): one plain turn "
+                             "each; managed: continue the managed conversation the transcript extends, else start one "
+                             "seeded with it, else run unmanaged")
     parser.add_argument("--reasoning", choices=REASONING_MODES,
                         help="think: the reasoning is content ended by </think>, as the gateway's HTTP reply has it "
                              "(default); field: a reasoning_content field of its own")
@@ -656,6 +864,10 @@ def main(argv=None):
     Handler.allowed_origins = origins
     Handler.auth_token_env = auth_env
     Handler.reasoning = args.reasoning or "think"
+    stateless = args.stateless or config.get("stateless", "unmanaged")
+    if stateless not in STATELESS_MODES:
+        parser.error("invalid configuration: stateless must be one of %s" % ", ".join(STATELESS_MODES))
+    Handler.mapping = Mapping(Handler.gateway) if stateless == "managed" else None
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
 

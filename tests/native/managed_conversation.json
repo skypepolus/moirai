@@ -292,6 +292,27 @@
    ]
   },
   {
+   "note": "another new conversation while one is open",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "conversation": "new",
+    "model": "fake",
+    "input": {
+     "role": "user",
+     "content": "second"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "conversation_busy"
+     }
+    }
+   ]
+  },
+  {
    "note": "release",
    "send": {
     "v": 1,

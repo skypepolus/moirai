@@ -965,7 +965,7 @@ static void op_turn(Peer* peer, const JVal* req) {
             send_error(peer, 1, "internal", "the gateway failed", NULL);
         } else if (turn.status != 200) {
             Http http = {turn.status, turn.failed.p ? turn.failed.p : "", turn.failed.n};
-            send_http_error(peer, 1, &http, 1);
+            send_http_error(peer, 1, &http, 0);
         } else if (!turn.finish[0]) {
             send_error(peer, 1, "engine_failed", "the reply ended without a finish", NULL);
         } else {

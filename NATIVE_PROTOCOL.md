@@ -309,8 +309,9 @@ run; the dashboard or another client answers. Today's poll (`wait`, a 60-second 
 
 ## 9. How the proxy uses it
 
-*Python today:* the first proxy, `moirai/proxy.py`, does the first of the two steps of section 14: every OpenAI request is one
-unmanaged turn. The stateless-to-managed mapping and the transcript filter below are not built.
+*Python today:* the proxy, `moirai/proxy.py`, does the first two steps of section 14: every OpenAI request is one unmanaged
+turn (`--stateless unmanaged`, the default for now), or is mapped onto managed conversations (`--stateless managed`, below).
+The transcript filter is not built.
 
 The proxy is outside this protocol's scope, and its own document follows its first version. What the protocol must let it
 do, and does:
@@ -322,7 +323,10 @@ do, and does:
   `tool_calls` (arguments serialised), `finish` to `finish_reason`, `error` to a status by section 5's last column.
 - **Stateless to managed.** The proxy fingerprints the messages it sent to a conversation and the ones it received, and a
   request whose prefix matches continues that conversation with only its new tail; otherwise it starts a `new`
-  conversation with `history`, or goes unmanaged. `expect_messages` and `end.messages` keep the mapping honest.
+  conversation with `history`, or goes unmanaged. `expect_messages` and `end.messages` keep the mapping honest. The proxy
+  releases the conversation it left open before it uses another (a gateway holds one), except one that is answering, and
+  reads `conflict`, `conversation_busy`, `not_found`, `unsupported` and `invalid_request` before the first event as "try the
+  next way". A `conversation_busy` while another of its requests is with the gateway is a retry (`queue_full`) to its client.
 - **Filtering a replayed transcript.** The proxy chooses what goes into `history` and what is left out, by a stable rule
   (once dropped, always dropped, so the text the model sees only grows at its end and the KV cache stays valid). A tool call
   and its result are kept or dropped together. The gateway sees only what it is given and does not know that anything was

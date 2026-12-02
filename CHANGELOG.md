@@ -12,6 +12,18 @@
   the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
   gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
 
+### Added (stateless requests onto managed conversations)
+
+- **`moirai.proxy --stateless managed`** (config key `stateless`; the default stays `unmanaged` until it has run against a
+  real model): a request that replays its transcript continues the managed conversation whose earlier messages it matches
+  (fingerprinted by model and message, tolerant of a reply's reasoning and blank space; sent as the new tail with
+  `expect_messages`), else starts a conversation seeded with the transcript, else runs unmanaged; the proxy releases the
+  conversation it left open before using another and answers `429` while another chat's reply is in progress. A turn that
+  fails right after `started` is now a real HTTP status for a streamed request too. `tests/test_proxy.py` (`StatelessTests`;
+  `TEST_PROXY_STATELESS=managed` runs the other proxy tests that way).
+- **Fixed in the C gateway:** a native `turn` refused because another conversation is open is `conversation_busy`, as in the
+  Python gateway (it was `conflict`); `tests/native/managed_conversation.json` holds the case.
+
 ### Added (native socket in the C gateway)
 
 - **`src/native.c`, the native protocol of `NATIVE_PROTOCOL.md` in the C gateway** (`--socket [PATH]`, config key `socket`):

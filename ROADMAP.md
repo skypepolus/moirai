@@ -1163,8 +1163,10 @@ status is summarized here.
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
   (`moirai/proxy.py`) translates OpenAI requests to the socket; every request is
   one unmanaged native turn (`moirai_session_id` makes it managed). Not passed on:
-  the `/v1/moirai/*` endpoints. Open: mapping stateless requests onto managed
-  conversations, filtering the transcript a client replays, a launcher in
+  the `/v1/moirai/*` endpoints. `--stateless managed` maps a replayed transcript onto
+  managed conversations (fingerprint, continue with the new tail, else seed a new
+  conversation, else unmanaged; opt-in until run against a real model). Open: filtering
+  the transcript a client replays, a launcher in
   `make install`, moving `moirai-chat` and the dashboard to the socket, removing the
   OpenAI endpoints from the gateways, and a C proxy
   (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
