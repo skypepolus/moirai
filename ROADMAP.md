@@ -1175,10 +1175,16 @@ status is summarized here.
   gateway restart in the middle was transparent (the conversation resumed by its ID);
   a chat that grew past the context (eight turns of about 9,000 tokens) was compacted at the
   eighth turn (110 s) and still answered a question about the first part, where an unmanaged
-  request over the limit is a `400 context_length_exceeded`; switching between two chats costs
-  a full re-prefill either way (about 112 to 118 s unmanaged and 124 s managed for a 30,000-token
-  chat; the checkpoint is not used for a plain switch: a gateway matter, not the proxy's);
-  two chats at once: the second waits for the first, then `503` after 30 s in both modes.
+  request over the limit is a `400 context_length_exceeded`; switching between two chats cost
+  a full re-prefill (about 112 to 118 s unmanaged and 124 s managed for a 30,000-token chat) because
+  the C gateway never resumed the engine session it had linked (see "Resuming a released
+  conversation" below, which brings a return to 1.6 to 3.8 s);
+  (Resuming a released conversation: the C gateway linked the engine session but never matched the link,
+  because it compared the stored identity key-sorted with the one it built unsorted. Fixed, with the record
+  keeping its links, the links forgotten after a failed turn, the open conversation released when the
+  gateway stops, and a failed resume turned into a replay. On the same engine and chats the returns
+  took 1.6 to 3.8 s, also after a stop and a start of the gateway, which a 22,000-token chat could not
+  do before: about 50 s.) two chats at once: the second waits for the first, then `503` after 30 s in both modes.
   Cost of managed: a conversation record for every transcript that does not continue one (a
   title request, a regenerated answer, a proxy restart), and a replay that starts over after a
   proxy restart (the fingerprints are in memory). Not yet run: idle-suspend resume, a

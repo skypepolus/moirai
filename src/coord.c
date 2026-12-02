@@ -581,6 +581,73 @@ static void remember(Session* s, ChatMessage* messages, size_t n,
     s->messages[n].content_n = assistant_n;
 }
 
+/* The JSON array of the links of the record at `path` (both writers put it last), or nothing. */
+static void read_links_text(const char* path, Buf* out) {
+    FILE* file = fopen(path, "r");
+    if (!file) return;
+    Buf text = {0};
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, file)) > 0) buf_put(&text, chunk, n);
+    fclose(file);
+    buf_putc(&text, '\0');    /* for strstr */
+    text.n--;
+    static const char marker[] = ",\"links\":[";
+    char* at = NULL;
+    for (char* found = text.p; found && (found = strstr(found, marker)); found++) at = found;
+    if (at && text.n >= 2 && !memcmp(text.p + text.n - 2, "]}", 2))
+        buf_put(out, at + sizeof marker - 2, (size_t)(text.p + text.n - 1 - (at + sizeof marker - 2)));
+    buf_free(&text);
+}
+
+/*
+ * Forgets the engine sessions the managed conversation's record links, and removes them: after a turn that failed in
+ * one, whose state holds a prompt the record does not, so that the next turn renders the record into a new session
+ * instead of resuming it. The record ends in its links (both writers put them last).
+ */
+static void forget_links(Coord* c) {
+    if (!c->managed || !c->ownership_root) return;
+    char path[1024], temporary[1024];
+    snprintf(path, sizeof path, "%s/%s/conversation.json", c->ownership_root, c->managed_id);
+    IdSet links = {0};
+    if (conversation_links(path, &links) != 0 || !links.n) {
+        idset_free(&links);
+        return;
+    }
+    FILE* file = fopen(path, "r");
+    if (!file) {
+        idset_free(&links);
+        return;
+    }
+    Buf text = {0};
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, file)) > 0) buf_put(&text, chunk, n);
+    fclose(file);
+    buf_putc(&text, '\0');    /* for strstr */
+    text.n--;
+    static const char marker[] = ",\"links\":[";
+    char* at = NULL;
+    for (char* found = text.p; found && (found = strstr(found, marker)); found++) at = found;
+    if (at && text.n >= 2 && !memcmp(text.p + text.n - 2, "]}", 2)) {
+        text.n = (size_t)(at - text.p);
+        buf_puts(&text, ",\"links\":[]}");
+        snprintf(temporary, sizeof temporary, "%s.tmp", path);
+        FILE* target = fopen(temporary, "w");
+        if (target) {
+            fwrite(text.p, 1, text.n, target);
+            fflush(target);
+            fsync(fileno(target));
+            fclose(target);
+            chmod(temporary, 0600);
+            if (rename(temporary, path) == 0 && !engine_keep_requested())
+                for (size_t i = 0; i < links.n; i++) engine_session_remove(c->root, links.ids[i]);
+        }
+    }
+    buf_free(&text);
+    idset_free(&links);
+}
+
 static void write_managed_conversation(Coord* c, ChatMessage* messages,
                                        size_t n) {
     if (!c->managed || !c->ownership_root) return;
@@ -588,8 +655,13 @@ static void write_managed_conversation(Coord* c, ChatMessage* messages,
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              c->ownership_root, c->managed_id);
     snprintf(temporary, sizeof temporary, "%s.tmp", path);
+    Buf kept_links = {0};
+    read_links_text(path, &kept_links);
     FILE* file = fopen(temporary, "w");
-    if (!file) return;
+    if (!file) {
+        buf_free(&kept_links);
+        return;
+    }
     Buf out = {0};
     buf_puts(&out, "{\"version\":1,\"id\":");
     json_put_string(&out, c->managed_id, sizeof c->managed_id - 1);
@@ -609,7 +681,12 @@ static void write_managed_conversation(Coord* c, ChatMessage* messages,
         json_put_string(&out, messages[i].content, messages[i].content_n);
         buf_putc(&out, '}');
     }
-    buf_puts(&out, "],\"links\":[]}");
+    /* The engine sessions the record linked stay linked until the turn that follows names its own (main.c). */
+    buf_puts(&out, "],\"links\":");
+    if (kept_links.n) buf_put(&out, kept_links.p, kept_links.n);
+    else buf_puts(&out, "[]");
+    buf_putc(&out, '}');
+    buf_free(&kept_links);
     fwrite(out.p, 1, out.n, file);
     fflush(file);
     fsync(fileno(file));
@@ -675,8 +752,6 @@ static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
         return incoming;
     }
 
-    int coord_persist_link(Coord* c, const char* config_path, const char* model,
-                           const char* engine_id, int turns);
     char path[1024];
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              c->ownership_root, c->managed_id);
@@ -2405,8 +2480,18 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         write_managed_conversation(c, s->messages, s->nmessages);
         if (retired[0] && !engine_keep_requested()) engine_session_remove(c->root, retired);
     } else if (!kept) {
-        session_discard(c, c->cur);
-        c->cur = NULL;
+        if (c->cur && c->managed) {
+            /* The engine took part of a turn the record does not have: nothing may resume it. */
+            char failed[sizeof c->cur->id];
+            memcpy(failed, c->cur->id, sizeof failed);
+            session_close(c->cur);
+            c->cur = NULL;
+            forget_links(c);
+            if (failed[0] && !engine_keep_requested()) engine_session_remove(c->root, failed);
+        } else {
+            session_discard(c, c->cur);
+            c->cur = NULL;
+        }
     }
     free(tools_key);
     buf_free(&collector.text);

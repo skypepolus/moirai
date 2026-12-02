@@ -12,6 +12,20 @@
   the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
   gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
 
+### Fixed (the C gateway resumes the engine session of a released conversation)
+
+- **A conversation that was released, or whose gateway was restarted, goes on in the engine session it had**, as the
+  Python gateway's does, so that a return costs the engine's start and the rest of a checkpoint (1.6 to 3.8 s for a
+  22,000-token Qwen3.8 conversation, against about 50 s for the replay it was). The link was written but never matched:
+  `matching_engine` compared the stored identity in its key-sorted form with the unsorted one it built, so no link ever
+  matched, and every return rendered the whole record into a new engine session (and left the old one on disk).
+  Also: the record keeps its links while a turn is written (a replaced session is removed when the next link is
+  written, not leaked); a turn that failed in the engine forgets the links and removes the sessions (the engine took
+  part of a turn the record lacks); a gateway that is stopped releases the open conversation first, so that its
+  restart resumes; a resume that fails (the session directory is gone, a crash left its sockets) is a replay into a new
+  session and not an error. `MOIRAI_DEBUG_RESUME=1` says why a link was not used. `tests/test_switch.py`
+  (both gateways; the fake engine fails its Nth reply with `FAKE_MOIRAE_FAIL_NTH`).
+
 ### Changed (clients on the native socket)
 
 - **`moirai-chat` talks to the gateway's native socket** (`moirai/native_client.py`, over `moirai/native_wire.py`, which the

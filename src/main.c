@@ -777,6 +777,18 @@ static int persist_engine_link(const Model* model, const char* engine_id,
     return session ? 0 : -1;
 }
 
+/* Lets go of the open conversation: its engine session is linked to the record as it stands (a clean one, which the
+ * conversation's next turn resumes, here or after a restart), and its engine is stopped. -1 when it is not open here. */
+static int release_conversation(const char* session_id) {
+    coord_note_engine(&coord);
+    const Model* active_model = NULL;
+    const char* active_name = coord_current_model(&coord);
+    for (size_t i = 0; i < coord.nmodels; i++)
+        if (active_name && !strcmp(coord.models[i].name, active_name)) active_model = &coord.models[i];
+    if (coord.engine_id[0] && active_model) persist_engine_link(active_model, coord.engine_id, 1, 0);
+    return coord_release(&coord, session_id);
+}
+
 static int matching_engine(const Model* model, const char* conversation_id,
                            char* engine_id, size_t id_len) {
     char path[1024];
@@ -801,12 +813,23 @@ static int matching_engine(const Model* model, const char* conversation_id,
         !status || strcmp(status->str, "clean") ||
         !messages || messages->type != J_ARR ||
         !links || links->type != J_ARR) {
+        if (getenv("MOIRAI_DEBUG_RESUME"))
+            fprintf(stderr, "moirai: resume %s: pending=%d status=%s\n", conversation_id,
+                    pending && pending->boolean, status && status->str ? status->str : "?");
         json_free(conversation);
         return 0;
     }
     Buf canonical_messages = {0}, expected_identity = {0};
     json_put_canonical(&canonical_messages, messages);
-    identity_json(model, &expected_identity);
+    {
+        /* A stored identity is compared in its canonical form (keys in order), so the expected one is put in it too. */
+        Buf raw = {0};
+        identity_json(model, &raw);
+        JVal* parsed = json_parse(raw.p, raw.n);
+        json_put_canonical(&expected_identity, parsed);
+        json_free(parsed);
+        buf_free(&raw);
+    }
     char digest[65];
     sha256_hex(canonical_messages.p, canonical_messages.n, digest);
     int found = 0;
@@ -829,9 +852,19 @@ static int matching_engine(const Model* model, const char* conversation_id,
             snprintf(engine_id, id_len, "%s", link_id);
             found = 1;
         }
+        if (!found && getenv("MOIRAI_DEBUG_RESUME"))
+            fprintf(stderr, "moirai: resume %s: link %s revision %s%.0f (record has %zu) identity %s digest %s\n",
+                    conversation_id, link_id ? link_id : "?", revision && revision->type == J_NUM ? "" : "n/a ",
+                    revision && revision->type == J_NUM ? revision->num : 0.0, messages->count,
+                    actual_identity.n == expected_identity.n &&
+                            !memcmp(actual_identity.p, expected_identity.p, expected_identity.n) ? "same" : "differs",
+                    link_digest && !memcmp(link_digest, digest, 64) ? "same" : "differs");
         buf_free(&actual_identity);
         if (found) break;
     }
+    if (!found && getenv("MOIRAI_DEBUG_RESUME"))
+        fprintf(stderr, "moirai: resume %s: no link matches the record (%zu messages, %zu link(s))\n",
+                conversation_id, messages->count, links->count);
     buf_free(&canonical_messages);
     buf_free(&expected_identity);
     json_free(conversation);
@@ -2041,10 +2074,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             if (strcmp(requested, "new") &&
                 matching_engine(model, managed, matching, sizeof matching)) {
                 char resume_error[256] = "";
-                if (coord_resume(&coord, model, matching, resume_error,
-                                 sizeof resume_error) != 0) {
-                    respond_session_error(c, 502, "Bad Gateway", resume_error, managed);
-                    return;
+                if (coord_resume(&coord, model, matching, resume_error, sizeof resume_error) != 0) {
+                    /* An engine session that will not start again (a crash left its sockets) costs a replay of the
+                     * conversation into a new one, not the turn. */
+                    fprintf(stderr, "moirai: cannot resume engine session %s of conversation %s (%s); "
+                            "the conversation is rendered into a new one\n", matching, managed, resume_error);
                 }
             }
         } else {
@@ -2703,16 +2737,7 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
             respond_error(c, 404, "Not Found", "not found");
         } else {
             memcpy(sid, path + prefix_n, SESSION_ID_LEN);
-            coord_note_engine(&coord);
-            const Model* active_model = NULL;
-            const char* active_name = coord_current_model(&coord);
-            for (size_t i = 0; i < coord.nmodels; i++)
-                if (active_name &&
-                    !strcmp(coord.models[i].name, active_name))
-                    active_model = &coord.models[i];
-            if (coord.engine_id[0] && active_model)
-                persist_engine_link(active_model, coord.engine_id, 1, 0);
-            if (coord_release(&coord, sid) != 0)
+            if (release_conversation(sid) != 0)
                 respond_error(c, 409, "Conflict",
                               "session is not active in this gateway");
             else {
@@ -3044,6 +3069,14 @@ int main(int argc, char** argv) {
     }
     close(ls);
     native_stop();
+    {
+        const char* open_conversation = coord_managed_id(&coord);
+        char sid[SESSION_ID_LEN + 1];
+        if (open_conversation) {    /* a restart goes on from where this one left it */
+            snprintf(sid, sizeof sid, "%s", open_conversation);
+            release_conversation(sid);
+        }
+    }
     coord_close(&coord);
     return 0;
 }

@@ -447,7 +447,11 @@ conversation's link to it is replaced as well). It uses the same checks as `gc
 delete` (locks, processes, sockets, quarantine) and leaves a session it cannot
 prove idle for `gc`. Every other linked session stays, because the conversation
 record links it for resume and handoff. `MOIRAI_KEEP_ENGINE_SESSIONS=1` keeps
-all of them.Recovery and deletion have isolated fake-engine tests, not live crash tests.
+all of them. A conversation that is released (or whose gateway stops) is linked to the engine session it ran in,
+and its next turn, in either gateway, starts that session again, so that the engine resumes from its checkpoint
+(Qwen3.8: a few seconds for a conversation of tens of thousands of tokens) and the history is not rendered again;
+a record that was edited, a model or tools that changed, or a session that is gone or failed a turn is rendered into a
+new engine session instead. The C gateway says why it did not resume when `MOIRAI_DEBUG_RESUME=1`.Recovery and deletion have isolated fake-engine tests, not live crash tests.
 
 ### Collect engine sessions (C gateway)
 

@@ -131,6 +131,7 @@ elif role == "input":
         sys.stdout.buffer.write(b"\x06")
     sys.stdout.buffer.flush()
 elif role == "output":
+    replied = 0
     with open(os.path.join(d, "output_args"), "w") as f:
         f.write(" ".join(sys.argv[1:]))  # what the gateway started the frontend with
     try:
@@ -263,7 +264,10 @@ elif role == "output":
                 out.write(b"\x02\x1eecho: \x1a")
             out.flush()
             time.sleep(0.05)
+            replied += 1
+            # FAKE_MOIRAE_FAIL_NTH=N fails the Nth reply of an engine process (the later ones go well).
             end = (b"\x18" if os.environ.get("FAKE_MOIRAE_REPLY_FAIL")
+                   or str(replied) == os.environ.get("FAKE_MOIRAE_FAIL_NTH")
                    else b"\x17" if os.environ.get("FAKE_MOIRAE_REPLY_ETB") else b"\x03")
             out.write(b"\x1e" + text.encode() + b"\x1a" + end)
             out.flush()
