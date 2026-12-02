@@ -1,0 +1,223 @@
+"""The C OpenAI proxy MVP, checked against the Python proxy and the native C/Python gateways."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+from tests.test_parity import GatewayFixture, ROOT, SCENARIOS
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def request(url, path="", body=None, headers=None, method=None, timeout=60):
+    data = None if body is None else json.dumps(body).encode()
+    raw = urllib.request.Request(
+        url + path, data, dict({"Content-Type": "application/json"}, **(headers or {})), method=method)
+    try:
+        with urllib.request.urlopen(raw, timeout=timeout) as response:
+            return response.status, dict(response.headers), response.read()
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, dict(error.headers), error.read()
+        finally:
+            error.close()
+
+
+class Stack:
+    def __init__(self, test, implementation="python", env=None, args=(), process_env=None):
+        self.fixture = GatewayFixture(implementation, env or {})
+        test.addCleanup(self.fixture.close)
+        self.port = free_port()
+        self.url = "http://127.0.0.1:%d" % self.port
+        self.process = subprocess.Popen(
+            [str(ROOT / "build" / "moirai-proxy"), "--socket", self.fixture.socket,
+             "--port", str(self.port), "--stateless", "unmanaged", *args],
+            cwd=ROOT, env=dict(os.environ, **(process_env or {})),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        test.addCleanup(self.close)
+        for _ in range(100):
+            if self.process.poll() is not None:
+                raise AssertionError("the C proxy exited: " + self.process.stderr.read().decode())
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=.2).close()
+                return
+            except OSError:
+                time.sleep(.05)
+        raise AssertionError("the C proxy did not start")
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=10)
+        self.process.stderr.close()
+
+    def chat(self, body):
+        status, headers, raw = request(self.url, "/v1/chat/completions", body)
+        if body.get("stream"):
+            chunks = []
+            for line in raw.decode().splitlines():
+                if line.startswith("data: ") and line != "data: [DONE]":
+                    chunks.append(json.loads(line[6:]))
+            return status, headers, chunks
+        return status, headers, json.loads(raw)
+
+
+class CProxyTests(unittest.TestCase):
+    def test_scenario_replies_match_the_python_proxy(self):
+        stack = Stack(self)
+        for scenario in SCENARIOS:
+            if scenario["payload"].get("stream"):
+                continue
+            with self.subTest(scenario=scenario["name"]):
+                expected = stack.fixture.run(scenario["payload"])
+                actual_status, _, actual = request(
+                    stack.url, "/v1/chat/completions", scenario["payload"])
+                self.assertEqual(actual_status, expected["status"])
+                self.assertEqual(json.loads(actual)["choices"][0]["message"],
+                                 expected["body"]["choices"][0]["message"])
+
+    def test_health_models_and_readiness_match_the_python_proxy(self):
+        stack = Stack(self)
+        self.assertEqual(request(stack.url, "/health")[0], 200)
+        c_status, _, c_raw = request(stack.url, "/v1/models")
+        p_status, _, p_raw = request(stack.fixture.url, "/v1/models")
+        self.assertEqual((c_status, p_status), (200, 200))
+        strip = lambda raw: [(item["id"], item["moirai"]) for item in json.loads(raw)["data"]]
+        self.assertEqual(strip(c_raw), strip(p_raw))
+        self.assertEqual(request(stack.url, "/ready")[0], 503)
+        self.assertEqual(request(stack.url, "/ready?model=nope")[0], 404)
+
+    def test_plain_and_explicit_managed_turns(self):
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                stack = Stack(self, "c")
+                body = {"model": "fake", "messages": [{"role": "user", "content": "hello"}]}
+                if managed:
+                    body["moirai_session_id"] = "new"
+                status, headers, reply = stack.chat(body)
+                self.assertEqual(status, 200)
+                self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
+                self.assertEqual(bool(reply.get("moirai_session_id")), managed)
+                self.assertEqual(bool(headers.get("X-Moirai-Session-Id")), False)
+
+    def test_managed_turn_can_continue_by_id(self):
+        stack = Stack(self, "c")
+        first = stack.chat({"model": "fake", "moirai_session_id": "new",
+                            "messages": [{"role": "user", "content": "one"}]})[2]
+        session = first["moirai_session_id"]
+        second = stack.chat({"model": "fake", "moirai_session_id": session,
+                             "messages": [{"role": "user", "content": "two"}]})[2]
+        self.assertEqual(second["moirai_session_id"].lower(), session.lower())
+        self.assertEqual(second["choices"][0]["message"]["content"], "echo: two")
+
+    def test_streams_reasoning_and_tool_calls(self):
+        stack = Stack(self, "c", {
+            "FAKE_MOIRAE_QWEN_CALLS": json.dumps([
+                "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>",
+                "<function=read_file>\n<parameter=path>\nCHANGELOG.md\n</parameter>\n</function>"
+            ])
+        })
+        status, _, chunks = stack.chat({
+            "model": "qwen", "moirai_session_id": "new", "stream": True,
+            "messages": [{"role": "user", "content": "read it"}],
+            "tools": [{"type": "function", "function": {
+                "name": "read_file", "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }}]
+        })
+        self.assertEqual(status, 200)
+        text = "".join(choice["delta"].get("content", "") for chunk in chunks
+                       for choice in chunk.get("choices", []))
+        self.assertTrue(text.startswith("Plan it."), text)
+        self.assertIn("</think>", text)
+        calls = [call for chunk in chunks for choice in chunk.get("choices", [])
+                 for call in choice["delta"].get("tool_calls", [])]
+        self.assertEqual([call["index"] for call in calls], [0, 1])
+        self.assertEqual(calls[0]["function"]["name"], "read_file")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "README.md"})
+
+    def test_bad_bodies_and_native_errors_are_openai_errors(self):
+        stack = Stack(self)
+        for body in ({}, {"messages": []}, {"messages": "hello"},
+                     {"messages": [{"role": "user", "content": 7}]}):
+            with self.subTest(body=body):
+                self.assertEqual(stack.chat(body)[0], 400)
+        too_long = {"model": "fake", "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "chat_template_kwargs": []}
+        self.assertEqual(stack.chat(too_long)[0], 400)
+        self.assertEqual(request(stack.url, "/v1/not-there", {})[0], 404)
+
+    def test_bearer_token_and_allowed_origin_with_body(self):
+        stack = Stack(self, process_env={"MOIRAI_TEST_TOKEN": "secret"}, args=(
+            "--auth-token-env", "MOIRAI_TEST_TOKEN", "--allowed-origin", "https://client.example"))
+        self.assertEqual(request(stack.url, "/health")[0], 401)
+        allowed = {"Origin": "https://client.example", "Authorization": "Bearer secret"}
+        body = {"model": "fake", "messages": [{"role": "user", "content": "hello"}]}
+        status, headers, _ = request(stack.url, "/v1/chat/completions", body, allowed)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Access-Control-Allow-Origin"], "https://client.example")
+        denied = dict(allowed, Origin="https://denied.example")
+        self.assertEqual(request(stack.url, "/health", headers=denied)[0], 403)
+        wrong = dict(allowed, Authorization="Bearer wrong")
+        self.assertEqual(request(stack.url, "/health", headers=wrong)[0], 403)
+
+    def test_content_length_may_be_the_first_header(self):
+        stack = Stack(self)
+        body = json.dumps({"model": "fake", "messages": [
+            {"role": "user", "content": "first header"}]}).encode()
+        with socket.create_connection(("127.0.0.1", stack.port), timeout=5) as peer:
+            peer.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                + b"Content-Length: %d\r\n" % len(body)
+                + b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n"
+                + body)
+            response = peer.recv(65536)
+        self.assertIn(b"HTTP/1.1 200 OK", response)
+        self.assertIn(b"echo: first header", response)
+
+    def test_a_client_may_disconnect_before_sending_headers(self):
+        stack = Stack(self)
+        with socket.create_connection(("127.0.0.1", stack.port), timeout=5):
+            pass
+        time.sleep(.1)
+        self.assertEqual(request(stack.url, "/health")[0], 200)
+
+    def test_shutdown_does_not_wait_for_an_idle_http_connection(self):
+        stack = Stack(self)
+        idle = socket.create_connection(("127.0.0.1", stack.port), timeout=5)
+        self.addCleanup(idle.close)
+        began = time.monotonic()
+        stack.process.terminate()
+        stack.process.wait(timeout=8)
+        self.assertLess(time.monotonic() - began, 8)
+
+
+class InstalledCProxyTests(unittest.TestCase):
+    def test_install_proxy_installs_the_c_binary(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory) / "prefix"
+            subprocess.run(["make", "install-proxy", "PREFIX=%s" % prefix],
+                           cwd=ROOT, check=True, capture_output=True)
+            program = prefix / "bin" / "moirai-proxy"
+            self.assertTrue(program.is_file())
+            self.assertTrue(os.access(program, os.X_OK))
+            done = subprocess.run([str(program), "--help"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0)
+            self.assertFalse((prefix / "lib" / "moirai-proxy" / "moirai_proxy_main.py").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

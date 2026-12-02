@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added (the installed proxy has a C99 runtime)
+
+- **`build/moirai-proxy` / installed `moirai-proxy`** serves the native C
+  gateway's OpenAI compatibility layer without Python. This MVP implements
+  `/health`, `/ready`, `/v1/models`, non-streaming and SSE chat completions,
+  explicit managed conversations, stateless unmanaged turns, client tools,
+  bearer-token/origin checks and config/CLI precedence. The Python proxy remains
+  the reference and can be installed with `make install-proxy-python`; its
+  transcript-fingerprint `--stateless managed` mapping is the next parity
+  milestone. `tests/test_proxy_c.py` checks the C runtime against both
+  gateways.
+
+### Changed (the OpenAI proxy uses port 8888 by default)
+
+- The proxy's fallback port is now **8888**, including the dashboard's absent
+  `[proxy] port` setting, the example configuration and client-facing
+  instructions. A saved explicit port, including 8080, is still honored.
+
 ### Removed (the gateways have no OpenAI/HTTP endpoints)
 
 - **Both gateways serve the native protocol on a Unix socket and nothing else.** The TCP listener, `/v1/*`, `/health`,
@@ -13,7 +31,7 @@
   its message without the old `bad request: ` prefix. `moirai-chat` is socket-only (`--url`, `--token-env` and `$MOIRAI_URL`
   are gone; with no socket it says so). Tests drive the gateways through `GatewayFixture` (native operations, and the proxy
   for OpenAI shapes).
-- **The dashboard** starts the proxy beside the gateway by default, on port 8080 (a saved `0` turns it off); it no longer
+- **The dashboard** starts the proxy beside the gateway by default, on port 8888 (a saved `0` turns it off); it no longer
   asks for a gateway port and follows a gateway by its socket only.
 
 ### Added (one home for the whole suite)

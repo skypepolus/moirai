@@ -1,6 +1,6 @@
 """Live evaluation of a Moirai model with the Continue CLI (client-owned tool calls).
 
-Starts the Python gateway with a model configuration, then runs a fixed set of
+Starts the selected gateway with a model configuration and the matching proxy, then runs a fixed set of
 prompts through `cn` in headless read-only mode, each in a fresh workspace, and
 records one JSON line per case. A case passes when the answer is right and the
 Continue session shows the expected tool use (or none, for the control case).
@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=280)
     args = parser.parse_args()
     config = json.loads(Path(args.gateway_config).expanduser().read_text())
-    port = config.get("port", 8080)    # the proxy's, which reads the same configuration
+    port = config.get("port", 8888)    # the proxy's, which reads the same configuration
     env = dict(os.environ, **dict(item.split("=", 1) for item in args.env))
     results = []
     with tempfile.TemporaryDirectory(prefix="moirai-continue-") as directory:
@@ -80,8 +80,10 @@ def main():
         socket_path = os.path.join(directory, "g.sock")
         gateway = subprocess.Popen(launch + ["--config", args.gateway_config, "--socket", socket_path],
                                    cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        proxy = subprocess.Popen([sys.executable, "-m", "moirai.proxy", "--config", args.gateway_config,
-                                  "--socket", socket_path, "--port", str(port)],
+        proxy_command = ([str(ROOT / "build" / "moirai-proxy")] if args.gateway == "c"
+                         else [sys.executable, "-m", "moirai.proxy"])
+        proxy = subprocess.Popen(proxy_command + ["--config", args.gateway_config,
+                                                   "--socket", socket_path, "--port", str(port)],
                                  cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):

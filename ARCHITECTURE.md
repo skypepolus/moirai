@@ -6,8 +6,9 @@ defines the cross-project boundaries.
 
 Moirai is the local coordinator between model clients and Moirae. The two
 gateway implementations expose the versioned native protocol over a private
-Unix socket. A separate Python OpenAI proxy is the network-facing HTTP
-adapter. Moirae remains the inference engine; conversation adaptation,
+Unix socket. A separate C99 OpenAI proxy is the installed network-facing HTTP
+adapter; a Python proxy remains the parity reference and owns the more advanced
+stateless transcript mapping during its port. Moirae remains the inference engine; conversation adaptation,
 process and resource supervision, persistence, and tool policy belong to
 Moirai.
 
@@ -46,10 +47,13 @@ directly.
   handles the engine protocol, and `src/native.c` serves the native protocol.
   It uses POSIX processes, pipes, polling, Unix sockets, and pthreads, plus
   SQLite for native history search.
-- **OpenAI proxy:** `moirai/proxy.py` is a separate Python HTTP server. It owns
-  host/port binding, OpenAI message and error shapes, streaming SSE, CORS,
-  bearer authentication, and the stateless-to-managed transcript mapping. It
-  connects to either gateway through the native wire client.
+- **C99 proxy:** `src/proxy.c` is the installed HTTP server. Its MVP owns
+  host/port binding, explicit managed and stateless unmanaged completion
+  requests, OpenAI message/error shapes, streaming SSE, tools, CORS and bearer
+  authentication. It connects to either gateway through the native protocol.
+- **Python reference proxy:** `moirai/proxy.py` additionally owns the
+  persisted transcript-fingerprint `--stateless managed` mapping while the C
+  proxy reaches parity.
 
 The gateways do not own an HTTP listener, TCP port, `/v1/*`, `/health`,
 `/ready`, bearer token, CORS policy, `--host`, or `--port`. The proxy alone owns

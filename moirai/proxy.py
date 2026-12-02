@@ -1,6 +1,6 @@
 """An OpenAI-compatible HTTP proxy in front of the gateway's native protocol (NATIVE_PROTOCOL.md).
 
-    python3 -m moirai.proxy --socket PATH --port 8080
+    python3 -m moirai.proxy --socket PATH --port 8888
 
 The gateway keeps its protocol lean and local; this program is the one that listens on the network. It translates an
 OpenAI chat-completions request into one native `turn` and the turn's events into the OpenAI response (or its stream),
@@ -826,7 +826,7 @@ def main(argv=None):
     socket_path = args.socket or config.get("socket")
     socket_path = default_socket() if socket_path in (None, "default") else os.path.expanduser(socket_path)
     host = args.host or config.get("host", "127.0.0.1")
-    port = args.port or config.get("port", 8080)
+    port = args.port or config.get("port", 8888)
     origins = args.origins if args.origins is not None else config.get("allowed_origins")
     auth_env = args.auth_token_env or config.get("auth_token_env")
     try:

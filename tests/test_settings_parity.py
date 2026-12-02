@@ -31,7 +31,7 @@ CONFIGS = {
     "own wakeups": {"models": {"granite-4.0-h-small": model("granite-4.0-h-small")},
                     "mcp_servers": {"mine": {"command": "/bin/echo"}}, "wakeups": {"server": "mine"}},
     "other settings": {"models": {"granite-4.0-h-small": model("granite-4.0-h-small")},
-                       "host": "127.0.0.1", "port": 8080, "queue_limit": 3, "default_model": "granite-4.0-h-small"},
+                       "host": "127.0.0.1", "port": 8888, "queue_limit": 3, "default_model": "granite-4.0-h-small"},
 }
 SELECTIONS = ("", "clock", "reflection", "clock,reflection", " reflection , clock ,", "reflection,reflection",
               "timers", "clock,timers,reflection")

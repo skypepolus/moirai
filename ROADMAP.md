@@ -1169,7 +1169,7 @@ status is summarized here.
 - **The OpenAI endpoints are removed from both gateways.** `moirai --socket PATH` serves that socket and nothing else
   (no `--host`/`--port`, `/v1/*`, `/health`, `/ready`, bearer token or CORS); the proxy is the only network listener and
   reads `host`, `port`, `allowed_origins` and `auth_token_env` from the configuration; `moirai-chat` is socket-only; the
-  dashboard starts the proxy beside the gateway by default on port 8080. The parity and gateway tests drive the gateways
+  dashboard starts the proxy beside the gateway by default on port 8888. The parity and gateway tests drive the gateways
   through the native protocol and the proxy (`GatewayFixture`).
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
   (`moirai/proxy.py`) translates OpenAI requests to native turns; an explicit
@@ -1198,10 +1198,15 @@ status is summarized here.
   title request, a regenerated answer), and a proxy that must be one per gateway (it keeps its
   fingerprints, and the conversation it left open, in `proxy-mapping.json` beside the gateway's
   socket, so that a restart goes on with its chats). Not yet run: idle-suspend resume, a
-  compaction in a tool-heavy chat, a real OpenAI client. Open: filtering
-  the transcript a client replays, and a C proxy
-  (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
-  `make test`.
+  compaction in a tool-heavy chat, a real OpenAI client. The installed proxy now
+  has a C99 MVP (`src/proxy.c`, `build/moirai-proxy`, `tests/test_proxy_c.py`):
+  it serves the health/readiness/model endpoints, explicit managed turns,
+  stateless unmanaged turns, SSE, tools, CORS and token checks without Python.
+  `make install-proxy-python` keeps the Python reference available. Open:
+  filtering the transcript a client replays and C parity for the persisted
+  transcript-fingerprint `--stateless managed` mapping (root `TODO.md`,
+  "Later"). `tests/test_native.py`, `tests/test_proxy.py` and
+  `tests/test_proxy_c.py` run in `make test`.
 - **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python
   tool only where no C version exists.
 - **Python/C parity as of this review.** Both: the native protocol, preflight, admission and metrics, ownership locks and clean handoff, client tools

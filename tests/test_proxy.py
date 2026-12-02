@@ -505,7 +505,8 @@ class InstalledProxyTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as temp:
             prefix, elsewhere = Path(temp) / "prefix", Path(temp) / "elsewhere"
-            subprocess.run(["make", "install-proxy", "PREFIX=%s" % prefix], cwd=ROOT, check=True, capture_output=True)
+            subprocess.run(["make", "install-proxy-python", "PREFIX=%s" % prefix],
+                           cwd=ROOT, check=True, capture_output=True)
             (elsewhere / "moirai_proxy").mkdir(parents=True)    # a directory of the user's must not shadow the proxy
             (elsewhere / "moirai_proxy" / "proxy.py").write_text("raise SystemExit('the wrong proxy')")
             link = elsewhere / "mp"

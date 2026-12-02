@@ -159,17 +159,19 @@ def main():
 
         transcript = [{"role": "user", "content": "Reply with exactly ACCEPTANCE_OK and nothing else."}]
         first, headers, seconds = post(base, {
-            "model": args.model, "messages": transcript, "enable_thinking": False, "stream": False},
+            "model": args.model, "moirai_session_id": "new", "messages": transcript,
+            "enable_thinking": False, "stream": False},
             args.timeout)
         text = first["choices"][0]["message"]["content"].strip()
-        session = headers.get("x-moirai-session-id")
+        session = first.get("moirai_session_id") or headers.get("x-moirai-session-id")
         require("ACCEPTANCE_OK" in text and session, "the first managed OpenAI turn did not return an ID and reply")
         transcript += [{"role": "assistant", "content": text}]
         passed("first completion", session=session, seconds=round(seconds, 3))
 
         transcript += [{"role": "user", "content": "What is 6 times 7? Reply with digits only."}]
         reply, stream_headers, chunks, seconds = stream(base, {
-            "model": args.model, "messages": transcript, "enable_thinking": False, "stream": True},
+            "model": args.model, "moirai_session_id": session,
+            "messages": transcript[-1:], "enable_thinking": False, "stream": True},
             args.timeout)
         require(reply.strip() == "42", "the streaming follow-up was %r, not 42" % reply.strip())
         require(stream_headers.get("x-moirai-session-id") == session, "the managed mapping changed conversations")

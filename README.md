@@ -4,18 +4,18 @@ Coordinator, interface and UI.
 
 The first milestone was an OpenAI-compatible gateway on localhost, so an open source chat UI (Open WebUI, LibreChat, Chatbox, ...) can talk to a [moirae](https://github.com/skypepolus/moirae) engine. Baseline gateway chat uses only the Python 3.9+ standard library and drives moirae solely through the wire protocol ([ananke/docs/PROTOCOL.md](https://github.com/skypepolus/ananke)); optional MCP and history memory features have separate dependencies.
 
-The gateways (a Python reference and a C99 runtime) speak only their own protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), over a Unix socket; they have no HTTP endpoints. The OpenAI proxy (`python3 -m moirai.proxy`, `moirai-proxy`) is the program that listens on the network and translates to it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
+The gateways (a Python reference and a C99 runtime) speak only their own protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), over a Unix socket; they have no HTTP endpoints. The installed OpenAI proxy is a C99 binary (`moirai-proxy`); `python3 -m moirai.proxy` remains the Python reference used for parity and development. The proxy is the program that listens on the network and translates to the gateway. See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow and session lifecycle, [PHASE.md](PHASE.md) for the current coding-assistant/MCP phase, [ROADMAP.md](ROADMAP.md) for planned milestones, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Run
 
 ```bash
 cp moirai.example.json moirai.json     # point it at your built moirae binaries
 python3 -m moirai --config moirai.json             # the gateway: the native socket $MOIRAI_PATH/run/moirai.sock
-python3 -m moirai.proxy --port 8080                # the OpenAI endpoint: http://127.0.0.1:8080/v1
+build/moirai-proxy --port 8888                     # the OpenAI endpoint: http://127.0.0.1:8888/v1
 ```
 
-In the chat UI add an OpenAI-compatible connection with base URL `http://127.0.0.1:8080/v1` and any API key. (The ananke
-dashboard starts both, the proxy on port 8080 unless you turn it off or choose another port.)
+In the chat UI add an OpenAI-compatible connection with base URL `http://127.0.0.1:8888/v1` and any API key. (The ananke
+dashboard starts both, the proxy on port 8888 unless you turn it off or choose another port.)
 
 The proxy's endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `GET /health`, `GET /ready`.
 The gateway itself has none: it listens on its socket only, and `moirai-chat` and the dashboard use that socket.
@@ -236,11 +236,13 @@ CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), 
 
 ### OpenAI proxy
 
-`moirai-proxy --port 8081` (`make install` puts it in `$MOIRAI_PATH/bin`, default `~/.moirai/bin`, beside `moirai-chat`; from a
-checkout, `python3 -m moirai.proxy`; the socket is the default one unless `--socket PATH` says another; `moirai/proxy.py`,
-standard library only) is an OpenAI-compatible HTTP server in front of the native socket above. The port is yours to
-choose (the dashboard uses 8080 by default), and the proxy says so when it cannot listen. The installed copy is `moirai-proxy.sh`, a launcher like `moirai-chat`'s that runs `proxy.py` and `native_wire.py`
-under `lib/moirai-proxy` with `python3` (`$MOIRAI_PROXY_PYTHON` names another); `make install-proxy` installs just that. It is the program that listens on the
+`moirai-proxy --port 8888` (`make install` puts the C99 binary in `$MOIRAI_PATH/bin`, default `~/.moirai/bin`, beside
+`moirai-chat`; from a checkout, `build/moirai-proxy` is the runtime and `python3 -m moirai.proxy` is the reference
+implementation) is an OpenAI-compatible HTTP server in front of the native socket above. The socket is the default one
+unless `--socket PATH` says another. The C MVP supports explicit `moirai_session_id` requests and stateless unmanaged
+requests; transcript fingerprint mapping remains in the Python reference until the C proxy parity milestone. The port is
+yours to choose (the dashboard uses 8888 by default), and the proxy says so when it cannot listen. `make install-proxy`
+installs the C runtime; `make install-proxy-python` installs the reference launcher for parity tests. It is the program that listens on the
 network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, errors and HTTP statuses), `--auth-token-env`,
 `--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway configuration's
 `host`, `port`, `allowed_origins`, `auth_token_env`, `socket` and `stateless`. It serves `POST /v1/chat/completions`, `GET /v1/models`,

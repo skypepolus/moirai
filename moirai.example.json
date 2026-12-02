@@ -1,6 +1,6 @@
 {
   "host": "127.0.0.1",
-  "port": 8080,
+  "port": 8888,
   "models": {
     "qwen2.5-32b": {
       "session_create": "../moirae/build/qwen2.5/qwen_session_create",

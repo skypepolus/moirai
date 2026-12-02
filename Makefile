@@ -9,7 +9,7 @@ HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
 .PHONY: all test release-check benchmark clean ci-fast ci-sanitize asan tsan check-tables live fuzz
-all: build/moirai build/moirai-reflection build/moirai-timers build/moirai-clock
+all: build/moirai build/moirai-reflection build/moirai-timers build/moirai-clock build/moirai-proxy
 
 build/moirai-token-count: src/token_count.c $(TOKENIZER_SRC) $(ANANKE)/include/ananke_tokenizer.h $(ANANKE)/include/ananke_vocab.h
 	@mkdir -p build
@@ -38,7 +38,7 @@ build/test_mcp_client: $(CLIENT_TEST_SRC) $(HDR)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLIENT_TEST_SRC) -o $@
 
-test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
+test: build/moirai build/moirai-proxy build/moirai-timers build/moirai-clock build/test_mcp_client
 	state=$$(mktemp -d) && ./build/test_mcp_client "$(PYTHON)" "$(CURDIR)/tests/fake_mcp.py" "$$state"; status=$$?; rm -rf "$$state"; exit $$status
 	python3 tests/test_gateway.py
 	python3 tests/test_terminal.py
@@ -66,6 +66,7 @@ test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	python3 -m unittest tests.test_settings tests.test_settings_parity tests.test_tool_events tests.test_qwen_tools
 	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals tests.test_dashboard_socket tests.test_switch
 	python3 -m unittest tests.test_native tests.test_native_recorded tests.test_proxy
+	python3 -m unittest tests.test_proxy_c
 	TEST_PROXY_GATEWAY=c python3 -m unittest tests.test_proxy
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config
@@ -93,9 +94,9 @@ clean:
 
 # ---- installing under $MOIRAI_PATH ----------------------------------------------
 # Copies what is already built (it never builds) to $(PREFIX)/bin: the gateway and its MCP servers, and the chat
-# client and the OpenAI proxy, which are Python (standard library only): their sources go to
-# $(PREFIX)/lib/moirai-chat/moirai_chat and $(PREFIX)/lib/moirai-proxy/moirai_proxy, and a launcher each, moirai-chat and
-# moirai-proxy, to $(PREFIX)/bin.
+# client, which is Python (standard library only), and the C OpenAI proxy: the client's sources go to
+# $(PREFIX)/lib/moirai-chat/moirai_chat; binaries moirai-chat (a launcher) and moirai-proxy go to $(PREFIX)/bin.
+# install-proxy-python remains for reference-implementation parity tests.
 # PREFIX is $MOIRAI_PATH when that is set (an absolute path; empty means the default), else .moirai under
 # $MYTH_OF_ER_HOME (the suite's stand-in for $HOME), else ~/.moirai.
 PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(if $(MYTH_OF_ER_HOME),$(MYTH_OF_ER_HOME),$(HOME))/.moirai)
@@ -105,7 +106,7 @@ CLIENT_DIR = $(PREFIX)/lib/moirai-chat/moirai_chat
 PROXY_PY = moirai/proxy.py moirai/native_wire.py
 PROXY_DIR = $(PREFIX)/lib/moirai-proxy/moirai_proxy
 
-.PHONY: install install-client install-proxy uninstall
+.PHONY: install install-client install-proxy install-proxy-python uninstall
 install: install-client install-proxy
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
 	@for f in $(INSTALLED); do test -x "build/$$f" || { echo "build/$$f is not built: run make all"; exit 1; }; done
@@ -120,14 +121,25 @@ install-client:
 	@: > "$(CLIENT_DIR)/__init__.py"
 	@install -m 755 moirai-chat.sh "$(PREFIX)/bin/moirai-chat" && echo "installed $(PREFIX)/bin/moirai-chat"
 
-install-proxy:
+build/moirai-proxy: src/proxy.c src/json.c src/buf.c src/*.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/proxy.c src/json.c src/buf.c -o $@ -lpthread
+
+install-proxy: build/moirai-proxy
+	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
+	@mkdir -p "$(PREFIX)/bin"
+	@install -m 755 build/moirai-proxy "$(PREFIX)/bin/moirai-proxy" && echo "installed $(PREFIX)/bin/moirai-proxy"
+	@rm -rf "$(PROXY_DIR)" "$(PREFIX)/lib/moirai-proxy/moirai_proxy_main.py"
+
+# Reference implementation, used by Python/C parity work. The normal install uses the C binary above.
+install-proxy-python:
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
 	@rm -rf "$(PROXY_DIR)"
 	@mkdir -p "$(PROXY_DIR)" "$(PREFIX)/bin"
 	@install -m 644 $(PROXY_PY) "$(PROXY_DIR)/"
 	@: > "$(PROXY_DIR)/__init__.py"
 	@install -m 644 moirai_proxy_main.py "$(PREFIX)/lib/moirai-proxy/"
-	@install -m 755 moirai-proxy.sh "$(PREFIX)/bin/moirai-proxy" && echo "installed $(PREFIX)/bin/moirai-proxy"
+	@install -m 755 moirai-proxy.sh "$(PREFIX)/bin/moirai-proxy" && echo "installed Python reference $(PREFIX)/bin/moirai-proxy"
 
 # Removes only the files `make install` writes.
 uninstall:
