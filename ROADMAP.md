@@ -1201,10 +1201,10 @@ status is summarized here.
   compaction in a tool-heavy chat, a real OpenAI client. The installed proxy now
   has a C99 MVP (`src/proxy.c`, `build/moirai-proxy`, `tests/test_proxy_c.py`):
   it serves the health/readiness/model endpoints, explicit managed turns,
-  stateless unmanaged turns, SSE, tools, CORS and token checks without Python.
+  stateless unmanaged turns, the persisted transcript-fingerprint
+  `--stateless managed` mapping, SSE, tools, CORS and token checks without Python.
   `make install-proxy-python` keeps the Python reference available. Open:
-  filtering the transcript a client replays and C parity for the persisted
-  transcript-fingerprint `--stateless managed` mapping (root `TODO.md`,
+  filtering the transcript a client replays (root `TODO.md`,
   "Later"). `tests/test_native.py`, `tests/test_proxy.py` and
   `tests/test_proxy_c.py` run in `make test`.
 - **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python

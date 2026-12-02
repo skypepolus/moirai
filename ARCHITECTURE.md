@@ -47,13 +47,13 @@ directly.
   handles the engine protocol, and `src/native.c` serves the native protocol.
   It uses POSIX processes, pipes, polling, Unix sockets, and pthreads, plus
   SQLite for native history search.
-- **C99 proxy:** `src/proxy.c` is the installed HTTP server. Its MVP owns
-  host/port binding, explicit managed and stateless unmanaged completion
-  requests, OpenAI message/error shapes, streaming SSE, tools, CORS and bearer
-  authentication. It connects to either gateway through the native protocol.
-- **Python reference proxy:** `moirai/proxy.py` additionally owns the
-  persisted transcript-fingerprint `--stateless managed` mapping while the C
-  proxy reaches parity.
+- **C99 proxy:** `src/proxy.c` is the installed HTTP server. It owns host/port
+  binding, explicit managed and persisted stateless managed completion
+  requests, the unmanaged fallback, OpenAI message/error shapes, streaming SSE,
+  tools, CORS and bearer authentication. It connects to either gateway through
+  the native protocol.
+- **Python reference proxy:** `moirai/proxy.py` is the parity oracle for
+  transcript normalization, mapping state and OpenAI response behavior.
 
 The gateways do not own an HTTP listener, TCP port, `/v1/*`, `/health`,
 `/ready`, bearer token, CORS policy, `--host`, or `--port`. The proxy alone owns

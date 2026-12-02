@@ -10,6 +10,7 @@ typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } JType;
 typedef struct JVal {
     JType type;
     double num;           /* J_NUM */
+    char* num_text;       /* original JSON spelling, when parsed */
     int boolean;          /* J_BOOL */
     char* str;            /* J_STR, NUL-terminated; len may be shorter if it holds NUL */
     size_t len;           /* J_STR length */

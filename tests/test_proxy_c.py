@@ -74,6 +74,89 @@ class Stack:
 
 
 class CProxyTests(unittest.TestCase):
+    def test_python_state_continues_in_the_c_proxy(self):
+        fixture = GatewayFixture("c", {})
+        self.addCleanup(fixture.close)
+        port = free_port()
+        url = "http://127.0.0.1:%d" % port
+        python = subprocess.Popen(
+            ["python3", "-m", "moirai.proxy", "--socket", fixture.socket, "--port", str(port),
+             "--stateless", "managed"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: (python.poll() is not None or python.terminate(),
+                                 python.wait(timeout=10), python.stderr.close()))
+        for _ in range(100):
+            try:
+                request(url, "/health")
+                break
+            except OSError:
+                time.sleep(.05)
+        status, headers, raw = request(url, "/v1/chat/completions", {
+            "model": "fake", "messages": [{"role": "user", "content": "from python"}]})
+        self.assertEqual(status, 200)
+        reply = json.loads(raw)["choices"][0]["message"]
+        session = headers["X-Moirai-Session-Id"]
+        python.terminate()
+        python.wait(timeout=10)
+        cproxy = subprocess.Popen(
+            [str(ROOT / "build" / "moirai-proxy"), "--socket", fixture.socket, "--port", str(port),
+             "--stateless", "managed"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: (cproxy.poll() is not None or cproxy.terminate(),
+                                 cproxy.wait(timeout=10), cproxy.stderr.close()))
+        for _ in range(100):
+            try:
+                request(url, "/health")
+                break
+            except OSError:
+                time.sleep(.05)
+        status, headers, raw = request(url, "/v1/chat/completions", {
+            "model": "fake", "messages": [
+                {"role": "user", "content": "from python"}, reply,
+                {"role": "user", "content": "continued in C"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["X-Moirai-Session-Id"], session)
+
+    def test_tool_argument_key_order_is_canonical_for_mapping(self):
+        call = {
+            "id": "call_1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"x\",\"mode\":\"r\"}"}
+        }
+        stack = Stack(self, "c", {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([
+            "<function=read_file>\n<parameter=path>\nx\n</parameter>\n"
+            "<parameter=mode>\nr\n</parameter>\n</function>"
+        ])},
+                      args=("--stateless", "managed"))
+        first = {
+            "model": "qwen", "messages": [{"role": "user", "content": "read"}],
+            "tools": [{"type": "function", "function": {
+                "name": "read_file", "parameters": {"type": "object"}}}]
+        }
+        status, headers, reply = stack.chat(first)
+        self.assertEqual(status, 200)
+        session = headers["X-Moirai-Session-Id"]
+        assistant = reply["choices"][0]["message"]
+        assistant["tool_calls"][0]["function"]["arguments"] = "{\"mode\":\"r\",\"path\":\"x\"}"
+        status, again, _ = stack.chat({
+            **first, "messages": first["messages"] + [assistant, {
+                "role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "content": "x"}]
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(again["X-Moirai-Session-Id"], session)
+
+    def test_reasoning_field_uses_the_delivered_message_for_mapping(self):
+        stack = Stack(self, "c", args=("--stateless", "managed", "--reasoning", "field"))
+        first = {"model": "qwen", "messages": [{"role": "user", "content": "think"}]}
+        status, headers, reply = stack.chat(first)
+        self.assertEqual(status, 200)
+        session = headers["X-Moirai-Session-Id"]
+        message = reply["choices"][0]["message"]
+        self.assertIn("reasoning_content", message)
+        status, again, _ = stack.chat({
+            **first, "messages": first["messages"] + [message,
+                {"role": "user", "content": "again"}]
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(again["X-Moirai-Session-Id"], session)
+
     def test_scenario_replies_match_the_python_proxy(self):
         stack = Stack(self)
         for scenario in SCENARIOS:

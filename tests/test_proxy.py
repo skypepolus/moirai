@@ -69,8 +69,11 @@ class Stack:
     def start(self, socket_path, args=(), env=None):
         port = free_port()
         self.proxy_url = "http://127.0.0.1:%d" % port
-        process = subprocess.Popen([sys.executable, "-m", "moirai.proxy", "--socket", socket_path, "--port", str(port),
-                                    *args], cwd=ROOT, env=dict(os.environ, **(env or {})),
+        program = ([str(ROOT / "build" / "moirai-proxy")] if
+                   os.environ.get("TEST_PROXY_PROGRAM") == "c" else
+                   [sys.executable, "-m", "moirai.proxy"])
+        process = subprocess.Popen([*program, "--socket", socket_path, "--port", str(port), *args],
+                                   cwd=ROOT, env=dict(os.environ, **(env or {})),
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):
             if process.poll() is not None:

@@ -67,6 +67,7 @@ test: build/moirai build/moirai-proxy build/moirai-timers build/moirai-clock bui
 	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals tests.test_dashboard_socket tests.test_switch
 	python3 -m unittest tests.test_native tests.test_native_recorded tests.test_proxy
 	python3 -m unittest tests.test_proxy_c
+	TEST_PROXY_PROGRAM=c python3 -m unittest tests.test_proxy
 	TEST_PROXY_GATEWAY=c python3 -m unittest tests.test_proxy
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config

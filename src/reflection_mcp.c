@@ -531,7 +531,9 @@ static void call_tool(const JVal* id, const JVal* params) {
     const JVal* operation = NULL;
     const char* candidate_id = "";
     size_t candidate_id_n = 0;
-    static const JVal empty = {J_STR, 0, 0, (char*)"", 0, NULL, NULL, 0};
+    static const JVal empty = {
+        .type = J_STR, .str = (char*)"", .len = 0
+    };
     const JVal* content = &empty;
     for (size_t i = 0; i < arguments->count; i++) {
         const char* key = arguments->keys[i];

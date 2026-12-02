@@ -7,12 +7,11 @@
 - **`build/moirai-proxy` / installed `moirai-proxy`** serves the native C
   gateway's OpenAI compatibility layer without Python. This MVP implements
   `/health`, `/ready`, `/v1/models`, non-streaming and SSE chat completions,
-  explicit managed conversations, stateless unmanaged turns, client tools,
-  bearer-token/origin checks and config/CLI precedence. The Python proxy remains
-  the reference and can be installed with `make install-proxy-python`; its
-  transcript-fingerprint `--stateless managed` mapping is the next parity
-  milestone. `tests/test_proxy_c.py` checks the C runtime against both
-  gateways.
+  explicit managed conversations, the persisted stateless managed transcript
+  mapping, unmanaged fallback, client tools, bearer-token/origin checks and
+  config/CLI precedence. The Python proxy remains the reference and can be
+  installed with `make install-proxy-python`. `tests/test_proxy_c.py` and the
+  shared `tests/test_proxy.py` suite check the C runtime against both gateways.
 
 ### Changed (the OpenAI proxy uses port 8888 by default)
 

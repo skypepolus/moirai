@@ -1,6 +1,7 @@
 #include "json.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,6 +55,7 @@ void json_free(JVal* v) {
     free(v->items);
     free(v->keys);
     free(v->str);
+    free(v->num_text);
     free(v);
 }
 
@@ -250,7 +252,10 @@ static JVal* parse_value(Cursor* c, int depth) {
             if (*end || !isfinite(d)) return NULL;
             c->p += n;
             v = make(J_NUM);
-            if (v) v->num = d;
+            if (v) {
+                v->num = d;
+                v->num_text = str_dup_n(tmp, n);
+            }
             return v;
         }
     }
@@ -393,8 +398,28 @@ static int key_compare(const void* left, const void* right) {
 }
 
 void json_put_canonical(Buf* out, const JVal* value) {
-    if (!value || value->type != J_OBJ) {
+    if (value && value->type == J_NUM) {
+        if (value->num_text && !strpbrk(value->num_text, ".eE"))
+            buf_printf(out, "%.0f", value->num);
+        else {
+            char formatted[64];
+            snprintf(formatted, sizeof formatted, "%.15g", value->num);
+            buf_puts(out, formatted);
+            if (value->num_text && !strpbrk(formatted, ".eE")) buf_puts(out, ".0");
+        }
+        return;
+    }
+    if (!value || (value->type != J_OBJ && value->type != J_ARR)) {
         json_put_value(out, value);
+        return;
+    }
+    if (value->type == J_ARR) {
+        buf_putc(out, '[');
+        for (size_t i = 0; i < value->count; i++) {
+            if (i) buf_putc(out, ',');
+            json_put_canonical(out, value->items[i]);
+        }
+        buf_putc(out, ']');
         return;
     }
     size_t* order = malloc(value->count * sizeof *order);

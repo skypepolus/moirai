@@ -239,8 +239,8 @@ CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), 
 `moirai-proxy --port 8888` (`make install` puts the C99 binary in `$MOIRAI_PATH/bin`, default `~/.moirai/bin`, beside
 `moirai-chat`; from a checkout, `build/moirai-proxy` is the runtime and `python3 -m moirai.proxy` is the reference
 implementation) is an OpenAI-compatible HTTP server in front of the native socket above. The socket is the default one
-unless `--socket PATH` says another. The C MVP supports explicit `moirai_session_id` requests and stateless unmanaged
-requests; transcript fingerprint mapping remains in the Python reference until the C proxy parity milestone. The port is
+unless `--socket PATH` says another. The C proxy supports explicit `moirai_session_id` requests and, by default, the
+persisted stateless managed transcript mapping; `--stateless unmanaged` keeps one unmanaged turn per request. The port is
 yours to choose (the dashboard uses 8888 by default), and the proxy says so when it cannot listen. `make install-proxy`
 installs the C runtime; `make install-proxy-python` installs the reference launcher for parity tests. It is the program that listens on the
 network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, errors and HTTP statuses), `--auth-token-env`,
