@@ -250,18 +250,71 @@ class Mapping:
     way, find the conversation it continues; `expect_messages` makes the gateway refuse an append to one that changed since
     (another client, a restart), and every refusal falls back one step: continue, start a new conversation seeded with the
     transcript, run unmanaged. A fingerprint is used once: the conversation moves on with the reply, and a replayed or
-    edited transcript starts a conversation of its own."""
+    edited transcript starts a conversation of its own.
+
+    With a `path` the fingerprints, and the conversation left open, are kept in that file (private, written whole and
+    renamed in place at every change), so that a restarted proxy goes on with the chats it had: a fingerprint that is
+    stale by then (the gateway's records were removed, or another client moved the conversation) is refused by
+    `expect_messages` like any other. A fingerprint hashes the whole transcript, and that is the file's only content
+    besides conversation IDs and counts. One proxy keeps a file; two on the same gateway would overwrite each other's."""
 
     FALLBACK = ("conflict", "conversation_busy", "not_found", "unsupported", "invalid_request")
+    STATE_VERSION = 1
 
-    def __init__(self, gateway, limit=1024):
+    def __init__(self, gateway, limit=1024, path=None):
         self.gateway = gateway
         self.limit = limit
+        self.path = path
         self.known = collections.OrderedDict()
         self.opened = None      # the conversation this proxy last used, which the gateway may still hold open
         self.running = set()    # conversations with a turn in flight: releasing one would wait for the reply
         self.attempts = 0       # requests sent to the gateway that have not been answered or given up
         self.lock = threading.Lock()
+        self.warned = False
+        self._load()
+
+    # -- the file --
+
+    def _load(self):
+        if not self.path:
+            return
+        try:
+            with open(self.path, encoding="utf-8") as source:
+                state = json.load(source)
+            if state.get("version") != self.STATE_VERSION:
+                return
+            for key, conversation, messages in state.get("known", []):
+                if (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) and isinstance(conversation, str)
+                        and SESSION_ID.match(conversation) and type(messages) is int and messages >= 0):
+                    self.known[key] = (conversation, messages)
+            opened = state.get("opened")
+            self.opened = opened if isinstance(opened, str) and SESSION_ID.match(opened) else None
+            while len(self.known) > self.limit:
+                self.known.popitem(last=False)
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.known.clear()    # a file that is not ours, or damaged, is as good as none
+            self.opened = None
+
+    def _save(self):
+        """Writes the file, with `self.lock` held. A failure is said once and the proxy goes on without."""
+        if not self.path:
+            return
+        state = {"version": self.STATE_VERSION, "opened": self.opened,
+                 "known": [[key, conversation, messages] for key, (conversation, messages) in self.known.items()]}
+        temporary = "%s.%d.tmp" % (self.path, os.getpid())
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                json.dump(state, target, separators=(",", ":"))
+            os.replace(temporary, self.path)
+        except OSError as error:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            if not self.warned:
+                self.warned = True
+                print("moirai-proxy: cannot keep its state in %s: %s" % (self.path, error), file=sys.stderr)
 
     @staticmethod
     def transcript(request):
@@ -281,6 +334,8 @@ class Mapping:
             _feed(hasher, message)
         with self.lock:
             found = self.known.pop(hasher.hexdigest(), None)
+            if found:
+                self._save()
         base = {key: value for key, value in request.items() if key != "history"}
         base["model"] = model
         attempts = []
@@ -297,11 +352,12 @@ class Mapping:
         with self.lock:
             self.attempts += 1
             previous = self.opened
-            if previous in self.running:
+            if previous in self.running or previous == target:
                 previous = None
             else:
                 self.opened = None
-        if previous and previous != target:
+                self._save()
+        if previous:
             try:
                 self.gateway.unary({"op": "conversation.release", "id": previous})
             except (Unavailable, BadRequest):
@@ -309,8 +365,11 @@ class Mapping:
 
     def started(self, conversation):
         with self.lock:
+            changed = self.opened != conversation
             self.opened = conversation
             self.running.add(conversation)
+            if changed:
+                self._save()
 
     def generating(self):
         """Whether a request other than the one asking is with the gateway."""
@@ -328,6 +387,7 @@ class Mapping:
             self.known.move_to_end(key)
             while len(self.known) > self.limit:
                 self.known.popitem(last=False)
+            self._save()
 
 
 class Tracked:
@@ -734,7 +794,7 @@ def _validate_exposure(host, auth_env, allowed_origins):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="moirai-proxy", description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", help="a gateway's JSON configuration, for its host, port, allowed_origins, "
-                                         "auth_token_env, socket and stateless")
+                                         "auth_token_env, socket, stateless and state")
     parser.add_argument("--socket", help="the gateway's native socket (default: $MOIRAI_PATH/run/moirai.sock)")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
@@ -746,6 +806,9 @@ def main(argv=None):
                              "managed conversation the transcript extends, else start one seeded with it, else run "
                              "unmanaged; unmanaged: one plain turn each, which the gateway keeps no record of and "
                              "never compacts")
+    parser.add_argument("--state", metavar="FILE|off",
+                        help="where a managed proxy keeps what it knows of its chats, so that a restart goes on with "
+                             "them (default: proxy-mapping.json beside the gateway's socket; off: nowhere)")
     parser.add_argument("--reasoning", choices=REASONING_MODES,
                         help="think: the reasoning is content ended by </think>, as the gateway's HTTP reply has it "
                              "(default); field: a reasoning_content field of its own")
@@ -776,7 +839,14 @@ def main(argv=None):
     stateless = args.stateless or config.get("stateless", "managed")
     if stateless not in STATELESS_MODES:
         parser.error("invalid configuration: stateless must be one of %s" % ", ".join(STATELESS_MODES))
-    Handler.mapping = Mapping(Handler.gateway) if stateless == "managed" else None
+    state = args.state if args.state is not None else config.get("state")
+    if state in (None, "default"):
+        state = os.path.join(os.path.dirname(socket_path), "proxy-mapping.json")
+    elif state == "off":
+        state = None
+    else:
+        state = os.path.expanduser(state)
+    Handler.mapping = Mapping(Handler.gateway, path=state) if stateless == "managed" else None
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
 

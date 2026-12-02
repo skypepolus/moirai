@@ -1186,8 +1186,9 @@ status is summarized here.
   took 1.6 to 3.8 s, also after a stop and a start of the gateway, which a 22,000-token chat could not
   do before: about 50 s.) two chats at once: the second waits for the first, then `503` after 30 s in both modes.
   Cost of managed: a conversation record for every transcript that does not continue one (a
-  title request, a regenerated answer, a proxy restart), and a replay that starts over after a
-  proxy restart (the fingerprints are in memory). Not yet run: idle-suspend resume, a
+  title request, a regenerated answer), and a proxy that must be one per gateway (it keeps its
+  fingerprints, and the conversation it left open, in `proxy-mapping.json` beside the gateway's
+  socket, so that a restart goes on with its chats). Not yet run: idle-suspend resume, a
   compaction in a tool-heavy chat, a real OpenAI client. Open: filtering
   the transcript a client replays, a launcher in
   `make install`, removing the

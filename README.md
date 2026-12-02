@@ -253,7 +253,10 @@ did. A reply's reasoning and surrounding blank space do not matter to the match,
 regenerated or edited request starts a conversation of its own. The gateway holds one conversation open: the proxy
 releases the one it left before it uses another (never one that is answering), and answers `429` with `Retry-After` when
 another chat's reply is in progress (a request waits up to 30 s for it, as the gateway's own queue does, then gets `503`
-with `Retry-After`); a managed reply has `X-Moirai-Session-Id`. Because a managed conversation adds the gateway's default
+with `Retry-After`); a managed reply has `X-Moirai-Session-Id`. The fingerprints, and the conversation the proxy left open, are kept in
+`proxy-mapping.json` beside the gateway's socket (`--state FILE`, `"state"` in the configuration, `--state off` for none;
+mode 0600, only hashes, conversation IDs and counts), so that a restarted proxy goes on with its chats and releases what it
+left open; keep one proxy per gateway. Because a managed conversation adds the gateway's default
 system prompt and runs its memory and MCP tools, replies can differ a little from an unmanaged turn (a Qwen3.8 answered
 "The secret ticket is TKT-4471." where the unmanaged turn said "TKT-4471"). It was run against real Qwen3.8-27B (Q4_K_M)
 through the C gateway before it became the default; see ROADMAP, Phase 17, for what that showed. Filtering what a client replays comes next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a

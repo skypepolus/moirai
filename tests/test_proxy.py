@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -447,6 +448,67 @@ class StatelessTests(unittest.TestCase):
             second.join(0.2)
         first.join(30)
         self.assertEqual(answered, [200], "answered once the first reply was done")
+
+    @staticmethod
+    def restart(stack, *args):
+        """The proxy stopped and started again on the same gateway, as a restart of the machine's service would."""
+        stack.stop()
+        stack.proxy = stack.start(stack.fixture.socket, args or ("--stateless", "managed"))
+        stack.url = stack.proxy_url
+
+    def test_a_restarted_proxy_goes_on_with_its_chats(self):
+        stack = self.stack()
+        state = os.path.join(stack.fixture.socket_directory, "proxy-mapping.json")
+        chats = {name: [{"role": "user", "content": name}] for name in ("A", "B")}
+        sessions = {}
+        for name in chats:
+            reply, sessions[name] = self.ask(stack, chats[name])
+            chats[name].append(reply)
+        self.assertEqual(stat.S_IMODE(os.stat(state).st_mode), 0o600)
+        text = open(state).read()
+        for secret in ("\"A\"", "echo: A"):
+            self.assertNotIn(secret, text, "the file holds fingerprints, not what was said")
+        self.restart(stack)
+        for name in "AB":    # the proxy knew neither: it read them from its file
+            chats[name].append({"role": "user", "content": name + "2"})
+            reply, session = self.ask(stack, chats[name])
+            self.assertEqual(session, sessions[name], name)
+            chats[name].append(reply)
+        counts = self.conversations(stack)
+        self.assertEqual(sorted(counts), sorted(sessions.values()), "no conversation was started again")
+
+    def test_a_restarted_proxy_releases_the_conversation_it_left_open(self):
+        stack = self.stack()
+        _, first = self.ask(stack, [{"role": "user", "content": "left open"}])
+        self.restart(stack)
+        reply, second = self.ask(stack, [{"role": "user", "content": "another chat"}])
+        self.assertRegex(second, "^[0-9A-F]{16}$", "a second conversation was opened, so the first was released")
+        self.assertNotEqual(first, second)
+
+    def test_a_state_that_is_stale_or_damaged_costs_nothing_but_a_seed(self):
+        stack = self.stack()
+        state = os.path.join(stack.fixture.socket_directory, "proxy-mapping.json")
+        chat = [{"role": "user", "content": "one"}]
+        reply, first = self.ask(stack, chat)
+        chat += [reply, {"role": "user", "content": "two"}]
+        stack.stop()
+        with open(state, "w") as damaged:
+            damaged.write("{not json")
+        stack.proxy = stack.start(stack.fixture.socket, ("--stateless", "managed"))
+        stack.url = stack.proxy_url
+        # Without its file the proxy does not know the conversation it left open (it might be another client's): that
+        # one is released as its owner would.
+        stack.gateway.unary({"op": "conversation.release", "id": first})
+        reply, second = self.ask(stack, chat)
+        self.assertRegex(second, "^[0-9A-F]{16}$")
+        self.assertNotEqual(second, first, "nothing was known: the transcript seeded a conversation")
+        self.assertEqual(json.load(open(state))["version"], 1, "and the file is whole again")
+
+    def test_state_off_keeps_no_file(self):
+        stack = self.stack()
+        self.restart(stack, "--stateless", "managed", "--state", "off")
+        self.ask(stack, [{"role": "user", "content": "nothing kept"}])
+        self.assertNotIn("proxy-mapping.json", os.listdir(stack.fixture.socket_directory))
 
     def test_what_the_gateway_cannot_seed_is_run_unmanaged(self):
         stack = self.stack()

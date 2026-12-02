@@ -12,6 +12,14 @@
   the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
   gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
 
+### Added (the proxy keeps its chats across a restart)
+
+- **`moirai.proxy` writes its fingerprints, and the conversation it left open, to `proxy-mapping.json`** beside the
+  gateway's socket (`--state FILE|off`, config key `state`; private, written whole and renamed at every change, hashes and
+  IDs only). A restarted proxy continues its chats in their conversations instead of seeding new ones, and releases the
+  one it left open; a missing, damaged or stale file costs a seed, as an unknown transcript does. `tests/test_proxy.py`
+  (`StatelessTests`, both gateways).
+
 ### Fixed (the C gateway resumes the engine session of a released conversation)
 
 - **A conversation that was released, or whose gateway was restarted, goes on in the engine session it had**, as the
