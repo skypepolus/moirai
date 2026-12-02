@@ -128,12 +128,14 @@ install-proxy:
 	@mkdir -p "$(PROXY_DIR)" "$(PREFIX)/bin"
 	@install -m 644 $(PROXY_PY) "$(PROXY_DIR)/"
 	@: > "$(PROXY_DIR)/__init__.py"
+	@install -m 644 moirai_proxy_main.py "$(PREFIX)/lib/moirai-proxy/"
 	@install -m 755 moirai-proxy.sh "$(PREFIX)/bin/moirai-proxy" && echo "installed $(PREFIX)/bin/moirai-proxy"
 
 # Removes only the files `make install` writes.
 uninstall:
 	@for f in $(INSTALLED) moirai-chat moirai-proxy; do rm -f "$(PREFIX)/bin/$$f"; done
 	@rm -rf "$(CLIENT_DIR)" "$(PROXY_DIR)"
+	@rm -f "$(PREFIX)/lib/moirai-proxy/moirai_proxy_main.py"
 	@-rmdir "$(PREFIX)/lib/moirai-chat" "$(PREFIX)/lib/moirai-proxy" "$(PREFIX)/lib" 2>/dev/null; true
 # ---- continuous integration ---------------------------------------------------
 # ci-fast needs no model weights: tests that need them skip themselves.

@@ -19,6 +19,15 @@
   A live run once found caches of 8 to 16 GiB for 22,000 tokens (1.3 GiB when sparse) that pushed the others out of the 32 GiB
   limit; not reproduced since, see root `TODO.md` item 13. `make test_kv_cache_limit`; `make test_qwen3_5_checkpoint`.
 
+### Added (the dashboard starts and stops the proxy beside the gateway)
+
+- **`ananke_dash.py start` starts `moirai-proxy` beside the gateway** when the installation has a saved proxy port
+  (`proxy NAME PORT|off`; the window's switch and port; `w` in the terminal) or `--proxy-port N` is given, in front of the
+  gateway's native socket, with its own log; `stop` (the window's Stop, `h`) stops it first. The installed launcher now
+  runs a script (`lib/moirai-proxy/moirai_proxy_main.py`), so that the process's command line says what it is and the
+  dashboard lists it (`proxies`, kind `proxy` in the process tree). Tests: `ananke/tests/test_dashboard_gateway.py`
+  (`ProxyTest`, `KindTest`); run live against Qwen3.8-27B.
+
 ### Added (the proxy is installed)
 
 - **`moirai-proxy`**: `make install` (and `make install-proxy`) puts a launcher in `$MOIRAI_PATH/bin` and the proxy's two

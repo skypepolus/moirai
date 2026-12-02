@@ -17,10 +17,7 @@ command -v "${MOIRAI_PROXY_PYTHON:-python3}" >/dev/null 2>&1 || {
     echo "moirai-proxy: python3 (3.9 or later) was not found; xcode-select --install provides one" >&2
     exit 1
 }
-# `-c` puts the current directory first on the path; the installed copy goes there instead, so a directory of the
-# user's that happens to be called moirai_proxy cannot take its place.
-exec "${MOIRAI_PROXY_PYTHON:-python3}" -c '
-import sys
-sys.path[0] = sys.argv.pop(1)
-from moirai_proxy.proxy import main
-sys.exit(main())' "$lib" "$@"
+# A script, not -c or -m: the path then starts with the script's directory and not the current one, so a directory of the
+# user's that happens to be called moirai_proxy cannot take the installed copy's place; and the command line says what
+# the process is, which the dashboard reads.
+exec "${MOIRAI_PROXY_PYTHON:-python3}" "$lib/moirai_proxy_main.py" "$@"
