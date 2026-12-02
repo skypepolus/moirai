@@ -54,7 +54,8 @@ A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway i
 - **Remote use.** The socket is local. Another machine reaches it through the proxy, or through `ssh -L` forwarding of the
   socket, not directly. Decided: `moirai-chat` is a same-machine client for now. It speaks this protocol over the socket
   and has no network mode (today's `--url`, `--token-env` and use from another machine go with the HTTP endpoints); a
-  remote chat client is the proxy's OpenAI endpoint, or later work.
+  remote chat client is the proxy's OpenAI endpoint, or later work. *Today:* `moirai-chat` (`moirai/native_client.py`) and
+  the dashboard (terminal, command line and window) already use the socket, and use HTTP only for a gateway that has none.
 
 ## 3. Frames
 

@@ -16,12 +16,24 @@ from tests.test_parity import GatewayFixture
 
 ROOT = Path(__file__).resolve().parents[1]
 IMPLEMENTATIONS = ("python", "c")
+TRANSPORTS = tuple(os.environ.get("TEST_CHAT_TRANSPORTS", "socket,http").split(","))
+COMBOS = [(implementation, transport) for implementation in IMPLEMENTATIONS for transport in TRANSPORTS]
+
+
+def open_fixture(implementation, transport, env=None):
+    """A gateway that the chat reaches by its native socket or by its HTTP address."""
+    return GatewayFixture(implementation, env, native=transport == "socket")
+
+
+def where(fixture):
+    """The options that point the chat at the fixture's gateway."""
+    return ["--socket", fixture.socket] if getattr(fixture, "socket", None) else ["--url", fixture.url]
 
 
 def run_chat(fixture, lines, *args, env=None):
     """The command line client, fed `lines` on standard input: (exit code, standard output, standard error)."""
     done = subprocess.run(
-        [sys.executable, "-m", "moirai.chat", "--url", fixture.url, "--model", "fake", *args],
+        [sys.executable, "-m", "moirai.chat", *where(fixture), "--model", "fake", *args],
         input="".join(line + "\n" for line in lines), capture_output=True, text=True, cwd=ROOT, timeout=60,
         env=dict(os.environ, **(env or {})))
     return done.returncode, done.stdout, done.stderr
@@ -34,9 +46,9 @@ def conversations(fixture):
 
 class ClientTests(unittest.TestCase):
     def each(self, scenario):
-        for implementation in IMPLEMENTATIONS:
-            with self.subTest(implementation=implementation):
-                fixture = GatewayFixture(implementation)
+        for implementation, transport in COMBOS:
+            with self.subTest(implementation=implementation, transport=transport):
+                fixture = open_fixture(implementation, transport)
                 try:
                     scenario(fixture)
                 finally:
@@ -122,9 +134,9 @@ class ToolTests(unittest.TestCase):
     """The model's tools run in the client's workspace: the gateway only ever sees the calls and their results."""
 
     def each(self, calls, scenario, env=None):
-        for implementation in IMPLEMENTATIONS:
-            with self.subTest(implementation=implementation):
-                fixture = GatewayFixture(implementation, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)))
+        for implementation, transport in COMBOS:
+            with self.subTest(implementation=implementation, transport=transport):
+                fixture = open_fixture(implementation, transport, dict(env or {}, FAKE_MOIRAE_QWEN_CALLS=json.dumps(calls)))
                 try:
                     with tempfile.TemporaryDirectory() as workspace:
                         scenario(fixture, Path(workspace).resolve())
@@ -224,7 +236,7 @@ class ToolTests(unittest.TestCase):
             try:
                 os.write(master, b"build it\ns\n/quit\n")    # the message, the answer at the prompt, then quit
                 done = subprocess.run(
-                    [sys.executable, "-m", "moirai.chat", "--url", fixture.url, "--model", "qwen", "--workspace",
+                    [sys.executable, "-m", "moirai.chat", *where(fixture), "--model", "qwen", "--workspace",
                      str(workspace)], stdin=slave, capture_output=True, text=True, cwd=ROOT, timeout=60)
             finally:
                 os.close(master)
@@ -245,9 +257,9 @@ class ToolTests(unittest.TestCase):
             self.assertIn("[read_file ", out)
             self.assertIn("the secret is 42", out)
             self.assertEqual(self.roles(fixture), ["user", "assistant", "tool_calls", "tool", "assistant"])
-        for implementation in IMPLEMENTATIONS:
-            with self.subTest(implementation=implementation):
-                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
+        for implementation, transport in COMBOS:
+            with self.subTest(implementation=implementation, transport=transport):
+                fixture = open_fixture(implementation, transport, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
                 try:
                     with tempfile.TemporaryDirectory() as workspace:
                         scenario(fixture, Path(workspace).resolve())
@@ -323,7 +335,7 @@ class ToolTests(unittest.TestCase):
                 else:
                     os.write(master, b"change it\n")
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "moirai.chat", "--url", fixture.url, "--model", "qwen", "--workspace",
+                    [sys.executable, "-m", "moirai.chat", *where(fixture), "--model", "qwen", "--workspace",
                      str(workspace), "--approvals", "both"], stdin=slave, stdout=subprocess.PIPE, text=True, cwd=ROOT)
                 seen, head = [], ""
                 if not typed:
@@ -384,11 +396,11 @@ class InstalledLauncherTests(unittest.TestCase):
             (elsewhere / "moirai_chat" / "chat.py").write_text("raise SystemExit('the wrong client')")
             link = elsewhere / "mc"
             link.symlink_to(prefix / "bin" / "moirai-chat")
-            for implementation in IMPLEMENTATIONS:
-                with self.subTest(implementation=implementation):
-                    fixture = GatewayFixture(implementation)
+            for implementation, transport in COMBOS:
+                with self.subTest(implementation=implementation, transport=transport):
+                    fixture = open_fixture(implementation, transport)
                     try:
-                        done = subprocess.run([str(link), "--url", fixture.url, "--model", "fake"],
+                        done = subprocess.run([str(link), *where(fixture), "--model", "fake"],
                                               input="hello\n/quit\n", capture_output=True, text=True,
                                               cwd=elsewhere, timeout=60)
                         self.assertEqual((done.returncode, done.stderr), (0, ""))
@@ -401,6 +413,31 @@ class InstalledLauncherTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
+    def test_the_client_is_chosen_by_the_options_the_environment_and_the_default_socket(self):
+        import argparse
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as home:
+            default = Path(home) / ".moirai" / "run" / "moirai.sock"
+            env = {"MYTH_OF_ER_HOME": home}
+
+            def pick(socket=None, url=None, **more):
+                with mock.patch.dict(os.environ, dict(env, **more)):
+                    for name in ("MOIRAI_PATH", "MOIRAI_SOCKET", "MOIRAI_URL"):
+                        if name not in more:
+                            os.environ.pop(name, None)
+                    return chat.choose_client(argparse.Namespace(socket=socket, url=url))
+
+            self.assertEqual(pick().url, "http://127.0.0.1:8080", "no socket yet: HTTP, as before")
+            default.parent.mkdir(parents=True)
+            default.touch()
+            self.assertEqual(pick().path, str(default), "the gateway's default socket, once it is there")
+            self.assertEqual(pick(url="http://h:1").url, "http://h:1")
+            self.assertEqual(pick(MOIRAI_URL="http://e:2").url, "http://e:2", "an address in the environment wins")
+            self.assertEqual(pick(socket="/s/x.sock").path, "/s/x.sock")
+            self.assertEqual(pick(MOIRAI_SOCKET="/s/y.sock").path, "/s/y.sock")
+            self.assertEqual(pick(url="http://h:1", MOIRAI_SOCKET="/s/y.sock").url, "http://h:1", "an option beats a variable")
+
+
     def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
         text = "I think so.\n</think>\n\nThe answer."
         for cut in range(1, len(text)):

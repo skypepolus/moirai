@@ -12,6 +12,15 @@
   the machine and the account in use. A relative value is an error. `tests/test_paths.py`, `tests/test_parity.py` (both
   gateways), `ananke/tests/test_dashboard_suite.py`, `moirae/tests/test_qwen_session.c`.
 
+### Changed (clients on the native socket)
+
+- **`moirai-chat` talks to the gateway's native socket** (`moirai/native_client.py`, over `moirai/native_wire.py`, which the
+  proxy shares): `--socket PATH`, `$MOIRAI_SOCKET`, else the default socket when it exists; `--url` / `$MOIRAI_URL` still
+  use HTTP, which is also the fallback when there is no socket. The same chat code runs on both: replies, tool calls,
+  approvals (the one connection of an `approval.request` is polled), events and the release/suspend/title calls.
+  `make install-client` installs the two new modules. `tests/test_chat_client.py` runs every scenario over both
+  transports against both gateways; `tests/test_dashboard_socket.py` runs the dashboard's code against both gateways.
+
 ### Added (stateless requests onto managed conversations)
 
 - **`moirai.proxy --stateless managed`** (config key `stateless`; the default stays `unmanaged` until it has run against a

@@ -1,11 +1,15 @@
-"""A chat client for a running gateway, over HTTP, with the conversation kept by the gateway.
+"""A chat client for a running gateway, with the conversation kept by the gateway.
 
-    python -m moirai.chat --url http://127.0.0.1:8080 [--model ID] [--resume ID | --last] [--list]
+    python -m moirai.chat [--socket PATH | --url http://127.0.0.1:8080] [--model ID] [--resume ID | --last] [--list]
 
-It sends each message as the one new user message of a managed conversation (`moirai_session_id`), so the gateway holds
-the history, its search, compaction, replay and wake-ups; and it reads the conversation list and a conversation's
-messages from the gateway's own endpoints, so it works from another machine. It also shows the tool calls and wake-ups
-of its conversation as they happen. It needs only the Python standard library.
+It sends each message as the one new user message of a managed conversation, so the gateway holds the history, its search,
+compaction, replay and wake-ups, and it reads the conversation list and a conversation's messages from the gateway. It
+also shows the tool calls and wake-ups of its conversation as they happen. It needs only the Python standard library.
+
+It talks to the gateway's native protocol (NATIVE_PROTOCOL.md) on its Unix socket, on this machine: `--socket PATH`, or
+$MOIRAI_SOCKET, or without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`) when it is there (a gateway
+serves it with `--socket`). `--url` (or $MOIRAI_URL) uses the gateway's OpenAI-style HTTP endpoints instead, which also
+reaches a gateway on another machine, and is what it falls back to when there is no socket.
 
 The conversation stays open in the gateway while the client runs (a gateway holds one at a time, and a wake-up is
 delivered only into the open one); `/quit` releases it unless `--keep` is given.
@@ -24,6 +28,8 @@ import urllib.request
 from pathlib import Path
 
 from . import client_tools
+from .native_client import GatewayError, NativeClient
+from .native_wire import default_socket
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_ROUNDS = 40    # calls of the model's tools in answer to one message
@@ -46,13 +52,6 @@ HELP = """Commands:
   /quit             release the conversation and leave (Ctrl-D too)
   //TEXT            send a message that begins with /
 """
-
-
-class GatewayError(Exception):
-    def __init__(self, message, status=None, body=None):
-        super().__init__(message)
-        self.status = status
-        self.body = body
 
 
 def _printable(text):
@@ -799,10 +798,26 @@ def _lines(interactive):
             return
 
 
+def choose_client(args, token=None):
+    """The client for the gateway the options name: a socket, an HTTP address, or the default socket if it exists, else
+    the default address."""
+    path = args.socket or (None if args.url else os.environ.get("MOIRAI_SOCKET"))
+    if path is None and not args.url and not os.environ.get("MOIRAI_URL"):
+        default = default_socket()
+        if os.path.exists(default):
+            path = default
+    if path is not None:
+        return NativeClient(os.path.expanduser(path))
+    return Client(args.url or os.environ.get("MOIRAI_URL", "http://127.0.0.1:8080"), token)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="moirai.chat", description=__doc__.split("\n")[0])
-    parser.add_argument("--url", default=os.environ.get("MOIRAI_URL", "http://127.0.0.1:8080"),
-                        help="the gateway (default $MOIRAI_URL, else http://127.0.0.1:8080)")
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--socket", metavar="PATH", help="the gateway's native socket (default $MOIRAI_SOCKET, else the "
+                       "gateway's default socket when it exists)")
+    where.add_argument("--url", help="the gateway's HTTP address instead (default $MOIRAI_URL, else "
+                       "http://127.0.0.1:8080 when there is no socket)")
     parser.add_argument("--token-env", metavar="VAR", help="the environment variable that holds the gateway's bearer token")
     parser.add_argument("--model", help="the model of a new conversation (default: the gateway's first)")
     group = parser.add_mutually_exclusive_group()
@@ -832,7 +847,7 @@ def main(argv=None):
         print("moirai.chat: $%s is not set" % args.token_env, file=sys.stderr)
         return 2
     interactive = sys.stdin.isatty()
-    chat = Chat(Client(args.url, token), interactive=interactive,
+    chat = Chat(choose_client(args, token), interactive=interactive,
                 color=sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     chat.effort, chat.thinking = args.effort, False if args.no_think else None
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events

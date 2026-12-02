@@ -237,7 +237,7 @@ network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, erro
 `--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway's
 `host`, `port`, `allowed_origins`, `auth_token_env`, `socket` and `stateless`. It serves `POST /v1/chat/completions`, `GET /v1/models`,
 `/health` (503 when the gateway is gone) and `/ready`; the gateway's conversation, event, approval and metrics endpoints are
-**not** passed on (they reveal the history; `moirai-chat` and the dashboard are to use the socket for them).
+**not** passed on (they reveal the history; `moirai-chat` and the dashboard use the socket for them).
 
 `moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and in `X-Moirai-Session-Id` as on the
 gateway. Any other request replays its transcript, and `--stateless` (or `"stateless"` in the configuration) says what
@@ -265,11 +265,15 @@ run the existing OpenAI tests against it (what they need from `/v1/moirai/*` fai
 
 ### Chat client for a running gateway
 
-`moirai.chat` is a chat client that talks to a gateway over HTTP and lets the gateway keep the conversation (it needs only
-the Python standard library, and works from another machine):
+`moirai.chat` is a chat client that lets the gateway keep the conversation (it needs only the Python standard library). It
+talks to the gateway's native protocol on its Unix socket, on the same machine: `--socket PATH`, or `$MOIRAI_SOCKET`, or
+without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`) when it exists; the gateway serves it when
+started with `--socket` (the dashboard starts its gateways so). `--url` (or `$MOIRAI_URL`) uses the gateway's OpenAI-style
+HTTP endpoints instead, which also reach another machine, and is what it falls back to when there is no socket:
 
 ```bash
-python3 -m moirai.chat --url http://127.0.0.1:8080 --model qwen3.8-27b-q4_k_m   # a new conversation
+python3 -m moirai.chat --model qwen3.8-27b-q4_k_m                               # a new conversation
+python3 -m moirai.chat --url http://127.0.0.1:8080 --model qwen3.8-27b-q4_k_m   # the same, over HTTP
 python3 -m moirai.chat --list                                                   # the newest conversations
 python3 -m moirai.chat --last                                                   # go on with the newest
 python3 -m moirai.chat --resume 09B4                                            # or one, by a prefix of its ID
@@ -277,7 +281,7 @@ python3 -m moirai.chat --resume 09B4                                            
 
 `make install` also installs it as the command `moirai-chat` (`$MOIRAI_PATH/bin`, default `~/.moirai/bin`), which runs
 from any directory with the same options: a ten-line shell launcher (`moirai-chat.sh`) that runs the installed copy of
-`chat.py` and `client_tools.py` under `lib/moirai-chat` with `python3` (`$MOIRAI_CHAT_PYTHON` names another). `make
+`chat.py`, `client_tools.py`, `native_client.py` and `native_wire.py` under `lib/moirai-chat` with `python3` (`$MOIRAI_CHAT_PYTHON` names another). `make
 install-client` installs just that, and `make uninstall` removes it. The client is Python for now.
 
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
@@ -285,7 +289,9 @@ compaction, replay and wake-ups all apply. The client shows the history when it 
 model's reasoning dimmed, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
 happen, and prints a timer or alarm that wakes the model in the conversation. `/help` lists its commands: `/list`,
 `/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
-and `/quit`. `--url` defaults to `$MOIRAI_URL`; `--token-env VAR` names the variable that holds a bearer token.
+and `/quit`. `--token-env VAR` names the variable that holds a bearer token for `--url` (a socket needs none: the
+file's permissions are the access control). The two transports behave alike (`tests/test_chat_client.py` runs both
+against both gateways; `TEST_CHAT_TRANSPORTS=http` or `socket` runs one).
 
 **Tools for coding (Qwen, Granite-H and RWKV-7 models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
 `DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):

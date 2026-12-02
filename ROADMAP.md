@@ -1158,7 +1158,10 @@ status is summarized here.
   approvals, models, readiness, metrics) from `moirai/native.py` and `src/native.c`,
   held to the same recorded exchanges (`tests/native/*.json`,
   `tests/test_native_recorded.py`) plus `tests/test_native.py`. Opt-in; the proxy is
-  its only client, and `moirai-chat` and the dashboard still use HTTP. The C side
+  its first client; `moirai-chat` (`moirai/native_client.py`, `native_wire.py`) and the dashboard
+  (`ananke/tools/dashboard/native.py`, `NativeSocket.swift`: events, approvals) use it too, with HTTP only as the
+  fallback for a gateway that serves none (`tests/test_chat_client.py` runs both transports, `tests/test_dashboard_socket.py`
+  the dashboard against both gateways). The C side
   adapts `handle_chat` (OpenAI-shaped inside) until the OpenAI endpoints are removed.
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
   (`moirai/proxy.py`) translates OpenAI requests to the socket; every request is
@@ -1167,7 +1170,7 @@ status is summarized here.
   managed conversations (fingerprint, continue with the new tail, else seed a new
   conversation, else unmanaged; opt-in until run against a real model). Open: filtering
   the transcript a client replays, a launcher in
-  `make install`, moving `moirai-chat` and the dashboard to the socket, removing the
+  `make install`, removing the
   OpenAI endpoints from the gateways, and a C proxy
   (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
   `make test`.

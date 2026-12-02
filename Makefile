@@ -64,7 +64,7 @@ test: build/moirai build/moirai-timers build/moirai-clock build/test_mcp_client
 	python3 -m unittest tests.test_reflection_mcp tests.test_timers_mcp tests.test_clock_mcp tests.test_wakeups tests.test_images
 	python3 -m unittest tests.test_model_registry tests.test_chat_template_oracle
 	python3 -m unittest tests.test_settings tests.test_settings_parity tests.test_tool_events tests.test_qwen_tools
-	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals
+	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals tests.test_dashboard_socket
 	python3 -m unittest tests.test_native tests.test_native_recorded tests.test_proxy
 	TEST_PROXY_GATEWAY=c python3 -m unittest tests.test_proxy
 release-check:
@@ -101,7 +101,7 @@ clean:
 # $MYTH_OF_ER_HOME (the suite's stand-in for $HOME), else ~/.moirai.
 PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(if $(MYTH_OF_ER_HOME),$(MYTH_OF_ER_HOME),$(HOME))/.moirai)
 INSTALLED = moirai moirai-reflection moirai-timers moirai-clock
-CLIENT_PY = moirai/chat.py moirai/client_tools.py
+CLIENT_PY = moirai/chat.py moirai/client_tools.py moirai/native_client.py moirai/native_wire.py
 CLIENT_DIR = $(PREFIX)/lib/moirai-chat/moirai_chat
 
 .PHONY: install install-client uninstall
