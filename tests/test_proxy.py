@@ -2,6 +2,7 @@
 
 Most checks compare the proxy's answer with the gateway's own OpenAI endpoint for the same request: the proxy is meant to be
 a drop-in for it."""
+from pathlib import Path
 import http.client
 import json
 import os
@@ -521,6 +522,59 @@ class StatelessTests(unittest.TestCase):
         stack = self.stack()
         first = stack.via.run({"moirai_session_id": "new", "messages": [{"role": "user", "content": "hello"}]})
         self.assertRegex(first["body"]["moirai_session_id"], "^[0-9A-F]{16}$")
+
+
+class InstalledProxyTests(unittest.TestCase):
+    """`make install-proxy`: the moirai-proxy command, run from anywhere, through a symbolic link, in front of a gateway."""
+
+    def test_the_installed_command_serves_from_any_directory(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            prefix, elsewhere = Path(temp) / "prefix", Path(temp) / "elsewhere"
+            subprocess.run(["make", "install-proxy", "PREFIX=%s" % prefix], cwd=ROOT, check=True, capture_output=True)
+            (elsewhere / "moirai_proxy").mkdir(parents=True)    # a directory of the user's must not shadow the proxy
+            (elsewhere / "moirai_proxy" / "proxy.py").write_text("raise SystemExit('the wrong proxy')")
+            link = elsewhere / "mp"
+            link.symlink_to(prefix / "bin" / "moirai-proxy")
+            fixture = GatewayFixture("python", {}, native=True)
+            self.addCleanup(fixture.close)
+            port = free_port()
+            process = subprocess.Popen([str(link), "--socket", fixture.socket, "--port", str(port)], cwd=elsewhere,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.addCleanup(lambda: (process.terminate(), process.wait(timeout=30), process.stderr.close()))
+            url = "http://127.0.0.1:%d" % port
+            for _ in range(100):
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    self.assertIsNone(process.poll(), process.stderr.read().decode() if process.poll() is not None else "")
+                    time.sleep(0.05)
+            status, _, body = http_call(url, "/v1/chat/completions", {"model": "fake", "messages": [
+                {"role": "user", "content": "hello"}]})
+            self.assertEqual(status, 200, body)
+            self.assertIn("echo: hello", json.loads(body)["choices"][0]["message"]["content"])
+            busy = subprocess.run([str(link), "--socket", fixture.socket, "--port", str(port)], cwd=elsewhere,
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(busy.returncode, 1)
+            self.assertIn("cannot listen on 127.0.0.1:%d" % port, busy.stderr)
+            self.assertIn("--port", busy.stderr, "it says what to do")
+            process.terminate()
+            process.wait(timeout=30)
+            subprocess.run(["make", "uninstall", "PREFIX=%s" % prefix], cwd=ROOT, check=True, capture_output=True)
+            self.assertFalse((prefix / "bin" / "moirai-proxy").exists())
+            self.assertFalse((prefix / "lib" / "moirai-proxy").exists())
+
+    def test_it_is_missing_with_a_message_when_not_installed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            lonely = Path(temp) / "bin"
+            lonely.mkdir()
+            (lonely / "moirai-proxy").write_text((ROOT / "moirai-proxy.sh").read_text())
+            (lonely / "moirai-proxy").chmod(0o755)
+            done = subprocess.run([str(lonely / "moirai-proxy")], capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("its files are missing", done.stderr)
 
 
 if __name__ == "__main__":

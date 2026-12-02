@@ -231,8 +231,12 @@ its first client, and it works against either gateway (`TEST_PROXY_GATEWAY=c` ru
 
 ### OpenAI proxy
 
-`python3 -m moirai.proxy --socket PATH --port 8080` (`moirai/proxy.py`, standard library only, importing nothing from the
-gateway) is an OpenAI-compatible HTTP server in front of the native socket above. It is the program that listens on the
+`moirai-proxy --port 8081` (`make install` puts it in `$MOIRAI_PATH/bin`, default `~/.moirai/bin`, beside `moirai-chat`; from a
+checkout, `python3 -m moirai.proxy`; the socket is the default one unless `--socket PATH` says another; `moirai/proxy.py`,
+standard library only) is an OpenAI-compatible HTTP server in front of the native socket above. The port is yours to
+choose: a gateway that was started with `--port 8080` still serves HTTP there, and the proxy says so when it cannot
+listen. The installed copy is `moirai-proxy.sh`, a launcher like `moirai-chat`'s that runs `proxy.py` and `native_wire.py`
+under `lib/moirai-proxy` with `python3` (`$MOIRAI_PROXY_PYTHON` names another); `make install-proxy` installs just that. It is the program that listens on the
 network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, errors and HTTP statuses), `--auth-token-env`,
 `--allowed-origin` (repeatable) and CORS, and refuses a non-loopback host without both; `--config FILE` takes a gateway's
 `host`, `port`, `allowed_origins`, `auth_token_env`, `socket` and `stateless`. It serves `POST /v1/chat/completions`, `GET /v1/models`,

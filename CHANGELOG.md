@@ -19,6 +19,13 @@
   A live run once found caches of 8 to 16 GiB for 22,000 tokens (1.3 GiB when sparse) that pushed the others out of the 32 GiB
   limit; not reproduced since, see root `TODO.md` item 13. `make test_kv_cache_limit`; `make test_qwen3_5_checkpoint`.
 
+### Added (the proxy is installed)
+
+- **`moirai-proxy`**: `make install` (and `make install-proxy`) puts a launcher in `$MOIRAI_PATH/bin` and the proxy's two
+  sources under `lib/moirai-proxy`, as it does for `moirai-chat`; `make uninstall` removes them. A port in use is said, with
+  what to do, and not a traceback. `tests/test_proxy.py` (`InstalledProxyTests`: from any directory, through a link,
+  not shadowed by a directory of the user's).
+
 ### Added (the proxy keeps its chats across a restart)
 
 - **`moirai.proxy` writes its fingerprints, and the conversation it left open, to `proxy-mapping.json`** beside the

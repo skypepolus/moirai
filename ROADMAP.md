@@ -1190,8 +1190,7 @@ status is summarized here.
   fingerprints, and the conversation it left open, in `proxy-mapping.json` beside the gateway's
   socket, so that a restart goes on with its chats). Not yet run: idle-suspend resume, a
   compaction in a tool-heavy chat, a real OpenAI client. Open: filtering
-  the transcript a client replays, a launcher in
-  `make install`, removing the
+  the transcript a client replays, removing the
   OpenAI endpoints from the gateways, and a C proxy
   (root `TODO.md`, "Later"). `tests/test_native.py` and `tests/test_proxy.py` run in
   `make test`.

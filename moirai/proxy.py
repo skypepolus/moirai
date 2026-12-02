@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -847,7 +848,13 @@ def main(argv=None):
     else:
         state = os.path.expanduser(state)
     Handler.mapping = Mapping(Handler.gateway, path=state) if stateless == "managed" else None
-    server = ThreadingHTTPServer((host, port), Handler)
+    try:
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError as error:
+        print("moirai-proxy: cannot listen on %s:%d: %s%s" % (host, port, error.strerror or error,
+              "; give another port with --port (a gateway may still serve HTTP on this one)"
+              if error.errno == errno.EADDRINUSE else ""), file=sys.stderr)
+        return 1
     server.daemon_threads = True
 
     def stop(signum, frame):
