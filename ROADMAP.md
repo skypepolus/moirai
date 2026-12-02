@@ -1209,6 +1209,13 @@ status is summarized here.
   `tests/test_proxy_c.py` run in `make test`.
 - **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python
   tool only where no C version exists.
+- **Native C chat client MVP:** the installed `moirai-chat` is now a C99 binary
+  for basic local use: model listing/selection, list/last/resume/history,
+  streamed turns, reasoning, titles, model switches and clean release. Python
+  remains the full client reference for client-owned workspace tools, events and
+  approvals (`make install-client-python`); `tests/test_chat_c.py` runs the C
+  MVP against both gateways and the live Qwen checkpoint/resume path has been
+  exercised with only the native client and gateway/proxy binaries.
 - **Python/C parity as of this review.** Both: the native protocol, preflight, admission and metrics, ownership locks and clean handoff, client tools
   (Granite-H, RWKV-7, Qwen), MCP orchestration, history search (Granite, Qwen),
   compaction and `retrieval`, wake-ups, approvals, events, idle suspend, settings,

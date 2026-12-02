@@ -279,7 +279,8 @@ the proxy against a gateway, and `tests/test_parity.py` and the other gateway te
 
 ### Chat client for a running gateway
 
-`moirai.chat` is a chat client that lets the gateway keep the conversation (it needs only the Python standard library). It
+`moirai-chat` is a C99 chat client that lets the gateway keep the conversation; `python3 -m moirai.chat` remains the
+full-featured Python reference while native client-tool execution is being ported. It
 talks to the gateway's native protocol on its Unix socket, on the same machine: `--socket PATH`, or `$MOIRAI_SOCKET`, or
 without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`); it says so when there is none. There is no
 HTTP mode, so a chat client on another machine is an OpenAI client of the proxy:
@@ -290,6 +291,10 @@ python3 -m moirai.chat --list                                                   
 python3 -m moirai.chat --last                                                   # go on with the newest
 python3 -m moirai.chat --resume 09B4                                            # or one, by a prefix of its ID
 ```
+
+The installed C client supports basic conversation use: model listing and selection, list/resume/last/history, streamed
+turns, reasoning display, titles and clean release. Workspace tools, events and approvals are still Python-client
+features; use `make install-client-python` when those are needed.
 
 `make install` also installs it as the command `moirai-chat` (`$MOIRAI_PATH/bin`, default `~/.moirai/bin`), which runs
 from any directory with the same options: a ten-line shell launcher (`moirai-chat.sh`) that runs the installed copy of

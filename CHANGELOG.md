@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added (the installed terminal client has a C99 runtime)
+
+- **`build/moirai-chat` / installed `moirai-chat`** now provides native socket
+  model/conversation listing, streamed chat, reasoning, resume/last/history,
+  titles, model selection and clean release without Python. Workspace tools,
+  events and approvals remain in the Python reference installed by
+  `make install-client-python`; `tests/test_chat_c.py` covers the C MVP against
+  both gateway implementations.
+
 ### Added (the installed proxy has a C99 runtime)
 
 - **`build/moirai-proxy` / installed `moirai-proxy`** serves the native C

@@ -61,7 +61,10 @@ those network concerns. The proxy's `host`, `port`, `allowed_origins`, and
 `auth_token_env` keys may live in the same JSON file that configures the
 gateway; the gateway no longer validates or applies them.
 
-`moirai-chat` and the dashboard are same-user socket clients. They call native
+The installed C99 `moirai-chat` MVP is a same-user socket client for basic
+streamed conversation, list/resume/history/title operations. The Python
+reference client retains workspace tools, events and approvals. The dashboard
+is another same-user socket client. They call native
 operations such as `conversation.*`, `events.subscribe`, `approval.*`,
 `conversation.suspend`, readiness, and metrics without exposing those
 operations through the proxy.

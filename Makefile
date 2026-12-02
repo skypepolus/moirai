@@ -9,7 +9,7 @@ HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
 .PHONY: all test release-check benchmark clean ci-fast ci-sanitize asan tsan check-tables live fuzz
-all: build/moirai build/moirai-reflection build/moirai-timers build/moirai-clock build/moirai-proxy
+all: build/moirai build/moirai-reflection build/moirai-timers build/moirai-clock build/moirai-proxy build/moirai-chat
 
 build/moirai-token-count: src/token_count.c $(TOKENIZER_SRC) $(ANANKE)/include/ananke_tokenizer.h $(ANANKE)/include/ananke_vocab.h
 	@mkdir -p build
@@ -38,7 +38,7 @@ build/test_mcp_client: $(CLIENT_TEST_SRC) $(HDR)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLIENT_TEST_SRC) -o $@
 
-test: build/moirai build/moirai-proxy build/moirai-timers build/moirai-clock build/test_mcp_client
+test: build/moirai build/moirai-proxy build/moirai-chat build/moirai-timers build/moirai-clock build/test_mcp_client
 	state=$$(mktemp -d) && ./build/test_mcp_client "$(PYTHON)" "$(CURDIR)/tests/fake_mcp.py" "$$state"; status=$$?; rm -rf "$$state"; exit $$status
 	python3 tests/test_gateway.py
 	python3 tests/test_terminal.py
@@ -65,6 +65,7 @@ test: build/moirai build/moirai-proxy build/moirai-timers build/moirai-clock bui
 	python3 -m unittest tests.test_model_registry tests.test_chat_template_oracle
 	python3 -m unittest tests.test_settings tests.test_settings_parity tests.test_tool_events tests.test_qwen_tools
 	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals tests.test_dashboard_socket tests.test_switch
+	python3 -m unittest tests.test_chat_c
 	python3 -m unittest tests.test_native tests.test_native_recorded tests.test_proxy
 	python3 -m unittest tests.test_proxy_c
 	TEST_PROXY_PROGRAM=c python3 -m unittest tests.test_proxy
@@ -100,21 +101,31 @@ clean:
 # install-proxy-python remains for reference-implementation parity tests.
 # PREFIX is $MOIRAI_PATH when that is set (an absolute path; empty means the default), else .moirai under
 # $MYTH_OF_ER_HOME (the suite's stand-in for $HOME), else ~/.moirai.
-PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(if $(MYTH_OF_ER_HOME),$(MYTH_OF_ER_HOME),$(HOME))/.moirai)
+PREFIX ?= $(if $(MOIRAI_PATH),$(MOIRAI_PATH),$(if $(MYTH_OF_ER_HOME),$(MYTH_OF_ER_HOME)/.moirai,$(HOME)/.moirai))
 INSTALLED = moirai moirai-reflection moirai-timers moirai-clock
 CLIENT_PY = moirai/chat.py moirai/client_tools.py moirai/native_client.py moirai/native_wire.py
 CLIENT_DIR = $(PREFIX)/lib/moirai-chat/moirai_chat
 PROXY_PY = moirai/proxy.py moirai/native_wire.py
 PROXY_DIR = $(PREFIX)/lib/moirai-proxy/moirai_proxy
 
-.PHONY: install install-client install-proxy install-proxy-python uninstall
+.PHONY: install install-client install-client-python install-proxy install-proxy-python uninstall
 install: install-client install-proxy
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
 	@for f in $(INSTALLED); do test -x "build/$$f" || { echo "build/$$f is not built: run make all"; exit 1; }; done
 	@mkdir -p "$(PREFIX)/bin"
 	@for f in $(INSTALLED); do install -m 755 "build/$$f" "$(PREFIX)/bin/$$f" && echo "installed $(PREFIX)/bin/$$f"; done
 
-install-client:
+build/moirai-chat: src/chat.c src/json.c src/buf.c src/*.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/chat.c src/json.c src/buf.c -o $@
+
+install-client: build/moirai-chat
+	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
+	@mkdir -p "$(PREFIX)/bin"
+	@install -m 755 build/moirai-chat "$(PREFIX)/bin/moirai-chat" && echo "installed $(PREFIX)/bin/moirai-chat"
+	@rm -rf "$(CLIENT_DIR)"
+
+install-client-python:
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
 	@rm -rf "$(CLIENT_DIR)"
 	@mkdir -p "$(CLIENT_DIR)" "$(PREFIX)/bin"
