@@ -18,8 +18,11 @@ Raw output is kept machine-readable. The analyzer uses deterministic rounded
 nearest-rank percentiles and labels differences within the configured noise
 threshold as “no material difference.”
 
-These synthetic results isolate gateway/parity overhead but intentionally use
-the fake engine's fixed delays and do not represent model throughput. For
+These synthetic results isolate equivalent gateway paths behind the OpenAI
+proxy (`GatewayFixture`) but intentionally use the fake engine's fixed delays
+and do not represent model throughput. Do not compare a current run directly to
+the historical Phase 14 HTTP-gateway report, whose gateways listened on TCP
+before that interface was removed. For
 real-model measurements, use the same gateway/request sequence with the
 selected Moirae model, record its own timing output separately, and keep model
 startup and steady-state trials distinct.

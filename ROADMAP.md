@@ -1,6 +1,6 @@
 # Moirai roadmap
 
-This roadmap builds from the local OpenAI-compatible gateway and standalone
+This roadmap builds from the original local OpenAI-compatible gateway and standalone
 terminal chat toward coding-assistant use and moirai-owned MCP orchestration.
 The architecture boundary is deliberate: Moirae stays a text-generation engine; moirai owns
 conversation adaptation, process/resource supervision, and tool policy and
@@ -11,9 +11,10 @@ followed (Phases 12-15); the Python gateway stays the behavioral reference.
 Claim C support for a feature only where a Python/C parity test covers it
 (Phase 13, and the parity list in Phase 17); some features remain Python-only.
 
-## 0. Local chat gateway — complete
+## 0. Local chat gateway — complete (historical HTTP milestone)
 
-- Python and C99 OpenAI-compatible gateway implementations.
+- Python and C99 gateway implementations; those OpenAI routes are now owned by
+  the separate proxy.
 - `/v1/models`, `/health`, and streaming/non-streaming
   `/v1/chat/completions`.
 - Moirae session startup, wire framing, reply parsing, session reuse, and
@@ -33,7 +34,7 @@ Claim C support for a feature only where a Python/C parity test covers it
   coordinate session ownership but do not enforce model resource limits.
 - Future work for this terminal: visible conversation history and any
   workspace actions with explicit approval; no autonomous tool calls. The
-  separate HTTP client `moirai-chat` (`moirai/chat.py`, Phase 17) does show
+  separate socket client `moirai-chat` (`moirai/chat.py`, Phase 17) does show
   the history on resume and runs workspace tools with approval.
 
 ## Per-session ownership and history — Python implementation
@@ -114,7 +115,7 @@ work.
 
 **Goal:** make model selection predictable for clients and users.
 
-- Keep `/v1/models` as the source of configured model IDs and verify model
+- Keep the proxy's `/v1/models` as the source of configured model IDs exposed to OpenAI clients and verify model
   selection using those exact IDs.
 - Replace silent fallback to the default model for an unknown requested model
   with a clear client error. Keep the default only when the request omits a
@@ -126,7 +127,7 @@ work.
   previous model reloads it; do not retain multiple warm sessions until
   resource measurements justify that trade-off.
 
-**Status:** implemented in both gateways. An unknown model is HTTP 404
+**Status:** implemented in both gateways and translated by the proxy. An unknown model is HTTP 404
 (`unknown model: ID`), a non-string model is 400, and an omitted model uses the
 configured default; a switch closes the live session before the next one starts
 (`tests/test_gateway.py`: `test_unknown_model_is_rejected`,
@@ -360,9 +361,10 @@ memory-pressure policy remain future work.
   its engine is shut down cleanly when macOS memory is under pressure and
   started again on the same engine session by the next request or wake-up
   (`ClientToolTests` in `tests/test_qwen_tools.py`, both gateways). The client
-  or model can also ask for it: `POST /v1/moirai/sessions/<id>/suspend`, and the
-  chat client's `memory_status` and `run_command` `suspend` argument. `/ready`
-  reports `suspended` and an event is published. Moirae's Qwen3.5/3.8 engines
+  or model can also ask for it: native `conversation.suspend`, and the
+  chat client's `memory_status` and `run_command` `suspend` argument. Native
+  `ready` (and the proxy's `/ready`) reports `suspended` and an event is
+  published. Moirae's Qwen3.5/3.8 engines
   keep a KV and state checkpoint on disk, so the restart prefills only what came
   after the last checkpoint (moirae/README.md, "Checkpoints of a Qwen3.8
   session"); other engines prefill the whole conversation again. The ananke
@@ -373,8 +375,8 @@ memory-pressure policy remain future work.
 resource measurements do not alter model behavior by default.
 
 **Current exit evidence:** 149 Python tests passed (5 optional tests skipped)
-when this phase closed; `tests/test_*.py` now holds more than 600 test methods
-and was not rerun for this review.
+when this phase closed; the current tree has 48 `test_*.py` modules and 646
+named test methods before generated parameterized cases.
 They cover bounded clean/failed/forced reaping, repeated model switches leaving
 only two active engine children, interrupted MCP startup cleanup, registered
 index/MiniLM/QA/MCP children, and redacted global snapshots. The macOS sampler
@@ -433,7 +435,7 @@ with moirai managing the loop.
 
 **Status:** implemented for local stdio servers in both gateways for Granite-H
 (managed conversations only), RWKV-7 and Qwen3.5/3.8 models (`capabilities.mcp_orchestration`
-in `/v1/models`; the Qwen format is in README "Qwen tool calls",
+in native `models` and the proxy's `/v1/models`; the Qwen format is in README "Qwen tool calls",
 `tests/test_qwen_tools.py`). The gateway also publishes `tool_call` and
 `tool_result` events for every MCP or history call (`tests/test_tool_events.py`).
 Three small MCP servers ship as C programs, built by `make all` and installed by
@@ -490,8 +492,8 @@ MCP tools configured in moirai.
   and streaming requirements are met.
 
 **Status:** both gateways validate and advertise client-owned function tools,
-emit bounded model requests as OpenAI `tool_calls`, and accept tool results for
-managed and standard transcript-based continuations. SSE emits
+emit bounded tool requests that the proxy presents as OpenAI `tool_calls`, and
+accept tool results for managed and standard transcript-based continuations. SSE from the proxy emits
 one tool-call delta (an `index` per call for Qwen) and one `tool_calls` finish
 reason. Request-scoped client tools take precedence over configured memory or
 MCP behavior; moirai records them as client-owned events and never executes them.
@@ -499,8 +501,9 @@ MCP behavior; moirai records them as client-owned events and never executes them
 Tool results use the existing managed-session or standard transcript
 continuation path. Supported templates: Granite-H, RWKV-7 (their own tools
 prompt; one call per reply) and Qwen3.5/3.8 (the model's native `<tool_call>`
-format, up to four calls per reply); a request with tools for any other model is
-HTTP 400 (`capabilities.client_tools`). `required`/specific tool choices are
+format, up to four calls per reply); an OpenAI request through the proxy with
+tools for any other model is HTTP 400 (`capabilities.client_tools`).
+`required`/specific tool choices are
 validated but do not force a request, and `none` drops the tools.
 A managed conversation of these models also takes the client's `tools` with a
 `moirai_session_id`, keeps `tool_calls`/`tool` messages in its record so it can
@@ -509,8 +512,8 @@ reply it ends with (otherwise 409) (`tests/test_managed_client_tools.py`,
 `tests/test_qwen_tools.py`, `tests/test_client_tool_framing.py`). The chat client
 `moirai-chat --workspace DIR` runs `read_file`, `search`, `edit_file`,
 `run_command` and `memory_status` on the client's machine; edits and commands are
-approved at its prompt or, with `--approvals gateway|both`, through
-`/v1/moirai/approvals` (the dashboard), in both gateways (`tests/test_approvals.py`,
+approved at its prompt or, with `--approvals gateway|both`, through native
+`approval.*` operations (the dashboard), in both gateways (`tests/test_approvals.py`,
 `tests/test_client_tools.py`). Cline/Roo and write-capable Continue Agent actions
 remain unverified.
 
@@ -534,7 +537,7 @@ OpenAI-style JSON-string arguments. Live Continue CLI validation and the
 existing fake regression suite provide the baseline; hardening focuses on
 failure behavior rather than expanding supported clients.
 
-- Add tests for concurrent HTTP requests, cancellation/disconnect behavior,
+- Add tests for concurrent requests, cancellation/disconnect behavior,
   malformed tool output, prompt injection in tool results, memory
   compaction, model switching, and session recovery.
 - Verify Python child-process/resource tracking.
@@ -546,11 +549,9 @@ failure behavior rather than expanding supported clients.
 - Add remote MCP transports only after stdio lifecycle, permissions, and
   error behavior are stable.
 
-**Checkpoint:** chat-completions request bodies were capped at 1 MiB before JSON
-parsing; the cap is now 32 MiB in both gateways (`MAX_REQUEST_BYTES` in
-`moirai/server.py`, `MAX_BODY` in `src/main.c`) to carry base64 pictures and
-videos, and is still checked before parsing (HTTP 400 from Python, 413 from C;
-`test_oversized_chat_request_is_rejected_before_parsing`). Client and MCP tool JSON now converts malformed nested/string argument
+**Checkpoint:** chat-completions request bodies are capped at 32 MiB in the
+proxy (`MAX_REQUEST_BYTES`), and native frames are capped at 32 MiB in Python and
+C, to carry base64 pictures and videos. Client and MCP tool JSON now converts malformed nested/string argument
 failures into redacted errors without echoing payloads, and malformed client
 tool output is verified to drop the unhealthy session and recover on the next
 request. A streaming write failure is tested to keep draining the model output
@@ -559,7 +560,7 @@ capped at 256 KiB, and control-looking text in results remains in text
 segments rather than becoming protocol controls. Concurrent generation requests
 are rejected immediately with `503` and `Retry-After: 1` instead of entering an
 unbounded queue; the active request continues and retains its session state.
-`/v1/moirai/metrics` reports aggregate active/admitted/busy/disconnect counts,
+Native `metrics` reports aggregate active/admitted/busy/disconnect counts,
 input bytes, first-visible-event and generation timing, engine-session starts,
 and configured MCP-call timing without request payloads. Redaction tests reject
 unsupported tool names without echoing them, and process diagnostics remain
@@ -583,11 +584,11 @@ requests and whether a selected model session is ready.
 
 **Status:** complete for the Python gateway. `python -m moirai --config ...`
 `--check-config` validates JSON shape, model IDs, command executables, MCP
-server executables, timeout and port values, model-specific options, and
-writable root parents without launching a model or server. `/health` remains
-liveness-only; `/ready` and `/v1/moirai/readiness` distinguish not-loaded,
-ready, generating, unhealthy, and unknown configured-model states. Readiness
-accepts `?model=MODEL_ID` and does not expose command paths or arguments.
+server executables, timeout values, model-specific options, and writable root
+parents without launching a model or server. Native `hello` is liveness-only;
+native `ready`, and the proxy's `/ready?model=MODEL_ID`, distinguish not-loaded,
+ready, generating, unhealthy, and unknown configured-model states without
+exposing command paths or arguments.
 
 **Exit condition:** valid configuration passes preflight; invalid commands,
 paths, or settings fail with actionable diagnostics; health/readiness checks
@@ -638,15 +639,17 @@ security controls before calling a coding assistant supported.
 - Verify that secrets are not logged, MCP tool permissions are enforced, and
   side-effecting tools require the configured approval policy.
 
-**Status:** complete for the Python loopback/read-only release scope.
+**Status:** complete for the proxy's loopback/read-only release scope.
 [COMPATIBILITY.md](COMPATIBILITY.md) records supported Chatbox, OpenAI,
 Continue CLI, Cline/Roo, and C99 paths without inferring parity. `make
 release-check` preflights the real configuration and reruns the security,
 Continue tool-round-trip, disconnect, and configured-MCP regressions.
-Loopback retains backward-compatible local CORS; a non-loopback host requires
+Loopback retains backward-compatible local CORS; at the proxy, a non-loopback host requires
 `auth_token_env` containing a non-empty bearer token and a non-empty explicit
 `allowed_origins` list. Requests and preflight checks enforce origin and
-constant-time bearer-token validation, including `--host` overrides.
+constant-time bearer-token validation, including `--host` overrides. The native
+gateways have no network authentication or CORS because they expose a private
+Unix socket only.
 
 **Exit condition:** each supported client passes repeatable integration
 tests, and non-local deployment cannot be enabled without its required
@@ -661,12 +664,12 @@ before making performance claims.
 
 **Status:** core parity checkpoint complete, and the later ports (Phases 13 and
 15) have since closed most of the gap. The C99 gateway has
-configuration preflight (`--check-config`), executable validation, 32 MiB body
-limits (1 MiB when this checkpoint was written), bounded queued admission with
-full/timeout responses, readiness and aggregate metrics, and non-loopback
-authentication/origin enforcement. Originally it validated OpenAI tool request
+configuration preflight (`--check-config`), executable validation, a 32 MiB
+native-frame limit, bounded queued admission with full/timeout responses,
+readiness and aggregate metrics. Authentication, CORS and origin enforcement
+belong to the proxy. Originally it validated OpenAI tool request
 shape but did not continue client tools; managed ownership, canonical conversation
-replay, compaction, memory, MCP orchestration, client-owned tool calls and SSE,
+replay, compaction, memory, MCP orchestration, client-owned tool calls and native stream events,
 and role-aware catalog prompting have since been ported (13.2-13.6). Still
 Python-only: the OpenAI proxy, `transfer`, the
 evidence verifier, the maintenance commands (inspect, stop, fork, `gc`), the
@@ -953,7 +956,7 @@ fake engines and unit fixtures.
 
 - `tests/e2e_granite.py` starts `build/moirai` with Granite 4.0 H Small Q4_K_M
   and runs fixed history-search and reflection-scratchpad cases through the
-  HTTP API. History cases require the vector index the search creates, so a
+  proxy's HTTP API. History cases require the vector index the search creates, so a
   correct-sounding answer without a tool call fails. Result with the fixes
   below: 28 of 28 cases passed (four runs each of four history and three
   reflection cases); see `benchmarks/results/e2e-granite.jsonl`.
@@ -1052,8 +1055,8 @@ fake engines and unit fixtures.
   4.2 8B and on Mamba-Codestral ends every reply with EOS. Regression tests:
   `tests/test_template_tokens.py` (gateway tokens equal the frontend's for all
   ten model families) and `test_message_text_never_becomes_a_control_token`.
-- **Narrowed: capability gap.** Both gateways now report `moirai.capabilities` in
-  `/v1/models` (a parity test compares them for every catalog template) and refuse
+- **Narrowed: capability gap.** Both gateways now report `moirai.capabilities` through native
+  `models` and the proxy's `/v1/models` (a parity test compares them for every catalog template) and refuse
   tools for a model without client-tool support with HTTP 400. The C gateway
   ignored such tools before. Conversation compaction is in both
   (`tests/test_compaction_parity.py`). **Closed for RWKV-7:** the C gateway now
@@ -1138,14 +1141,14 @@ status is summarized here.
 
 - **Qwen3.5/3.8 in both gateways:** thinking and effort controls, pictures and
   videos, MCP orchestration, client-owned tools, history search, compaction on by
-  default (Phase 3), and a `/v1/moirai/*` conversation API used by `moirai-chat`
+  default (Phase 3), and native conversation operations used by `moirai-chat`
   (`moirai/chat.py`, installed as the command `moirai-chat`; Python, standard
   library only, `--approvals`, `--workspace`).
 - **Waking and approvals:** timers, alarms and a clock as MCP servers
   (`moirai-timers`, `moirai-clock`) plus a `wakeups` scheduler in both gateways
   (`tests/test_wakeups.py`, `tests/test_timers_mcp.py`, `tests/test_clock_mcp.py`);
-  `/v1/moirai/events` carries `wakeup`, `tool_call`, `tool_result`,
-  `compaction_progress` and `suspended` events; `/v1/moirai/approvals` relays a
+  `events.subscribe` carries `wakeup`, `tool_call`, `tool_result`,
+  `compaction_progress` and `suspended` events; native `approval.*` relays a
   client's "may this command run" questions to the ananke dashboard.
 - **Settings from the dashboard:** `MOIRAI_DEFAULT_SYSTEM_FILE`,
   `MOIRAI_BUILTIN_MCP` and `--print-config` in both gateways
@@ -1153,7 +1156,8 @@ status is summarized here.
   Qwen models, and keeps one disk quota over conversations, KV caches and
   archives (ananke `ananke_dash.py disk`; caches first, then archive, never
   delete; applied when it starts a gateway or on `--collect`).
-- **Native protocol (both gateways):** `--socket [PATH]` serves `NATIVE_PROTOCOL.md`
+- **Native protocol (both gateways):** `--socket PATH` overrides the configured/default socket; omitting the option serves
+  `NATIVE_PROTOCOL.md`
   (length-prefixed JSON on a mode-0600 Unix socket: `turn`, conversations, events,
   approvals, models, readiness, metrics) from `moirai/native.py` and `src/native.c`,
   held to the same recorded exchanges (`tests/native/*.json`,
@@ -1162,14 +1166,15 @@ status is summarized here.
   (`ananke/tools/dashboard/native.py`, `NativeSocket.swift`: events, approvals) use it too (`tests/test_chat_client.py`,
   `tests/test_dashboard_socket.py` the dashboard against both gateways). The C side
   still adapts `handle_chat` (OpenAI-shaped inside) behind `src/native.c`.
-- **The OpenAI endpoints are removed from both gateways.** `moirai --socket [PATH]` serves the socket and nothing else
+- **The OpenAI endpoints are removed from both gateways.** `moirai --socket PATH` serves that socket and nothing else
   (no `--host`/`--port`, `/v1/*`, `/health`, `/ready`, bearer token or CORS); the proxy is the only network listener and
   reads `host`, `port`, `allowed_origins` and `auth_token_env` from the configuration; `moirai-chat` is socket-only; the
   dashboard starts the proxy beside the gateway by default on port 8080. The parity and gateway tests drive the gateways
   through the native protocol and the proxy (`GatewayFixture`).
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
-  (`moirai/proxy.py`) translates OpenAI requests to the socket; every request is
-  one unmanaged native turn (`moirai_session_id` makes it managed). Not passed on:
+  (`moirai/proxy.py`) translates OpenAI requests to native turns; an explicit
+  `moirai_session_id` selects that managed conversation, while ordinary requests
+  follow the configured stateless mapping. Not passed on:
   the `/v1/moirai/*` endpoints. `--stateless managed` (the default; `unmanaged` keeps one
   plain turn per request) maps a replayed transcript onto managed conversations
   (fingerprint, continue with the new tail, else seed a new conversation, else unmanaged).
@@ -1210,7 +1215,14 @@ status is summarized here.
   `moirai.terminal`; process diagnostics. C only: `--gc-sessions`. Open differences
   noted in root `TODO.md`: a stateless request that must start a new engine session
   sends only its last message in Python and the whole history in C, and a replay of
-  non-ASCII text in a Granite-H/RWKV-7 call is escaped in Python only.
+  non-ASCII text in a Granite-H/RWKV-7 call is escaped in Python only. The
+  documented native ordering is also not identical yet: C can delay a managed
+  `turn`'s `started` frame until after reply generation, while Python sends it
+  before work begins; C reports `ready` as false while generating; Python counts
+  the whole tool-result JSON toward the 256 KiB native limit, while C counts its
+  content; and `session.current`/metrics expose different detail for unmanaged
+  turns. `tests/native/*.json` holds the shared wire baseline, not every timing
+  and diagnostic field.
 - **Not yet verified live:** idle suspend under real memory pressure, and on
   Granite-H or RWKV-7; the Qwen prefill after a restart reports no progress.
 
@@ -1221,9 +1233,9 @@ status is summarized here.
   and KV/state checkpoints and Ananke the dashboard, its settings and its disk
   quota. If the text-only envelope proves too unreliable, revisit the boundary
   with explicit evidence before changing the engine protocol.
-- MCP server configuration is opt-in. The gateway remains bound to localhost
-  by default; adding network exposure requires a separate authentication and
-  authorization design.
+- MCP server configuration is opt-in. The gateways are Unix-socket only and
+  never bind a network interface. The proxy binds to localhost by default;
+  non-loopback use requires its bearer-token and allowed-origin controls.
 - This roadmap does not promise that every OpenAI-compatible coding client
   works. Compatibility is established per client through request/response
   tests.

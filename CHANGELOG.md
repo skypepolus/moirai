@@ -6,7 +6,8 @@
 
 - **Both gateways serve the native protocol on a Unix socket and nothing else.** The TCP listener, `/v1/*`, `/health`,
   `/ready`, `/v1/moirai/*`, the bearer token, CORS and origin checks, `--host` and `--port` are gone from `moirai/server.py`
-  and `src/main.c` (`moirai --socket [PATH]`; the socket is always on). The OpenAI proxy (`moirai.proxy`, `moirai-proxy`) is the
+  and `src/main.c` (`moirai --socket PATH`, or the configured/default socket when the option is omitted; the socket is always on).
+  The OpenAI proxy (`moirai.proxy`, `moirai-proxy`) is the
   only network listener: `host`, `port`, `allowed_origins` and `auth_token_env` in a configuration are its keys now, and the
   gateway no longer validates them. The OpenAI message and tool helpers moved to `moirai/messages.py`. A native error carries
   its message without the old `bad request: ` prefix. `moirai-chat` is socket-only (`--url`, `--token-env` and `$MOIRAI_URL`
@@ -73,11 +74,12 @@
 ### Changed (clients on the native socket)
 
 - **`moirai-chat` talks to the gateway's native socket** (`moirai/native_client.py`, over `moirai/native_wire.py`, which the
-  proxy shares): `--socket PATH`, `$MOIRAI_SOCKET`, else the default socket when it exists; `--url` / `$MOIRAI_URL` still
-  use HTTP, which is also the fallback when there is no socket. The same chat code runs on both: replies, tool calls,
+  proxy shares): `--socket PATH`, `$MOIRAI_SOCKET`, else the default socket when it exists. The same chat code runs on both:
+  replies, tool calls,
   approvals (the one connection of an `approval.request` is polled), events and the release/suspend/title calls.
-  `make install-client` installs the two new modules. `tests/test_chat_client.py` runs every scenario over both
-  transports against both gateways; `tests/test_dashboard_socket.py` runs the dashboard's code against both gateways.
+  `make install-client` installs the two new modules. The later endpoint-removal entry above makes this socket-only:
+  `--url`, `--token-env`, and `$MOIRAI_URL` no longer exist. `tests/test_chat_client.py` runs the native client against
+  both gateways; `tests/test_dashboard_socket.py` runs the dashboard's code against both.
 
 ### Added (stateless requests onto managed conversations)
 
@@ -93,7 +95,7 @@
 
 ### Added (native socket in the C gateway)
 
-- **`src/native.c`, the native protocol of `NATIVE_PROTOCOL.md` in the C gateway** (`--socket [PATH]`, config key `socket`):
+- **`src/native.c`, the native protocol of `NATIVE_PROTOCOL.md` in the C gateway** (`--socket PATH`, config key `socket`):
   lock file, stale-socket replacement, mode 0600, peer-uid check, a thread per connection, the unary operations, events,
   approvals, and `turn` (unmanaged or managed, history seed, `expect_messages`, client tools, reasoning split, typed events,
   errors with codes). `handle_chat` accepts a native history seed and `moirai_expect_messages` (409 `conflict`), and
@@ -104,13 +106,14 @@
 
 - **`moirai/proxy.py`, an OpenAI-compatible proxy in front of the native socket**: chat completions (streamed or not, the
   client's tools, pictures, `moirai_session_id`), models, health and readiness, the bearer token, allowed origins and CORS.
-  Every request is one unmanaged native turn. It imports nothing from the gateway. `tests/test_proxy.py`; the fixture of
-  `tests/test_parity.py` has a `proxy` implementation. The native `turn` now takes tool results as the input of an unmanaged
+  Every request was initially one unmanaged native turn. It imports nothing from the gateway. `tests/test_proxy.py`;
+  `GatewayFixture` later made the proxy the OpenAI side of gateway tests (there is no longer a `proxy` gateway
+  implementation). The native `turn` takes tool results as the input of an unmanaged
   turn, as a plain request does.
 
 ### Added (native protocol, Python gateway)
 
-- **The gateway's own protocol on a Unix socket** (`--socket [PATH]`, or `socket` in the configuration; opt-in for now),
+- **The gateway's own protocol on a Unix socket** (`--socket PATH`, or `socket` in the configuration; opt-in when first added),
   as designed in `NATIVE_PROTOCOL.md`: length-prefixed JSON frames, one exchange per connection, `turn` (managed or
   unmanaged, with typed `reasoning`, `text`, `tool_call`, `warning` and `progress` events, a `history` seed for a new
   conversation and a conditional `expect_messages`), conversations, events, approvals as a stream, `hello`, models,

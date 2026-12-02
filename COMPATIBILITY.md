@@ -2,7 +2,7 @@
 
 | Client or path | Chat | Streaming | Client-owned tools | Evidence | Status |
 | --- | --- | --- | --- | --- | --- |
-| OpenAI-compatible request shape | Yes | Yes | Yes: Qwen3.5/3.8, Granite-H, RWKV-7 | `test_gateway.py` | Supported |
+| OpenAI-compatible request shape through the proxy | Yes | Yes | Yes: Qwen3.5/3.8, Granite-H, RWKV-7 | `test_proxy.py`, `test_gateway.py`, `test_parity.py` | Supported |
 | Chatbox/Qwen | Yes | Yes | N/A | Live Qwen 2.5 32B smoke test | Chat only |
 | Continue CLI 1.5.47 / Granite-H Q4 | Yes | Yes | Read-only `Read` round trip | Live 2026-11-25 validation plus gateway regression | Supported, read-only |
 | RWKV-7 1.5B / Continue Chat | Yes, native smoke | Yes | Read-only round-trip path | Installed-layout coordinator chat, state handoff, strict tool tests | One real model-emitted `Read` round trip through the gateway (FP16 and Q8_0); Continue CLI `Read` round trip passed 6 of 6 on FP16 (`tests/e2e_continue.py`); Q8_0, multi-step use and the Continue IDE extension not tested |
@@ -16,10 +16,11 @@ The release gate below covers the repeatable local portions of this matrix.
 Live model/client evidence is retained in the roadmap and README; it must be
 repeated when the client, model template, or tool protocol changes.
 
-The C gateway now provides the Phase 8–11 core controls: 32 MiB request limit (room for pictures),
-bounded queued admission, overload responses, readiness, aggregate metrics,
-configuration checks, executable validation, and authenticated/CORS gating.
-Its restricted C release scope accepts exactly one configured origin.
+The C gateway now provides the Phase 8–11 core controls: 32 MiB native-frame
+limit (room for pictures), bounded queued admission, overload responses,
+readiness, aggregate metrics, configuration checks, and executable validation.
+The separate proxy owns the network body's 32 MiB limit, authenticated access,
+CORS, and origin gating.
 ChatML and Granite-H first-turn frames and exact transcript-extension reuse
 now have Python/C byte parity.
 Configured MCP orchestration in C owns discovery selection, model-loop policy,

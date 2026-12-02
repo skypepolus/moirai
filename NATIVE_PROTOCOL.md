@@ -2,7 +2,7 @@
 
 Status: **version 1. Both gateways serve it, and it is all they serve** (Python: `moirai/native.py`; C: `src/native.c`).
 The gateways have no HTTP endpoints, no TCP port, no bearer token and no CORS: they listen on this socket only
-(`--socket [PATH]`, or the configuration's `socket`; the socket is always on), and the OpenAI-compatible proxy
+(`--socket PATH`, or the configuration's `socket`; the socket is always on), and the OpenAI-compatible proxy
 (`moirai/proxy.py`, `moirai-proxy`) is the one program that listens on the network. One set of recorded exchanges,
 `tests/native/*.json`, run by `tests/test_native_recorded.py`, passes against both; `tests/test_native.py` holds the
 concurrency cases (busy and detach, events, approvals). The C gateway still builds each `turn` as an OpenAI-shaped request,
@@ -38,7 +38,8 @@ usage counts (open question, section 13), several requests at once on one connec
 A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway in place of a TCP port.
 
 - **Path.** `$MOIRAI_PATH/run/moirai.sock` (`MOIRAI_PATH` defaults to `~/.moirai`), or the configuration's `socket` or
-  `--socket PATH`. The socket is always served: with no value, `--socket` and `"socket": "default"` mean the default path.
+  `--socket PATH`. The socket is always served. Omitting `--socket` uses the configuration's `socket` or
+  `"default"`; `"socket": "default"` selects the default path. The option itself requires a path.
   The directory is created with mode `0700`, the socket has mode `0600`. A socket path may hold 103 bytes on macOS, so a
   gateway whose path is longer **refuses to start** with a message that says so (the sandbox registry already checks this
   for the engines' sockets: `SOCKET_LIMIT`, `socket_path_too_long`).
@@ -49,7 +50,7 @@ A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway i
   closes one whose effective user is not its own. The modes above are the first line, this is the second; there is no token
   and no origin, because a web page cannot open a Unix socket. Any client that gets in may use every operation, so
   anything that listens on the network (the proxy) decides what it passes on (section 10).
-- **Threads.** One connection, one thread, as the C gateway does for TCP now. The generation lock and the queue
+- **Threads.** One connection, one thread. The generation lock and the queue
   (`queue_limit`, `queue_wait`) are as they are.
 - **Remote use.** The socket is local. Another machine reaches it through the proxy, or through `ssh -L` forwarding of the
   socket, not directly. Decided: `moirai-chat` is a same-machine client for now. It speaks this protocol over the socket
@@ -65,8 +66,8 @@ gateway accepts). A frame that is empty, longer, or not a JSON object gets an `i
 fault, before the body is read) and the connection is closed.
 
 A length prefix rather than a line was chosen so that the gateway can refuse an oversized request before it reads or
-allocates it, and never scans a 32 MiB base64 picture for a newline. The cost is that `nc` cannot talk to it; a small
-`moirai-native` command (send one JSON file, print the frames) is part of the work of section 11.
+allocates it, and never scans a 32 MiB base64 picture for a newline. The cost is that `nc` cannot talk to it directly;
+clients need to frame their JSON.
 
 Every frame is an object. A reader **ignores keys and event types it does not know**, which is how version 1 can grow
 without a version 2.
@@ -83,7 +84,7 @@ A connection carries **one exchange**:
 A client has no further frames to send. Anything it sends after the request is ignored by a version 1 gateway.
 
 **Closing the connection detaches.** A client that closes (or dies) during a `turn` does not stop the model: the gateway
-finishes the reply and records it, as it drains a disconnected HTTP client today (`disconnects_drained`), so that the
+finishes the reply and records it (`disconnects_drained`), as the old HTTP implementation did, so that the
 conversation stays usable; the events are discarded. A new `turn` on that conversation waits behind it in the queue.
 `events.subscribe` and `approval.request` end when the client closes (their sections say what that means).
 
@@ -130,7 +131,7 @@ result appears in an error, as the metrics do not either.
 
 - **Conversation ID.** 16 hexadecimal digits. The gateway writes them in capitals and accepts either case. The word `new`
   asks for a fresh one.
-- **Model ID.** The configured model's ID, as `GET /v1/models` lists them. `model` may be omitted where a request names a
+- **Model ID.** The configured model's ID, as native `models` lists it and the proxy's `GET /v1/models` reports it. `model` may be omitted where a request names a
   new conversation or none: the configured default is used, as now. A conversation's later turns must name its model
   (today's rule for managed requests), because a different one is a switch with replay.
 - **Content.** A string, or an array of parts: `{"type": "text", "text": "..."}`,
@@ -256,7 +257,7 @@ All are unary unless said otherwise.
   `reasoning_control`, `vision` (the C gateway serves the same).
 - **`ready`** `{"model"?}` -> today's readiness: `{"ok": true, "ready": bool, "status": "ready" | "not_loaded" |
   "suspended" | "unhealthy" | "generating" | "busy", "model", "configured"}`. A model that is not ready is not an error.
-- **`metrics`** -> `{"ok": true, "metrics": {...}}`, the aggregate counters of `GET /v1/moirai/metrics`, with the same
+- **`metrics`** -> `{"ok": true, "metrics": {...}}`, the aggregate counters, with the same
   rule that they never hold prompts, replies, arguments or results.
 - **`session.current`** -> `{"ok": true, "session": {...} | null}`: the open conversation, its model, engine session,
   title, whether it is managed and suspended, the engine's process tree and the machine's memory.
@@ -337,25 +338,22 @@ do, and does:
 ## 10. Security
 
 - Reaching the socket needs the gateway's own user (modes, directory, peer check). Within that, every operation is open.
-- The proxy is the one place that listens on the network. It exposes `/v1/chat/completions`, `/v1/models` and a health
-  check and **nothing else of this protocol** unless its operator turns it on, and then behind its own authentication:
-  `conversation.*`, `events.subscribe`, `approval.*`, `metrics` and `session.current` reveal the history, and an approval
-  answer lets a command run on a client's machine. The rule the gateways used to apply to a browser page's origin is now
-  "the proxy does not forward these without a token".
+- The proxy is the one place that listens on the network. It exposes only `/v1/chat/completions`, `/v1/models`,
+  `/health` and `/ready`. It does not forward `conversation.*`, `events.subscribe`, `approval.*`, `metrics` or
+  `session.current`: those operations reveal history or can approve work on a client's machine, so the dashboard and
+  `moirai-chat` use the private socket directly.
 - The bearer token, the allowed origins and `Access-Control-*` leave the gateways with HTTP. TLS, if wanted, is the proxy's.
 - Prompts, replies and tool data do not appear in errors, logs or metrics, as now.
 
 ## 11. What is new
 
-Gateway work that no endpoint has today, all small beside the HTTP it replaces:
+Gateway work that had no former HTTP equivalent, alongside the native replacements for the removed endpoints:
 
 1. The socket, its lock, mode and peer check (section 2), and the 103-byte path check.
 2. Frames and exchanges (3, 4), the `error` table (5), `hello` and versions.
 3. `turn`: `history` for a `new` conversation (7.2), `expect_messages` and `end.messages`, the typed `reasoning`, `warning`
    and `progress` events, `tool_call` arguments as objects, tools without the OpenAI wrapper.
 4. `approval.request` as a stream whose close withdraws it (8.4).
-5. A `moirai-native` command to send a request and print the frames (3).
-
 Everything else is a re-serialisation of what the coordinator already yields (`session`, `text`, `control`, `warning`,
 `client_tool_call`, `end`; `compaction_progress` and the other bus events), so the coordinators change little: the new code is
 the front of each gateway.
@@ -369,12 +367,10 @@ reply_fails, prompt_too_long), run against both gateways with the fake engine by
 accepts `~regex` strings, substitutes `${var}`, and merges consecutive text or reasoning frames. `tests/test_native.py`
 keeps the concurrency cases, for both gateways.
 
-One set of recorded exchanges, as files of `request frame -> expected frames` (with the fake engine of `tests/fake_moirae.py`,
-which both gateways' tests already drive), runs against the Python and the C gateway, as `tests/test_parity.py` and
-`tests/test_registry_parity.py` already hold the two together. It covers: every operation; each error `code`; a managed
-turn across tool calls and results; a `new` conversation with `history`; `expect_messages` conflict; a compaction's
-`progress`; a detach (a client that closes mid-reply, then a second turn); frame limits (empty, over 32 MiB, not an object,
-no request); a peer that is not the user (where a test can arrange one); and a second gateway on the same socket.
+The 11 recordings run as 22 generated tests, once per gateway. `tests/test_native.py` adds
+concurrency, detach, events, approval, socket mode, locking, invalid-path, and default-directory cases. Other native
+operations and chat behavior are covered by `tests/test_parity.py`, `test_conversations_api.py`, `test_approvals.py`,
+`test_tool_events.py`, and the remaining gateway suites.
 
 ## 13. Open questions
 
@@ -394,8 +390,6 @@ no request); a peer that is not the user (where a test can arrange one); and a s
 
 ## 14. Order of work
 
-As in the root `TODO.md`: this document; the native endpoint **beside** the OpenAI one in both gateways, with the recorded
-exchanges of section 12; the proxy in Python on top of it (first one unmanaged turn per OpenAI request, with the existing
-OpenAI tests run against it; then the stateless-to-managed mapping and the transcript filter); `moirai-chat` and the
-dashboard to the socket; the OpenAI endpoints out of the gateways once the dashboard starts the proxy by default; then the
-proxy in C.
+Completed: version 1 in both gateways, shared recorded exchanges, the Python proxy, stateless-to-managed mapping,
+socket-only `moirai-chat`, dashboard socket integration, and removal of the gateways' OpenAI endpoints. Remaining
+design work is a transcript filter in the proxy and, separately, a possible C proxy.

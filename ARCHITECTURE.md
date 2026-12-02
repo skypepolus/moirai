@@ -4,156 +4,156 @@ This document covers Moirai's implementation. The
 [umbrella architecture](https://github.com/skypepolus/myth-of-er/blob/main/ARCHITECTURE.md)
 defines the cross-project boundaries.
 
-Moirai is the local coordinator and API boundary between chat clients and
-Moirae. It exposes an OpenAI-compatible chat-completions API and drives
-configured Moirae command-line tools through the wire protocol. Moirae remains
-the inference engine; API adaptation, session coordination, and future tool
-orchestration belong in moirai. An experimental Granite-specific history
-tool loop also runs in Moirai.
+Moirai is the local coordinator between model clients and Moirae. The two
+gateway implementations expose the versioned native protocol over a private
+Unix socket. A separate Python OpenAI proxy is the network-facing HTTP
+adapter. Moirae remains the inference engine; conversation adaptation,
+process and resource supervision, persistence, and tool policy belong to
+Moirai.
 
 ## System overview
 
 ```mermaid
 flowchart LR
-    UI["Chat UI<br/>e.g. Chatbox"] -->|HTTP / OpenAI-compatible API| PROXY["Moirai proxy"]
-    PROXY -->|native protocol, Unix socket| NATIVE["Moirai gateway"]
+    UI["OpenAI-compatible UI<br/>e.g. Chatbox"] -->|HTTP / OpenAI shapes| PROXY["Moirai proxy"]
+    PROXY -->|native protocol, Unix socket| NATIVE["Moirai gateway<br/>Python reference or C99 runtime"]
     CHAT["moirai-chat, dashboard"] -->|native protocol, Unix socket| NATIVE
-    NATIVE --> COORD["Coordinator<br/>one active generation"]
+    NATIVE --> COORD["Coordinator<br/>one active conversation/generation"]
     COORD --> CODEC["Wire encoder / reply parser"]
     CODEC -->|stdin / stdout| INPUT["Moirae input frontend"]
     INPUT -->|session protocol| SESSION["Moirae session"]
     SESSION --> OUTPUT["Moirae output frontend"]
     SESSION --> BACKEND["Moirae model backend"]
     OUTPUT -->|wire events| CODEC
-    MCPCLI["Optional MCP CLI"] -->|explicit local calls| MCP["Configured MCP server"]
+    COORD --> MCP["Configured local MCP servers"]
 ```
 
-The shared contract is documented in
+The engine-facing shared contract is
 [Ananke's wire protocol](https://github.com/skypepolus/ananke/blob/main/docs/PROTOCOL.md).
-Moirai does not link against Moirae internals or invoke model code directly.
+Moirai does not link against Moirae model internals or invoke model code
+directly.
 
-## Implementations
+## Implementations and boundary
 
-The repository currently has two gateway implementations:
+- **Python reference gateway:** `moirai/server.py` is the entry point.
+  `moirai/native.py` serves the native protocol,
+  `moirai/coordinator.py` owns conversation and process lifecycle, and
+  `moirai/wire.py` handles the Moirae wire events. Baseline operation uses the
+  standard library; optional history and MCP features have their own
+  dependencies.
+- **C99 runtime gateway:** `src/main.c` owns configuration and the shared chat
+  state machine, `src/coord.c` owns process/session lifecycle, `src/wire.c`
+  handles the engine protocol, and `src/native.c` serves the native protocol.
+  It uses POSIX processes, pipes, polling, Unix sockets, and pthreads, plus
+  SQLite for native history search.
+- **OpenAI proxy:** `moirai/proxy.py` is a separate Python HTTP server. It owns
+  host/port binding, OpenAI message and error shapes, streaming SSE, CORS,
+  bearer authentication, and the stateless-to-managed transcript mapping. It
+  connects to either gateway through the native wire client.
 
-- **Python:** `moirai/server.py` is the entry point and `moirai/native.py` serves the native protocol on the Unix socket
-  (the gateway has no HTTP; `moirai/proxy.py` is the OpenAI-compatible HTTP server in front of it);
-  `moirai/coordinator.py` owns Moirae process/session lifecycle and
-  serialization; `moirai/wire.py` encodes prompts and parses reply events.
-  Baseline chat uses the Python standard library; optional history memory
-  requires the MCP and embedding dependencies.
-- **C99:** `src/main.c` handles configuration and the chat handler, and `src/native.c` serves the native protocol;
-  `src/coord.c` owns process/session lifecycle; `src/wire.c` handles the
-  protocol; `src/json.c` and `src/buf.c` provide JSON and buffer utilities.
-  It uses POSIX processes, pipes, polling, sockets, and pthreads, plus
-  `ananke/include/moirae_wire.h`.
+The gateways do not own an HTTP listener, TCP port, `/v1/*`, `/health`,
+`/ready`, bearer token, CORS policy, `--host`, or `--port`. The proxy alone owns
+those network concerns. The proxy's `host`, `port`, `allowed_origins`, and
+`auth_token_env` keys may live in the same JSON file that configures the
+gateway; the gateway no longer validates or applies them.
 
-The two implementations serve the same native protocol (held to the same recorded exchanges) and the
-OpenAI shapes are the proxy's, which works against either.
+`moirai-chat` and the dashboard are same-user socket clients. They call native
+operations such as `conversation.*`, `events.subscribe`, `approval.*`,
+`conversation.suspend`, readiness, and metrics without exposing those
+operations through the proxy.
 
 ## Request path
 
-1. A client requests `GET /v1/models`, `GET /health`, or
-   `POST /v1/chat/completions` of the proxy, which turns it into a native `turn`; the steps below describe what the
-   gateway does with that request (the OpenAI-shaped internals remain behind the native front). The Python gateway accepts `system`,
-   `developer`, `user`, and `assistant` messages with string content or text
-   parts in a content array. The last message must be from the user. Tool
-   roles and non-text content are rejected.
-2. Moirai selects the requested configured model, or falls back to the
-   configured default.
-3. For ordinary chat requests, the Python coordinator reuses a session when the
-   incoming transcript exactly extends the transcript it has recorded,
-   including the assistant reply generated by the previous request. It then
-   sends only the new user message. A changed transcript or model closes the
-   active session and creates a fresh one. The C99 gateway retains its earlier
-   user-message-only matching behavior.
-4. The coordinator serializes generation because only one model session is
-   active at a time.
-5. To create a session, moirai runs `session_create` and captures its session
-   ID, starts the output frontend with `--stream --no-color`, then starts the
-   backend. It waits for the output-ready event and the backend socket before
-   sending a prompt. For a new or rebuilt Python session, supported catalog
-   templates render the transcript; ChatML control tokens are sent as protocol
-   control segments. Other templates and the role-labeled text fallback have
-   the compatibility limitations described in the README.
-6. The wire encoder frames the prompt for the input frontend. An ACK accepts
-   it, a NAK causes a bounded retry, and a rejection becomes an error.
-   Moirai parses the output frontend's event stream and maps it to JSON or
-   Server-Sent Events (SSE). `<think>` control tokens are preserved; other
-   control tokens are not exposed as assistant text.
-7. ETX maps to finish reason `stop`, ETB to `length`, and CAN to a backend
-   error. On shutdown or when a conversation must be replaced, the configured
-   shutdown command is run and child processes are reaped.
+1. An OpenAI-compatible client calls the proxy's `GET /v1/models`,
+   `GET /health`, `GET /ready`, or `POST /v1/chat/completions`.
+2. The proxy translates a model or readiness request to the corresponding
+   native operation. For chat, it normalizes the OpenAI transcript, tools, and
+   reasoning options into a native `turn`.
+3. In default `--stateless managed` mode, the proxy fingerprints completed
+   transcript/reply pairs and either continues the matching managed
+   conversation, seeds a new one with a compatible history, or falls back to an
+   unmanaged native turn. `--stateless unmanaged` always uses the unmanaged
+   path. The proxy keeps its mapping separately from the gateway.
+4. The gateway validates the native frame, acquires bounded generation
+   admission and conversation ownership, selects the configured model, and
+   finds or creates the matching engine session. A changed model or transcript
+   that cannot continue the live session is replayed into a new engine session
+   where the model's replay style permits it.
+5. The coordinator renders the prompt, starts or resumes the configured Moirae
+   processes, and exchanges an input request and reply events with the engine.
+   Generation is serialized because one live model session is active at a
+   time. Configured MCP calls and history searches remain inside the gateway;
+   client-owned tools are returned to the client and are never executed by
+   the gateway.
+6. The gateway emits typed native events (`started`, `progress`, `warning`,
+   `reasoning`, `text`, `tool_call`, `end`, or `error`). The proxy converts them
+   back to OpenAI JSON or SSE, including HTTP status and finish reason. Native
+   clients consume the same events directly.
+7. A clean shutdown releases the active conversation and stops its engine
+   children. If a reply client disconnects during generation, the gateway
+   drains the reply so the conversation is left in a known state.
 
-If a client disconnects during generation, the reply is drained so the
-session can finish in a consistent state. Requests are serialized even though
-the socket server can handle connections concurrently.
+Both gateways use the same native exchanges in `tests/native/*.json`. The C
+gateway still reuses an OpenAI-shaped internal adapter in `handle_chat`, behind
+`src/native.c`; that is an implementation detail, not an HTTP endpoint.
 
 ## Configuration and process boundary
 
 Each configured model has commands for `session_create`, `backend`,
-`input_frontend`, and `output_frontend`; `shutdown` is optional. A command may
-be a path or an argv array. Configuration also supplies the socket, default model, session root, and startup/reply timeouts. See
+`input_frontend`, and `output_frontend`; `shutdown` is optional. The gateway
+also reads the default model, model options, conversation/session roots,
+timeouts, admission bounds, MCP servers, wake-ups, and the socket setting.
+The socket is always served: omit `--socket` to use the configured `socket`
+or the default, or pass `--socket PATH` to override it. See
 [`moirai.example.json`](./moirai.example.json).
 
 Moirai launches the configured commands as child processes and communicates
-with them using stdin/stdout and the session protocol. The gateway listens
-on a Unix socket for its own user only; the proxy's HTTP listener binds to `127.0.0.1` by default and takes its
-`host`, `port`, `allowed_origins` and `auth_token_env` from the same file.
+over stdin/stdout and the Moirae session protocol. The Unix-socket directory is
+private (`0700`), the socket is `0600`, and connections are peer-checked to the
+gateway's user. The proxy binds to `127.0.0.1` by default and refuses a
+non-loopback bind unless authentication and allowed origins are configured.
 
 ## Conversations and ownership
 
-The Python gateway's opt-in managed sessions and standalone terminal maintain
-a private canonical conversation, title, pending state, and links to
-model-specific engine sessions. They hold conversation and engine ownership
-locks through shutdown.
-Matching clean links can be resumed; eligible ChatML histories can be replayed
-to a new session when switching models. Unclean or pending records are not
-automatically resumed. Python maintenance commands support inspection,
-explicit shutdown, recovery by forking completed messages, and guarded
-garbage collection. See the README for restrictions, commands and the limits
-of coordination with non-participating processes.
+Managed conversations are private canonical records with title, pending state,
+completed messages, tool data, and links to model-specific engine sessions.
+Python and C use the same conversation and ownership roots and OS locks.
+Matching clean links may resume a stopped engine session; otherwise a supported
+replay style can seed a new session. Incomplete turns, pending records, and
+unclean links are not silently adopted.
+
+The proxy's stateless mapping is not an ownership record. It only tracks
+transcript fingerprints and the conversation it last left open, in
+`proxy-mapping.json` beside the socket. `moirai-chat` and the dashboard own no
+network route into the private conversation/history operations; they use the
+socket directly.
 
 ## Current limits
 
-- Python renders available catalog templates, though some do not preserve all
-  roles and non-ChatML compatibility is not established. Without a matching
-  template, it falls back to role-labeled user text. The C99 gateway still
-  forwards only user text. Sampling parameters, cancellation, and native
-  structured model tool calls are not currently supported.
-- Tool roles and non-text or multimodal content are not supported.
-- Each coordinator holds one live engine session and serializes generation.
-  Different coordinators can run separate sessions; model resource limits are
-  not enforced globally.
-- Chat clients that issue auxiliary generations (for titles or tags) can
-  replace the active conversation.
-- The Python gateway supports an opt-in Granite semantic history tool for
-  managed sessions only. General MCP orchestration and the C gateway's
-  model-driven tool calls are not implemented.
-
-## MCP boundary
-
-The optional Python MCP CLI starts a configured local stdio server, discovers
-tools, and invokes an allowlisted tool after explicit confirmation. It is
-separate from the gateway and model. Its allowlist is not a sandbox; see the
-README for setup and safety limitations.
-
-The experimental Granite path recognizes native tool-call control tokens,
-validates one bounded semantic history request, calls the scoped local MCP
-history server, and supplies its untrusted result in a follow-up generation.
-It limits rounds, buffers replies, and retains tool events separately from
-client-visible conversation text. Completed messages are incrementally indexed
-with a timed worker. Failures are visible to the client and the model. General
-configured-tool orchestration and tool-event replay are not implemented.
+- A coordinator has one live model session and serializes generation.
+  Different gateway processes can run separate sessions; global model-memory
+  limits are not enforced by Moirai.
+- The engine protocol has no generation cancellation. A native or proxy client
+  may detach, but an active reply is drained.
+- Sampling parameters are not supported.
+- Client-owned tool execution remains in the client. Configured MCP execution
+  remains limited to allowlisted local stdio servers.
+- Native frames and proxy bodies are capped at 32 MiB, and client tool results
+  at 256 KiB.
+- Capability, replay, transfer, evidence-verification, and maintenance
+  differences are feature-gated in [COMPATIBILITY.md](COMPATIBILITY.md) and
+  Phase 17 of [ROADMAP.md](ROADMAP.md).
 
 ## Build and tests
 
 From the moirai repository:
 
 ```sh
-make          # build the C99 gateway; needs ../ananke
-make test     # run the gateway tests against Python and C implementations
+make          # build the C99 gateway and native C tools; needs ../ananke
+make test     # run Python/C gateway, native-protocol, proxy, and tool suites
 ```
 
-The tests use `tests/fake_moirae.py` as a protocol-compatible stand-in. MCP
-tests use a fake local server and require the optional MCP dependencies.
+`GatewayFixture` starts a gateway on a private Unix socket and a proxy in front
+of it. `fixture.native(...)` exercises native operations; OpenAI-shaped tests
+use `fixture.url`. The tests use `tests/fake_moirae.py` as a protocol-compatible
+engine stand-in and a fake local MCP server where needed.

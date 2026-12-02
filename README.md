@@ -10,7 +10,7 @@ The gateways (a Python reference and a C99 runtime) speak only their own protoco
 
 ```bash
 cp moirai.example.json moirai.json     # point it at your built moirae binaries
-python3 -m moirai --config moirai.json --socket    # the gateway: the native socket $MOIRAI_PATH/run/moirai.sock
+python3 -m moirai --config moirai.json             # the gateway: the native socket $MOIRAI_PATH/run/moirai.sock
 python3 -m moirai.proxy --port 8080                # the OpenAI endpoint: http://127.0.0.1:8080/v1
 ```
 
@@ -19,6 +19,8 @@ dashboard starts both, the proxy on port 8080 unless you turn it off or choose a
 
 The proxy's endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming and not), `GET /health`, `GET /ready`.
 The gateway itself has none: it listens on its socket only, and `moirai-chat` and the dashboard use that socket.
+Below, OpenAI fields, HTTP status codes, SSE, and `/v1` paths describe the proxy-facing behavior; the gateway side uses
+the native operations in [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md).
 
 Validate configuration without launching a model or a socket:
 
@@ -53,8 +55,8 @@ Falcon3 and the generic `deepseek-r1` alias have no engine and are not listed.
 RWKV-7 selects FP16 or Q8_0 from its weights file (`MOIRAE_RWKV7_WEIGHTS`), so
 discovery lists the FP16 file under `~/.moirae/weights`.
 
-`GET /v1/models` reports what each model supports under `moirai.capabilities`
-(`client_tools`, `mcp_orchestration`, `history_memory`, `compaction`, `reasoning_control` and `vision`), in both
+The proxy's `GET /v1/models` reports what each model supports under `moirai.capabilities`
+(`client_tools`, `mcp_orchestration`, `history_memory`, `compaction`, `reasoning_control` and `vision`), for both
 gateways. Client-owned tools and MCP orchestration are available for Granite 4.0 H
 Small, for RWKV-7 and for Qwen3.8 and Qwen3.5 (see "Qwen tool calls" below), in both gateways (history search is
 Granite's and Qwen's, see "History search for Qwen3.8" below). A request with tools for any other model is refused
@@ -135,8 +137,9 @@ gateway counts with Python `tokenizers` (`compaction.tokenizer`).
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-client matrix.
 
-The C99 gateway includes configuration preflight, readiness, metrics, bounded
-admission, and the same non-loopback authentication/origin guard. It runs
+The C99 gateway includes configuration preflight, readiness, metrics, and bounded
+admission. The proxy, not either gateway, owns network authentication and origin
+policy. The C gateway runs
 without a Python process: it speaks MCP over stdio itself (`src/mcp.c`, with
 argument validation in `src/schema.c`), searches conversation history with
 Moirae's MiniLM embedder and a private SQLite index (`src/history.c`,
@@ -224,12 +227,12 @@ fake-engine coverage. A live Qwen terminal-to-gateway handoff and a
 
 ### Native protocol socket
 
-`python3 -m moirai --config FILE [--socket [PATH]]`, or `build/moirai --config FILE [--socket [PATH]]`, serves the gateway's own
-protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_PATH/run/moirai.sock` without a PATH, or
+`python3 -m moirai --config FILE [--socket PATH]`, or `build/moirai --config FILE [--socket PATH]`, serves the gateway's own
+protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_PATH/run/moirai.sock` when `--socket` is omitted, or
 `"socket"` in the configuration; mode 0600 in a directory that only you can use, one gateway per socket, a peer of another
 user is closed). The socket is the only way in: there are no HTTP endpoints, no `--host`/`--port`, and no bearer token or
 CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), held to the same recorded exchanges
-(`tests/native/`, `tests/test_native_recorded.py`); the proxy below is its first client, and it works against either gateway.
+(`tests/native/`, `tests/test_native_recorded.py`); the proxy below is its network adapter and works against either gateway.
 
 ### OpenAI proxy
 
@@ -296,9 +299,8 @@ compaction, replay and wake-ups all apply. The client shows the history when it 
 model's reasoning dimmed, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
 happen, and prints a timer or alarm that wakes the model in the conversation. `/help` lists its commands: `/list`,
 `/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
-and `/quit`. `--token-env VAR` names the variable that holds a bearer token for `--url` (a socket needs none: the
-file's permissions are the access control). The two transports behave alike (`tests/test_chat_client.py` runs both
-against both gateways; `TEST_CHAT_TRANSPORTS=http` or `socket` runs one).
+and `/quit`. The socket's permissions are its access control; the client has no
+HTTP mode. `tests/test_chat_client.py` runs its native path against both gateways.
 
 **Tools for coding (Qwen, Granite-H and RWKV-7 models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
 `DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):
@@ -597,7 +599,7 @@ Both gateways serve these operations of the native protocol (NATIVE_PROTOCOL.md,
 The ID returned is the stable conversation ID, not necessarily the active engine
 session ID. The gateway keeps a managed session until explicitly released or shut
 down; other requests cannot replace it. Release an ordinary active gateway session
-before starting a managed one (the Python gateway refuses with HTTP 409 until you do; the C gateway has no ID
+before starting a managed one through the proxy (the Python gateway refuses with HTTP 409 until you do; the C gateway has no ID
 to release it by, so it ends the ordinary session itself, and the managed conversation starts empty either way).
 Standard OpenAI-compatible requests retain
 their existing transcript-based behavior when no managed session is active.
@@ -636,7 +638,7 @@ tokens, an unfinished turn).
 
 The optional Python MCP CLI starts one configured local stdio server per
 command, discovers its tools, and shuts the server down afterward. It does not
-start Moirae or expose general tool execution through the HTTP gateway. A
+start Moirae or make general tool execution available over the network. A
 separate opt-in Granite history tool is described below.
 
 Use Python 3.11 or newer for MCP and install the optional dependencies into a
@@ -1143,7 +1145,8 @@ the digest of the messages it covers still matches the conversation, so a stale,
 is ignored and costs one new summary, in runs.
 
 **Progress.** A compaction reports how it goes, in both gateways. Each step is a `compaction_progress` event on
-`/v1/moirai/events` and, for a streamed request, an SSE comment line (`: moirai-progress {...}`) on the response that
+the native `events.subscribe` operation and, for an OpenAI request through the proxy, an SSE comment line
+(`: moirai-progress {...}`) on the response that
 causes it; an OpenAI-compatible client ignores a comment, and it keeps the connection alive through a long
 compaction. The fields: `phase` (`summarizing`, `starting` the new session, `reading` the summary and the recent messages
 into it, `done` when its reply begins, or `failed`), `mode` (`session` when the live session summarizes itself, `runs`
@@ -1245,9 +1248,14 @@ a longer conversation needs `transfer`.
 ## How it works
 
 - One live session at a time (moirae loads one model's weights). The coordinator creates a session, starts its output frontend and backend, and sends each user turn through the input frontend (ACK, NAK retry, CAN error).
-- Model IDs are the exact configured IDs returned by `GET /v1/models`. Requests that omit `model` use the configured default, or the first configured model if no default is set. An unknown model returns HTTP 404 rather than silently selecting another model. Switching models closes the active session before starting the selected one.
+- Model IDs are the exact configured IDs returned by native `models` and the proxy's `GET /v1/models`.
+  OpenAI requests that omit `model` use the configured default, or the first configured model if no default is set. An unknown
+  model is reported by the proxy as HTTP 404 rather than silently selecting another model. Switching models closes the active
+  session before starting the selected one.
 - A prompt that does not fit the model returns HTTP 400 with `error.code` `context_length_exceeded`, so clients can shorten or compact it instead of retrying; other engine refusals and failures are 502. Configure `compaction` to have the gateway summarize older messages before that happens, including when a reply ended because the engine's context filled (the gateway reads the session's status).
-- The Python gateway accepts `system`, `developer`, `user`, and `assistant` text messages, including text parts in content arrays. If a request exactly extends the active transcript, it sends only the new user message and reuses the session.
+- The proxy accepts `system`, `developer`, `user`, `assistant`, and tool continuation messages, translates them to the
+  native shapes, and sends them to either gateway. If a transcript exactly extends the active unmanaged session, the
+  gateway sends only the new user turn and reuses the session.
 - Model chat layouts are shared through `ananke/chat_templates.json` and `ananke/include/moirae_chat_templates.h`. On a new or rebuilt session the Python gateway renders matching catalog templates and sends them to the frontend in raw mode. ChatML template control tokens are sent as protocol control segments, while message contents remain text. An optional per-model `chat_template` selects a catalog ID independently of the API model ID; invalid explicit IDs fail at startup. See `moirai.qwen.json` for examples.
 - Catalog templates follow each model's official chat template, including a leading system message and earlier assistant turns, so a replayed or restarted conversation keeps its system prompt and history for every supported model. `tests/test_chat_template_oracle.py` renders the same conversations through the installed models' Jinja templates and compares. Intentional differences: Qwen's shorter shared default system prompt, and BitNet's explicit BOS token. Mamba-Codestral and Jamba ship no template; Codestral follows the Mistral v3 layout (system text joins the last user turn) and Jamba, a base model, receives only the last user text. The C99 gateway renders the same styles and is compared byte-for-byte with the Python gateway for every catalog template in `tests/test_parity.py`.
 - Without a matching catalog template, the Python gateway serializes multi-message history with role labels into user text and the frontend applies its fixed template. This is a compatibility adapter, not native role-aware prompting.
@@ -1294,7 +1302,7 @@ a longer conversation needs `transfer`.
 
 ## Aider smoke test
 
-With the Python gateway running using `moirai.qwen.json` and Aider installed,
+With the gateway and proxy running using `moirai.qwen.json` and Aider installed,
 the following connects to the configured Qwen 72B model:
 
 ```sh
@@ -1361,7 +1369,7 @@ reuse rules and limits.
 
 ```sh
 make                      # builds build/moirai; needs ../ananke (include/moirae_wire.h)
-build/moirai --config moirai.json [--socket [PATH]]
+build/moirai --config moirai.json [--socket PATH]
 make test                 # runs the test suite against the Python and the C gateway
 ```
 
@@ -1371,8 +1379,9 @@ SDK is available, use `make CC='xcrun --sdk macosx clang'` and pass the same
 
 `make install` copies what is built (it never builds) — the C gateway, never the Python one (which stays in the repository as the
 reference and test oracle, and runs what has no C version yet) — `moirai`, `moirai-reflection`, `moirai-timers` and
-`moirai-clock` — to `$PREFIX/bin`, where `PREFIX` is `$MOIRAI_PATH` when that is set and `~/.moirai` otherwise
-(`make install PREFIX=/some/dir` overrides both). An empty `MOIRAI_PATH` means the default; one that is not
+`moirai-clock` — to `$PREFIX/bin`, and installs the Python `moirai-chat` and `moirai-proxy` launchers too. `PREFIX`
+defaults to `$MOIRAI_PATH`, else `$MYTH_OF_ER_HOME/.moirai`, else `~/.moirai`
+(`make install PREFIX=/some/dir` overrides that selection). An empty `MOIRAI_PATH` means the default; one that is not
 absolute is an error. `make uninstall` removes only those files. Moirae's `make install` does the same for the
 engines, under `$MOIRAE_PATH`.
 

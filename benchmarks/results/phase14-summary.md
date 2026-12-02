@@ -1,6 +1,8 @@
-# Phase 14 synthetic Python/C measurement
+# Phase 14 synthetic Python/C measurement (historical HTTP-gateway run)
 
-Representative synthetic run: Apple M5 Max, 128 GiB, macOS 27.0.1, Python
+This report is retained as the measurement made before the gateways' HTTP
+endpoints were removed; it is not a measurement of today's required proxy
+front end. Representative synthetic run: Apple M5 Max, 128 GiB, macOS 27.0.1, Python
 3.12.6, C99 built with the current macOS SDK. Each workload used 3 warm-up
 and 10 measured runs against the same fake Moirae fixture.
 

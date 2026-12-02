@@ -29,12 +29,12 @@ pictures and videos, approvals that the dashboard answers (`src/approvals.c`, `m
 conversation compaction on by default with a summary the live session writes itself and progress events, and an idle
 suspend whose resume reads the engine's KV checkpoint (moirae) instead of the whole history. `moirai-chat` is the client for
 all of it. The ananke dashboard starts and watches the gateway, shows the tool calls and approvals, and keeps a disk quota.
-Both gateways serve the native protocol on a Unix socket (`moirai/native.py`, `src/native.c`, opt-in `--socket`;
+Both gateways serve only the native protocol on a Unix socket (`moirai/native.py`, `src/native.c`;
 [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md)), held to the same recorded exchanges (`tests/native/`); an OpenAI proxy
 (`moirai/proxy.py`, Python only) runs on top of either.
 
-Moirai currently provides a local OpenAI-compatible chat-completions API with
-Python and C99 implementations. Chatbox has been exercised against a real
+Moirai currently provides Python and C99 native gateways plus one
+OpenAI-compatible HTTP proxy in front of either gateway. Chatbox has been exercised against a real
 Qwen2.5-32B Q4_K_M model. Gateway tests use a fake Moirae session. The Python
 MCP CLI and managed gateway can discover and orchestrate configured local stdio
 tools with namespaced, allowlisted calls. Client-owned coding-agent tools are
@@ -50,7 +50,7 @@ The Python implementation also provides a standalone local terminal chat with
 explicit code-file attachments and same-ID Moirae session restart. Its current
 coverage includes a live Qwen terminal-to-gateway handoff.
 It is a chat interface, not an autonomous coding agent, and does not coordinate
-model-resource limits with the HTTP gateway.
+model-resource limits with the native gateway or OpenAI proxy.
 
 The Python gateway and terminal use OS locks and clean-state metadata for
 exclusive ownership and incremental handoff. A private canonical JSON
@@ -73,9 +73,9 @@ followed by stricter queue and cancellation policy. C99 support was
 deferred until the Python feature set was complete (it followed in Phases 12 and 13, below).
 
 Phase 9 validates gateway configuration without launching Moirae, MCP servers,
-or an HTTP listener. Gateway liveness is separate from selected-model
-readiness: `/ready` and `/v1/moirai/readiness` report whether the requested or
-active model is ready, not loaded, generating, unhealthy, or unknown.
+or the native socket. Gateway liveness is separate from selected-model
+readiness: native `hello` and `ready` report it, and the proxy exposes the
+corresponding `/health` and `/ready` HTTP endpoints.
 
 Phase 10 bounds concurrent generation admission with a FIFO queue. Waiting
 requests have finite capacity and deadlines and can be abandoned on shutdown or
@@ -83,10 +83,10 @@ client disconnect. Active generations drain after disconnect because the
 current Moirae protocol does not provide cancellation.
 
 Phase 11 documents the supported compatibility matrix and prevents unsafe
-non-loopback exposure. The Python release gate covers configuration,
-authentication, CORS, Continue client-owned tools, disconnect draining, and
-configured MCP orchestration without claiming write-agent, Cline/Roo, or C99
-tool parity.
+non-loopback exposure at the proxy. The release gate covers configuration,
+proxy authentication/CORS, Continue client-owned tools, disconnect draining,
+and configured MCP orchestration without claiming write-agent or Cline/Roo
+parity.
 
 Phase 12 ports the gateway's bounded-request, readiness, preflight, metrics,
 and security core to C99. Python remains the behavioral reference for managed
@@ -99,8 +99,9 @@ Each milestone has its own parity exit before advertised support expands.
 Phase 14 then benchmarks equivalent Python/C workloads and decides per feature
 whether C materially improves latency, RSS, throughput, or reliability.
 
-Phase 14's first synthetic matrix is complete. It measures lightweight HTTP
-paths, gateway text/stream/reuse/tool/MCP/history/disconnect workflows, process
+Phase 14's first synthetic matrix is a historical measurement from before the
+gateway HTTP endpoints were removed. It measured lightweight HTTP paths and
+gateway text/stream/reuse/tool/MCP/history/disconnect workflows, process
 RSS and threads, and deterministic p50/p95/p99 latency. Results support a
 workload-specific split: C for low-RSS readiness/liveness paths and Python for
 the currently faster complete orchestration workflows.
@@ -141,7 +142,8 @@ flow.
 
 ## Completed foundation
 
-1. Continue CLI uses the Python OpenAI endpoint with role-aware context.
+1. Continue CLI uses the Python OpenAI proxy with role-aware context in front
+   of either gateway.
 2. Local stdio MCP discovery, allowlists, schema checks, lifecycle cleanup, and
    explicit CLI confirmation are implemented.
 3. Managed Granite-H sessions can run bounded configured-MCP loops.
@@ -208,7 +210,7 @@ flow.
    Continue IDE extension.
 6. Reduce maintenance cost and start-up time. Status: the chat templates have one source (`ananke/chat_templates.json`,
    with the C header `ananke/include/moirae_chat_templates.h`); the registries and everything else are still written twice
-   and kept equal by parity tests; `src/main.c` is not split (2,893 lines, `src/coord.c` 2,864); the history hash cache is in
+   and kept equal by parity tests; `src/main.c` is not split (about 2,900 lines, `src/coord.c` about 2,950); the history hash cache is in
    memory only (`src/history.c`), so it is lost at every start; whether MiniLM is kept warm has not been checked. See the
    root `TODO.md`, "Every feature is written twice".
 7. Open work of the whole project is in the root [TODO.md](../TODO.md); this file keeps the phase history.
