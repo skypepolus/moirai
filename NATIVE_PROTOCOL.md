@@ -311,7 +311,7 @@ run; the dashboard or another client answers. Today's poll (`wait`, a 60-second 
 ## 9. How the proxy uses it
 
 *Python today:* the proxy, `moirai/proxy.py`, does the first two steps of section 14: every OpenAI request is one unmanaged
-turn (`--stateless unmanaged`, the default for now), or is mapped onto managed conversations (`--stateless managed`, below).
+turn (`--stateless unmanaged`), or, by default, is mapped onto managed conversations (`--stateless managed`, below).
 The transcript filter is not built.
 
 The proxy is outside this protocol's scope, and its own document follows its first version. What the protocol must let it

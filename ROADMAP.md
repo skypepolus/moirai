@@ -1166,9 +1166,23 @@ status is summarized here.
 - **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
   (`moirai/proxy.py`) translates OpenAI requests to the socket; every request is
   one unmanaged native turn (`moirai_session_id` makes it managed). Not passed on:
-  the `/v1/moirai/*` endpoints. `--stateless managed` maps a replayed transcript onto
-  managed conversations (fingerprint, continue with the new tail, else seed a new
-  conversation, else unmanaged; opt-in until run against a real model). Open: filtering
+  the `/v1/moirai/*` endpoints. `--stateless managed` (the default; `unmanaged` keeps one
+  plain turn per request) maps a replayed transcript onto managed conversations
+  (fingerprint, continue with the new tail, else seed a new conversation, else unmanaged).
+  Run against real Qwen3.8-27B Q4_K_M through the C gateway (the 64K build, history memory on)
+  before it became the default: a six-turn chat, client tools (call, results, follow-up) and
+  Qwen thinking, with the reasoning replayed or stripped, each continued one conversation; a
+  gateway restart in the middle was transparent (the conversation resumed by its ID);
+  a chat that grew past the context (eight turns of about 9,000 tokens) was compacted at the
+  eighth turn (110 s) and still answered a question about the first part, where an unmanaged
+  request over the limit is a `400 context_length_exceeded`; switching between two chats costs
+  a full re-prefill either way (about 112 to 118 s unmanaged and 124 s managed for a 30,000-token
+  chat; the checkpoint is not used for a plain switch: a gateway matter, not the proxy's);
+  two chats at once: the second waits for the first, then `503` after 30 s in both modes.
+  Cost of managed: a conversation record for every transcript that does not continue one (a
+  title request, a regenerated answer, a proxy restart), and a replay that starts over after a
+  proxy restart (the fingerprints are in memory). Not yet run: idle-suspend resume, a
+  compaction in a tool-heavy chat, a real OpenAI client. Open: filtering
   the transcript a client replays, a launcher in
   `make install`, removing the
   OpenAI endpoints from the gateways, and a C proxy

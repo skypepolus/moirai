@@ -23,11 +23,11 @@
 
 ### Added (stateless requests onto managed conversations)
 
-- **`moirai.proxy --stateless managed`** (config key `stateless`; the default stays `unmanaged` until it has run against a
-  real model): a request that replays its transcript continues the managed conversation whose earlier messages it matches
+- **`moirai.proxy --stateless managed`, now the default** (config key `stateless`; `unmanaged` keeps one plain turn per
+  request; run against real Qwen3.8-27B first, see ROADMAP Phase 17): a request that replays its transcript continues the managed conversation whose earlier messages it matches
   (fingerprinted by model and message, tolerant of a reply's reasoning and blank space; sent as the new tail with
   `expect_messages`), else starts a conversation seeded with the transcript, else runs unmanaged; the proxy releases the
-  conversation it left open before using another and answers `429` while another chat's reply is in progress. A turn that
+  conversation it left open before using another, and a chat waits up to 30 s for another chat's reply (then `503`). A turn that
   fails right after `started` is now a real HTTP status for a streamed request too. `tests/test_proxy.py` (`StatelessTests`;
   `TEST_PROXY_STATELESS=managed` runs the other proxy tests that way).
 - **Fixed in the C gateway:** a native `turn` refused because another conversation is open is `conversation_busy`, as in the

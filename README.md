@@ -241,10 +241,10 @@ network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, erro
 
 `moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and in `X-Moirai-Session-Id` as on the
 gateway. Any other request replays its transcript, and `--stateless` (or `"stateless"` in the configuration) says what
-becomes of it. `unmanaged` (the default for now) runs one **unmanaged** native turn (`messages[:-1]` as the history, the last
-message, or the run of tool messages at the end, as the input), which is what the gateway's plain request is. `managed` maps
-it onto a managed conversation, so that a client that knows nothing of sessions gets the conversation record, compaction,
-memory and the checkpointed resume: the proxy fingerprints (model, then each message) the transcript it sent to a
+becomes of it. `managed` (the default) maps it onto a managed conversation, so that a client that knows nothing of sessions
+gets the conversation record, compaction, memory and the checkpointed resume. `unmanaged` runs one **unmanaged** native turn
+(`messages[:-1]` as the history, the last message, or the run of tool messages at the end, as the input), which is what the
+gateway's plain request is, and keeps no record and never compacts. Under `managed`: the proxy fingerprints (model, then each message) the transcript it sent to a
 conversation and the reply it got, and a request whose earlier messages match continues that conversation with only its
 new tail and `expect_messages`; otherwise it starts a `new` conversation seeded with the transcript (`history`; a tool
 result that has no conversation to continue is not seeded); and when the gateway refuses either (a conversation that
@@ -252,9 +252,11 @@ changed, a restart, a model that cannot take a seed, a conversation open elsewhe
 did. A reply's reasoning and surrounding blank space do not matter to the match, and a fingerprint is used once, so a
 regenerated or edited request starts a conversation of its own. The gateway holds one conversation open: the proxy
 releases the one it left before it uses another (never one that is answering), and answers `429` with `Retry-After` when
-another chat's reply is in progress; a managed reply has `X-Moirai-Session-Id`. Because a managed conversation adds the
-gateway's default system prompt and runs its memory and MCP tools, replies can differ from an unmanaged turn, which is why it
-is opt-in until it has run against a real model. Filtering what a client replays comes next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a
+another chat's reply is in progress (a request waits up to 30 s for it, as the gateway's own queue does, then gets `503`
+with `Retry-After`); a managed reply has `X-Moirai-Session-Id`. Because a managed conversation adds the gateway's default
+system prompt and runs its memory and MCP tools, replies can differ a little from an unmanaged turn (a Qwen3.8 answered
+"The secret ticket is TKT-4471." where the unmanaged turn said "TKT-4471"). It was run against real Qwen3.8-27B (Q4_K_M)
+through the C gateway before it became the default; see ROADMAP, Phase 17, for what that showed. Filtering what a client replays comes next. Differences from the gateway's own endpoint: the `developer` role is always a system message; a
 `chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
 finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by

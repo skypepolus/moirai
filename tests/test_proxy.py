@@ -71,8 +71,8 @@ class Stack:
     """A gateway with a native socket and a proxy on it."""
 
     def __init__(self, test, env=None, proxy_args=(), proxy_env=None, **options):
-        proxy_args = tuple(proxy_args) or (("--stateless", os.environ["TEST_PROXY_STATELESS"])
-                                           if os.environ.get("TEST_PROXY_STATELESS") else ())
+        # The tests that compare the proxy with the gateway's own plain endpoint run it unmanaged (the default is managed)
+        proxy_args = tuple(proxy_args) or ("--stateless", os.environ.get("TEST_PROXY_STATELESS", "unmanaged"))
         self.fixture = GatewayFixture(os.environ.get("TEST_PROXY_GATEWAY", "python"), env or {}, native=True, **options)
         test.addCleanup(self.fixture.close)
         self.proxy = self.start(self.fixture.socket, proxy_args, proxy_env)
@@ -255,6 +255,7 @@ class ProxyTests(unittest.TestCase):
         busy = stack.via.run({"moirai_session_id": "new", "model": "fake", "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(busy["status"], 409, "another conversation is open in the gateway: release it first")
 
+    @unittest.skipIf(os.environ.get("TEST_PROXY_STATELESS") == "managed", "a managed request waits instead: StatelessTests")
     def test_a_busy_gateway_gets_a_retry_after(self):
         stack = Stack(self, {"FAKE_MOIRAE_HOLD_REPLY": "1"})
         sessions = stack.fixture.root / "sessions"
@@ -331,6 +332,14 @@ class StatelessTests(unittest.TestCase):
     def conversations(stack):
         listing = stack.gateway.unary({"op": "conversation.list"})
         return {item["id"]: item["messages"] for item in listing["conversations"]}
+
+    def test_it_is_what_a_proxy_does_without_the_option(self):
+        stack = self.stack()
+        plain = stack.start(stack.fixture.socket)    # no --stateless
+        self.addCleanup(lambda: (plain.terminate(), plain.wait(timeout=30), plain.stderr.close()))
+        stack.url = stack.proxy_url
+        _, session = self.ask(stack, [{"role": "user", "content": "hello"}])
+        self.assertRegex(session, "^[0-9A-F]{16}$")
 
     def test_a_transcript_continues_its_conversation(self):
         stack = self.stack()
@@ -409,6 +418,35 @@ class StatelessTests(unittest.TestCase):
                     {"role": "tool", "tool_call_id": "call_1", "content": "# README"}]
         _, session = self.ask(stack, messages, tools=TOOLS)
         self.assertIsNone(session)
+
+    def test_a_chat_waits_for_the_reply_of_another_chat(self):
+        stack = self.stack({"FAKE_MOIRAE_HOLD_REPLY": "1"})
+        sessions = stack.fixture.root / "sessions"
+        first = threading.Thread(target=lambda: self.ask(stack, [{"role": "user", "content": "first"}]), daemon=True)
+        first.start()
+        deadline = time.monotonic() + 15
+        while not any((directory / "waiting").exists() for directory in sessions.iterdir() if directory.is_dir()):
+            self.assertLess(time.monotonic(), deadline, "the engine did not start")
+            time.sleep(0.05)
+        answered = []
+        second = threading.Thread(target=lambda: answered.append(http_call(stack.url, "/v1/chat/completions", {
+            "model": "qwen", "messages": [{"role": "user", "content": "second"}]})[0]), daemon=True)
+        second.start()
+        second.join(1.5)
+        if os.environ.get("TEST_PROXY_GATEWAY", "python") == "python":
+            self.assertEqual(answered, [429], "the Python gateway's own queue is full: it says so at once")
+            for directory in sessions.iterdir():
+                (directory / "release").touch()
+            return
+        self.assertEqual(answered, [], "the C gateway holds one conversation: the proxy waits, and does not refuse")
+        deadline = time.monotonic() + 30
+        while second.is_alive() and time.monotonic() < deadline:    # each engine holds its reply until released
+            for directory in sessions.iterdir():
+                if directory.is_dir():
+                    (directory / "release").touch()
+            second.join(0.2)
+        first.join(30)
+        self.assertEqual(answered, [200], "answered once the first reply was done")
 
     def test_what_the_gateway_cannot_seed_is_run_unmanaged(self):
         stack = self.stack()

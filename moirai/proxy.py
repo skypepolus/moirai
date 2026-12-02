@@ -8,12 +8,12 @@ and answers `/v1/models`, `/health` and `/ready`. It owns the OpenAI shapes (mes
 errors and HTTP statuses), the bearer token, the allowed origins and CORS.
 
 A request that names `moirai_session_id` ("new" or a 16-digit ID) is a managed turn, as it is on the gateway. Any other
-request is stateless: the client replays its transcript. With `--stateless unmanaged` (the default for now) it is one
-**unmanaged** turn (`messages[:-1]` as the history, the last message as the input), which is what the gateway's plain request
-is. With `--stateless managed` the proxy maps it onto a managed conversation (class `Mapping`): it fingerprints the
-transcript it sent to each conversation and the reply it got, and a request whose earlier messages match continues that
-conversation with only its new tail; otherwise it starts a new conversation seeded with the transcript, and when the
-gateway refuses that, it runs the request unmanaged as before. Filtering what a client replays comes later. The gateway's
+request is stateless: the client replays its transcript. By default (`--stateless managed`) the proxy maps it onto a managed
+conversation (class `Mapping`): it fingerprints the transcript it sent to each conversation and the reply it got, and a
+request whose earlier messages match continues that conversation with only its new tail; otherwise it starts a new
+conversation seeded with the transcript, and when the gateway refuses that, it runs the request unmanaged. With
+`--stateless unmanaged` every such request is one **unmanaged** turn (`messages[:-1]` as the history, the last message as the
+input), which is what the gateway's plain request is. Filtering what a client replays comes later. The gateway's
 other endpoints (conversations, events, approvals, metrics) are not passed on: they reveal the history, and the native
 socket is where `moirai-chat` and the dashboard use them.
 
@@ -44,6 +44,7 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 SESSION_ID = re.compile(r"^[0-9A-Fa-f]{16}$")
 REASONING_MODES = ("think", "field")
 STATELESS_MODES = ("unmanaged", "managed")
+BUSY_WAIT = 30.0    # seconds a request waits for another chat's reply before it is told the gateway is busy
 
 
 # ---- OpenAI request to native turn ----
@@ -555,8 +556,13 @@ class Handler(BaseHTTPRequestHandler):
         model = body.get("model") or self.gateway.default_model()
         mapping = self.mapping if self.mapping is not None and not managed else None
         attempts, tracked = mapping.plan(request, model) if mapping else ([request], None)
-        for index, attempt in enumerate(attempts):
-            last = index == len(attempts) - 1
+        index, deadline, waiting = 0, time.monotonic() + BUSY_WAIT, False
+        while index < len(attempts):
+            if waiting:
+                waiting = False
+                time.sleep(0.25)
+            attempt, last = attempts[index], index == len(attempts) - 1
+            index += 1
             if mapping:
                 mapping.prepare(attempt)
             exchange = conversation = None
@@ -568,8 +574,13 @@ class Handler(BaseHTTPRequestHandler):
                 if first.get("event") == "error":
                     error = first["error"]
                     if mapping and error.get("code") == "conversation_busy" and mapping.generating():
-                        # The gateway holds one conversation at a time and is answering another chat: wait, as for a queue.
-                        error = {"code": "queue_full", "retry_after": 1, "message": "the gateway is answering another conversation"}
+                        # The gateway holds one conversation at a time and is answering another chat: wait for it, as
+                        # the gateway's own queue does, then try this way again.
+                        if time.monotonic() < deadline:
+                            index -= 1
+                            waiting = True
+                            continue
+                        error = {"code": "busy", "retry_after": 1, "message": "the gateway is answering another conversation"}
                     elif not last and error.get("code") in Mapping.FALLBACK:
                         continue
                     return self._native_error(error)
@@ -597,6 +608,7 @@ class Handler(BaseHTTPRequestHandler):
                     exchange.close()    # before the end, this detaches: the gateway finishes the reply on its own
                 if mapping:
                     mapping.finished(conversation)
+
 
     @staticmethod
     def _frames(exchange, first):
@@ -730,9 +742,10 @@ def main(argv=None):
                         help="an origin a web page may call from (repeatable; none: any origin on a loopback host)")
     parser.add_argument("--auth-token-env", metavar="VAR", help="the environment variable that holds the bearer token")
     parser.add_argument("--stateless", choices=STATELESS_MODES,
-                        help="how a request that replays its transcript is run: unmanaged (default): one plain turn "
-                             "each; managed: continue the managed conversation the transcript extends, else start one "
-                             "seeded with it, else run unmanaged")
+                        help="how a request that replays its transcript is run: managed (default): continue the "
+                             "managed conversation the transcript extends, else start one seeded with it, else run "
+                             "unmanaged; unmanaged: one plain turn each, which the gateway keeps no record of and "
+                             "never compacts")
     parser.add_argument("--reasoning", choices=REASONING_MODES,
                         help="think: the reasoning is content ended by </think>, as the gateway's HTTP reply has it "
                              "(default); field: a reasoning_content field of its own")
@@ -760,7 +773,7 @@ def main(argv=None):
     Handler.allowed_origins = origins
     Handler.auth_token_env = auth_env
     Handler.reasoning = args.reasoning or "think"
-    stateless = args.stateless or config.get("stateless", "unmanaged")
+    stateless = args.stateless or config.get("stateless", "managed")
     if stateless not in STATELESS_MODES:
         parser.error("invalid configuration: stateless must be one of %s" % ", ".join(STATELESS_MODES))
     Handler.mapping = Mapping(Handler.gateway) if stateless == "managed" else None
