@@ -10,6 +10,11 @@
   events and approvals remain in the Python reference installed by
   `make install-client-python`; `tests/test_chat_c.py` covers the C MVP against
   both gateway implementations.
+- **The C terminal client's workspace tool phase is now native.**
+  `read_file`, `search`, `memory_status`, `edit_file` and `run_command` execute on the client
+  machine, with descriptor-relative/symlink-confined files, atomic edits,
+  bounded output/timeouts, terminal or gateway approval, and suspend-before-run
+  support. Tool calls continue through native `tool_results` without Python.
 
 ### Added (the installed proxy has a C99 runtime)
 

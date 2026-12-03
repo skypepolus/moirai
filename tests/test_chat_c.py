@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 from tests.test_parity import GatewayFixture, ROOT
@@ -86,6 +88,146 @@ class CChatTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0)
             self.assertNotIn("you>", done.stdout)
         self.each(scenario)
+
+    def test_read_file_client_tool_round_trip(self):
+        def scenario(fixture):
+            with tempfile.TemporaryDirectory() as workspace:
+                Path(workspace, "note.txt").write_text("the secret is 42\n")
+                fixture = fixture
+                done = run_chat(fixture, ["what is in note.txt?", "/quit"],
+                                "--model", "qwen", "--workspace", workspace)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertIn("[read_file", done.stdout)
+                self.assertIn("the secret is 42", done.stdout)
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([
+                        "<function=read_file>\n<parameter=path>\nnote.txt\n</parameter>\n</function>"
+                    ])
+                })
+                try:
+                    scenario(fixture)
+                finally:
+                    fixture.close()
+
+    def test_search_client_tool_round_trip(self):
+        call = ("<function=search>\n<parameter=pattern>\nsecret\n</parameter>\n"
+                "<parameter=glob>\n*.txt\n</parameter>\n</function>")
+        fixture = GatewayFixture("c", {
+            "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call])
+        })
+        try:
+            with tempfile.TemporaryDirectory() as workspace:
+                Path(workspace, "one.txt").write_text("the secret is here\n")
+                Path(workspace, "two.py").write_text("secret but not selected\n")
+                done = run_chat(fixture, ["find it", "/quit"], "--model", "qwen",
+                                "--workspace", workspace)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertIn("one.txt:1:", done.stdout)
+                self.assertNotIn("two.py", done.stdout)
+        finally:
+            fixture.close()
+
+    def test_approved_edit_and_command_round_trip(self):
+        calls = [
+            "<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n"
+            "<parameter=old_text>\nold\n</parameter>\n<parameter=new_text>\nnew\n</parameter>\n</function>",
+            "<function=run_command>\n<parameter=command>\ncat f.txt\n</parameter>\n</function>"
+        ]
+        def scenario(fixture, workspace):
+            (workspace / "f.txt").write_text("old\n")
+            done = run_chat(fixture, ["change it", "/quit"], "--model", "qwen",
+                            "--workspace", str(workspace), "--yes")
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            self.assertEqual((workspace / "f.txt").read_text(), "new\n")
+            self.assertIn("exit code 0", done.stdout)
+            self.assertIn("new", done.stdout)
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps(calls)
+                })
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        scenario(fixture, Path(workspace))
+                finally:
+                    fixture.close()
+
+    def test_edit_refuses_a_final_symlink_outside_workspace(self):
+        call = ("<function=edit_file>\n<parameter=path>\nlinked.txt\n</parameter>\n"
+                "<parameter=old_text>\noutside\n</parameter>\n"
+                "<parameter=new_text>\nchanged\n</parameter>\n</function>")
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_QWEN_CALLS":
+                                      __import__("json").dumps([call])})
+        try:
+            with tempfile.TemporaryDirectory() as workspace, \
+                    tempfile.NamedTemporaryFile("w", delete=False) as outside:
+                outside.write("outside\n")
+                outside.close()
+                Path(workspace, "linked.txt").symlink_to(outside.name)
+                done = run_chat(fixture, ["change it", "/quit"], "--model", "qwen",
+                                "--workspace", workspace, "--yes")
+                self.assertEqual(done.returncode, 0)
+                self.assertEqual(Path(outside.name).read_text(), "outside\n")
+                self.assertIn("does not exist", done.stdout)
+                os.unlink(outside.name)
+        finally:
+            fixture.close()
+
+    def test_edit_refuses_a_symlinked_parent_outside_workspace(self):
+        call = ("<function=edit_file>\n<parameter=path>\nlinked/f.txt\n</parameter>\n"
+                "<parameter=old_text>\noutside\n</parameter>\n"
+                "<parameter=new_text>\nchanged\n</parameter>\n</function>")
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_QWEN_CALLS":
+                                      __import__("json").dumps([call])})
+        try:
+            with tempfile.TemporaryDirectory() as workspace, \
+                    tempfile.TemporaryDirectory() as outside:
+                Path(outside, "f.txt").write_text("outside\n")
+                Path(workspace, "linked").symlink_to(outside, target_is_directory=True)
+                done = run_chat(fixture, ["change it", "/quit"], "--model", "qwen",
+                                "--workspace", workspace, "--yes")
+                self.assertEqual(done.returncode, 0)
+                self.assertEqual(Path(outside, "f.txt").read_text(), "outside\n")
+                self.assertIn("inside the workspace", done.stdout)
+        finally:
+            fixture.close()
+
+    def test_gateway_approval_edit_and_suspend(self):
+        edit = ("<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n"
+                "<parameter=old_text>\nold\n</parameter>\n<parameter=new_text>\nnew\n</parameter>\n</function>")
+        command = "<function=run_command>\n<parameter=command>\necho built\n</parameter>\n</function>"
+        def answer(fixture, decision, seen):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                pending = fixture.native("approval.list")["approvals"]
+                if pending:
+                    seen.append(pending[0])
+                    fixture.native("approval.decide", id=pending[0]["id"],
+                                   decision=decision, by="dashboard")
+                    return
+                time.sleep(.05)
+        for call, decision, changed in ((edit, "approve", True), (command, "suspend", False)):
+            fixture = GatewayFixture("c", {
+                "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call])
+            })
+            try:
+                with tempfile.TemporaryDirectory() as workspace:
+                    Path(workspace, "f.txt").write_text("old\n")
+                    seen = []
+                    thread = threading.Thread(target=answer, args=(fixture, decision, seen))
+                    thread.start()
+                    done = run_chat(fixture, ["do it", "/quit"], "--model", "qwen",
+                                    "--workspace", workspace, "--approvals", "gateway")
+                    thread.join(10)
+                    self.assertEqual((done.returncode, done.stderr), (0, ""))
+                    self.assertTrue(seen)
+                    self.assertIn("waiting for an answer", done.stdout)
+                    if changed: self.assertEqual(Path(workspace, "f.txt").read_text(), "new\n")
+                    else: self.assertIn("built", done.stdout)
+            finally:
+                fixture.close()
 
     def test_commands_errors_and_literal_slash(self):
         def scenario(fixture):
