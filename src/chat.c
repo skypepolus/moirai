@@ -85,6 +85,21 @@ static int streq(const JVal* value, const char* wanted) {
     return value && value->type == J_STR && !strcmp(value->str, wanted);
 }
 
+static void put_printable(Buf* out, const char* text, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '\n' || ch == '\t' || (ch >= 32 && ch < 127)) buf_putc(out, ch);
+        else buf_printf(out, "\\x%02x", ch);
+    }
+}
+
+static void print_safe(const char* text) {
+    Buf safe = {0};
+    put_printable(&safe, text, strlen(text));
+    fputs(safe.p ? safe.p : "", stdout);
+    buf_free(&safe);
+}
+
 static int write_all(int fd, const char* data, size_t n) {
     while (n) {
         ssize_t wrote = write(fd, data, n);
@@ -713,18 +728,68 @@ static char* approval_summary(const char* name, const JVal* arguments) {
         const JVal* command = json_get(arguments, "command");
         buf_printf(&summary, "run: %s", command && command->type == J_STR ? command->str : "?");
     }
+
     char* text = str_dup_n(summary.p, summary.n);
     buf_free(&summary);
     return text;
 }
 
-static int terminal_approval(Chat* chat, const char* name, const char* summary) {
+static char* edit_diff(Chat* chat, const JVal* arguments, Buf* error) {
+    char leaf[NAME_MAX + 1];
+    int parent = -1;
+    mode_t mode = 0600;
+    char* next = NULL, *before = NULL;
+    int created = 0;
+    before = planned_edit(chat, arguments, error, &parent, leaf, &mode, &next, &created);
+    if (parent >= 0) close(parent);
+    if (!before || !next) {
+        free(before); free(next);
+        return NULL;
+    }
+    Buf diff = {0};
+    buf_printf(&diff, "a/%s -> b/%s\n", leaf, leaf);
+    char* old_line = before, *new_line = next;
+    while ((old_line && *old_line) || (new_line && *new_line)) {
+        char* old_end = old_line ? strchr(old_line, '\n') : NULL;
+        char* new_end = new_line ? strchr(new_line, '\n') : NULL;
+        size_t old_n = old_end ? (size_t)(old_end - old_line) : (old_line ? strlen(old_line) : 0);
+        size_t new_n = new_end ? (size_t)(new_end - new_line) : (new_line ? strlen(new_line) : 0);
+        if (old_n != new_n || memcmp(old_line ? old_line : "",
+                                     new_line ? new_line : "", old_n < new_n ? old_n : new_n)) {
+            if (old_n) {
+                buf_putc(&diff, '-'); put_printable(&diff, old_line, old_n); buf_putc(&diff, '\n');
+            }
+            if (new_n) {
+                buf_putc(&diff, '+'); put_printable(&diff, new_line, new_n); buf_putc(&diff, '\n');
+            }
+        }
+        old_line = old_end ? old_end + 1 : NULL;
+        new_line = new_end ? new_end + 1 : NULL;
+        if (diff.n >= 4000) {
+            buf_puts(&diff, "[diff truncated at 4000 bytes]\n");
+            break;
+        }
+    }
+    free(before); free(next);
+    char* result = str_dup_n(diff.p ? diff.p : "", diff.n);
+    buf_free(&diff);
+    return result;
+}
+
+static int terminal_approval(Chat* chat, const char* name, const char* summary,
+                             const char* detail) {
     if (chat->approve_all ||
         (!strcmp(name, "edit_file") && chat->approved_edits) ||
         (!strcmp(name, "run_command") && chat->approved_commands)) return 1;
     if (!chat->interactive) return 0;
-    printf("  %s\\n  approve? [y]es / [n]o / [a]lways%s: ",
-           summary, !strcmp(name, "run_command") ? " / [s]uspend" : "");
+    if (detail && *detail) {
+        fputs("  ", stdout);
+        print_safe(detail);
+    }
+    fputs("  ", stdout);
+    print_safe(summary);
+    printf("\n  approve? [y]es / [n]o / [a]lways%s: ",
+           !strcmp(name, "run_command") ? " / [s]uspend" : "");
     fflush(stdout);
     char answer[32];
     if (!fgets(answer, sizeof answer, stdin)) return 0;
@@ -736,7 +801,8 @@ static int terminal_approval(Chat* chat, const char* name, const char* summary) 
     return answer[0] == 'y' ? 1 : answer[0] == 's' && !strcmp(name, "run_command") ? 2 : 0;
 }
 
-static int gateway_approval(Chat* chat, const char* name, const char* summary) {
+static int gateway_approval(Chat* chat, const char* name, const char* summary,
+                            const char* detail, int terminal_too) {
     if (!chat->session[0]) return 0;
     Buf request = {0};
     buf_puts(&request, "{\"v\":1,\"op\":\"approval.request\",\"conversation\":");
@@ -745,6 +811,10 @@ static int gateway_approval(Chat* chat, const char* name, const char* summary) {
     json_put_string(&request, name, strlen(name));
     buf_puts(&request, ",\"summary\":");
     json_put_string(&request, summary, strlen(summary));
+    if (detail && *detail) {
+        buf_puts(&request, ",\"detail\":");
+        json_put_string(&request, detail, strlen(detail));
+    }
     buf_puts(&request, ",\"can_suspend\":");
     buf_puts(&request, !strcmp(name, "run_command") ? "true" : "false");
     buf_putc(&request, '}');
@@ -758,10 +828,54 @@ static int gateway_approval(Chat* chat, const char* name, const char* summary) {
     buf_free(&request);
     fputs("  [waiting for an answer from the dashboard]\n", stdout);
     fflush(stdout);
+    char approval_id[32] = {0};
+    int detail_shown = 0;
     while (1) {
-        JVal* frame = native_frame(fd);
+        JVal* frame = NULL;
+        if (terminal_too && chat->interactive) {
+            fputs("  [y]es / [n]o / [a]lways: ", stdout);
+            fflush(stdout);
+            struct pollfd items[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+            int ready = poll(items, 2, 250);
+            if (ready > 0 && items[1].revents & POLLIN) {
+                char answer[32];
+                if (fgets(answer, sizeof answer, stdin) && approval_id[0]) {
+                    const char* wire = answer[0] == 'a' || answer[0] == 'y' ? "approve" :
+                                       answer[0] == 's' && !strcmp(name, "run_command") ? "suspend" : "deny";
+                    Buf decide = {0};
+                    buf_puts(&decide, "\"id\":");
+                    json_put_string(&decide, approval_id, strlen(approval_id));
+                    buf_puts(&decide, ",\"decision\":");
+                    json_put_string(&decide, wire, strlen(wire));
+                    buf_puts(&decide, ",\"by\":\"terminal\"");
+                    JVal* reply = unary(chat, "approval.decide", decide.p);
+                    buf_free(&decide);
+                    if (reply) {
+                        const JVal* approval = json_get(reply, "approval");
+                        const JVal* state = json_get(approval, "state");
+                        int result = streq(state, "approved") ? 1 : streq(state, "suspend") ? 2 : 0;
+                        json_free(reply);
+                        close(fd);
+                        return result;
+                    }
+                }
+            }
+            if (ready <= 0 || !(items[0].revents & POLLIN)) continue;
+        }
+        frame = native_frame(fd);
         if (!frame) break;
         const JVal* event = json_get(frame, "event");
+        if (streq(event, "pending")) {
+            const JVal* approval = json_get(frame, "approval");
+            const JVal* id = json_get(approval, "id");
+            if (id && id->type == J_STR)
+                snprintf(approval_id, sizeof approval_id, "%s", id->str);
+            if (detail && *detail && !detail_shown) {
+                fputs("  ", stdout);
+                print_safe(detail);
+                detail_shown = 1;
+            }
+        }
         if (streq(event, "decided")) {
             const JVal* approval = json_get(frame, "approval");
             const JVal* state = json_get(approval, "state");
@@ -835,13 +949,17 @@ static char* call_tool(Chat* chat, const ToolCall* call) {
             if (!known) buf_printf(&error, "unknown argument %s", arguments->keys[i]);
         }
         if (error.n) goto done;
+        char* detail = edit_diff(chat, arguments, &error);
+        if (!detail) goto done;
         char* summary = approval_summary(call->name, arguments);
-        int decision = (chat->approvals == 1 || (chat->approvals == 2 && !chat->interactive)) ?
-                       gateway_approval(chat, call->name, summary) :
-                       terminal_approval(chat, call->name, summary);
+        int decision = chat->approvals == 1 || chat->approvals == 2 ?
+                       gateway_approval(chat, call->name, summary, detail,
+                                        chat->approvals == 2 && chat->interactive) :
+                       terminal_approval(chat, call->name, summary, detail);
         free(summary);
         if (decision) result = edit_file_tool(chat, arguments, &error);
         else buf_puts(&error, "not approved");
+        free(detail);
     } else if (!strcmp(call->name, "run_command")) {
         static const char* allowed[] = {"command", "timeout", "suspend"};
         for (size_t i = 0; i < arguments->count; i++) {
@@ -852,9 +970,10 @@ static char* call_tool(Chat* chat, const ToolCall* call) {
         }
         if (error.n) goto done;
         char* summary = approval_summary(call->name, arguments);
-        int decision = (chat->approvals == 1 || (chat->approvals == 2 && !chat->interactive)) ?
-                       gateway_approval(chat, call->name, summary) :
-                       terminal_approval(chat, call->name, summary);
+        int decision = chat->approvals == 1 || chat->approvals == 2 ?
+                       gateway_approval(chat, call->name, summary, NULL,
+                                        chat->approvals == 2 && chat->interactive) :
+                       terminal_approval(chat, call->name, summary, NULL);
         free(summary);
         int suspend_requested = 0;
         const JVal* requested = json_get(arguments, "suspend");

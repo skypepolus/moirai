@@ -296,6 +296,8 @@ The installed C client supports model listing/selection, list/resume/last/histor
 client-owned workspace tools and terminal/gateway approvals. It currently supports `read_file`, `search`,
 `memory_status`, `edit_file` and `run_command`; events and simultaneous terminal+dashboard approval remain Python-client features. Use
 `make install-client-python` for the full reference client.
+Approval prompts escape terminal control characters. Edit prompts include a bounded diff, and `--approvals both` lets
+the terminal or dashboard answer first through the gateway's approval record.
 
 `make install` also installs it as the command `moirai-chat` (`$MOIRAI_PATH/bin`, default `~/.moirai/bin`), which runs
 from any directory with the same options: a ten-line shell launcher (`moirai-chat.sh`) that runs the installed copy of

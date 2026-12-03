@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import pty
 import tempfile
 import threading
 import time
@@ -228,6 +229,85 @@ class CChatTests(unittest.TestCase):
                     else: self.assertIn("built", done.stdout)
             finally:
                 fixture.close()
+
+    def test_both_approval_accepts_the_dashboard_first_and_shows_a_safe_diff(self):
+        edit = ("<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n"
+                "<parameter=old_text>\nold\n</parameter>\n"
+                "<parameter=new_text>\nnew\\u001b[2J\n</parameter>\n</function>")
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_QWEN_CALLS":
+                                      __import__("json").dumps([edit])})
+        master = slave = None
+        try:
+            with tempfile.TemporaryDirectory() as workspace:
+                Path(workspace, "f.txt").write_text("old\n")
+                master, slave = pty.openpty()
+                process = subprocess.Popen(
+                    [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                     "--model", "qwen", "--workspace", workspace, "--approvals", "both"],
+                    stdin=slave, stdout=subprocess.PIPE, text=True, cwd=ROOT)
+                os.write(master, b"change it\n")
+                seen = []
+                thread = threading.Thread(target=lambda: self._answer_after_pending(fixture, seen))
+                thread.start()
+                thread.join(10)
+                os.write(master, b"/quit\n")
+                output = process.communicate(timeout=20)[0]
+                self.assertEqual(process.returncode, 0)
+                self.assertIn("-old", output)
+                self.assertIn("+new", output)
+                self.assertNotIn("\x1b[2J", output)
+                self.assertTrue(seen)
+        finally:
+            fixture.close()
+            if master is not None: os.close(master)
+            if slave is not None: os.close(slave)
+
+    def test_both_approval_terminal_answer_wins_then_dashboard_is_late(self):
+        edit = ("<function=edit_file>\n<parameter=path>\nf.txt\n</parameter>\n"
+            "<parameter=old_text>\nold\n</parameter>\n"
+            "<parameter=new_text>\nnew\n</parameter>\n</function>")
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_QWEN_CALLS":
+                                  __import__("json").dumps([edit])})
+        master = slave = None
+        try:
+            with tempfile.TemporaryDirectory() as workspace:
+                Path(workspace, "f.txt").write_text("old\n")
+                master, slave = pty.openpty()
+                process = subprocess.Popen(
+                    [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                     "--model", "qwen", "--workspace", workspace, "--approvals", "both"],
+                    stdin=slave, stdout=subprocess.PIPE, text=True, cwd=ROOT)
+                os.write(master, b"change it\n")
+                deadline = time.monotonic() + 20
+                seen = None
+                while time.monotonic() < deadline:
+                    pending = fixture.native("approval.list")["approvals"]
+                    if pending:
+                        seen = pending[0]
+                        break
+                    time.sleep(.05)
+                self.assertIsNotNone(seen)
+                os.write(master, b"y\n/quit\n")
+                output = process.communicate(timeout=20)[0]
+                self.assertEqual(process.returncode, 0)
+                self.assertEqual(Path(workspace, "f.txt").read_text(), "new\n")
+                self.assertIn("edited f.txt", output)
+        finally:
+            fixture.close()
+            if master is not None: os.close(master)
+            if slave is not None: os.close(slave)
+
+    @staticmethod
+    def _answer_after_pending(fixture, seen):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            pending = fixture.native("approval.list")["approvals"]
+            if pending:
+                seen.append(pending[0])
+                fixture.native("approval.decide", id=pending[0]["id"],
+                               decision="approve", by="dashboard")
+                return
+            time.sleep(.05)
 
     def test_commands_errors_and_literal_slash(self):
         def scenario(fixture):
