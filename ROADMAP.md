@@ -671,7 +671,7 @@ belong to the proxy. Originally it validated OpenAI tool request
 shape but did not continue client tools; managed ownership, canonical conversation
 replay, compaction, memory, MCP orchestration, client-owned tool calls and native stream events,
 and role-aware catalog prompting have since been ported (13.2-13.6). Still
-Python-only: the OpenAI proxy, `transfer`, the
+Python-only: `transfer`, the
 evidence verifier, the maintenance commands (inspect, stop, fork, `gc`), the
 history CLI and history MCP server, `moirai.mcp_cli`, the terminal UI, and
 process diagnostics (Phase 17 lists them). The C and Python gateway suites are both
@@ -1142,8 +1142,8 @@ status is summarized here.
 - **Qwen3.5/3.8 in both gateways:** thinking and effort controls, pictures and
   videos, MCP orchestration, client-owned tools, history search, compaction on by
   default (Phase 3), and native conversation operations used by `moirai-chat`
-  (`moirai/chat.py`, installed as the command `moirai-chat`; Python, standard
-  library only, `--approvals`, `--workspace`).
+  (the installed C `moirai-chat`, with `--approvals` and `--workspace`; the
+  Python reference is `moirai/chat.py`).
 - **Waking and approvals:** timers, alarms and a clock as MCP servers
   (`moirai-timers`, `moirai-clock`) plus a `wakeups` scheduler in both gateways
   (`tests/test_wakeups.py`, `tests/test_timers_mcp.py`, `tests/test_clock_mcp.py`);
@@ -1209,18 +1209,17 @@ status is summarized here.
   `tests/test_proxy_c.py` run in `make test`.
 - **Decision:** the Python gateway stays as the reference and the test oracle; an install copies the C gateway, and a Python
   tool only where no C version exists.
-- **Native C chat client MVP:** the installed `moirai-chat` is now a C99 binary
-  for basic local use: model listing/selection, list/last/resume/history,
-  streamed turns, reasoning, titles, model switches and clean release. Python
-  remains the full client reference for client-owned workspace tools, events and
-  approvals (`make install-client-python`); `tests/test_chat_c.py` runs the C
-  MVP against both gateways and the live Qwen checkpoint/resume path has been
-  exercised with only the native client and gateway/proxy binaries.
+- **Native C chat client:** the installed `moirai-chat` supports model
+  listing/selection, list/last/resume/history, streamed turns, reasoning,
+  titles, model switches, workspace tools and terminal or gateway approvals,
+  including `--approvals both`. The Python reference retains additional
+  interactive commands and event handling (`make install-client-python`);
+  `tests/test_chat_c.py` covers the C client against both gateways.
 - **Python/C parity as of this review.** Both: the native protocol, preflight, admission and metrics, ownership locks and clean handoff, client tools
   (Granite-H, RWKV-7, Qwen), MCP orchestration, history search (Granite, Qwen),
   compaction and `retrieval`, wake-ups, approvals, events, idle suspend, settings,
   vision, `--discover`/`--list-models`, engine-session collection. Python only:
-  the proxy; `transfer` and the replay-style/tool-event guards on a
+  `transfer` and the replay-style/tool-event guards on a
   model switch; the TinyRoBERTa evidence verifier (C accepts and validates the
   `evidence_*` keys but nothing in `src/` runs it); `moirai.maintenance` (inspect,
   stop, fork, `gc list/delete`); history CLI (FTS5) and `history_mcp`; `mcp_cli`;

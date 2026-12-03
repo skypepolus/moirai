@@ -7,8 +7,8 @@ defines the cross-project boundaries.
 Moirai is the local coordinator between model clients and Moirae. The two
 gateway implementations expose the versioned native protocol over a private
 Unix socket. A separate C99 OpenAI proxy is the installed network-facing HTTP
-adapter; a Python proxy remains the parity reference and owns the more advanced
-stateless transcript mapping during its port. Moirae remains the inference engine; conversation adaptation,
+adapter with persisted stateless transcript mapping; the Python proxy remains
+the parity reference. Moirae remains the inference engine; conversation adaptation,
 process and resource supervision, persistence, and tool policy belong to
 Moirai.
 
@@ -61,10 +61,11 @@ those network concerns. The proxy's `host`, `port`, `allowed_origins`, and
 `auth_token_env` keys may live in the same JSON file that configures the
 gateway; the gateway no longer validates or applies them.
 
-The installed C99 `moirai-chat` MVP is a same-user socket client for basic
-streamed conversation, list/resume/history/title operations. The Python
-reference client retains workspace tools, events and approvals. The dashboard
-is another same-user socket client. They call native
+The installed C99 `moirai-chat` is a same-user socket client for streamed
+conversation, list/resume/history/title operations, workspace tools and
+terminal or gateway approvals. The Python reference client also supports
+additional interactive commands and event handling. The dashboard is another
+same-user socket client. These clients call native
 operations such as `conversation.*`, `events.subscribe`, `approval.*`,
 `conversation.suspend`, readiness, and metrics without exposing those
 operations through the proxy.

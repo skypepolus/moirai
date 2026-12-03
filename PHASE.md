@@ -31,7 +31,7 @@ suspend whose resume reads the engine's KV checkpoint (moirae) instead of the wh
 all of it. The ananke dashboard starts and watches the gateway, shows the tool calls and approvals, and keeps a disk quota.
 Both gateways serve only the native protocol on a Unix socket (`moirai/native.py`, `src/native.c`;
 [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md)), held to the same recorded exchanges (`tests/native/`); an OpenAI proxy
-(`moirai/proxy.py`, Python only) runs on top of either.
+(`src/proxy.c`, installed; `moirai/proxy.py`, reference) runs on top of either.
 
 Moirai currently provides Python and C99 native gateways plus one
 OpenAI-compatible HTTP proxy in front of either gateway. Chatbox has been exercised against a real

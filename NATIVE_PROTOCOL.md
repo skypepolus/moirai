@@ -311,7 +311,8 @@ run; the dashboard or another client answers. Today's poll (`wait`, a 60-second 
 
 ## 9. How the proxy uses it
 
-*Python today:* the proxy, `moirai/proxy.py`, does the first two steps of section 14: every OpenAI request is one unmanaged
+The installed C proxy (`src/proxy.c`) and Python reference (`moirai/proxy.py`) implement the first two steps of
+section 14: every OpenAI request is one unmanaged
 turn (`--stateless unmanaged`), or, by default, is mapped onto managed conversations (`--stateless managed`, below).
 The transcript filter is not built.
 

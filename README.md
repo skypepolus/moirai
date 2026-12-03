@@ -280,37 +280,36 @@ the proxy against a gateway, and `tests/test_parity.py` and the other gateway te
 ### Chat client for a running gateway
 
 `moirai-chat` is a C99 chat client that lets the gateway keep the conversation; `python3 -m moirai.chat` remains the
-full-featured Python reference while native client-tool execution is being ported. It
+Python reference with additional interactive commands and event handling. It
 talks to the gateway's native protocol on its Unix socket, on the same machine: `--socket PATH`, or `$MOIRAI_SOCKET`, or
 without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`); it says so when there is none. There is no
 HTTP mode, so a chat client on another machine is an OpenAI client of the proxy:
 
 ```bash
-python3 -m moirai.chat --model qwen3.8-27b-q4_k_m                               # a new conversation
-python3 -m moirai.chat --list                                                   # the newest conversations
-python3 -m moirai.chat --last                                                   # go on with the newest
-python3 -m moirai.chat --resume 09B4                                            # or one, by a prefix of its ID
+moirai-chat --model qwen3.8-27b-q4_k_m                               # a new conversation
+moirai-chat --list                                                   # the newest conversations
+moirai-chat --last                                                   # go on with the newest
+moirai-chat --resume 09B4                                            # or one, by a prefix of its ID
 ```
 
 The installed C client supports model listing/selection, list/resume/last/history, streamed turns, reasoning, titles,
 client-owned workspace tools and terminal/gateway approvals. It currently supports `read_file`, `search`,
-`memory_status`, `edit_file` and `run_command`; events and simultaneous terminal+dashboard approval remain Python-client features. Use
+`memory_status`, `edit_file` and `run_command`; event subscription and additional commands remain in the Python client. Use
 `make install-client-python` for the full reference client.
 Approval prompts escape terminal control characters. Edit prompts include a bounded diff, and `--approvals both` lets
 the terminal or dashboard answer first through the gateway's approval record.
 
-`make install` also installs it as the command `moirai-chat` (`$MOIRAI_PATH/bin`, default `~/.moirai/bin`), which runs
-from any directory with the same options: a ten-line shell launcher (`moirai-chat.sh`) that runs the installed copy of
-`chat.py`, `client_tools.py`, `native_client.py` and `native_wire.py` under `lib/moirai-chat` with `python3` (`$MOIRAI_CHAT_PYTHON` names another). `make
-install-client` installs just that, and `make uninstall` removes it. The client is Python for now.
+`make install` installs the C binary as `moirai-chat` (`$MOIRAI_PATH/bin`, default `~/.moirai/bin`).
+`make install-client` installs just that, and `make uninstall` removes it. `make install-client-python`
+instead installs the Python reference launcher under the same command name.
 
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
 compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
 model's reasoning dimmed, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
-happen, and prints a timer or alarm that wakes the model in the conversation. `/help` lists its commands: `/list`,
-`/new`, `/resume`, `/history`, `/model`, `/title`, `/effort`, `/think`, `/reasoning`, `/events`, `/file`, `/paste`
-and `/quit`. The socket's permissions are its access control; the client has no
-HTTP mode. `tests/test_chat_client.py` runs its native path against both gateways.
+happen. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
+and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
+events. The socket's permissions are its access control; neither client has HTTP mode.
+`tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.
 
 **Tools for coding (Qwen, Granite-H and RWKV-7 models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
 `DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):
@@ -323,10 +322,11 @@ HTTP mode. `tests/test_chat_client.py` runs its native path against both gateway
 | `run_command` | a shell command in `DIR`, with a timeout (60 s, at most 600) and capped output; `suspend: true` asks for the model to be stopped meanwhile (below) | yes |
 | `memory_status` | the free memory of the machine **the model runs on** (the gateway's), as a percentage and a level | no |
 
-Files must lie inside `DIR` (symbolic links are resolved first). A command is **not** confined: it is a shell command
+Files must lie inside `DIR`; the C client uses descriptor-relative checks and does not follow symlink path components.
+A command is **not** confined: it is a shell command
 with your rights, which is why it, like an edit, is approved by you: `y`, `n`, or `a` to approve that tool for the rest
-of the session. `--yes` approves them all; without it and without a terminal (messages on standard input) an edit or
-command is refused, and the model is told so. At the prompt for a command you can also answer `s` to approve it and have
+of the session in terminal approval mode. `--yes` approves terminal-mode requests without asking; without it and
+without a terminal, terminal-mode edits and commands are refused. At the prompt for a command you can also answer `s` to approve it and have
 the gateway stop the model while it runs (see below), whether or not the model asked, and whatever the memory and the
 command's length: it is your choice. (`--yes` and "always" do not ask.) `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
 loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
@@ -334,21 +334,20 @@ loop stops after 40 rounds for one message; `/tools` shows the workspace and wha
 **Approvals from the dashboard.** `--approvals gateway` (or `both`) sends the question whether an edit or a command may
 run to the gateway, where the dashboard (Tools tab of the window, `v` in the terminal, `ananke_dash.py approvals`) shows
 it with the command or the diff and answers **Approve**, **Approve and stop the model meanwhile** or **Deny**; with
-`both` this terminal asks as well, and the first answer wins. The default is `terminal`: a client takes answers from the
+`both` this terminal asks as well, and the first gateway-recorded answer wins. In the C client, `a` at a `both`
+prompt approves that request but does not enable session-wide approval. The default is `terminal`: a client takes answers from the
 gateway only when it is asked to, because an answer lets a command run on the client's machine and the gateway is
 reachable by more than its user. With `gateway` a client with no terminal (a script) can be driven from the dashboard.
-There is no time limit: the client waits, and Ctrl-C refuses and withdraws the question. If the gateway cannot take the
-question, `both` falls back to the terminal and `gateway` refuses. Reading is never asked about.
+The client waits for a decision. If the gateway cannot take the question, the C client refuses it in either
+`both` or `gateway` mode. Reading is never asked about.
 
 **The model can decide to be suspended.** A long command (a full build, a large test suite) can need the memory the model
-holds. The model reads `memory_status` and, if it is low, runs the command with `suspend: true`. Its tool description
-says to do so only for commands that take minutes, because restarting the model costs a load and a prefill of the
-conversation. The client decides whether to do it (`--suspend`): `auto` (the default) only when the gateway's memory is
-at warning or critical and the command's timeout is at least 30 s, `ask` to ask you each time, `never`. When it does, it
+holds. The model can read `memory_status` and request `suspend: true` when running a command. Restarting the model
+costs a load and a prefill of the conversation. The C client decides whether to do it (`--suspend`): `auto` (the default) when the gateway's memory is
+at warning or critical, `ask` to ask you each time, `never`. When it does, it
 asks the gateway to suspend the conversation (below) before the command starts, and the next request, which carries
-the result, starts the model again. Whatever it decided, the model is told in the command's result
-(`[suspend declined: ...]` or `[the gateway stopped the model ...]`); a suspend you were asked about shows in the
-approval line.
+the result, starts the model again. The Python reference additionally requires a timeout of at least 30 seconds in
+`auto` mode and annotates the tool result with the suspension decision.
 
 The conversation stays open in the gateway while the client runs, because a gateway holds one at a time and delivers a
 wake-up only into the open one; `/quit` releases it (`--keep` leaves it open). Another client's open conversation is
@@ -1373,8 +1372,8 @@ Run them with the MCP environment using
 
 ## C99 version
 
-`src/` holds the same gateway in C99 with POSIX (fork/exec, poll, pthreads, sockets) and no
-third-party dependencies. It reads the same config file and serves the same native protocol, with the same session
+`src/` holds the gateway in C99 with POSIX (posix_spawn, poll, pthreads, sockets) and SQLite for native history.
+It reads the same config file and serves the same native protocol, with the same session
 reuse rules and limits.
 
 ```sh
@@ -1387,9 +1386,9 @@ On macOS, if the default `cc` cannot find system headers and Xcode's macOS
 SDK is available, use `make CC='xcrun --sdk macosx clang'` and pass the same
 `CC` setting to `make test`.
 
-`make install` copies what is built (it never builds) — the C gateway, never the Python one (which stays in the repository as the
-reference and test oracle, and runs what has no C version yet) — `moirai`, `moirai-reflection`, `moirai-timers` and
-`moirai-clock` — to `$PREFIX/bin`, and installs the Python `moirai-chat` and `moirai-proxy` launchers too. `PREFIX`
+`make install` copies the already-built C gateway and MCP servers — `moirai`, `moirai-reflection`, `moirai-timers` and
+`moirai-clock` — to `$PREFIX/bin`, and builds and installs the C `moirai-chat` and `moirai-proxy` if needed.
+The Python gateway remains in the repository as a reference and test oracle. `PREFIX`
 defaults to `$MOIRAI_PATH`, else `$MYTH_OF_ER_HOME/.moirai`, else `~/.moirai`
 (`make install PREFIX=/some/dir` overrides that selection). An empty `MOIRAI_PATH` means the default; one that is not
 absolute is an error. `make uninstall` removes only those files. Moirae's `make install` does the same for the

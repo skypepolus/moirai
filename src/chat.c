@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <regex.h>
 #include <libgen.h>
 #include <unistd.h>
@@ -22,6 +23,8 @@
 
 #include "buf.h"
 #include "json.h"
+
+extern char **environ;
 
 #define MAX_FRAME_BYTES (32u << 20)
 #define SESSION_ID_LEN 16
@@ -658,21 +661,40 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
         buf_printf(error, "cannot create command pipe: %s", strerror(errno));
         return NULL;
     }
-    pid_t child = fork();
-    if (child < 0) {
+    char *const argv[] = {"/bin/sh", "-c", (char *)command, NULL};
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    pid_t child = 0;
+    int spawn_error = posix_spawn_file_actions_init(&actions);
+    if (spawn_error) {
         close(descriptors[0]); close(descriptors[1]);
-        buf_printf(error, "cannot start command: %s", strerror(errno));
+        buf_printf(error, "cannot start command: %s", strerror(spawn_error));
         return NULL;
     }
-    if (!child) {
-        setsid();
-        close(descriptors[0]);
-        dup2(descriptors[1], STDOUT_FILENO);
-        dup2(descriptors[1], STDERR_FILENO);
-        close(descriptors[1]);
-        if (chdir(chat->workspace)) _exit(126);
-        execl("/bin/sh", "sh", "-c", command, (char*)NULL);
-        _exit(127);
+    spawn_error = posix_spawnattr_init(&attributes);
+    if (spawn_error) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(descriptors[0]); close(descriptors[1]);
+        buf_printf(error, "cannot start command: %s", strerror(spawn_error));
+        return NULL;
+    }
+    spawn_error = posix_spawn_file_actions_addclose(&actions, descriptors[0]);
+    if (!spawn_error) spawn_error = posix_spawn_file_actions_adddup2(&actions, descriptors[1], STDOUT_FILENO);
+    if (!spawn_error) spawn_error = posix_spawn_file_actions_adddup2(&actions, descriptors[1], STDERR_FILENO);
+    if (!spawn_error) spawn_error = posix_spawn_file_actions_addclose(&actions, descriptors[1]);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!spawn_error) spawn_error = posix_spawn_file_actions_addchdir_np(&actions, chat->workspace);
+#pragma clang diagnostic pop
+    if (!spawn_error) spawn_error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+    if (!spawn_error) spawn_error = posix_spawnattr_setpgroup(&attributes, 0);
+    if (!spawn_error) spawn_error = posix_spawn(&child, argv[0], &actions, &attributes, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    if (spawn_error) {
+        close(descriptors[0]); close(descriptors[1]);
+        buf_printf(error, "cannot start command: %s", strerror(spawn_error));
+        return NULL;
     }
     close(descriptors[1]);
     Buf output = {0};

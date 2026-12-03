@@ -6,15 +6,16 @@
 
 - **`build/moirai-chat` / installed `moirai-chat`** now provides native socket
   model/conversation listing, streamed chat, reasoning, resume/last/history,
-  titles, model selection and clean release without Python. Workspace tools,
-  events and approvals remain in the Python reference installed by
-  `make install-client-python`; `tests/test_chat_c.py` covers the C MVP against
-  both gateway implementations.
+  titles, model selection and clean release without Python. The Python
+  reference remains available via `make install-client-python`;
+  `tests/test_chat_c.py` covers the C client against both gateway implementations.
 - **The C terminal client's workspace tool phase is now native.**
   `read_file`, `search`, `memory_status`, `edit_file` and `run_command` execute on the client
   machine, with descriptor-relative/symlink-confined files, atomic edits,
   bounded output/timeouts, terminal or gateway approval, and suspend-before-run
-  support. Tool calls continue through native `tool_results` without Python.
+  support. `--approvals both` races terminal and dashboard decisions through
+  the gateway; approval text is escape-safe and edits show a bounded diff.
+  Tool calls continue through native `tool_results` without Python.
 
 ### Added (the installed proxy has a C99 runtime)
 
