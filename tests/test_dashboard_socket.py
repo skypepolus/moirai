@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from moirai.native_client import NativeClient
@@ -68,6 +69,42 @@ class DashboardSocketTests(unittest.TestCase):
         fixture.close()
         with self.assertRaises(self.tools.FeedError):
             self.tools.list_approvals("unix:" + socket_path)
+
+    def test_terminal_and_native_dashboard_race_has_one_winner(self):
+        if self.tools.native_admin() is None:
+            self.skipTest("native dashboard admin is not built")
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, native=True)
+                self.addCleanup(fixture.close)
+                client = NativeClient(fixture.socket)
+                asked = client.ask_approval("A" * 16, "run_command", "run: make", "", False)
+                gate = threading.Barrier(2)
+
+                def terminal():
+                    gate.wait()
+                    return client.answer_approval(asked["id"], "approve")
+
+                def dashboard():
+                    gate.wait()
+                    try:
+                        return self.tools.answer_approval("unix:" + fixture.socket, asked["id"], "deny")
+                    except self.tools.FeedError as error:
+                        self.assertIn("conflict", str(error))
+                        return None
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(terminal)
+                    second = pool.submit(dashboard)
+                    terminal_result, dashboard_result = first.result(15), second.result(15)
+                observed = client.poll_approval(asked["id"], 10)
+                self.assertIn(observed["state"], ("approved", "denied"))
+                self.assertEqual(terminal_result["state"], observed["state"])
+                if dashboard_result is not None:
+                    self.assertEqual(dashboard_result["state"], observed["state"])
+                    self.assertEqual(observed["by"], "dashboard")
+                else:
+                    self.assertEqual(observed["by"], "terminal")
 
 
 if __name__ == "__main__":
