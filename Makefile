@@ -70,6 +70,7 @@ test: build/moirai build/moirai-proxy build/moirai-chat build/moirai-timers buil
 	python3 -m unittest tests.test_proxy_c
 	TEST_PROXY_PROGRAM=c python3 -m unittest tests.test_proxy
 	TEST_PROXY_GATEWAY=c python3 -m unittest tests.test_proxy
+	python3 tests/check_fixture_leaks.py
 release-check:
 	python3 -m moirai --config moirai.qwen.json --check-config
 	python3 -m unittest tests.test_gateway.GatewayTests.test_non_managed_continue_tool_round_trip_reuses_session

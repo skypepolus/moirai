@@ -54,6 +54,46 @@ class MaintenanceTests(unittest.TestCase):
             (directory / name).touch(mode=0o600)
         return directory
 
+    def test_fake_engine_exits_when_its_gateway_parent_disappears(self):
+        session_id = "ABCDEF0123456789"
+        session = self.engine(session_id)
+        launcher = (
+            "import subprocess,sys;"
+            "p=[sys.executable,sys.argv[1],'backend','--session-id',sys.argv[2]];"
+            "subprocess.Popen(p,stdout=subprocess.DEVNULL,env=dict(__import__('os').environ));"
+            "p[2]='output';"
+            "subprocess.Popen(p,stdout=subprocess.DEVNULL,env=dict(__import__('os').environ))"
+        )
+        subprocess.run([sys.executable, "-c", launcher, FAKE, session_id], env=self.env,
+                       check=True, timeout=5)
+        pids = []
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            paths = [session / "backend.pid", session / "output.pid"]
+            if all(path.exists() for path in paths):
+                pids = [int(path.read_text()) for path in paths]
+                break
+            time.sleep(0.02)
+        self.assertEqual(len(pids), 2)
+
+        def alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(alive(pid) for pid in pids):
+            time.sleep(0.02)
+        try:
+            self.assertFalse(any(alive(pid) for pid in pids))
+        finally:
+            for pid in pids:
+                if alive(pid):
+                    os.kill(pid, 9)
+        self.assertFalse((session / "backend.sock").exists())
+
     def source(self):
         self.engine(ENGINE)
         owner = SessionOwnership(str(self.owners), ENGINE, "fake", self.model,

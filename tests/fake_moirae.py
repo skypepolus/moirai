@@ -6,6 +6,7 @@ $FAKE_MOIRAE_ROOT/<id>/. The reply to "x" is "echo: x" in two segments.
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 
@@ -13,11 +14,44 @@ root = os.environ["FAKE_MOIRAE_ROOT"]
 role = sys.argv[1]
 sid = sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else None
 d = os.path.join(root, sid) if sid else None
+parent_pid = os.getppid()
+
+
+def parent_of(pid):
+    if pid <= 1:
+        return 1
+    result = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                            capture_output=True, text=True)
+    try:
+        return int(result.stdout.strip()) if result.returncode == 0 else 1
+    except ValueError:
+        return 1
+
+
+owner_pid = parent_of(parent_pid)
+next_owner_check = 0
+
+
+def orphaned():
+    global next_owner_check
+    if parent_pid == 1 or os.getppid() != parent_pid:
+        return True
+    now = time.monotonic()
+    if owner_pid <= 1 or now < next_owner_check:
+        return owner_pid <= 1
+    next_owner_check = now + 0.5
+    try:
+        os.kill(owner_pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def wait_for(path):
-    while not os.path.exists(path):
+    while not os.path.exists(path) and not orphaned():
         time.sleep(0.02)
+    if orphaned():
+        raise SystemExit
 
 
 if role == "session_create":
@@ -43,16 +77,22 @@ if role == "session_create":
         with open(os.path.join(root, sid, "context.meta"), "wb") as f:
             f.write(meta)
 elif role == "backend":
+    socket_path = os.path.join(d, "backend.sock")
     try:
-        # A stop file left by the shutdown of an earlier run of this session must not stop this one.
-        os.remove(os.path.join(d, "stop"))
-    except FileNotFoundError:
-        pass
-    with open(os.path.join(d, "backend.pid"), "w") as f:
-        f.write(str(os.getpid()))
-    open(os.path.join(d, "backend.sock"), "w").close()
-    wait_for(os.path.join(d, "stop"))
-    os.remove(os.path.join(d, "backend.sock"))
+        try:
+            # A stop file left by the shutdown of an earlier run of this session must not stop this one.
+            os.remove(os.path.join(d, "stop"))
+        except FileNotFoundError:
+            pass
+        with open(os.path.join(d, "backend.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        open(socket_path, "w").close()
+        wait_for(os.path.join(d, "stop"))
+    finally:
+        try:
+            os.remove(socket_path)
+        except FileNotFoundError:
+            pass
 elif role == "input":
     data = sys.stdin.buffer.read()
     if os.path.exists(os.path.join(d, "busy")):
@@ -145,7 +185,7 @@ elif role == "output":
     time.sleep(float(os.environ.get("FAKE_MOIRAE_START_DELAY", "0")))
     out.write(b"\x01")
     out.flush()
-    while not os.path.exists(os.path.join(d, "stop")):
+    while not os.path.exists(os.path.join(d, "stop")) and not orphaned():
         p = os.path.join(d, "prompt")
         if os.path.exists(p):
             text = open(p).read()

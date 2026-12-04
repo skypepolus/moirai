@@ -1105,8 +1105,11 @@ fake engines and unit fixtures.
   version differs from the committed tables). One known mismatch with the
   Hugging Face tokenizer exists for a character whose Unicode category changed
   between versions (U+166D).
-- **Test hygiene.** Interrupted fixture runs left `fake_moirae.py` backends and
-  frontends running for many hours. Reap children on abnormal exit.
+- **Test hygiene — done.** `fake_moirae.py` backends and output frontends now
+  exit when their gateway parent disappears (including the parent-death-before-
+  initialization race), and a maintenance regression test proves both roles
+  terminate when deliberately orphaned. `make test` checks for fixture leaks
+  as part of test validation.
 
 ### 16.4. Maintenance
 
