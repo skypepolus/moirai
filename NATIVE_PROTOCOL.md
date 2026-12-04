@@ -1,6 +1,6 @@
 # Moirai native protocol
 
-Status: **version 1. Both gateways serve it, and it is all they serve** (Python: `moirai/native.py`; C: `src/native.c`).
+Status: **version 1. Both gateways serve a common tested core, and it is all they serve** (Python: `moirai/native.py`; C: `src/native.c`).
 The gateways have no HTTP endpoints, no TCP port, no bearer token and no CORS: they listen on this socket only
 (`--socket PATH`, or the configuration's `socket`; the socket is always on), and the OpenAI-compatible proxy
 (`moirai/proxy.py`, `moirai-proxy`) is the one program that listens on the network. One set of recorded exchanges,
@@ -28,7 +28,8 @@ Goals:
 - One request, one stream of typed events, so that a proxy, a terminal client and the dashboard read the same thing.
 - Nothing that only the OpenAI shape needs. A stateless client's replayed transcript, its `tool_call_id`s, its choice of
   `tool_choice` and its HTTP status codes are the proxy's business.
-- Both gateways serve it identically, so that one set of recorded exchanges tests both (section 12).
+- Both gateways serve the common recorded operations, so one set of exchanges tests the shared subset (section 12).
+  Current implementation deltas are called out in the operation notes and limits.
 
 Non-goals for version 1: sampling parameters (the gateway decodes greedily), cancelling a reply (section 4), token
 usage counts (open question, section 13), several requests at once on one connection, any network transport.
@@ -79,7 +80,8 @@ A connection carries **one exchange**:
 1. The client sends one **request** frame within 10 seconds of connecting (else `timeout` and close).
 2. The gateway answers, and closes the connection after its last frame:
    - an operation that answers once is **unary**: one reply frame;
-   - an operation that answers over time is **streaming**: event frames, then exactly one **terminal** frame.
+   - a finite operation that answers over time is **streaming**: event frames, then exactly one **terminal** frame;
+   - `events.subscribe` is a subscription stream and has no terminal frame until the client disconnects.
 
 A client has no further frames to send. Anything it sends after the request is ignored by a version 1 gateway.
 
@@ -137,7 +139,7 @@ result appears in an error, as the metrics do not either.
 - **Content.** A string, or an array of parts: `{"type": "text", "text": "..."}`,
   `{"type": "image", "url": "data:image/png;base64,..."}` and `{"type": "video", "url": "data:video/mp4;base64,..."}`.
   Pictures and videos are accepted in user messages of a model whose `capabilities.vision` is true, as now (at most 16 of
-  them, 2 videos, 16 MiB each; data URLs only). The characters a picture marker is made of are removed from text, as
+  them, 2 videos, 16 MiB per picture and 20 MiB per video; data URLs only). The characters a picture marker is made of are removed from text, as
   `images.clean` does today, and no content can make a protocol control segment.
 - **Message.** `{"role": "system" | "user" | "assistant" | "tool", "content": Content, ...}`. An assistant message may have
   `tool_calls`: `[{"id": "call_...", "name": "...", "arguments": {...}}]` (`arguments` is an object, not a string of
@@ -145,7 +147,11 @@ result appears in an error, as the metrics do not either.
   `system`, which is how both gateways treat it today.
 - **Tool definition.** `{"name", "description", "parameters"}` (`parameters` is a JSON Schema object). The OpenAI
   `{"type": "function", "function": {...}}` wrapper is the proxy's.
-- **Tool results.** Each result's `content` is at most 256 KiB, as now.
+- **Tool results.** Each result's `content` is at most 256 KiB. The C native
+  adapter measures those UTF-8 content bytes directly; the Python OpenAI
+  adapter measures the serialized tool-call wrapper as well, so boundary-sized
+  results can be accepted by one implementation and refused by the other until
+  that delta is removed.
 
 ## 7. `turn`: one reply
 
@@ -212,7 +218,7 @@ one terminal frame, `end` or `error`.
 | `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
 | `reasoning` | `text` | the model's thinking, for a model that has a thinking mode, **new**: today the stream carries `<think>` and `</think>` as text and the client splits at `</think>`. The gateway knows whether the prompt it rendered ended inside an open `<think>` and tracks the boundary, so no client needs to |
 | `text` | `text` | the answer |
-| `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (7.6) |
+| `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (8.3) |
 | `end` | `finish`, `conversation`?, `messages`? | terminal |
 | `error` | `error` | terminal, section 5 |
 
@@ -255,8 +261,11 @@ All are unary unless said otherwise.
 - **`models`** -> `{"ok": true, "default": "...", "models": [{"id": "...", "capabilities": {...}}]}`. `capabilities` is
   `chat_templates.capabilities` as today: `client_tools`, `mcp_orchestration`, `history_memory`, `compaction`,
   `reasoning_control`, `vision` (the C gateway serves the same).
-- **`ready`** `{"model"?}` -> today's readiness: `{"ok": true, "ready": bool, "status": "ready" | "not_loaded" |
-  "suspended" | "unhealthy" | "generating" | "busy", "model", "configured"}`. A model that is not ready is not an error.
+- **`ready`** `{"model"?}` -> readiness: `{"ok": true, "ready": bool, "status": "ready" | "not_loaded" |
+  "suspended" | "unhealthy" | "generating" | "busy", "model", "configured"}`. A model that is not ready is not an
+  error. Current delta: Python reports `configured` and considers active generation ready; C omits `configured` and
+  reports `ready: false, status: "generating"` while a reply is running. Clients should branch on `status`, not only
+  `ready`.
 - **`metrics`** -> `{"ok": true, "metrics": {...}}`, the aggregate counters, with the same
   rule that they never hold prompts, replies, arguments or results.
 - **`session.current`** -> `{"ok": true, "session": {...} | null}`: the open conversation, its model, engine session,
@@ -339,8 +348,10 @@ do, and does:
 ## 10. Security
 
 - Reaching the socket needs the gateway's own user (modes, directory, peer check). Within that, every operation is open.
-- The proxy is the one place that listens on the network. It exposes only `/v1/chat/completions`, `/v1/models`,
-  `/health` and `/ready`. It does not forward `conversation.*`, `events.subscribe`, `approval.*`, `metrics` or
+- The proxy is the one place that listens on the network. It exposes
+  `/v1/chat/completions`, `/v1/models`, `/v1/moirai/readiness`, `/health`
+  and `/ready`, with unversioned `/chat/completions` and `/models`
+  compatibility aliases. It does not forward `conversation.*`, `events.subscribe`, `approval.*`, `metrics` or
   `session.current`: those operations reveal history or can approve work on a client's machine, so the dashboard and
   `moirai-chat` use the private socket directly.
 - The bearer token, the allowed origins and `Access-Control-*` leave the gateways with HTTP. TLS, if wanted, is the proxy's.
@@ -382,7 +393,7 @@ operations and chat behavior are covered by `tests/test_parity.py`, `test_conver
 3. **Cancel.** Needs an engine interrupt (Moirae has none); then `hello` says `cancel: true`.
 4. **More than one request on a connection** (frames with an `id`). Not needed while a connection is cheap, which on
    `AF_UNIX` it is. The "ignore what you do not know" rule leaves room.
-5. **`conversation.get` for a long conversation** returns it whole, as `GET` does today. Paging by `after` and `limit` can
+5. **`conversation.get` for a long conversation** returns the whole record. Paging by `after` and `limit` can
    be added without changing the reply for those that fit.
 6. **The `reasoning` boundary** for a model whose template does not open `<think>` itself needs a check per template; the
    catalog says which have a thinking mode (`reasoning_control`).
@@ -391,6 +402,8 @@ operations and chat behavior are covered by `tests/test_parity.py`, `test_conver
 
 ## 14. Order of work
 
-Completed: version 1 in both gateways, shared recorded exchanges, the Python proxy, stateless-to-managed mapping,
-socket-only `moirai-chat`, dashboard socket integration, and removal of the gateways' OpenAI endpoints. Remaining
-design work is a transcript filter in the proxy and, separately, a possible C proxy.
+Completed: version 1 in both gateways, shared recorded exchanges, both proxy
+implementations, the installed C proxy, stateless-to-managed mapping,
+socket-only `moirai-chat`, dashboard socket integration, and removal of the
+gateways' OpenAI endpoints. Remaining design work is a transcript filter in the
+proxy and narrowing the documented Python/C readiness and byte-counting deltas.

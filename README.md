@@ -264,7 +264,8 @@ regenerated or edited request starts a conversation of its own. The gateway hold
 releases the one it left before it uses another (never one that is answering), and answers `429` with `Retry-After` when
 another chat's reply is in progress (a request waits up to 30 s for it, as the gateway's own queue does, then gets `503`
 with `Retry-After`); a managed reply has `X-Moirai-Session-Id`. The fingerprints, and the conversation the proxy left open, are kept in
-`proxy-mapping.json` beside the gateway's socket (`--state FILE`, `"state"` in the configuration, `--state off` for none;
+`proxy-mapping.json` beside the gateway's socket (`--state FILE`, `"state"` in the configuration, `--state off` for no
+persistent file while retaining the in-memory mapping until that proxy exits;
 mode 0600, only hashes, conversation IDs and counts), so that a restarted proxy goes on with its chats and releases what it
 left open; keep one proxy per gateway. Because a managed conversation adds the gateway's default
 system prompt and runs its memory and MCP tools, replies can differ a little from an unmanaged turn (a Qwen3.8 answered
@@ -312,7 +313,11 @@ events. The socket's permissions are its access control; neither client has HTTP
 `tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.
 
 **Tools for coding (Qwen, Granite-H and RWKV-7 models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
-`DIR`, and not on the gateway (the gateway user and the client user can differ, and the gateway never sees the files):
+`DIR`, and not on the gateway (the gateway receives only the tool results the
+client sends). `moirai-chat`
+connects to the gateway's private Unix socket and therefore runs as the same
+effective user; an OpenAI client reaches the proxy over HTTP and may execute its
+own tools on another machine.
 
 | tool | does | asks you |
 | --- | --- | --- |
@@ -332,12 +337,14 @@ command's length: it is your choice. (`--yes` and "always" do not ask.) `--read-
 loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
 
 **Approvals from the dashboard.** `--approvals gateway` (or `both`) sends the question whether an edit or a command may
-run to the gateway, where the dashboard (Tools tab of the window, `v` in the terminal, `ananke_dash.py approvals`) shows
+run to the gateway, where the dashboard (Tools tab of the window, `v` in the terminal, or
+`ananke-admin approvals --socket PATH --json`) shows
 it with the command or the diff and answers **Approve**, **Approve and stop the model meanwhile** or **Deny**; with
 `both` this terminal asks as well, and the first gateway-recorded answer wins. In the C client, `a` at a `both`
 prompt approves that request but does not enable session-wide approval. The default is `terminal`: a client takes answers from the
-gateway only when it is asked to, because an answer lets a command run on the client's machine and the gateway is
-reachable by more than its user. With `gateway` a client with no terminal (a script) can be driven from the dashboard.
+gateway only when it is asked to, because an answer lets a command run on the client's machine. Direct socket clients
+are restricted to the gateway's effective user by peer checks; `gateway` is still an explicit trust choice because
+another same-user process can answer. With `gateway` a client with no terminal (a script) can be driven from the dashboard.
 The client waits for a decision. If the gateway cannot take the question, the C client refuses it in either
 `both` or `gateway` mode. Reading is never asked about.
 
@@ -1286,8 +1293,9 @@ a longer conversation needs `transfer`.
   Python gateway rejects unsupported message content instead of silently
   dropping it.
 - Non-ChatML catalog renderers currently send literal template markers as text, not protocol control tokens; their live compatibility is not established.
-- Continue CLI 1.5.47 has completed a live, read-only workspace-tool round trip
-  with Granite-H. The Python adapter also has regression coverage for role
+- Continue CLI 1.5.47 has completed live, read-only workspace-tool round trips
+  with Granite-H and Qwen3.8-27B Q4_K_M; the RWKV-7 FP16 `Read` fixture passed
+  6 of 6. The Python adapter also has regression coverage for role
   context, follow-ups, streaming, and larger text prompts, and the C99 gateway answers the
   same fixtures (`tests/test_parity.py`), including client-owned tools.
 - A reply cannot be cancelled; if the client disconnects it is drained so the session stays usable.
@@ -1298,8 +1306,11 @@ a longer conversation needs `transfer`.
   receives `429`; a timed-out or disconnected queued request receives `503`.
   Through the proxy both responses include `Retry-After: 1`. Requests already generating continue
   to completion if the client disconnects so the model session can be reused.
-- Client-owned tool results are limited to 256 KiB and encoded as text data;
-  control-looking content cannot create protocol control segments.
+- Client-owned tool result content is limited to 256 KiB and encoded as text
+  data; control-looking content cannot create protocol control segments. The C
+  native adapter counts the content bytes. The Python OpenAI adapter counts the
+  serialized tool-result wrapper too, so its accepted maximum is slightly below
+  256 KiB depending on the tool-call ID.
 - The native `metrics` operation exposes aggregate-only admission, first-visible-event,
   generation, engine-start, disconnect-drain, and MCP timing counters. It does
   not include prompts, model output, tool arguments, or tool results.
@@ -1351,13 +1362,22 @@ tool and sends a role `tool` result in the next request. Moirai accepts
 OpenAI-style JSON-string or object arguments, validates the requested name, and
 never executes the client-owned tool itself. A live Granite-H Q4 round trip
 with Continue CLI 1.5.47 successfully read `README.md` and answered
-`# myth-of-er`.
+`# myth-of-er`. A 2026-12-04 Qwen3.8 Q4_K_M run through the installed C
+gateway and C proxy recovered an exact random file token through `Read`. Its
+headless `--format json` response needed Continue's outer wrapper because the
+model included prose and a Markdown code fence around the JSON.
 
 ## Test
 
 ```bash
-make test    # wire codec and gateway against a fake moirae session
+make test    # Python/C gateway, protocol, proxy, dashboard-client and tool suites
 ```
+
+The target also runs `tests/check_fixture_leaks.py` at the end. Fake backend and
+output roles exit when their gateway or test owner disappears; the final
+checker reports any exact `fake_moirae.py backend` or `output` process from this
+checkout. It runs only when the target reaches its final step and does not claim
+to detect other fixture programs.
 
 `make fuzz` fuzzes the JSON parser, schema validator, MCP client, reflection server and the BPE,
 RWKV and WordPiece tokenizers. The tokenizer harnesses need vocabularies: `FUZZ_BPE_VOCAB` and
@@ -1373,11 +1393,13 @@ Run them with the MCP environment using
 ## C99 version
 
 `src/` holds the gateway in C99 with POSIX (posix_spawn, poll, pthreads, sockets) and SQLite for native history.
-It reads the same config file and serves the same native protocol, with the same session
-reuse rules and limits.
+It reads the same config file and serves the common native protocol and
+recorded session-reuse surface. Current readiness, `session.current` detail, and
+tool-result byte-counting deltas are documented in
+[NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) and [ROADMAP.md](ROADMAP.md).
 
 ```sh
-make                      # builds build/moirai; needs ../ananke (include/moirae_wire.h)
+make                      # gateway, MCP servers, C proxy and C chat client; needs ../ananke
 build/moirai --config moirai.json [--socket PATH]
 make test                 # runs the test suite against the Python and the C gateway
 ```

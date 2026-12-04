@@ -375,8 +375,8 @@ memory-pressure policy remain future work.
 resource measurements do not alter model behavior by default.
 
 **Current exit evidence:** 149 Python tests passed (5 optional tests skipped)
-when this phase closed; the current tree has 48 `test_*.py` modules and 646
-named test methods before generated parameterized cases.
+when this phase closed. Current totals intentionally are not frozen here:
+`make test` is the source of truth as suites and parameterized cases grow.
 They cover bounded clean/failed/forced reaping, repeated model switches leaving
 only two active engine children, interrupted MCP startup cleanup, registered
 index/MiniLM/QA/MCP children, and redacted global snapshots. The macOS sampler
@@ -965,6 +965,11 @@ fake engines and unit fixtures.
   cases with a real `Read` call. The control prompt "what is 2 plus 2" made no
   tool call, as intended, but the model answered "2" in 3 of 3 runs, a model
   quality limit and not a gateway fault (`benchmarks/results/e2e-continue-rwkv.jsonl`).
+- On 2026-12-04, Continue CLI 1.5.47 also completed an installed-stack
+  read-only round trip through the C gateway and C proxy with
+  Qwen3.8-27B Q4_K_M. A random file nonce was returned only after a real
+  client-owned `Read` call. With `--format json`, the model wrapped its JSON in
+  prose/Markdown, so Continue's outer JSON mode preserved the nonconforming text.
 - Later live tools, by hand and not part of `make test`: `tests/live_coding_session.py`
   (a long coding task through `moirai-chat`'s tools against a running gateway; per
   root `TODO.md`, 100 small modules fixed on Qwen3.8-27B through two compactions and
@@ -1157,7 +1162,7 @@ status is summarized here.
   `MOIRAI_BUILTIN_MCP` and `--print-config` in both gateways
   (`tests/test_settings_parity.py`). The dashboard also sets the idle suspend of
   Qwen models, and keeps one disk quota over conversations, KV caches and
-  archives (ananke `ananke_dash.py disk`; caches first, then archive, never
+  archives (`ananke-admin disk NAME --collect --json`; caches first, then archive, never
   delete; applied when it starts a gateway or on `--collect`).
 - **Native protocol (both gateways):** `--socket PATH` overrides the configured/default socket; omitting the option serves
   `NATIVE_PROTOCOL.md`
@@ -1174,8 +1179,9 @@ status is summarized here.
   reads `host`, `port`, `allowed_origins` and `auth_token_env` from the configuration; `moirai-chat` is socket-only; the
   dashboard starts the proxy beside the gateway by default on port 8888. The parity and gateway tests drive the gateways
   through the native protocol and the proxy (`GatewayFixture`).
-- **OpenAI proxy (first step):** `python -m moirai.proxy --socket PATH --port N`
-  (`moirai/proxy.py`) translates OpenAI requests to native turns; an explicit
+- **OpenAI proxy:** installed `moirai-proxy --socket PATH --port N`
+  (`src/proxy.c`; `moirai/proxy.py` is the reference) translates OpenAI
+  requests to native turns; an explicit
   `moirai_session_id` selects that managed conversation, while ordinary requests
   follow the configured stateless mapping. Not passed on:
   the `/v1/moirai/*` endpoints. `--stateless managed` (the default; `unmanaged` keeps one
@@ -1201,7 +1207,8 @@ status is summarized here.
   title request, a regenerated answer), and a proxy that must be one per gateway (it keeps its
   fingerprints, and the conversation it left open, in `proxy-mapping.json` beside the gateway's
   socket, so that a restart goes on with its chats). Not yet run: idle-suspend resume, a
-  compaction in a tool-heavy chat, a real OpenAI client. The installed proxy now
+  compaction in a tool-heavy chat, and Continue CLI's IDE extension/write
+  actions. The installed proxy now
   has a C99 MVP (`src/proxy.c`, `build/moirai-proxy`, `tests/test_proxy_c.py`):
   it serves the health/readiness/model endpoints, explicit managed turns,
   stateless unmanaged turns, the persisted transcript-fingerprint

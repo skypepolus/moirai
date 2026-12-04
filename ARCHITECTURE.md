@@ -164,4 +164,6 @@ make test     # run Python/C gateway, native-protocol, proxy, and tool suites
 `GatewayFixture` starts a gateway on a private Unix socket and a proxy in front
 of it. `fixture.native(...)` exercises native operations; OpenAI-shaped tests
 use `fixture.url`. The tests use `tests/fake_moirae.py` as a protocol-compatible
-engine stand-in and a fake local MCP server where needed.
+engine stand-in and a fake local MCP server where needed. Backend and output
+fixtures exit when the gateway or test owner disappears; `make test` finishes
+with an argv-exact leak check for those roles.

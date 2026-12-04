@@ -106,10 +106,10 @@ RSS and threads, and deterministic p50/p95/p99 latency. Results support a
 workload-specific split: C for low-RSS readiness/liveness paths and Python for
 the currently faster complete orchestration workflows.
 
-Phase 13.1's deterministic supported-core fixtures are implemented in the
-release gate. The next parity milestone is catalog prompt-frame equality and
-exact-transcript reuse; unsupported multi-role/tool state remains explicitly
-outside the current C matrix.
+Historically, Phase 13.1 began by closing the deterministic supported-core
+fixtures, with catalog prompt-frame equality and exact-transcript reuse as the
+next milestone. Unsupported multi-role/tool state remained explicitly outside
+the C matrix at that checkpoint.
 
 Phase 13's supported C scope is complete: prompt/reuse, managed replay and
 clean exact-link handoff, client-owned tools, configured MCP, and bounded
@@ -142,8 +142,9 @@ flow.
 
 ## Completed foundation
 
-1. Continue CLI uses the Python OpenAI proxy with role-aware context in front
-   of either gateway.
+1. Continue CLI uses the installed C OpenAI proxy (`moirai-proxy`) with
+   role-aware context in front of either gateway; the Python proxy remains the
+   parity/development reference.
 2. Local stdio MCP discovery, allowlists, schema checks, lifecycle cleanup, and
    explicit CLI confirmation are implemented.
 3. Managed Granite-H sessions can run bounded configured-MCP loops.

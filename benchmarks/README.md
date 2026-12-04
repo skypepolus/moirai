@@ -64,9 +64,6 @@ What this shows, and what it does not:
 - Retrieval of exact messages recalled everything on Mamba and 4 to 6 facts on RWKV, in about two
   seconds. It can mislead: asked for a bicycle's name, Mamba answered with the cat's name, because the
   word "called" retrieved the cat message (the control, 0 of 2 on Mamba).
-- Retrieval of exact messages recalled everything on Mamba and 4 to 6 facts on RWKV, in about two
-  seconds. It can mislead: asked for a bicycle's name, Mamba answered with the cat's name, because the
-  word "called" retrieved the cat message (the control, 0 of 2 on Mamba).
 - The questions above share words with the planted sentences, which favours word matching. A second run
   (`recall-transfer-retrieval-*.jsonl`) used `moirai/retrieval.py`: it embeds sentence-sized chunks with
   MiniLM (indexing 62K tokens takes 4 s) and offers the two best messages with 300 characters of context.
@@ -121,8 +118,8 @@ the summary and the messages after it.
 
 On macOS, set `MOIRAI_C_ALLOCATOR=/absolute/path/to/libproteus-mt3.dylib`
 before invoking the runner to interpose the allocator only into the C gateway.
-Moirai strips `DYLD_INSERT_LIBRARIES` and `LD_PRELOAD` from all engine, MCP,
-and lifecycle helper children.
+Moirai strips `DYLD_INSERT_LIBRARIES` and `LD_PRELOAD` from its managed engine
+and MCP children.
 
 Proteus `a69eece` required one portability-only inspection patch to build on
 Apple arm64: removing an unused x86-only `<immintrin.h>` include. It is not a

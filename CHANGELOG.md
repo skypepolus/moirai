@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed (test-process and proxy-state cleanup)
+
+- `fake_moirae.py` backend/output fixtures now exit when their gateway or test
+  owner disappears, including adoption-by-PID-1 before initialization. The
+  orphan regression is in `tests/test_maintenance.py`, and `make test` ends with
+  an argv-exact leak check for this checkout's two long-lived fixture roles.
+- The C proxy's `--state off` now retains its in-memory managed transcript
+  mapping while omitting `proxy-mapping.json`, matching the Python reference.
+  Managed continuations still work until that proxy process exits.
+
 ### Added (the installed terminal client has a C99 runtime)
 
 - **`build/moirai-chat` / installed `moirai-chat`** now provides native socket
