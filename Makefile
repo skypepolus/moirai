@@ -65,6 +65,7 @@ test: build/moirai build/moirai-proxy build/moirai-chat build/moirai-timers buil
 	python3 -m unittest tests.test_model_registry tests.test_chat_template_oracle
 	python3 -m unittest tests.test_settings tests.test_settings_parity tests.test_tool_events tests.test_qwen_tools
 	python3 -m unittest tests.test_conversations_api tests.test_chat_client tests.test_client_tools tests.test_client_tool_framing tests.test_managed_client_tools tests.test_approvals tests.test_dashboard_socket tests.test_switch
+	python3 -m unittest tests.test_benchmarks
 	python3 -m unittest tests.test_chat_c
 	python3 -m unittest tests.test_native tests.test_native_recorded tests.test_proxy
 	python3 -m unittest tests.test_proxy_c

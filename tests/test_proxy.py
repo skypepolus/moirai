@@ -485,7 +485,10 @@ class StatelessTests(unittest.TestCase):
     def test_state_off_keeps_no_file(self):
         stack = self.stack()
         self.restart(stack, "--stateless", "managed", "--state", "off")
-        self.ask(stack, [{"role": "user", "content": "nothing kept"}])
+        transcript = [{"role": "user", "content": "nothing kept"}]
+        reply, session = self.ask(stack, transcript)
+        reply, again = self.ask(stack, transcript + [reply, {"role": "user", "content": "continue in memory"}])
+        self.assertEqual(again, session, "disabling persistence must keep the process-local mapping")
         self.assertNotIn("proxy-mapping.json", os.listdir(stack.fixture.socket_directory))
 
     def test_what_the_gateway_cannot_seed_is_run_unmanaged(self):

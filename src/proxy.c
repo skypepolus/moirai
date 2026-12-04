@@ -34,6 +34,7 @@ typedef struct Known {
 
 typedef struct {
     int enabled;
+    int persist;
     char path[PATH_MAX];
     size_t limit;
     Known* known;
@@ -72,6 +73,8 @@ static void usage(const char* program) {
     fprintf(stderr,
             "usage: %s [--socket PATH] [--host ADDR] [--port N] [--config FILE]\n"
             "          [--auth-token-env VAR] [--allowed-origin ORIGIN]\n"
+            "          [--stateless managed|unmanaged] [--state FILE|off]\n"
+            "          [--reasoning think|field]\n"
             "\nThe C proxy supports explicit moirai_session_id requests, stateless\n"
             "managed transcript mapping, and stateless unmanaged requests.\n", program);
 }
@@ -159,7 +162,7 @@ static void mapping_free(Proxy* proxy) {
 
 static int mapping_save_locked(Proxy* proxy) {
     Mapping* mapping = &proxy->mapping;
-    if (!mapping->enabled || !mapping->path[0]) return 0;
+    if (!mapping->enabled || !mapping->persist || !mapping->path[0]) return 0;
     Buf state = {0};
     buf_puts(&state, "{\"version\":1,\"opened\":");
     if (mapping->opened[0]) json_put_string(&state, mapping->opened, strlen(mapping->opened));
@@ -197,7 +200,7 @@ static int mapping_save_locked(Proxy* proxy) {
 
 static void mapping_load(Proxy* proxy) {
     Mapping* mapping = &proxy->mapping;
-    if (!mapping->enabled || !mapping->path[0]) return;
+    if (!mapping->enabled || !mapping->persist || !mapping->path[0]) return;
     size_t n;
     char* text = read_file(mapping->path, &n);
     if (!text) return;
@@ -1736,8 +1739,8 @@ static int load_config(Proxy* proxy, const char* path) {
         proxy->mapping.enabled = strcmp(stateless->str, "unmanaged") != 0;
     const JVal* state = json_get(config, "state");
     if (state && state->type == J_STR) {
-        if (!strcmp(state->str, "off")) proxy->mapping.enabled = 0;
-        else if (!strcmp(state->str, "default")) proxy->mapping.path[0] = 0;
+        if (!strcmp(state->str, "off")) proxy->mapping.persist = 0;
+        else if (!strcmp(state->str, "default")) proxy->mapping.path[0] = 0, proxy->mapping.persist = 1;
         else if (state->str[0]) snprintf(proxy->mapping.path, sizeof proxy->mapping.path, "%s", state->str);
     }
     if (token && token->type == J_STR) proxy->auth_token_env = str_dup_n(token->str, token->len);
@@ -1773,6 +1776,7 @@ int main(int argc, char** argv) {
     strcpy(proxy.host, "127.0.0.1");
     proxy.port = 8888;
     proxy.mapping.enabled = 1;
+    proxy.mapping.persist = 1;
     proxy.mapping.limit = 1024;
     pthread_mutex_init(&proxy.lock, NULL);
     pthread_cond_init(&proxy.workers_done, NULL);
@@ -1817,8 +1821,8 @@ int main(int argc, char** argv) {
             proxy.mapping.enabled = !strcmp(argv[i + 1], "managed");
             i++;
         } else if (!strcmp(argv[i], "--state") && i + 1 < argc) {
-            if (!strcmp(argv[++i], "off")) proxy.mapping.enabled = 0;
-            else snprintf(proxy.mapping.path, sizeof proxy.mapping.path, "%s", argv[i]);
+            if (!strcmp(argv[++i], "off")) proxy.mapping.persist = 0;
+            else snprintf(proxy.mapping.path, sizeof proxy.mapping.path, "%s", argv[i]), proxy.mapping.persist = 1;
         } else if (!strcmp(argv[i], "--reasoning") && i + 1 < argc) {
             if (!strcmp(argv[i + 1], "field")) proxy.reasoning_field = 1;
             else if (strcmp(argv[i + 1], "think")) {
@@ -1838,7 +1842,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "moirai-proxy: the port is a number from 1 to 65535\n");
         return 2;
     }
-    if (proxy.mapping.enabled && !proxy.mapping.path[0]) {
+    if (proxy.mapping.enabled && proxy.mapping.persist && !proxy.mapping.path[0]) {
         char* slash = strrchr(proxy.socket_path, '/');
         if (slash)
             snprintf(proxy.mapping.path, sizeof proxy.mapping.path, "%.*s/proxy-mapping.json",
