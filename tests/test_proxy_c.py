@@ -34,6 +34,15 @@ def request(url, path="", body=None, headers=None, method=None, timeout=60):
             error.close()
 
 
+def receive_all(peer):
+    chunks = []
+    while True:
+        chunk = peer.recv(65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
 class Stack:
     def __init__(self, test, implementation="python", env=None, args=(), process_env=None):
         self.fixture = GatewayFixture(implementation, env or {})
@@ -308,6 +317,87 @@ class CProxyTests(unittest.TestCase):
             response = peer.recv(65536)
         self.assertIn(b"HTTP/1.1 200 OK", response)
         self.assertIn(b"echo: first header", response)
+
+    def test_fragmented_large_body_is_accepted(self):
+        stack = Stack(self)
+        body = json.dumps({"model": "fake", "messages": [
+            {"role": "user", "content": "large upload"}],
+            "padding": "x" * 600000}).encode()
+        headers = (
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            + b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            + b"Content-Length: %d\r\n\r\n" % len(body)
+        )
+        with socket.create_connection(("127.0.0.1", stack.port), timeout=5) as peer:
+            peer.sendall(headers)
+            time.sleep(.1)
+            for offset in range(0, len(body), 997):
+                peer.sendall(body[offset:offset + 997])
+            response = receive_all(peer)
+        self.assertIn(b"HTTP/1.1 200 OK", response)
+        reply = json.loads(response.split(b"\r\n\r\n", 1)[1])
+        content = reply["choices"][0]["message"]["content"]
+        self.assertEqual(content, "echo: large upload")
+
+    def test_expect_continue_is_answered_before_the_body(self):
+        stack = Stack(self)
+        body = json.dumps({"model": "fake", "messages": [
+            {"role": "user", "content": "continue"}]}).encode()
+        with socket.create_connection(("127.0.0.1", stack.port), timeout=7) as peer:
+            peer.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                + b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                + b"Content-Length: %d\r\nExpect: 100-continue\r\n\r\n" % len(body))
+            provisional = peer.recv(65536)
+            self.assertTrue(provisional.startswith(b"HTTP/1.1 100 Continue\r\n"), provisional)
+            peer.sendall(body)
+            response = receive_all(peer)
+        self.assertIn(b"HTTP/1.1 200 OK", response)
+        self.assertIn(b"echo: continue", response)
+
+    def test_incomplete_body_logs_only_transfer_diagnostics(self):
+        stack = Stack(self)
+        body = json.dumps({"model": "fake", "messages": [
+            {"role": "user", "content": "secret request body"}]}).encode()
+        declared = len(body)
+        received = declared // 2
+        with socket.create_connection(("127.0.0.1", stack.port), timeout=5) as peer:
+            peer.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                + b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                + b"Content-Length: %d\r\n\r\n" % declared
+                + body[:received])
+            peer.shutdown(socket.SHUT_WR)
+            response = receive_all(peer)
+        self.assertIn(b"HTTP/1.1 400 Bad Request", response)
+        stack.process.terminate()
+        stack.process.wait(timeout=10)
+        diagnostics = stack.process.stderr.read().decode()
+        self.assertIn(
+            "incomplete request body: expected=%d received=%d reason=eof" %
+            (declared, received), diagnostics)
+        self.assertNotIn("secret request body", diagnostics)
+
+    def test_stalled_body_is_reported_as_a_timeout(self):
+        stack = Stack(self)
+        body = json.dumps({"model": "fake", "messages": [
+            {"role": "user", "content": "slow request body"}]}).encode()
+        with socket.create_connection(("127.0.0.1", stack.port), timeout=8) as peer:
+            peer.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                + b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                + b"Content-Length: %d\r\n\r\n" % len(body)
+                + body[:len(body) // 2])
+            response = receive_all(peer)
+        self.assertIn(b"HTTP/1.1 408 Request Timeout", response)
+        self.assertIn(b"request body upload timed out", response)
+        stack.process.terminate()
+        stack.process.wait(timeout=10)
+        diagnostics = stack.process.stderr.read().decode()
+        self.assertIn(
+            "incomplete request body: expected=%d received=%d reason=timeout" %
+            (len(body), len(body) // 2), diagnostics)
+        self.assertNotIn("slow request body", diagnostics)
 
     def test_a_client_may_disconnect_before_sending_headers(self):
         stack = Stack(self)

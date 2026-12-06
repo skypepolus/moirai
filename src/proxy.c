@@ -107,13 +107,18 @@ static int write_all(int fd, const char* data, size_t n) {
     return 0;
 }
 
+static ssize_t read_retry(int fd, void* out, size_t n) {
+    for (;;) {
+        ssize_t got = read(fd, out, n);
+        if (got < 0 && errno == EINTR) continue;
+        return got;
+    }
+}
+
 static int read_exact(int fd, char* out, size_t n) {
     while (n) {
-        ssize_t got = read(fd, out, n);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        ssize_t got = read_retry(fd, out, n);
+        if (got < 0) return -1;
         if (!got) return -1;
         out += got;
         n -= (size_t)got;
@@ -890,6 +895,7 @@ static void response_headers(int fd, int status, const char* content_type, const
         status == 401 ? "Unauthorized" :
         status == 403 ? "Forbidden" :
         status == 404 ? "Not Found" :
+        status == 408 ? "Request Timeout" :
         status == 409 ? "Conflict" :
         status == 429 ? "Too Many Requests" :
         status == 503 ? "Service Unavailable" : "Bad Gateway";
@@ -1573,6 +1579,21 @@ static char* header_value(const char* headers, const char* wanted) {
     return NULL;
 }
 
+static int header_is_continue(const char* value) {
+    if (!value) return 0;
+    while (isspace((unsigned char)*value)) value++;
+    const char* end = value + strlen(value);
+    while (end > value && isspace((unsigned char)end[-1])) end--;
+    size_t n = (size_t)(end - value);
+    return n == strlen("100-continue") && !strncasecmp(value, "100-continue", n);
+}
+
+static const char* read_failure_reason(int error) {
+    if (!error) return "eof";
+    if (error == EAGAIN || error == EWOULDBLOCK) return "timeout";
+    return "read_error";
+}
+
 static void* handle_client(void* opaque) {
     Client* client = opaque;
     int fd = client->fd;
@@ -1585,10 +1606,13 @@ static void* handle_client(void* opaque) {
     char* authorization = NULL;
     char chunk[4096];
     int failed = 0;
+    int header_read_errno = 0;
     size_t header_n = 0;
     while (!failed && input.n < MAX_REQUEST_BYTES + MAX_HEADER_BYTES) {
-        ssize_t got = read(fd, chunk, sizeof chunk);
+        errno = 0;
+        ssize_t got = read_retry(fd, chunk, sizeof chunk);
         if (got <= 0) {
+            header_read_errno = errno;
             failed = 1;
             break;
         }
@@ -1604,7 +1628,14 @@ static void* handle_client(void* opaque) {
             break;
         }
     }
-    if (!input.p || !header_n || failed) goto done;
+    if (!input.p || !header_n || failed) {
+        if (failed && input.n) {
+            fprintf(stderr,
+                    "moirai-proxy: incomplete request headers: received=%zu reason=%s errno=%d\n",
+                    input.n, read_failure_reason(header_read_errno), header_read_errno);
+        }
+        goto done;
+    }
     buf_put(&headers, input.p, header_n);
     buf_putc(&headers, 0);
     char saved = headers.p[header_n - 1];
@@ -1655,6 +1686,7 @@ static void* handle_client(void* opaque) {
                (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/chat/completions"))) {
         char* length_header = header_value(raw, "Content-Length");
         char* transfer = header_value(raw, "Transfer-Encoding");
+        char* expect = header_value(raw, "Expect");
         errno = 0;
         char* after = NULL;
         long length = length_header ? strtol(length_header, &after, 10) : 0;
@@ -1663,19 +1695,50 @@ static void* handle_client(void* opaque) {
             response_error(fd, 400, "request body must be between 1 byte and 32 MiB", origin, proxy);
             free(length_header);
             free(transfer);
+            free(expect);
             goto done;
         }
         free(length_header);
         free(transfer);
+        if (body.n > (size_t)length) {
+            fprintf(stderr,
+                    "moirai-proxy: invalid request body: expected=%ld received=%zu reason=extra_bytes\n",
+                    length, body.n);
+            response_error(fd, 400, "request body exceeds its declared Content-Length", origin, proxy);
+            free(expect);
+            goto done;
+        }
+        if (body.n < (size_t)length && header_is_continue(expect) &&
+            write_all(fd, "HTTP/1.1 100 Continue\r\n\r\n",
+                      sizeof("HTTP/1.1 100 Continue\r\n\r\n") - 1)) {
+            free(expect);
+            goto done;
+        }
+        free(expect);
+        int body_read_errno = 0;
         while (body.n < (size_t)length) {
-            ssize_t got = read(fd, chunk, sizeof chunk);
-            if (got <= 0) break;
+            size_t remaining = (size_t)length - body.n;
+            size_t request_n = remaining < sizeof chunk ? remaining : sizeof chunk;
+            errno = 0;
+            ssize_t got = read_retry(fd, chunk, request_n);
+            if (got <= 0) {
+                body_read_errno = errno;
+                break;
+            }
             size_t take = (size_t)got;
-            if (take > (size_t)length - body.n) take = (size_t)length - body.n;
+            if (take > remaining) take = remaining;
             buf_put(&body, chunk, take);
         }
         if (body.n != (size_t)length) {
-            response_error(fd, 400, "incomplete request body", origin, proxy);
+            const char* reason = read_failure_reason(body_read_errno);
+            fprintf(stderr,
+                    "moirai-proxy: incomplete request body: expected=%ld received=%zu reason=%s errno=%d\n",
+                    length, body.n, reason, body_read_errno);
+            response_error(fd, (body_read_errno == EAGAIN || body_read_errno == EWOULDBLOCK) ?
+                          408 : 400,
+                          (body_read_errno == EAGAIN || body_read_errno == EWOULDBLOCK) ?
+                          "request body upload timed out" : "incomplete request body",
+                          origin, proxy);
             buf_free(&body);
             goto done;
         }
@@ -1934,8 +1997,20 @@ int main(int argc, char** argv) {
             if (!stopping) break;
             continue;
         }
+        int client_flags = fcntl(client->fd, F_GETFL, 0);
+        if (client_flags < 0 || fcntl(client->fd, F_SETFL, client_flags & ~O_NONBLOCK)) {
+            perror("moirai-proxy: configure client socket");
+            close(client->fd);
+            free(client);
+            continue;
+        }
         struct timeval timeout = {5, 0};
-        setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        if (setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout)) {
+            perror("moirai-proxy: configure client timeout");
+            close(client->fd);
+            free(client);
+            continue;
+        }
         pthread_t thread;
         pthread_mutex_lock(&proxy.lock);
         proxy.workers++;
