@@ -197,6 +197,8 @@ def native_turn(body):
         raise BadRequest("chat_template_kwargs must be an object")
     thinking = kwargs.get("enable_thinking", body.get("enable_thinking"))
     effort = kwargs.get("reasoning_effort", body.get("reasoning_effort"))
+    if effort is None and tools and thinking is not False:
+        effort = "low"
     if thinking is not None:
         request["thinking"] = thinking
     if effort is not None:

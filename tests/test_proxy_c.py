@@ -157,6 +157,21 @@ class CProxyTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(again["X-Moirai-Session-Id"], session)
 
+    def test_client_tool_loops_send_low_reasoning_to_the_gateway(self):
+        stack = Stack(self, "c")
+        payload = {
+            "model": "qwen",
+            "tools": [{"type": "function", "function": {
+                "name": "read_file", "parameters": {"type": "object"}}}],
+            "messages": [{"role": "user", "content": "read it"}],
+        }
+        status, _, _ = stack.chat(payload)
+        self.assertEqual(status, 200)
+        [state] = stack.fixture.state()
+        frames = bytes.fromhex(state["input_frames"])
+        self.assertIn(b"Reasoning effort is set to low.", frames)
+        self.assertNotIn(b"Reasoning effort is set to xhigh.", frames)
+
     def test_scenario_replies_match_the_python_proxy(self):
         stack = Stack(self)
         for scenario in SCENARIOS:

@@ -780,7 +780,15 @@ return -1;
 buf_puts(out, ",\"thinking\":");
 json_put_value(out, thinking);
     }
-    if (effort) {
+    const JVal* tool_list = json_get(body, "tools");
+    const JVal* tool_choice = json_get(body, "tool_choice");
+    int active_tools = tool_list && tool_list->type == J_ARR && tool_list->count &&
+        (!tool_choice || tool_choice->type != J_STR ||
+         strcmp(tool_choice->str, "none"));
+    int thinking_disabled = thinking && thinking->type == J_BOOL && !thinking->boolean;
+    if ((!effort || effort->type == J_NULL) && active_tools && !thinking_disabled) {
+buf_puts(out, ",\"effort\":\"low\"");
+    } else if (effort) {
 buf_puts(out, ",\"effort\":");
 json_put_value(out, effort);
     }

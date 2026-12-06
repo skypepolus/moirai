@@ -17,7 +17,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from moirai.proxy import Gateway
+from moirai.proxy import Gateway, native_turn
 from tests.test_parity import SCENARIOS, GatewayFixture, ROOT, _data_url, _png
 
 CALL = "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
@@ -195,6 +195,23 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(stack.via.run(dict(follow, tool_choice="none", tools=TOOLS))["status"], 200)
         self.assertEqual(stack.via.run(dict(payload, tools=[{"type": "function", "function": {"name": "x"}}], model="fake"))
                          ["status"], 400, "client tools for a model without them")
+
+    def test_client_tool_loops_default_to_low_reasoning(self):
+        base = {"model": "qwen", "tools": TOOLS, "messages": [{"role": "user", "content": "read it"}]}
+        request, _ = native_turn(base)
+        self.assertEqual(request["effort"], "low")
+        for extra in ({"reasoning_effort": "xhigh"}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}):
+            with self.subTest(extra=extra):
+                request, _ = native_turn(dict(base, **extra))
+                expected = extra.get("reasoning_effort") or extra["chat_template_kwargs"]["reasoning_effort"]
+                self.assertEqual(request["effort"], expected)
+        request, _ = native_turn(dict(base, enable_thinking=False))
+        self.assertFalse(request["thinking"])
+        self.assertNotIn("effort", request)
+        request, _ = native_turn(dict(base, tool_choice="none"))
+        self.assertNotIn("effort", request)
+        request, _ = native_turn({"model": "qwen", "messages": base["messages"]})
+        self.assertNotIn("effort", request)
 
     def test_reasoning_can_be_a_field_of_its_own(self):
         stack = Stack(self, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])}, proxy_args=("--reasoning", "field"))

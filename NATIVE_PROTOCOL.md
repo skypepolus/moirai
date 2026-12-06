@@ -297,10 +297,10 @@ event until the client closes:
 
 The fields besides `event` are today's event objects, unchanged, so the dashboard's code for them carries over. `type` is one
 of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result` (a tool the
-gateway runs for the model: arguments and results are cut at a few KiB, with `truncated`), `compaction_progress`,
-`suspended`, `approval_request` and `approval_decided`. `conversation` filters. `sequence` rises by one per event for the
-gateway as a whole, so a gap shows that a slow reader lost the oldest events (the queue keeps 256); there is no replay in
-version 1.
+gateway runs for the model: arguments and results are cut at a few KiB, with `truncated`), `reasoning` (bounded live
+thinking chunks with `model` and `text`), `compaction_progress`, `suspended`, `approval_request` and
+`approval_decided`. `conversation` filters. `sequence` rises by one per event for the gateway as a whole, so a gap shows that
+a slow reader lost the oldest events (the queue keeps 256); there is no replay in version 1.
 
 ### 8.4 Approvals
 

@@ -165,6 +165,23 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(error_code(exchange(fixture, op("events.subscribe", conversation="x"))), "invalid_request")
         self.each(scenario)
 
+    def test_reasoning_is_published_on_the_dashboard_event_stream(self):
+        def scenario(fixture):
+            events = connect(fixture.socket)
+            send(events, op("events.subscribe"))
+            self.assertEqual(receive(events), {"event": "subscribed"})
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", tools=TOOLS, input=USER("read it")))
+            self.assertEqual(joined(frames, "reasoning"), "Plan it.\n")
+            conversation = frames[0]["conversation"]
+            events.settimeout(5)
+            shown = receive(events)
+            self.assertEqual((shown["event"], shown["type"], shown["conversation"], shown["model"],
+                              shown["text"]), ("gateway", "reasoning", conversation, "qwen", "Plan it.\n"))
+            self.assertLessEqual(len(shown["text"].encode("utf-8")), 2000)
+            events.close()
+        self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+
     def test_an_approval_is_answered_by_someone_else_or_withdrawn_by_closing(self):
         def scenario(fixture):
             listing = lambda: exchange(fixture, op("approval.list"))[0]["approvals"]

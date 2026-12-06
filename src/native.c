@@ -482,6 +482,7 @@ typedef struct {
     char finish[24];
     int reasoning, done, leading; /* the splitter of the reasoning from the answer */
     Buf held;
+    Buf dashboard_reasoning;
 } Turn;
 
 /* A managed turn's `started` frame goes out when the turn has begun: the chat handler writes its stream head before it
@@ -500,8 +501,38 @@ static void ensure_started(Turn* t) {
     buf_free(&b);
 }
 
+static void publish_dashboard_reasoning_one(Turn* t) {
+    if (!t->dashboard_reasoning.n) return;
+    size_t n = events_clip(t->dashboard_reasoning.p, t->dashboard_reasoning.n);
+    if (!n) return;
+    Buf fields = {0};
+    buf_puts(&fields, "\"conversation\":");
+    json_put_string(&fields, t->conversation, t->conversation[0] ? SESSION_ID_LEN : 0);
+    buf_puts(&fields, ",\"model\":");
+    json_put_string(&fields, t->model, strlen(t->model));
+    buf_puts(&fields, ",\"text\":");
+    json_put_string(&fields, t->dashboard_reasoning.p, n);
+    events_publish("reasoning", t->conversation, fields.p);
+    buf_free(&fields);
+    memmove(t->dashboard_reasoning.p, t->dashboard_reasoning.p + n,
+            t->dashboard_reasoning.n - n);
+    t->dashboard_reasoning.n -= n;
+    t->dashboard_reasoning.p[t->dashboard_reasoning.n] = '\0';
+}
+
+static void flush_dashboard_reasoning(Turn* t) {
+    while (t->dashboard_reasoning.n) publish_dashboard_reasoning_one(t);
+}
+
 static void emit_text(Turn* t, const char* kind, const char* s, size_t n) {
     ensure_started(t);
+    if (!strcmp(kind, "reasoning")) {
+        buf_put(&t->dashboard_reasoning, s, n);
+        while (t->dashboard_reasoning.n >= EVENTS_TEXT_BYTES)
+            publish_dashboard_reasoning_one(t);
+    } else {
+        flush_dashboard_reasoning(t);
+    }
     Buf b = {0};
     buf_puts(&b, "{\"event\":");
     json_put_string(&b, kind, strlen(kind));
@@ -556,6 +587,7 @@ static void split_feed(Turn* t, const char* s, size_t n) {
 static void split_flush(Turn* t) {
     if (!t->done && t->held.n) emit_text(t, "reasoning", t->held.p, t->held.n);
     t->held.n = 0;
+    flush_dashboard_reasoning(t);
 }
 
 static void emit_progress(Turn* t, const char* members_object) {
@@ -568,6 +600,7 @@ static void emit_progress(Turn* t, const char* members_object) {
 }
 
 static void emit_error(Turn* t, const char* code, const char* message) {
+    flush_dashboard_reasoning(t);
     send_error(t->peer, 1, code, message, NULL);
     t->terminal = 1;
 }
@@ -1000,10 +1033,12 @@ static void op_turn(Peer* peer, const JVal* req) {
         }
     }
     if (peer->dead) host_note_disconnect();
+    flush_dashboard_reasoning(&turn);
     buf_free(&body);
     buf_free(&turn.in);
     buf_free(&turn.failed);
     buf_free(&turn.held);
+    buf_free(&turn.dashboard_reasoning);
 }
 
 /* ---- a connection ----------------------------------------------------------------------------------------------- */

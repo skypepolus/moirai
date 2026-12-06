@@ -38,6 +38,7 @@ SOCKET_LIMIT = 103    # bytes of a Unix socket path on macOS
 CONVERSATION_ID = re.compile(r"^[0-9A-Fa-f]{16}$")
 THINK_END = "</think>"
 THINK_MARKER = re.compile(r"^</?think>$")
+REASONING_EVENT_BYTES = 2000
 
 
 class NativeError(Exception):
@@ -639,7 +640,7 @@ class NativeServer:
                     if turn.session_id is not None:
                         conversation = next(generation)[1]
                         send({"event": "started", "conversation": conversation, "model": turn.model})
-                    finish = self._relay(generation, turn, send, started)
+                    finish = self._relay(generation, turn, send, started, conversation)
                     end = {"event": "end", "finish": finish}
                     if conversation is not None:
                         end.update(conversation=conversation, messages=coordinator.conversation_length())
@@ -654,12 +655,47 @@ class NativeServer:
         if not send.alive:
             coordinator.note_disconnect_drained()
 
-    def _relay(self, generation, turn, send, started):
+    def _relay(self, generation, turn, send, started, conversation):
         split = Reasoning(turn.reasoning)
         calls, finish, first = 0, "stop", True
+        dashboard_reasoning = ""
+
+        def reasoning_chunk():
+            nonlocal dashboard_reasoning
+            if not dashboard_reasoning or self.events is None:
+                dashboard_reasoning = ""
+                return
+            text, dashboard_reasoning = dashboard_reasoning, ""
+            self.events.publish({"type": "reasoning", "conversation": conversation or "",
+                                 "model": turn.model, "text": text})
+
+        def dashboard(chunk):
+            nonlocal dashboard_reasoning
+            if self.events is None:
+                return
+            dashboard_reasoning += chunk
+            while len(dashboard_reasoning.encode("utf-8")) >= REASONING_EVENT_BYTES:
+                total = 0
+                cut = 0
+                for cut, character in enumerate(dashboard_reasoning, 1):
+                    total += len(character.encode("utf-8"))
+                    if total > REASONING_EVENT_BYTES:
+                        cut -= 1
+                        break
+                else:
+                    cut = len(dashboard_reasoning)
+                if cut == 0:
+                    cut = 1
+                text, dashboard_reasoning = dashboard_reasoning[:cut], dashboard_reasoning[cut:]
+                self.events.publish({"type": "reasoning", "conversation": conversation or "",
+                                     "model": turn.model, "text": text})
 
         def pieces(found):
             for channel, text in found:
+                if channel == "reasoning":
+                    dashboard(text)
+                else:
+                    reasoning_chunk()
                 send({"event": channel, "text": text})
 
         for event in generation:
@@ -671,6 +707,7 @@ class NativeServer:
                 pieces(split.feed(event[1]))
             elif kind == "client_tool_call":
                 pieces(split.flush())
+                reasoning_chunk()
                 function = event[1]["function"]
                 send({"event": "tool_call", "index": calls, "id": event[1]["id"], "name": function["name"],
                       "arguments": json.loads(function["arguments"])})
@@ -679,9 +716,11 @@ class NativeServer:
                 send({"event": "warning", "message": event[1]})
             elif kind == "end":
                 pieces(split.flush())
+                reasoning_chunk()
                 if event[1] == "CAN":
                     raise EngineError("the backend failed while generating")
                 finish = "length" if event[1] == "ETB" else "tool_calls" if event[1] == "TOOL" else "stop"
+        reasoning_chunk()
         return finish
 
     @staticmethod

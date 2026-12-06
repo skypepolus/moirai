@@ -275,7 +275,9 @@ through the C gateway before it became the default; see ROADMAP, Phase 17, for w
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
 finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by
 `</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
-the next chunk written, so while the model is silent its reply runs on (the gateway drains it). `tests/test_proxy.py` runs
+the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
+tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
+wins, and `enable_thinking: false` disables thinking. `tests/test_proxy.py` runs
 the proxy against a gateway, and `tests/test_parity.py` and the other gateway tests drive both gateways through it.
 
 ### Chat client for a running gateway
