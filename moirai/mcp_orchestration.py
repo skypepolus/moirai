@@ -247,7 +247,8 @@ def qwen_tool_schemas(tools):
     } for tool in tools]
 
 
-MAX_QWEN_CALLS = 4  # calls in one reply
+MAX_QWEN_MCP_CALLS = 4
+MAX_QWEN_CLIENT_CALLS = 8
 
 
 def _json_kinds(value):
@@ -302,7 +303,7 @@ def _qwen_parameters(body, schema):
     return arguments
 
 
-def parse_qwen_calls(events, allowed_schemas):
+def parse_qwen_calls(events, allowed_schemas, max_calls=MAX_QWEN_MCP_CALLS):
     """The calls in a Qwen3.8 reply, from its first <tool_call>: a list of (name, arguments).
 
     `allowed_schemas` maps each callable tool's name to its input schema. A call is
@@ -330,7 +331,7 @@ def parse_qwen_calls(events, allowed_schemas):
             if name not in allowed_schemas:
                 raise ValueError("unsupported tool name")
             calls.append((name, _qwen_parameters(body[close + 1:-len("</function>")], allowed_schemas[name])))
-            if len(calls) > MAX_QWEN_CALLS:
+            if len(calls) > max_calls:
                 raise ValueError("too many tool calls in one reply")
         elif event[0] == "text" and (inside or not event[1].strip()):
             text.append(event[1])

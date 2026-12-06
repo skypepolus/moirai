@@ -236,11 +236,11 @@ void qwen_calls_free(QwenCall* calls, size_t ncalls) {
     }
 }
 
-int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t ntools, QwenCall calls[QWEN_MAX_CALLS],
-                     size_t* ncalls, char* error, size_t error_n) {
+int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t ntools, size_t max_calls,
+                     QwenCall calls[QWEN_MAX_CALLS], size_t* ncalls, char* error, size_t error_n) {
     const char* reason = NULL;
     size_t count = 0, total = 0, offset = 0;
-    size_t kept = frame->closed < QWEN_MAX_CALLS + 1 ? frame->closed : QWEN_MAX_CALLS + 1;
+    size_t kept = frame->closed < max_calls + 1 ? frame->closed : max_calls + 1;
     *ncalls = 0;
     if (!frame->opened) reason = "invalid MCP tool-call framing";
     for (size_t i = 0; !reason && i < kept; i++) {
@@ -281,7 +281,7 @@ int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t nto
             buf_free(&arguments);
             break;
         }
-        if (count == QWEN_MAX_CALLS) {
+        if (count == max_calls) {
             buf_free(&arguments);
             reason = "too many tool calls in one reply";
             break;

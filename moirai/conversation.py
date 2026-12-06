@@ -206,6 +206,15 @@ class Conversation:
         self.data["replayable"] = self._before_turn
         self.save()
 
+    def reject_reply(self):
+        """Forgets a reply the engine generated but the gateway could not accept."""
+        self.data["pending"] = False
+        self.data["pending_user"] = None
+        self.data["replayable"] = self._before_turn
+        self.data["status"] = "clean"
+        self.data["links"] = []
+        self.save()
+
     def set_status(self, status):
         self.data["status"] = status
         self.save()

@@ -78,6 +78,17 @@ class ParsingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.parse(events)
 
+    def test_client_call_limit_is_eight_but_mcp_stays_at_four(self):
+        calls = [event for _ in range(8) for event in call("local/none")]
+        self.assertEqual(len(orchestration.parse_qwen_calls(
+            calls, SCHEMAS, max_calls=orchestration.MAX_QWEN_CLIENT_CALLS)), 8)
+        with self.assertRaisesRegex(ValueError, "too many tool calls"):
+            orchestration.parse_qwen_calls(
+                calls + call("local/none"), SCHEMAS,
+                max_calls=orchestration.MAX_QWEN_CLIENT_CALLS)
+        with self.assertRaisesRegex(ValueError, "too many tool calls"):
+            self.parse([event for _ in range(5) for event in call("local/none")])
+
     def test_a_result_is_its_text_unless_it_holds_more(self):
         text = {"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "isError": False}
         self.assertEqual(orchestration.qwen_result_text(text), "a\nb")
@@ -497,6 +508,36 @@ class ClientToolTests(unittest.TestCase):
         self.assertIn("<tool_response>\nSunny\n</tool_response>\n<tool_response>\nRainy\n</tool_response><|im_end|>", answer)
         self.assertEqual(outcome["frames"].count(b"# Tools"), 1)
 
+    def test_a_client_reply_may_make_eight_calls(self):
+        outcome = self.conversation([self.CALL] * 8, [self.asking()])
+        reply = outcome["replies"][0]
+        self.assertEqual(reply["status"], 200)
+        self.assertEqual(len(self.calls_of(reply)), 8)
+
+    def test_a_rejected_client_reply_is_non_retryable_and_not_committed(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(
+                    implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL] * 9)})
+                try:
+                    reply = fixture.run({
+                        "model": "qwen", "moirai_session_id": "new",
+                        "tools": self.TOOLS, "messages": [{"role": "user", "content": "weather?"}]})
+                    self.assertEqual(reply["status"], 422, reply)
+                    self.assertEqual(reply["body"]["error"]["code"], "invalid_tool_output")
+                    self.assertIn("too many tool calls", reply["body"]["error"]["message"])
+                    records = list((fixture.root / "ownership").glob("*/conversation.json"))
+                    for path in records:
+                        record = json.loads(path.read_text())
+                        self.assertFalse(record["pending"])
+                        self.assertFalse(any(message["role"] in ("assistant", "tool_calls")
+                                             for message in record["messages"]))
+                        self.assertTrue(all(link["revision"] is None and link["digest"] is None
+                                            for link in record["links"]))
+                    self.assertEqual(fixture.state(), [])
+                finally:
+                    fixture.close()
+
     def test_other_tools_start_the_conversation_over(self):
         def other(replies):
             payload = self.answering(["Sunny"])(replies)
@@ -537,7 +578,8 @@ class ClientToolTests(unittest.TestCase):
             with self.subTest(reason):
                 outcome = self.conversation([call], [self.asking()])
                 reply = outcome["replies"][0]
-                self.assertEqual(reply["status"], 502)
+                self.assertEqual(reply["status"], 422)
+                self.assertEqual(reply["body"]["error"]["code"], "invalid_tool_output")
                 self.assertEqual(reply["body"]["error"]["message"], "invalid client tool request: " + reason)
 
     def managed(self, session=None, tools=None):

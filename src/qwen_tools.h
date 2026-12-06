@@ -12,7 +12,9 @@
  * The reply is fed in piece by piece; what comes before the first <tool_call> is the reply's own text.
  */
 
-#define QWEN_MAX_CALLS 4          /* calls in one reply */
+#define QWEN_MAX_MCP_CALLS 4
+#define QWEN_MAX_CLIENT_CALLS 8
+#define QWEN_MAX_CALLS QWEN_MAX_CLIENT_CALLS /* storage is large enough for the client-owned limit */
 #define QWEN_MAX_CALL_BYTES 16384 /* the text of all of them */
 
 typedef struct {
@@ -46,8 +48,8 @@ int qwen_frame_made_call(const QwenFrame* frame);
 
 /* The calls, in order; `tools` say which names may be called and how their parameters are typed. On failure returns 0
  * with the reason in `error` (the same words as python's). */
-int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t ntools, QwenCall calls[QWEN_MAX_CALLS],
-                     size_t* ncalls, char* error, size_t error_n);
+int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t ntools, size_t max_calls,
+                     QwenCall calls[QWEN_MAX_CALLS], size_t* ncalls, char* error, size_t error_n);
 void qwen_calls_free(QwenCall* calls, size_t ncalls);
 
 /* What the model is shown of a tool's result (python's qwen_result_text): `result` is the helper's {"result": ...}

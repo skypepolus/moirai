@@ -12,6 +12,16 @@
   mapping while omitting `proxy-mapping.json`, matching the Python reference.
   Managed continuations still work until that proxy process exits.
 
+### Fixed (Qwen client tool batches)
+
+- Qwen client-owned requests now accept up to eight calls in one reply while
+  gateway-owned MCP orchestration retains its four-call limit. Both gateways
+  validate the whole batch before committing the canonical reply or engine
+  link, and malformed/incomplete client output is HTTP 422
+  `invalid_tool_output` rather than a retryable 502. Regression coverage
+  checks eight calls, a rejected ninth call, streaming error metadata and
+  rollback in both gateways.
+
 ### Added (the installed terminal client has a C99 runtime)
 
 - **`build/moirai-chat` / installed `moirai-chat`** now provides native socket

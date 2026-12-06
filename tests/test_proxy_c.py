@@ -157,6 +157,30 @@ class CProxyTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(again["X-Moirai-Session-Id"], session)
 
+    def test_invalid_client_tool_output_is_non_retryable(self):
+        call = ("<function=read_file>\n"
+                "<parameter=path>\nREADME.md\n</parameter>\n</function>")
+        stack = Stack(self, "c", {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([call] * 9)})
+        status, _, reply = stack.chat({
+            "model": "qwen",
+            "tools": [{"type": "function", "function": {
+                "name": "read_file", "parameters": {"type": "object"}}}],
+            "messages": [{"role": "user", "content": "read it"}],
+        })
+        self.assertEqual(status, 422)
+        self.assertEqual(reply["error"]["code"], "invalid_tool_output")
+        self.assertIn("too many tool calls", reply["error"]["message"])
+        status, _, chunks = stack.chat({
+            "model": "qwen",
+            "tools": [{"type": "function", "function": {
+                "name": "read_file", "parameters": {"type": "object"}}}],
+            "messages": [{"role": "user", "content": "read it"}],
+            "stream": True,
+        })
+        self.assertEqual(status, 200)
+        errors = [chunk["error"] for chunk in chunks if "error" in chunk]
+        self.assertEqual(errors[0]["code"], "invalid_tool_output")
+
     def test_client_tool_loops_send_low_reasoning_to_the_gateway(self):
         stack = Stack(self, "c")
         payload = {

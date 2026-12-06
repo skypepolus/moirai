@@ -25,7 +25,8 @@ from . import approvals as approvals_module
 from . import conversation_api, images, paths
 from .chat_templates import CATALOG, QWEN3_5_EFFORT, REPLAY_STYLES, capabilities
 from .coordinator import (
-    SHUTTING_DOWN, BusyError, ConflictError, ContextLengthError, EngineError, QueueFullError,
+    SHUTTING_DOWN, BusyError, ConflictError, ContextLengthError, EngineError, InvalidToolOutputError,
+    QueueFullError,
 )
 from .mcp_orchestration import MAX_RESULT_BYTES
 from .ownership import OwnershipError
@@ -738,6 +739,8 @@ class NativeServer:
             return NativeError("queue_full", "generation queue is full", retry_after=1)
         if isinstance(error, BusyError):
             return NativeError("busy", "generation is busy", retry_after=1)
+        if isinstance(error, InvalidToolOutputError):
+            return NativeError("invalid_tool_output", str(error))
         if isinstance(error, EngineError):
             return NativeError("shutting_down" if str(error) == SHUTTING_DOWN else "engine_failed", str(error))
         if isinstance(error, OSError):

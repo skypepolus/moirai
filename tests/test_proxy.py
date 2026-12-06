@@ -223,6 +223,24 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual("".join(d.get("content", "") for d in deltas), "Checking.\n\n")
         self.assertEqual(sum("tool_calls" in d for d in deltas), 1)
 
+    def test_invalid_client_tool_output_is_non_retryable(self):
+        stack = Stack(self, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL] * 9)})
+        payload = {
+            "model": "qwen", "tools": TOOLS,
+            "messages": [{"role": "user", "content": "read it"}]}
+        result = stack.via.run(payload)
+        self.assertEqual(result["status"], 422)
+        self.assertEqual(result["body"]["error"]["code"], "invalid_tool_output")
+        stream_stack = Stack(self, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL] * 9)})
+        streamed = stream_stack.via.run(dict(payload, stream=True, moirai_session_id="new"))
+        if streamed["status"] == 200:
+            errors = [chunk["error"] for chunk in streamed["body"]
+                      if isinstance(chunk, dict) and "error" in chunk]
+            self.assertEqual(errors[0]["code"], "invalid_tool_output")
+        else:
+            self.assertEqual(streamed["status"], 422)
+            self.assertEqual(streamed["body"]["error"]["code"], "invalid_tool_output")
+
     def test_a_managed_conversation_goes_through_the_proxy(self):
         stack = Stack(self)
         first = stack.via.run({"moirai_session_id": "new", "messages": [{"role": "user", "content": "hello"}]})

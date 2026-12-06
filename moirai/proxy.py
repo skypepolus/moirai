@@ -430,6 +430,9 @@ def error_response(error):
     if code == "context_length_exceeded":
         return 400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages",
                                "code": "context_length_exceeded"}}, []
+    if code == "invalid_tool_output":
+        return 422, {"error": {"message": message, "type": "invalid_tool_output",
+                              "code": "invalid_tool_output"}}, []
     status = {"invalid_request": 400, "unsupported": 400, "not_found": 404, "conversation_busy": 409, "conflict": 409,
               "shutting_down": 503, "engine_failed": 502}.get(code, 500 if code == "internal" else 502)
     return status, {"error": {"message": message, "type": "moirai_error"}}, []

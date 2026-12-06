@@ -501,7 +501,7 @@ MCP behavior; moirai records them as client-owned events and never executes them
 Tool results use the existing managed-session or standard transcript
 continuation path. Supported templates: Granite-H, RWKV-7 (their own tools
 prompt; one call per reply) and Qwen3.5/3.8 (the model's native `<tool_call>`
-format, up to four calls per reply); an OpenAI request through the proxy with
+format, up to four gateway-owned MCP calls or eight client-owned calls per reply); an OpenAI request through the proxy with
 tools for any other model is HTTP 400 (`capabilities.client_tools`).
 `required`/specific tool choices are
 validated but do not force a request, and `none` drops the tools.

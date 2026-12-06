@@ -29,6 +29,10 @@ class EngineError(RuntimeError):
     pass
 
 
+class InvalidToolOutputError(EngineError):
+    """The model produced a client-tool request that cannot be delivered safely."""
+
+
 class ContextLengthError(EngineError):
     """The input frontend refused the prompt because it does not fit the model."""
 
@@ -1051,6 +1055,13 @@ class Coordinator:
                     else:    # the calls are recorded after the reply, not as part of it
                         self._collect_segment(event, assistant, controls, segments)
                 yield event
+        except InvalidToolOutputError:
+            failed_session = session.id
+            conversation.reject_reply()
+            session.healthy = False
+            self._drop()
+            _discard_engine_session(self.session_root, failed_session)
+            raise
         except BaseException:
             session.healthy = False
             self._drop()
@@ -1524,12 +1535,12 @@ class Coordinator:
             yield ("end", reason)
             return
         if reason != "ETX":
-            raise EngineError("client tool request did not complete")
+            raise InvalidToolOutputError("client tool request did not complete")
         try:
             name, arguments = mcp_orchestration.parse_call(
                 call, allowed, allow_string_arguments=True)
         except ValueError as exc:
-            raise EngineError("invalid client tool request: %s" % exc) from exc
+            raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
         call_id = "call_" + __import__("uuid").uuid4().hex
         call = {
             "id": call_id, "type": "function",
@@ -1556,11 +1567,12 @@ class Coordinator:
             yield ("end", reason)
             return
         if reason != "ETX":
-            raise EngineError("client tool request did not complete")
+            raise InvalidToolOutputError("client tool request did not complete")
         try:
-            calls = mcp_orchestration.parse_qwen_calls(call, schemas)
+            calls = mcp_orchestration.parse_qwen_calls(
+                call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS)
         except ValueError as exc:
-            raise EngineError("invalid client tool request: %s" % exc) from exc
+            raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
         yield from reply
         for name, arguments in calls:
             call_id = "call_" + __import__("uuid").uuid4().hex

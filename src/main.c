@@ -1237,6 +1237,31 @@ static int qwen_called(const Reply* r, int end, int* rc, char* err, size_t errle
     return 1;
 }
 
+/* Reject malformed client-owned output before the coordinator commits the reply to its canonical record. */
+static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
+    Reply* r = ctx;
+    if (!r->ntools || !r->tools[0].client_owned) return 0;
+    if (!r->qwen) {
+        if (r->tool_state && !empty_call(r) && !parse_tool_call(r)) {
+            snprintf(err, errlen, "invalid client tool request");
+            return -1;
+        }
+        return 0;
+    }
+    if (!qwen_frame_made_call(&r->frame)) return 0;
+    if (end != 0x03) {
+        snprintf(err, errlen, "client tool request did not complete");
+        return -1;
+    }
+    char reason[160];
+    if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, QWEN_MAX_CLIENT_CALLS,
+                          r->calls, &r->ncalls, reason, sizeof reason)) {
+        snprintf(err, errlen, "invalid client tool request: %s", reason);
+        return -1;
+    }
+    return 0;
+}
+
 /* The calls of a reply to a request with the client's tools, as they go to the client: the id of each is its own,
  * and a streamed one has its `index` among them. */
 static void client_call_json(Buf* out, const Reply* r, size_t i, int indexed) {
@@ -1335,7 +1360,8 @@ static int qwen_history_call(const Model* model, const QwenCall* call, const cha
 static int qwen_round(Conn* c, const Model* model, Reply* r, const char* managed, Reasoning reasoning, int* history_rounds,
                       int* mcp_rounds, Buf* followup, char* err, size_t errlen) {
     char reason[160];
-    if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, r->calls, &r->ncalls, reason, sizeof reason)) {
+    if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, QWEN_MAX_MCP_CALLS,
+                          r->calls, &r->ncalls, reason, sizeof reason)) {
         snprintf(err, errlen, "invalid or failed MCP tool call: %s", reason);
         return -1;
     }
@@ -2097,7 +2123,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     coord_set_progress(&coord, on_progress, &r);
     int rc = coord_generate_admitted(
         &coord, model, conversation, nconv,
-        client_tools, n_client_tools, reasoning, on_piece, &r, &end, err,
+        client_tools, n_client_tools, reasoning, on_piece, &r, validate_client_reply, &end, err,
         sizeof err);
     coord_set_progress(&coord, NULL, NULL);
     int has_tool_call = rc == 0 && (r.qwen ? qwen_called(&r, end, &rc, err, sizeof err) : parse_tool_call(&r));
@@ -2231,17 +2257,10 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         snprintf(err, sizeof err, "MCP tool request limit exceeded");
     }
     if (r.client && rc == 0 && has_tool_call) {
-        char reason[160];
-        if (!qwen_parse_calls(&r.frame, r.tools, r.ntools, r.calls, &r.ncalls, reason, sizeof reason)) {
-            rc = -1;
-            snprintf(err, sizeof err, "invalid client tool request: %s", reason);
-            has_tool_call = 0;
-        } else {
-            Buf record = {0};
-            client_calls_record(&record, &r);
-            coord_note_calls(&coord, record.p, record.n);
-            buf_free(&record);
-        }
+        Buf record = {0};
+        client_calls_record(&record, &r);
+        coord_note_calls(&coord, record.p, record.n);
+        buf_free(&record);
     }
     int granite_call = 0;
     if (granite_tools && managed && rc == 0 && has_tool_call && !r.qwen && r.ntools && r.tools[0].client_owned) {
@@ -2282,7 +2301,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if ((r.client || granite_call) && has_tool_call && rc == 0)
             coord_watch_results(&coord, model, memory_under_pressure);
     }
-    if (r.tool_state && !has_tool_call && !empty_call(&r)) {
+    if (rc == 0 && r.tool_state && !has_tool_call && !empty_call(&r)) {
         rc = -1;
         snprintf(err, sizeof err, "invalid client tool request");
         if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))
@@ -2299,6 +2318,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             if (rc == COORD_CONTEXT_EXCEEDED)
                 buf_puts(&b, ",\"type\":\"invalid_request_error\",\"param\":\"messages\","
                              "\"code\":\"context_length_exceeded\"");
+            else if (c->native && rc == COORD_INVALID_TOOL_OUTPUT)
+                buf_puts(&b, ",\"type\":\"invalid_tool_output\",\"code\":\"invalid_tool_output\"");
             else if (c->native && rc == 4) buf_puts(&b, ",\"code\":\"conversation_busy\"");
             else if (c->native && rc == 3) buf_puts(&b, ",\"code\":\"busy\"");
             else if (c->native && rc == 2) buf_puts(&b, ",\"code\":\"queue_full\"");
@@ -2340,6 +2361,15 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_put(&message, "", 1);
         respond_session_error_code(c, 400, "Bad Request", message.p, managed, 1);
         buf_free(&message);
+    } else if (rc == COORD_INVALID_TOOL_OUTPUT) {
+        Buf extra = {0};
+        if (managed && *managed) {
+            buf_puts(&extra, "\"moirai_session_id\":");
+            json_put_string(&extra, managed, SESSION_ID_LEN);
+        }
+        respond_coded_error(c, 422, "Unprocessable Content", err, "invalid_tool_output",
+                            extra.p);
+        buf_free(&extra);
     } else if (rc != 0) {
         respond_session_error(c, 502, "Bad Gateway", err, managed);
     } else if (end == 0x18) {

@@ -964,12 +964,12 @@ class GatewayTests(GatewayHarness):
             self.post(
                 [{"role": "user", "content": "inspect README"}],
                 model="granite", tools=tools)
-        self.assertEqual(ctx.exception.code, 502)
+        self.assertEqual(ctx.exception.code, 422)
         body = ctx.exception.read().decode()
         self.assertIn("invalid client tool request", body)
+        self.assertIn('"code": "invalid_tool_output"', body)
         self.assertNotIn("token-secret", body)
-        if not self.c:    # the C gateway keeps the engine session of a reply it could not use
-            self.assertEqual(self.active(), [])
+        self.assertEqual(self.active(), [])
 
         # the engines of the next session no longer misbehave
         for name in ("FAKE_MOIRAE_CLIENT_TOOL", "FAKE_MOIRAE_MALFORMED_CLIENT_TOOL"):

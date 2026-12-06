@@ -14,7 +14,7 @@ from .native_wire import BadRequest, Exchange, Gateway, Unavailable
 # What a client that keyed on HTTP statuses (the chat retries 409, 429 and 503) sees for each code.
 STATUS = {"invalid_request": 400, "unsupported": 400, "context_length_exceeded": 400, "not_found": 404,
           "conversation_busy": 409, "conflict": 409, "queue_full": 429, "busy": 503, "shutting_down": 503,
-          "engine_failed": 502}
+          "invalid_tool_output": 422, "engine_failed": 502}
 
 
 class GatewayError(Exception):

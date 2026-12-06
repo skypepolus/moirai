@@ -980,6 +980,7 @@ static int native_error_status(const JVal* error) {
     if (streq(code, "busy") || streq(code, "shutting_down")) return 503;
     if (streq(code, "invalid_request") || streq(code, "unsupported") ||
         streq(code, "context_length_exceeded")) return 400;
+    if (streq(code, "invalid_tool_output")) return 422;
     if (streq(code, "not_found")) return 404;
     if (streq(code, "conversation_busy") || streq(code, "conflict")) return 409;
     if (streq(code, "engine_failed")) return 502;
@@ -1004,6 +1005,10 @@ static void send_native_error(int fd, const JVal* error, const char* origin, Pro
         json_put_string(&body, text, strlen(text));
         buf_puts(&body, ",\"type\":\"invalid_request_error\",\"param\":\"messages\","
                         "\"code\":\"context_length_exceeded\"}}");
+    } else if (streq(code, "invalid_tool_output")) {
+        buf_puts(&body, "{\"error\":{\"message\":");
+        json_put_string(&body, text, strlen(text));
+        buf_puts(&body, ",\"type\":\"invalid_tool_output\",\"code\":\"invalid_tool_output\"}}");
     } else {
         buf_puts(&body, "{\"error\":{\"message\":");
         json_put_string(&body, text, strlen(text));
@@ -1260,10 +1265,13 @@ try_attempt:
                 send_native_error(fd, error, origin, proxy);
             else if (stream) {
                 const JVal* message = json_get(error, "message");
+                const JVal* code = json_get(error, "code");
                 Buf raw = {0};
                 buf_puts(&raw, "{\"error\":{\"message\":");
                 if (message && message->type == J_STR) json_put_value(&raw, message);
                 else buf_puts(&raw, "\"the backend failed\"");
+                if (streq(code, "invalid_tool_output"))
+                    buf_puts(&raw, ",\"type\":\"invalid_tool_output\",\"code\":\"invalid_tool_output\"");
                 buf_puts(&raw, "}}");
                 stream_raw(fd, raw.p);
                 buf_free(&raw);

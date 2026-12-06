@@ -170,7 +170,8 @@ static void send_http_error(Peer* peer, int stream, const Http* http, int confli
     Buf extra = {0};
     if (!message) message = "the gateway failed";
     if (!strncmp(message, "bad request: ", 13)) message += 13;    /* a native error is not an HTTP one */
-    if (named && (!strcmp(named, "context_length_exceeded") || !strcmp(named, "unsupported") || !strcmp(named, "conflict"))) {
+    if (named && (!strcmp(named, "context_length_exceeded") || !strcmp(named, "invalid_tool_output") ||
+                  !strcmp(named, "unsupported") || !strcmp(named, "conflict"))) {
         code = named;
     } else if (http->status == 400 || http->status == 413) {
         code = "invalid_request";
@@ -612,7 +613,8 @@ static void handle_chunk(Turn* t, const JVal* root) {
         const char* code = json_str(json_get(error, "code"));
         int before_start = code && (!strcmp(code, "conversation_busy") || !strcmp(code, "busy") || !strcmp(code, "queue_full"));
         if (!before_start) ensure_started(t);
-        emit_error(t, code && (!strcmp(code, "context_length_exceeded") || before_start) ? code : "engine_failed",
+        emit_error(t, code && (!strcmp(code, "context_length_exceeded") ||
+                              !strcmp(code, "invalid_tool_output") || before_start) ? code : "engine_failed",
                    message ? message : "the backend failed while generating");
         return;
     }

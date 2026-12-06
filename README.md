@@ -277,7 +277,9 @@ finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply
 `</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
-wins, and `enable_thinking: false` disables thinking. `tests/test_proxy.py` runs
+wins, and `enable_thinking: false` disables thinking. Qwen may return at most eight client-owned calls in one reply
+(four for gateway-owned MCP calls), within a 16 KiB aggregate call-argument limit; malformed output is reported as a
+non-retryable `invalid_tool_output` and is not committed. `tests/test_proxy.py` runs
 the proxy against a gateway, and `tests/test_parity.py` and the other gateway tests drive both gateways through it.
 
 ### Chat client for a running gateway
@@ -718,7 +720,7 @@ Qwen3.8 and Qwen3.5 take `mcp_orchestration` like Granite, with their own templa
 calls the tools as it was trained to. The tools are listed in the system turn (`# Tools`, one JSON object each); the
 model replies, after optional reasoning and words, with `<tool_call>` blocks of the form
 `<function=server/tool>` with a `<parameter=name>` block for each argument. Moirai reads them strictly: only the
-listed tools, no duplicate parameters, at most four calls in one reply. A parameter is the text itself unless the
+listed tools, no duplicate parameters, at most four gateway-owned MCP calls in one reply. A parameter is the text itself unless the
 tool's schema gives another type (number, boolean, array, object), in which case it must be that JSON (a schema that also
 allows `string` takes the text). The calls run in order and their results go back in one `<tool_response>` turn;
 a result is its text, or its JSON when it is an error or has no text. A reply that cannot be read, or whose call was
@@ -732,14 +734,16 @@ request ends (a streamed request gets it as one chunk). Everything is the same i
 **Client-owned tools** (`tools` in the request, as an IDE sends them) work the same way, except that Moirai does not
 run the calls: the reply holds the words before them as `content` (with the reasoning's `<think>` markers, as any
 reply has) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
+Client-owned replies may contain at most eight calls in one reply, independently of the four-call MCP limit.
 The client runs them and sends the conversation back, with each result as a `tool` message. A request without
 `moirai_session_id` is stateless: the model's own template renders the whole history, its tools, the earlier calls and
 their results. When the history is what a live engine session already holds
 (the same tools and reasoning effort, the reply echoed as it was sent, and the new messages only the user's or the
 results of that reply's calls), only the new turn is sent, so a tool round costs the result and not the history again.
 Any other change (other tools, an edited reply) renders the history again in a new session. A server's own
-`mcp_orchestration` does not apply to a request that brings its own tools. A call that cannot be read is HTTP 502
-(`invalid client tool request: ...`).
+`mcp_orchestration` does not apply to a request that brings its own tools. A client-owned call that cannot be read is
+HTTP 422 with `code: "invalid_tool_output"` (`invalid client tool request: ...`); the canonical turn and engine link are
+not committed, so the response is not retried as a server failure.
 
 **Client-owned tools in a managed conversation** (Qwen3.8, Granite-H and RWKV-7) let the client user, who need not be the gateway's user, run
 the tools on their own machine while the gateway keeps the conversation. The request has `moirai_session_id`, the

@@ -123,6 +123,7 @@ void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields
 /* Called for each piece of the reply: text, or a control token name. */
 /* is_control: 0 text, 1 a control token, 2 a warning for the client (the text is its message) */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
+typedef int (*CoordReplyValidate)(void* ctx, int end, char* err, size_t errlen);
 
 /* A request's choices for a model with a switchable reasoning mode (capabilities "reasoning_control").
  * `thinking` is 0 or 1, `effort` an index into REASONING_EFFORTS; -1 leaves the template's own. */
@@ -137,6 +138,7 @@ typedef struct {
 #define REASONING_EFFORT_COUNT 3
 
 #define COORD_CONTEXT_EXCEEDED 5
+#define COORD_INVALID_TOOL_OUTPUT 6
 
 /* Sends the last of users[0..n) to a session of `model` (reusing the live one
  * when the earlier turns match) and streams the reply to emit.
@@ -163,7 +165,7 @@ void coord_render_qwen_tool_response(const Model* model, const char* const* text
                                      Reasoning reasoning, Buf* out);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
-                            void* ctx, int* end, char* err,
+                            void* ctx, CoordReplyValidate validate, int* end, char* err,
                             size_t errlen);
 int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
                         int* end, char* err, size_t errlen);

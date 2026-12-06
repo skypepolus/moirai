@@ -2236,7 +2236,7 @@ static void resume_suspended(Coord* c, const Model* model) {
 
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
-                            void* ctx, int* end, char* err,
+                            void* ctx, CoordReplyValidate validate, int* end, char* err,
                             size_t errlen) {
     int rc = -1;
     if (n == 0) {
@@ -2472,6 +2472,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         }
     }
     buf_free(&prompt);
+    if (rc == 0 && *end != 0x18 && validate && validate(ctx, *end, err, errlen) != 0)
+        rc = COORD_INVALID_TOOL_OUTPUT;
     if (compaction_failed) {
         /* The original session, if it could be started again, stays for the next turn. */
     } else if (rc == 0 && *end != 0x18) {
@@ -2520,7 +2522,7 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
     int admission = coord_admit(c, err, errlen);
     if (admission) return admission;
     return coord_generate_admitted(c, model, messages, n, tools, ntools, reasoning,
-                                    emit, ctx, end, err, errlen);
+                                    emit, ctx, NULL, end, err, errlen);
 }
 
 int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
