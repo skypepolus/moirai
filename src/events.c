@@ -37,9 +37,9 @@ void events_publish(const char* type, const char* conversation, const char* fiel
     unsigned long number = ++sequence;
     Buf json = {0};
     buf_puts(&json, "{\"type\":");
-    json_put_string(&json, type, strlen(type));
+    json_put_str(&json, type);
     buf_printf(&json, ",\"sequence\":%lu,\"time\":", number);
-    json_put_string(&json, when, strlen(when));
+    json_put_str(&json, when);
     if (fields && *fields) {
         buf_putc(&json, ',');
         buf_puts(&json, fields);

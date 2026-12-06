@@ -107,9 +107,9 @@ static void send_error(Peer* peer, int stream, const char* code, const char* mes
     Buf b = {0};
     if (stream) buf_puts(&b, "{\"event\":\"error\",\"error\":{\"code\":");
     else buf_puts(&b, "{\"ok\":false,\"error\":{\"code\":");
-    json_put_string(&b, code, strlen(code));
+    json_put_str(&b, code);
     buf_puts(&b, ",\"message\":");
-    json_put_string(&b, message, strlen(message));
+    json_put_str(&b, message);
     if (extra && *extra) {
         buf_putc(&b, ',');
         buf_puts_dynamic(&b, extra);
@@ -123,7 +123,7 @@ static void send_invalid(Peer* peer, int stream, const char* message, const char
     Buf extra = {0};
     if (param) {
         buf_puts(&extra, "\"param\":");
-        json_put_string(&extra, param, strlen(param));
+        json_put_str(&extra, param);
     }
     send_error(peer, stream, "invalid_request", message, extra.p);
     buf_free(&extra);
@@ -273,14 +273,14 @@ static void op_models(Peer* peer) {
     const JVal* data = json_get(root, "data");
     Buf b = {0};
     buf_puts(&b, "{\"ok\":true,\"default\":");
-    json_put_string(&b, host_default_model(), strlen(host_default_model()));
+    json_put_str(&b, host_default_model());
     buf_puts(&b, ",\"models\":[");
     for (size_t i = 0; data && data->type == J_ARR && i < data->count; i++) {
         const char* id = json_str(json_get(data->items[i], "id"));
         const JVal* caps = json_get(json_get(data->items[i], "moirai"), "capabilities");
         if (i) buf_putc(&b, ',');
         buf_puts(&b, "{\"id\":");
-        json_put_string(&b, id ? id : "", id ? strlen(id) : 0);
+        json_put_str(&b, id ? id : "");
         buf_puts(&b, ",\"capabilities\":");
         if (caps) json_put_value(&b, caps);
         else buf_puts(&b, "{}");
@@ -496,7 +496,7 @@ static void ensure_started(Turn* t) {
     buf_puts(&b, "{\"event\":\"started\",\"conversation\":");
     json_put_string(&b, t->conversation, SESSION_ID_LEN);
     buf_puts(&b, ",\"model\":");
-    json_put_string(&b, t->model, strlen(t->model));
+    json_put_str(&b, t->model);
     buf_putc(&b, '}');
     send_buf(t->peer, &b);
     buf_free(&b);
@@ -510,7 +510,7 @@ static void publish_dashboard_reasoning_one(Turn* t) {
     buf_puts(&fields, "\"conversation\":");
     json_put_string(&fields, t->conversation, t->conversation[0] ? SESSION_ID_LEN : 0);
     buf_puts(&fields, ",\"model\":");
-    json_put_string(&fields, t->model, strlen(t->model));
+    json_put_str(&fields, t->model);
     buf_puts(&fields, ",\"text\":");
     json_put_string(&fields, t->dashboard_reasoning.p, n);
     events_publish("reasoning", t->conversation, fields.p);
@@ -536,7 +536,7 @@ static void emit_text(Turn* t, const char* kind, const char* s, size_t n) {
     }
     Buf b = {0};
     buf_puts(&b, "{\"event\":");
-    json_put_string(&b, kind, strlen(kind));
+    json_put_str(&b, kind);
     buf_puts(&b, ",\"text\":");
     json_put_string(&b, s, n);
     buf_putc(&b, '}');
@@ -635,9 +635,9 @@ static void handle_chunk(Turn* t, const JVal* root) {
         ensure_started(t);
         Buf b = {0};
         buf_printf(&b, "{\"event\":\"tool_call\",\"index\":%ld,\"id\":", index && index->type == J_NUM ? (long)index->num : 0L);
-        json_put_string(&b, id ? id : "", id ? strlen(id) : 0);
+        json_put_str(&b, id ? id : "");
         buf_puts(&b, ",\"name\":");
-        json_put_string(&b, name ? name : "", name ? strlen(name) : 0);
+        json_put_str(&b, name ? name : "");
         buf_puts(&b, ",\"arguments\":");
         JVal* parsed = arguments && arguments->type == J_STR ? json_parse(arguments->str, arguments->len) : NULL;
         if (parsed && parsed->type == J_OBJ) json_put_value(&b, parsed);
@@ -782,11 +782,11 @@ static int put_message(Buf* out, const JVal* m, char* err, size_t errlen) {
         return -1;
     }
     buf_puts(out, "{\"role\":");
-    json_put_string(out, role, strlen(role));
+    json_put_str(out, role);
     if (!strcmp(role, "tool")) {
         const char* call = json_str(json_get(m, "call"));
         buf_puts(out, ",\"tool_call_id\":");
-        json_put_string(out, call ? call : "", call ? strlen(call) : 0);
+        json_put_str(out, call ? call : "");
     }
     buf_puts(out, ",\"content\":");
     if (put_content(out, json_get(m, "content"), err, errlen) != 0) return -1;
@@ -815,9 +815,9 @@ static int put_message(Buf* out, const JVal* m, char* err, size_t errlen) {
             else buf_puts(&text, "{}");
             if (i) buf_putc(out, ',');
             buf_puts(out, "{\"id\":");
-            json_put_string(out, id ? id : "call_history", id ? strlen(id) : 12);
+            json_put_str(out, id ? id : "call_history");
             buf_puts(out, ",\"type\":\"function\",\"function\":{\"name\":");
-            json_put_string(out, name, strlen(name));
+            json_put_str(out, name);
             buf_puts(out, ",\"arguments\":");
             json_put_string(out, text.p, text.n);
             buf_puts(out, "}}");
@@ -913,11 +913,11 @@ static void op_turn(Peer* peer, const JVal* req) {
     buf_puts(&body, "{\"stream\":true");
     if (model_name) {
         buf_puts(&body, ",\"model\":");
-        json_put_string(&body, model_name, strlen(model_name));
+        json_put_str(&body, model_name);
     }
     if (conversation) {
         buf_puts(&body, ",\"moirai_session_id\":");
-        json_put_string(&body, conversation, strlen(conversation));
+        json_put_str(&body, conversation);
     }
     if (existing && expect && expect->type == J_NUM) buf_printf(&body, ",\"moirai_expect_messages\":%ld", (long)expect->num);
     const JVal* thinking = json_get(req, "thinking");
@@ -983,7 +983,7 @@ static void op_turn(Peer* peer, const JVal* req) {
             if (!first) buf_putc(&body, ',');
             first = 0;
             buf_puts(&body, "{\"role\":\"tool\",\"tool_call_id\":");
-            json_put_string(&body, call, strlen(call));
+            json_put_str(&body, call);
             buf_puts(&body, ",\"content\":");
             json_put_string(&body, content->str, content->len);
             buf_putc(&body, '}');
@@ -1022,7 +1022,7 @@ static void op_turn(Peer* peer, const JVal* req) {
             ensure_started(&turn);
             Buf b = {0};
             buf_puts(&b, "{\"event\":\"end\",\"finish\":");
-            json_put_string(&b, turn.finish, strlen(turn.finish));
+            json_put_str(&b, turn.finish);
             if (turn.managed) {
                 buf_puts(&b, ",\"conversation\":");
                 json_put_string(&b, turn.conversation, SESSION_ID_LEN);

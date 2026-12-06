@@ -165,16 +165,16 @@ static int mapping_save_locked(Proxy* proxy) {
     if (!mapping->enabled || !mapping->persist || !mapping->path[0]) return 0;
     Buf state = {0};
     buf_puts(&state, "{\"version\":1,\"opened\":");
-    if (mapping->opened[0]) json_put_string(&state, mapping->opened, strlen(mapping->opened));
+    if (mapping->opened[0]) json_put_str(&state, mapping->opened);
     else buf_puts(&state, "null");
     buf_puts(&state, ",\"known\":[");
     int comma = 0;
     for (Known* item = mapping->known; item; item = item->next) {
         if (comma) buf_putc(&state, ',');
         buf_putc(&state, '[');
-        json_put_string(&state, item->key, strlen(item->key));
+        json_put_str(&state, item->key);
         buf_putc(&state, ',');
-        json_put_string(&state, item->conversation, strlen(item->conversation));
+        json_put_str(&state, item->conversation);
         buf_printf(&state, ",%d]", item->messages);
         comma = 1;
     }
@@ -252,7 +252,7 @@ static void mapping_load(Proxy* proxy) {
 }
 
 static void append_json_field(Buf* out, const char* key, const JVal* value) {
-    json_put_string(out, key, strlen(key));
+    json_put_str(out, key);
     buf_putc(out, ':');
     json_put_value(out, value);
 }
@@ -316,7 +316,7 @@ static void feed_native_message(CC_SHA256_CTX* hash, const JVal* message) {
     } else if (streq(role, "assistant")) {
         char* trimmed = trim_copy(content && content->type == J_STR ? content->str : "",
                                   content && content->type == J_STR ? content->len : 0);
-        json_put_string(&canonical, trimmed, strlen(trimmed));
+        json_put_str(&canonical, trimmed);
         free(trimmed);
         buf_puts(&canonical, ",[");
         const JVal* calls = json_get(message, "tool_calls");
@@ -352,7 +352,7 @@ static void feed_openai_assistant(CC_SHA256_CTX* hash, const char* content, size
     Buf canonical = {0};
     buf_puts(&canonical, "[\"assistant\",");
     char* trimmed = trim_copy(content, content_n);
-    json_put_string(&canonical, trimmed, strlen(trimmed));
+    json_put_str(&canonical, trimmed);
     free(trimmed);
     buf_puts(&canonical, ",[");
     JVal* calls = openai_calls->p ? json_parse(openai_calls->p, openai_calls->n) : NULL;
@@ -467,7 +467,7 @@ static char* mapping_prepare(Proxy* proxy, const char* target) {
     if (previous) {
         Buf request = {0};
         buf_puts(&request, "{\"v\":1,\"op\":\"conversation.release\",\"id\":");
-        json_put_string(&request, previous, strlen(previous));
+        json_put_str(&request, previous);
         buf_putc(&request, '}');
         JVal* reply = native_unary(proxy, request.p);
         (void)reply;
@@ -686,7 +686,7 @@ static void turn_with_conversation(Buf* out, const JVal* request, const char* co
     }
     if (comma) buf_putc(out, ',');
     buf_puts(out, "\"conversation\":");
-    json_put_string(out, conversation, strlen(conversation));
+    json_put_str(out, conversation);
     if (expect_messages >= 0) buf_printf(out, ",\"expect_messages\":%d", expect_messages);
     buf_putc(out, '}');
 }
@@ -926,7 +926,7 @@ static void response_text_json(int fd, int status, const char* json, const char*
 static void response_error(int fd, int status, const char* message, const char* origin, Proxy* proxy) {
     Buf body = {0};
     buf_puts(&body, "{\"error\":{\"message\":");
-    json_put_string(&body, message, strlen(message));
+    json_put_str(&body, message);
     buf_puts(&body, ",\"type\":\"moirai_error\"}}");
     char* text = str_dup_n(body.p, body.n);
     response_text_json(fd, status, text, origin, proxy, NULL);
@@ -1002,16 +1002,16 @@ static void send_native_error(int fd, const JVal* error, const char* origin, Pro
     Buf body = {0};
     if (streq(code, "context_length_exceeded")) {
         buf_puts(&body, "{\"error\":{\"message\":");
-        json_put_string(&body, text, strlen(text));
+        json_put_str(&body, text);
         buf_puts(&body, ",\"type\":\"invalid_request_error\",\"param\":\"messages\","
                         "\"code\":\"context_length_exceeded\"}}");
     } else if (streq(code, "invalid_tool_output")) {
         buf_puts(&body, "{\"error\":{\"message\":");
-        json_put_string(&body, text, strlen(text));
+        json_put_str(&body, text);
         buf_puts(&body, ",\"type\":\"invalid_tool_output\",\"code\":\"invalid_tool_output\"}}");
     } else {
         buf_puts(&body, "{\"error\":{\"message\":");
-        json_put_string(&body, text, strlen(text));
+        json_put_str(&body, text);
         buf_puts(&body, ",\"type\":\"moirai_error\"}}");
     }
     char* copy = str_dup_n(body.p, body.n);
@@ -1073,11 +1073,11 @@ static void stream_chunk(int fd, const char* cid, const char* model, Buf* delta,
     buf_puts(&out, "\",\"object\":\"chat.completion.chunk\",\"created\":");
     buf_printf(&out, "%ld", (long)time(NULL));
     buf_puts(&out, ",\"model\":");
-    json_put_string(&out, model, strlen(model));
+    json_put_str(&out, model);
     buf_puts(&out, ",\"choices\":[{\"index\":0,\"delta\":");
     buf_put(&out, delta->p, delta->n);
     buf_puts(&out, ",\"finish_reason\":");
-    if (finish) json_put_string(&out, finish, strlen(finish));
+    if (finish) json_put_str(&out, finish);
     else buf_puts(&out, "null");
     buf_puts(&out, "}]}\n\n");
     write_all(fd, out.p, out.n);
@@ -1122,7 +1122,7 @@ static int collect_chat(int fd, Proxy* proxy, const JVal* body, int stream,
     if (mapped) {
         CC_SHA256_Init(&base_hash);
         Buf model_json = {0};
-        json_put_string(&model_json, model, strlen(model));
+        json_put_str(&model_json, model);
         sha_add(&base_hash, model_json.p, model_json.n);
         sha_add(&base_hash, "\n", 1);
         buf_free(&model_json);
@@ -1390,7 +1390,7 @@ try_attempt:
         buf_puts(&body, "\",\"object\":\"chat.completion\",\"created\":");
         buf_printf(&body, "%ld", (long)time(NULL));
         buf_puts(&body, ",\"model\":");
-        json_put_string(&body, model, strlen(model));
+        json_put_str(&body, model);
         buf_puts(&body, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
         Buf final_content = {0};
         if (!proxy->reasoning_field) {
@@ -1410,11 +1410,11 @@ try_attempt:
             buf_put(&body, calls.p, calls.n);
         }
         buf_puts(&body, "},\"finish_reason\":");
-        json_put_string(&body, n_calls ? "tool_calls" : final, strlen(n_calls ? "tool_calls" : final));
+        json_put_str(&body, n_calls ? "tool_calls" : final);
         buf_puts(&body, "}]");
         if (session[0] && managed) {
             buf_puts(&body, ",\"moirai_session_id\":");
-            json_put_string(&body, session, strlen(session));
+            json_put_str(&body, session);
         }
         buf_putc(&body, '}');
         char* copy = str_dup_n(body.p, body.n);
@@ -1543,7 +1543,7 @@ static void ready_reply(int fd, Proxy* proxy, const char* target, const char* or
     for (size_t i = 0; i < reply->count; i++) {
         if (!strcmp(reply->keys[i], "ok")) continue;
         if (comma) buf_putc(&body, ',');
-        json_put_string(&body, reply->keys[i], strlen(reply->keys[i]));
+        json_put_string(&body, reply->keys[i], reply->key_lens[i]);
         buf_putc(&body, ':');
         json_put_value(&body, reply->items[i]);
         comma = 1;

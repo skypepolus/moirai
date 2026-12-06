@@ -293,7 +293,7 @@ int engine_sweep(const EngineSweep* sweep) {
 
     Buf out = {0};
     buf_puts(&out, "{\"engine_root\":");
-    json_put_string(&out, sweep->engine_root, strlen(sweep->engine_root));
+    json_put_str(&out, sweep->engine_root);
     buf_printf(&out, ",\"min_age_days\":%d,\"mode\":\"%s\",\"referenced\":%zu,\"too_new\":%zu,",
                sweep->min_age_days, sweep->remove ? "remove" : "report", referenced, too_new);
     put_ids(&out, "collectable", &collectable);

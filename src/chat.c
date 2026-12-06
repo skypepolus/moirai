@@ -193,7 +193,7 @@ static void gateway_error(const JVal* reply) {
 static JVal* unary(Chat* chat, const char* op, const char* extra) {
     Buf request = {0};
     buf_puts(&request, "{\"v\":1,\"op\":");
-    json_put_string(&request, op, strlen(op));
+    json_put_str(&request, op);
     if (extra && *extra) {
         buf_putc(&request, ',');
         buf_puts(&request, extra);
@@ -828,14 +828,14 @@ static int gateway_approval(Chat* chat, const char* name, const char* summary,
     if (!chat->session[0]) return 0;
     Buf request = {0};
     buf_puts(&request, "{\"v\":1,\"op\":\"approval.request\",\"conversation\":");
-    json_put_string(&request, chat->session, strlen(chat->session));
+    json_put_str(&request, chat->session);
     buf_puts(&request, ",\"tool\":");
-    json_put_string(&request, name, strlen(name));
+    json_put_str(&request, name);
     buf_puts(&request, ",\"summary\":");
-    json_put_string(&request, summary, strlen(summary));
+    json_put_str(&request, summary);
     if (detail && *detail) {
         buf_puts(&request, ",\"detail\":");
-        json_put_string(&request, detail, strlen(detail));
+        json_put_str(&request, detail);
     }
     buf_puts(&request, ",\"can_suspend\":");
     buf_puts(&request, !strcmp(name, "run_command") ? "true" : "false");
@@ -866,9 +866,9 @@ static int gateway_approval(Chat* chat, const char* name, const char* summary,
                                        answer[0] == 's' && !strcmp(name, "run_command") ? "suspend" : "deny";
                     Buf decide = {0};
                     buf_puts(&decide, "\"id\":");
-                    json_put_string(&decide, approval_id, strlen(approval_id));
+                    json_put_str(&decide, approval_id);
                     buf_puts(&decide, ",\"decision\":");
-                    json_put_string(&decide, wire, strlen(wire));
+                    json_put_str(&decide, wire);
                     buf_puts(&decide, ",\"by\":\"terminal\"");
                     JVal* reply = unary(chat, "approval.decide", decide.p);
                     buf_free(&decide);
@@ -1017,7 +1017,7 @@ static char* call_tool(Chat* chat, const ToolCall* call) {
         if (decision == 2) {
             Buf suspend = {0};
             buf_puts(&suspend, "\"id\":");
-            json_put_string(&suspend, chat->session, strlen(chat->session));
+            json_put_str(&suspend, chat->session);
             JVal* suspended = unary(chat, "conversation.suspend", suspend.p);
             buf_free(&suspend);
             if (suspended) {
@@ -1048,9 +1048,9 @@ done:
 
 static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t n_calls) {
     buf_puts(request, "{\"v\":1,\"op\":\"turn\",\"model\":");
-    json_put_string(request, chat->model, strlen(chat->model));
+    json_put_str(request, chat->model);
     buf_puts(request, ",\"conversation\":");
-    json_put_string(request, chat->session, strlen(chat->session));
+    json_put_str(request, chat->session);
     buf_puts(request, ",\"input\":{\"role\":\"tool_results\",\"results\":[");
     for (size_t i = 0; i < n_calls; i++) {
         if (i) buf_putc(request, ',');
@@ -1059,9 +1059,9 @@ static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t
         fputs(calls[i].arguments.p, stdout);
         printf("]\n    %s\n", result);
         buf_puts(request, "{\"call\":");
-        json_put_string(request, calls[i].id, strlen(calls[i].id));
+        json_put_str(request, calls[i].id);
         buf_puts(request, ",\"content\":");
-        json_put_string(request, result, strlen(result));
+        json_put_str(request, result);
         buf_putc(request, '}');
         free(result);
     }
@@ -1180,7 +1180,7 @@ static int show_history(Chat* chat, int count) {
     }
     Buf extra = {0};
     buf_puts(&extra, "\"id\":");
-    json_put_string(&extra, chat->session, strlen(chat->session));
+    json_put_str(&extra, chat->session);
     JVal* reply = unary(chat, "conversation.get", extra.p);
     buf_free(&extra);
     if (!reply) return -1;
@@ -1202,7 +1202,7 @@ static int release(Chat* chat, int force) {
     if (!chat->session[0] || (!force && chat->keep)) return 0;
     Buf extra = {0};
     buf_puts(&extra, "\"id\":");
-    json_put_string(&extra, chat->session, strlen(chat->session));
+    json_put_str(&extra, chat->session);
     JVal* reply = unary(chat, "conversation.release", extra.p);
     buf_free(&extra);
     if (!reply) return -1;
@@ -1218,9 +1218,9 @@ static int set_title(Chat* chat, const char* title) {
     }
     Buf extra = {0};
     buf_puts(&extra, "\"id\":");
-    json_put_string(&extra, chat->session, strlen(chat->session));
+    json_put_str(&extra, chat->session);
     buf_puts(&extra, ",\"title\":");
-    json_put_string(&extra, title, strlen(title));
+    json_put_str(&extra, title);
     JVal* reply = unary(chat, "conversation.title", extra.p);
     buf_free(&extra);
     if (!reply) return -1;
@@ -1233,7 +1233,7 @@ static int send_turn(Chat* chat, const char* text) {
     if (choose_model(chat)) return -1;
     Buf input = {0};
     buf_puts(&input, "{\"role\":\"user\",\"content\":");
-    json_put_string(&input, text, strlen(text));
+    json_put_str(&input, text);
     buf_putc(&input, '}');
     int first_round = 1;
     ToolCall calls[32];
@@ -1241,13 +1241,13 @@ static int send_turn(Chat* chat, const char* text) {
         Buf request = {0};
         if (first_round) {
             buf_puts(&request, "{\"v\":1,\"op\":\"turn\",\"model\":");
-            json_put_string(&request, chat->model, strlen(chat->model));
+            json_put_str(&request, chat->model);
             buf_puts(&request, ",\"conversation\":");
             json_put_string(&request, chat->session[0] ? chat->session : "new",
                              strlen(chat->session[0] ? chat->session : "new"));
             if (chat->effort) {
                 buf_puts(&request, ",\"effort\":");
-                json_put_string(&request, chat->effort, strlen(chat->effort));
+                json_put_str(&request, chat->effort);
             }
             if (chat->no_thinking) buf_puts(&request, ",\"thinking\":false");
             buf_puts(&request, ",\"input\":");

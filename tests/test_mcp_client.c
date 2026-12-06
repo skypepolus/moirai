@@ -112,6 +112,19 @@ static void test_schema(void) {
     json_free(any);
 }
 
+static void test_json_lengths(void) {
+    const char text[] = "{\"a\\u0000b\":\"x\\u0000y\"}";
+    JVal* value = json_parse(text, sizeof text - 1);
+    assert(value && value->type == J_OBJ && value->count == 1);
+    assert(value->key_lens[0] == 3);
+    assert(value->items[0]->type == J_STR && value->items[0]->len == 3);
+    Buf out = {0};
+    json_put_value(&out, value);
+    assert(out.n == sizeof text - 1 && !memcmp(out.p, text, out.n));
+    json_free(value);
+    buf_free(&out);
+}
+
 int main(int argc, char** argv) {
     assert(argc == 4);
     const char* python = argv[1];
@@ -121,6 +134,7 @@ int main(int argc, char** argv) {
     Buf out = {0};
 
     test_schema();
+    test_json_lengths();
 
     McpRegistry registry = registry_for(python, script, state, "20");
     const McpServer* server = mcp_registry_get(&registry, "local");

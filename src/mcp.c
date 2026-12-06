@@ -513,7 +513,7 @@ static int discover(Client* c, Discovery* d) {
         buf_puts(&params, "{");
         if (cursor) {
             buf_puts(&params, "\"cursor\":");
-            json_put_string(&params, cursor, strlen(cursor));
+            json_put_str(&params, cursor);
         }
         buf_puts(&params, "}");
         JVal* result = NULL;
@@ -578,7 +578,7 @@ static void put_content(Buf* out, const JVal* content) {
         for (size_t k = 0; k < block->count; k++) {
             if (!strcmp(block->keys[k], "type")) continue;
             buf_putc(out, ',');
-            json_put_string(out, block->keys[k], strlen(block->keys[k]));
+            json_put_string(out, block->keys[k], block->key_lens[k]);
             buf_putc(out, ':');
             json_put_value(out, block->items[k]);
         }
@@ -591,7 +591,7 @@ static void put_tool(Buf* out, const JVal* tool, int allowed) {
     buf_putc(out, '{');
     for (size_t i = 0; i < tool->count; i++) {
         if (i) buf_putc(out, ',');
-        json_put_string(out, tool->keys[i], strlen(tool->keys[i]));
+        json_put_string(out, tool->keys[i], tool->key_lens[i]);
         buf_putc(out, ':');
         json_put_value(out, tool->items[i]);
     }
@@ -703,7 +703,7 @@ int mcp_call_tool(const McpServer* server, const char* tool, const char* argumen
 
     Buf params = {0};
     buf_puts(&params, "{\"name\":");
-    json_put_string(&params, tool, strlen(tool));
+    json_put_str(&params, tool);
     buf_puts(&params, ",\"arguments\":");
     json_put_value(&params, arguments);
     buf_putc(&params, '}');

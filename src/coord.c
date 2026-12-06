@@ -2081,7 +2081,7 @@ static void rolling_save(const Coord* c) {
     if (!c->ownership_root || !c->managed || !c->rolling.summary) return;
     Buf out = {0};
     buf_printf(&out, "{\"covers\":%zu,\"digest\":\"%s\",\"engine\":", c->rolling.covers, c->rolling.digest);
-    json_put_string(&out, c->rolling.engine, strlen(c->rolling.engine));
+    json_put_str(&out, c->rolling.engine);
     buf_puts(&out, ",\"summary\":");
     json_put_string(&out, c->rolling.summary, c->rolling.summary_n);
     buf_puts(&out, ",\"version\":1}");

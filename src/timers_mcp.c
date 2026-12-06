@@ -250,7 +250,7 @@ static int save_state(const State* state, char* err, size_t size) {
         json_put_string(&out, e->note, e->note_n);
         if (e->model[0]) {
             buf_puts(&out, ",\"model\":");
-            json_put_string(&out, e->model, strlen(e->model));
+            json_put_str(&out, e->model);
         }
         buf_printf(&out, ",\"state\":\"%s\"", e->state);
         if (strcmp(e->state, "pending")) buf_printf(&out, ",\"finished\":%.17g", e->finished);

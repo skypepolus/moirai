@@ -343,14 +343,14 @@ static int rewrite_schedule(const char* path, const JVal* entries, const char* t
             if (is_target && (!strcmp(item->keys[k], "state") || !strcmp(item->keys[k], "finished"))) continue;
             if (!inner) buf_putc(&out, ',');
             inner = 0;
-            json_put_string(&out, item->keys[k], strlen(item->keys[k]));
+            json_put_string(&out, item->keys[k], item->key_lens[k]);
             buf_putc(&out, ':');
             json_put_value(&out, item->items[k]);
         }
         if (is_target) {
             if (!inner) buf_putc(&out, ',');
             buf_puts(&out, "\"state\":");
-            json_put_string(&out, state, strlen(state));
+            json_put_str(&out, state);
             buf_printf(&out, ",\"finished\":%.17g", now);
             marked = 1;
         }
@@ -455,25 +455,25 @@ static void event_fields(Buf* fields, const WakeEntry* e) {
     char due[40];
     events_local_time(e->due, due, sizeof due);
     buf_puts(fields, "\"id\":");
-    json_put_string(fields, e->id, strlen(e->id));
+    json_put_str(fields, e->id);
     buf_puts(fields, ",\"kind\":");
     json_put_string(fields, e->alarm ? "alarm" : "timer", 5);
     buf_puts(fields, ",\"conversation\":");
-    json_put_string(fields, e->conversation, strlen(e->conversation));
+    json_put_str(fields, e->conversation);
     buf_puts(fields, ",\"model\":");
-    if (e->model[0]) json_put_string(fields, e->model, strlen(e->model));
+    if (e->model[0]) json_put_str(fields, e->model);
     else buf_puts(fields, "null");
     buf_puts(fields, ",\"note\":");
-    json_put_string(fields, e->note, strlen(e->note));
+    json_put_str(fields, e->note);
     buf_puts(fields, ",\"due\":");
-    json_put_string(fields, due, strlen(due));
+    json_put_str(fields, due);
 }
 
 static void publish_failure(const WakeEntry* e, const char* error) {
     Buf fields = {0};
     event_fields(&fields, e);
     buf_puts(&fields, ",\"error\":");
-    json_put_string(&fields, error, strlen(error));
+    json_put_str(&fields, error);
     events_publish("wakeup_failed", e->conversation, fields.p);
     buf_free(&fields);
 }
@@ -520,7 +520,7 @@ static void deliver_entry(WakeScheduler* s, const WakeEntry* e, double now) {
         buf_puts(&fields, ",\"reply\":");
         json_put_string(&fields, outcome.reply.p ? outcome.reply.p : "", outcome.reply.n);
         buf_puts(&fields, ",\"finish\":");
-        json_put_string(&fields, outcome.finish, strlen(outcome.finish));
+        json_put_str(&fields, outcome.finish);
         events_publish("wakeup", e->conversation, fields.p);
         buf_free(&fields);
     }

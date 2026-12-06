@@ -281,7 +281,7 @@ int registry_discover(const char* prefix) {
         buf_puts(&out, "    ");
         json_put_string(&out, e->id, e->id_n);
         buf_puts(&out, ": {\n      \"chat_template\": ");
-        json_put_string(&out, s->template_id, strlen(s->template_id));
+        json_put_str(&out, s->template_id);
         path_n = precision_tool_path(path, sizeof path, prefix, s, e->precision, s->create);
         buf_puts(&out, ",\n      \"session_create\": ");
         json_put_string(&out, path, path_n);
@@ -316,11 +316,11 @@ int registry_discover(const char* prefix) {
             char model_dir[1536], program[1536], weights[1536];
             if (minilm(prefix, model_dir, program, weights, sizeof model_dir)) {
                 buf_puts(&out, ",\n      \"history_memory\": {\"model_dir\": ");
-                json_put_string(&out, model_dir, strlen(model_dir));
+                json_put_str(&out, model_dir);
                 buf_puts(&out, ", \"provider\": \"native\", \"native_bin\": ");
-                json_put_string(&out, program, strlen(program));
+                json_put_str(&out, program);
                 buf_puts(&out, ", \"native_weights\": ");
-                json_put_string(&out, weights, strlen(weights));
+                json_put_str(&out, weights);
                 buf_putc(&out, '}');
             }
             /* Compaction for managed conversations (compaction_config in moirai/model_registry.py): without
@@ -331,9 +331,9 @@ int registry_discover(const char* prefix) {
             if (regular(tokenizer) && regular(vocabulary)) {
                 buf_puts(&out, ",\n      \"compaction\": {\"reserve_tokens\": 6000, \"summary_chunk_chars\": 36000, "
                                "\"managed_only\": true, \"summary_in_session\": true, \"tokenizer\": ");
-                json_put_string(&out, tokenizer, strlen(tokenizer));
+                json_put_str(&out, tokenizer);
                 buf_puts(&out, ", \"aot_vocabulary\": ");
-                json_put_string(&out, vocabulary, strlen(vocabulary));
+                json_put_str(&out, vocabulary);
                 buf_putc(&out, '}');
             }
         }

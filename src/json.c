@@ -54,6 +54,7 @@ void json_free(JVal* v) {
     }
     free(v->items);
     free(v->keys);
+    free(v->key_lens);
     free(v->str);
     free(v->num_text);
     free(v);
@@ -135,7 +136,7 @@ static int parse_string(Cursor* c, Buf* b) {
     return 0;
 }
 
-static int push(JVal* v, char* key, JVal* item) {
+static int push(JVal* v, char* key, size_t key_n, JVal* item) {
     JVal** items = realloc(v->items, (v->count + 1) * sizeof *items);
     if (!items) return 0;
     v->items = items;
@@ -143,7 +144,11 @@ static int push(JVal* v, char* key, JVal* item) {
         char** keys = realloc(v->keys, (v->count + 1) * sizeof *keys);
         if (!keys) return 0;
         v->keys = keys;
+        size_t* key_lens = realloc(v->key_lens, (v->count + 1) * sizeof *key_lens);
+        if (!key_lens) return 0;
+        v->key_lens = key_lens;
         v->keys[v->count] = key;
+        v->key_lens[v->count] = key_n;
     }
     v->items[v->count++] = item;
     return 1;
@@ -161,6 +166,7 @@ static JVal* parse_container(Cursor* c, int depth, int is_obj) {
     }
     for (;;) {
         char* key = NULL;
+        size_t key_n = 0;
         skip_ws(c);
         if (is_obj) {
             Buf kb = {0};
@@ -168,6 +174,7 @@ static JVal* parse_container(Cursor* c, int depth, int is_obj) {
                 buf_free(&kb);
                 goto fail;
             }
+            key_n = kb.n;
             key = kb.p ? kb.p : strdup("");
             skip_ws(c);
             if (c->p >= c->end || *c->p != ':') {
@@ -177,7 +184,7 @@ static JVal* parse_container(Cursor* c, int depth, int is_obj) {
             c->p++;
         }
         JVal* item = parse_value(c, depth + 1);
-        if (!item || !push(v, key, item)) {
+        if (!item || !push(v, key, key_n, item)) {
             json_free(item);
             free(key);
             goto fail;
@@ -273,6 +280,11 @@ JVal* json_parse(const char* text, size_t len) {
     return v;
 }
 
+JVal* json_parse_str(const char* text) {
+    if (!text) return NULL;
+    return json_parse(text, strlen(text));
+}
+
 const JVal* json_get(const JVal* obj, const char* key) {
     if (!obj || obj->type != J_OBJ) return NULL;
     for (size_t i = 0; i < obj->count; i++)
@@ -321,7 +333,7 @@ void json_put_value(Buf* out, const JVal* value) {
         buf_putc(out, '{');
         for (size_t i = 0; i < value->count; i++) {
             if (i) buf_putc(out, ',');
-            json_put_string(out, value->keys[i], strlen(value->keys[i]));
+            json_put_string(out, value->keys[i], value->key_lens[i]);
             buf_putc(out, ':');
             json_put_value(out, value->items[i]);
         }
@@ -347,7 +359,7 @@ void json_put_value_spaced(Buf* out, const JVal* value) {
     buf_putc(out, '{');
     for (size_t i = 0; i < value->count; i++) {
         if (i) buf_puts(out, ", ");
-        json_put_string(out, value->keys[i], strlen(value->keys[i]));
+        json_put_string(out, value->keys[i], value->key_lens[i]);
         buf_puts(out, ": ");
         json_put_value_spaced(out, value->items[i]);
     }
@@ -383,7 +395,7 @@ void json_put_value_sorted_spaced(Buf* out, const JVal* value) {
     buf_putc(out, '{');
     for (size_t i = 0; i < value->count; i++) {
         if (i) buf_puts(out, ", ");
-        json_put_string(out, value->keys[order[i]], strlen(value->keys[order[i]]));
+        json_put_string(out, value->keys[order[i]], value->key_lens[order[i]]);
         buf_puts(out, ": ");
         json_put_value_sorted_spaced(out, value->items[order[i]]);
     }
@@ -436,7 +448,7 @@ void json_put_canonical(Buf* out, const JVal* value) {
         while (index < value->count &&
                strcmp(value->keys[order[index]], keys[i]) != 0) index++;
         if (i) buf_putc(out, ',');
-        json_put_string(out, keys[i], strlen(keys[i]));
+        json_put_string(out, keys[i], value->key_lens[order[index]]);
         buf_putc(out, ':');
         const JVal* child = value->items[order[index]];
         if (child && child->type == J_OBJ) json_put_canonical(out, child);
@@ -445,4 +457,13 @@ void json_put_canonical(Buf* out, const JVal* value) {
     buf_putc(out, '}');
     free(keys);
     free(order);
+}
+
+void json_put_str(Buf* out, const char* s) {
+    json_put_string(out, s, strlen(s));
+}
+
+void json_put_jstr(Buf* out, const JVal* v) {
+    if (v && v->type == J_STR) json_put_string(out, v->str, v->len);
+    else buf_puts(out, "null");
 }

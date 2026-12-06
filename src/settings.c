@@ -129,7 +129,7 @@ static void put_server(Buf* out, int index, const char* root) {
     buf_puts(out, "{\"allowed_tools\":[");
     for (int i = 0; SERVER_TOOLS[index][i]; i++) {
         if (i) buf_putc(out, ',');
-        json_put_string(out, SERVER_TOOLS[index][i], strlen(SERVER_TOOLS[index][i]));
+        json_put_str(out, SERVER_TOOLS[index][i]);
     }
     buf_puts(out, "],\"args\":[");
     if (index == 2) {
@@ -185,7 +185,7 @@ static void put_model(Buf* out, const JVal* catalog, const JVal* model, const in
             for (size_t k = 0; k < nkept; k++) present |= !strcmp(kept[k], QUALIFIED[s][i]);
             if (present) continue;
             comma(&tools, &first_tool);
-            json_put_string(&tools, QUALIFIED[s][i], strlen(QUALIFIED[s][i]));
+            json_put_str(&tools, QUALIFIED[s][i]);
         }
     }
     Buf block = {0};
@@ -195,7 +195,7 @@ static void put_model(Buf* out, const JVal* catalog, const JVal* model, const in
         for (size_t i = 0; has && i < orchestration->count; i++) {
             if (!strcmp(orchestration->keys[i], "tools")) continue;
             comma(&block, &first);
-            json_put_string(&block, orchestration->keys[i], strlen(orchestration->keys[i]));
+            json_put_string(&block, orchestration->keys[i], orchestration->key_lens[i]);
             buf_putc(&block, ':');
             json_put_value(&block, orchestration->items[i]);
         }
@@ -222,7 +222,7 @@ static void put_model(Buf* out, const JVal* catalog, const JVal* model, const in
             continue;
         }
         comma(out, &first);
-        json_put_string(out, model->keys[i], strlen(model->keys[i]));
+        json_put_string(out, model->keys[i], model->key_lens[i]);
         buf_putc(out, ':');
         json_put_value(out, model->items[i]);
     }
@@ -302,7 +302,7 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
         const char* key = root->keys[i];
         if (!strcmp(key, "wakeups") && drop_wakeups) continue;
         comma(out, &first);
-        json_put_string(out, key, strlen(key));
+        json_put_str(out, key);
         buf_putc(out, ':');
         if (!strcmp(key, "mcp_servers")) {
             wrote_servers = 1;
@@ -311,14 +311,14 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
             for (size_t k = 0; k < servers->count; k++) {
                 if (builtin_index(servers->keys[k]) >= 0) continue;
                 comma(out, &inner);
-                json_put_string(out, servers->keys[k], strlen(servers->keys[k]));
+                json_put_string(out, servers->keys[k], servers->key_lens[k]);
                 buf_putc(out, ':');
                 json_put_value(out, servers->items[k]);
             }
             for (int s = 0; s < N_BUILTIN; s++) {
                 if (!enabled[s]) continue;
                 comma(out, &inner);
-                json_put_string(out, BUILTIN[s], strlen(BUILTIN[s]));
+                json_put_str(out, BUILTIN[s]);
                 buf_putc(out, ':');
                 put_server(out, s, moirai);
             }
@@ -328,7 +328,7 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
             int inner = 1;
             for (size_t k = 0; k < models->count; k++) {
                 comma(out, &inner);
-                json_put_string(out, models->keys[k], strlen(models->keys[k]));
+                json_put_string(out, models->keys[k], models->key_lens[k]);
                 buf_putc(out, ':');
                 if (models->items[k]->type == J_OBJ) put_model(out, catalog, models->items[k], enabled, &offered);
                 else json_put_value(out, models->items[k]);
@@ -345,7 +345,7 @@ int settings_apply_builtin_mcp(const JVal* catalog, const char* text, size_t n, 
         for (int s = 0; s < N_BUILTIN; s++) {
             if (!enabled[s]) continue;
             comma(out, &inner);
-            json_put_string(out, BUILTIN[s], strlen(BUILTIN[s]));
+            json_put_str(out, BUILTIN[s]);
             buf_putc(out, ':');
             put_server(out, s, moirai);
         }

@@ -59,18 +59,18 @@ static char* clipped(const char* text, size_t n, size_t limit) {
 
 static void entry_json(Buf* out, const Entry* e) {
     buf_puts(out, "{\"id\":");
-    json_put_string(out, e->id, strlen(e->id));
+    json_put_str(out, e->id);
     buf_puts(out, ",\"conversation\":");
-    json_put_string(out, e->conversation, strlen(e->conversation));
+    json_put_str(out, e->conversation);
     buf_puts(out, ",\"tool\":");
-    json_put_string(out, e->tool, strlen(e->tool));
+    json_put_str(out, e->tool);
     buf_puts(out, ",\"summary\":");
-    json_put_string(out, e->summary, strlen(e->summary));
+    json_put_str(out, e->summary);
     buf_puts(out, ",\"detail\":");
-    json_put_string(out, e->detail, strlen(e->detail));
+    json_put_str(out, e->detail);
     buf_printf(out, ",\"can_suspend\":%s,\"state\":\"%s\",\"by\":", e->can_suspend ? "true" : "false",
                STATE_NAME[e->state]);
-    json_put_string(out, e->by, strlen(e->by));
+    json_put_str(out, e->by);
     buf_putc(out, '}');
 }
 
@@ -80,7 +80,7 @@ static void publish(const char* type, const Entry* e) {
     entry_json(&body, e);
     buf_put(&fields, body.p + 1, body.n - 2);    /* the entry's members, without its braces */
     buf_puts(&fields, ",\"approval\":");
-    json_put_string(&fields, e->id, strlen(e->id));
+    json_put_str(&fields, e->id);
     events_publish(type, e->conversation, fields.p);
     buf_free(&fields);
     buf_free(&body);

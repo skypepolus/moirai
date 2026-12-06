@@ -77,9 +77,9 @@ static void put_time(Buf* out, double when, const char* zone) {
     strftime(weekday, sizeof weekday, "%A", &local);
     strftime(abbreviation, sizeof abbreviation, "%Z", &local);
     buf_printf(out, "{\"time\":\"%s\",\"weekday\":\"%s\",\"zone\":", text, weekday);
-    json_put_string(out, zone, strlen(zone));
+    json_put_str(out, zone);
     buf_puts(out, ",\"abbreviation\":");
-    json_put_string(out, abbreviation, strlen(abbreviation));
+    json_put_str(out, abbreviation);
     buf_putc(out, '}');
 }
 
