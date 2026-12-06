@@ -1,11 +1,13 @@
 ANANKE ?= ../ananke
 CC ?= cc
 CFLAGS ?= -O2
-CFLAGS += -std=c99 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -I$(ANANKE)/include
-LDLIBS = -lpthread -lsqlite3
+CFLAGS += -std=c99 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -I$(ANANKE)/include -Ithird_party/sqlite
+LDLIBS = -lpthread
+SQLITE_SRC = third_party/sqlite/sqlite3.c
+SQLITE_HDR = third_party/sqlite/sqlite3.h
 C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
-SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c src/wakeups.c src/qwen_tools.c src/conversations.c src/approvals.c src/native.c $(TOKENIZER_SRC)
-HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h
+SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c src/wakeups.c src/qwen_tools.c src/conversations.c src/approvals.c src/native.c $(TOKENIZER_SRC) $(SQLITE_SRC)
+HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h $(SQLITE_HDR)
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
 .PHONY: all test release-check benchmark clean ci-fast ci-sanitize asan tsan check-tables live fuzz

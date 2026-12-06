@@ -940,8 +940,8 @@ scratchpad server for draft, check, and revise loops; `build/moirai-timers` and
 `build/moirai-clock` (built by `make all`) are the timer/alarm and clock servers
 of Phase 17. Tool results reach the model
 in the same canonical form from both gateways, so prompts are byte-identical.
-`moirai.lifecycle_helper` was removed; the C gateway links only libc and the
-system `libsqlite3`.
+`moirai.lifecycle_helper` was removed; the C gateway links only the system
+runtime and its vendored SQLite amalgamation.
 
 **Exit:** `make test` passes with the parity, tokenizer, history, registry and
 reflection suites; Python is used only by tests and the Python gateway.

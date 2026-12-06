@@ -15,6 +15,8 @@ PREFIX = os.path.expanduser(os.environ.get("MOIRAE_PREFIX", "~/.moirae"))
 MODEL_DIR = os.path.join(PREFIX, "models", "all-MiniLM-L6-v2")
 NATIVE_BIN = os.path.join(PREFIX, "bin", "minilm", "minilm")
 NATIVE_WEIGHTS = os.path.join(PREFIX, "weights", "all-MiniLM-L6-v2.aot")
+SQLITE_DIR = os.path.join(ROOT, "third_party", "sqlite")
+SQLITE_SRC = os.path.join(SQLITE_DIR, "sqlite3.c")
 SANITIZER = {"asan": ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"],
              "tsan": ["-fsanitize=thread", "-g"]}.get(os.environ.get("MOIRAI_SANITIZE", ""), [])
 CONVERSATION_ID = "0123456789ABCDEF"
@@ -35,8 +37,8 @@ def build_driver(directory):
         os.path.join(ROOT, "src", name)
         for name in ("history.c", "wordpiece.c", "proc.c", "json.c", "buf.c")]
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
-                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary,
-                    "-lsqlite3"], check=True, capture_output=True)
+                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-I" + SQLITE_DIR, "-O1",
+                    *SANITIZER, *sources, SQLITE_SRC, "-o", binary], check=True, capture_output=True)
     return binary
 
 
@@ -46,8 +48,9 @@ def build_session_driver(directory):
         os.path.join(ROOT, "src", name)
         for name in ("history.c", "wordpiece.c", "proc.c", "json.c", "buf.c")]
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
-                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o", binary,
-                    "-lsqlite3", "-lpthread"], check=True, capture_output=True)
+                    "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-I" + SQLITE_DIR, "-O1",
+                    *SANITIZER, *sources, SQLITE_SRC, "-o", binary, "-lpthread"],
+                   check=True, capture_output=True)
     return binary
 
 
@@ -183,8 +186,9 @@ class ConcurrentSearchTests(unittest.TestCase):
                 os.path.join(ROOT, "src", name) for name in ("history.c", "wordpiece.c", "proc.c", "json.c", "buf.c")]
             binary = os.path.join(directory, "history_threads")
             subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
-                            "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-O1", *SANITIZER, *sources, "-o",
-                            binary, "-lsqlite3", "-lpthread"], check=True, capture_output=True)
+                            "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-I" + SQLITE_DIR, "-O1",
+                            *SANITIZER, *sources, SQLITE_SRC, "-o", binary, "-lpthread"],
+                           check=True, capture_output=True)
             config = {"model_dir": MODEL_DIR, "provider": "native", "native_bin": NATIVE_BIN,
                       "native_weights": NATIVE_WEIGHTS, "timeout": 120}
             run = subprocess.run([binary, root, json.dumps(config), "3", *ids], capture_output=True,

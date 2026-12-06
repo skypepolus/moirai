@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed (SQLite is vendored)
+
+- The C gateway now builds with the checked-in SQLite amalgamation in
+  `third_party/sqlite` instead of linking the host `libsqlite3`. Gateway and
+  native-history test builds use the same source, so the installed binary no
+  longer depends on the macOS SQLite shared library or development headers.
+
 ### Fixed (test-process and proxy-state cleanup)
 
 - `fake_moirae.py` backend/output fixtures now exit when their gateway or test

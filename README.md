@@ -144,8 +144,8 @@ without a Python process: it speaks MCP over stdio itself (`src/mcp.c`, with
 argument validation in `src/schema.c`), searches conversation history with
 Moirae's MiniLM embedder and a private SQLite index (`src/history.c`,
 `src/wordpiece.c`), discovers installed models (`src/registry.c`), and compacts
-long conversations (`src/compaction.c`). It links the system `libsqlite3` and
-Ananke's tokenizer. The Python-only
+long conversations (`src/compaction.c`). It statically links the vendored SQLite
+amalgamation in `third_party/sqlite` and Ananke's tokenizer. The Python-only
 ownership commands remain Python-only until their state machines are ported
 and validated separately. An MCP server it launches may itself be written in
 any language, including Python.

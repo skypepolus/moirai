@@ -27,13 +27,13 @@ from moirai import compaction, history_vectors, retrieval  # noqa: E402
 MINILM = {"model_dir": "~/.moirae/models/all-MiniLM-L6-v2", "native_bin": "~/.moirae/bin/minilm/minilm",
           "native_weights": "~/.moirae/weights/all-MiniLM-L6-v2.aot"}
 SOURCES = ["tests/retrieval_probe.c", "src/retrieval.c", "src/history.c", "src/wordpiece.c", "src/json.c",
-           "src/buf.c", "src/proc.c"]
+           "src/buf.c", "src/proc.c", "third_party/sqlite/sqlite3.c"]
 
 
 def build(target):
     subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-O2", "-std=c99", "-Wall", "-Wextra",
                     "-D_POSIX_C_SOURCE=200809L", "-D_DARWIN_C_SOURCE", "-D_DEFAULT_SOURCE", "-I../ananke/include",
-                    *SOURCES, "-o", str(target), "-lpthread", "-lsqlite3"], cwd=ROOT, check=True)
+                    "-Ithird_party/sqlite", *SOURCES, "-o", str(target), "-lpthread"], cwd=ROOT, check=True)
 
 
 def in_c(probe, options, messages, question):
