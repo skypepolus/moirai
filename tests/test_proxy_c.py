@@ -415,6 +415,33 @@ class CProxyTests(unittest.TestCase):
         stack.process.wait(timeout=8)
         self.assertLess(time.monotonic() - began, 8)
 
+    def test_proxy_uses_a_spawned_client_and_file_backed_state(self):
+        stack = Stack(self)
+        shared = Path(stack.fixture.socket + ".proxy-ipc")
+        self.assertTrue(shared.is_file())
+        self.assertEqual(shared.stat().st_mode & 0o777, 0o600)
+        idle = socket.create_connection(("127.0.0.1", stack.port), timeout=5)
+        self.addCleanup(idle.close)
+        idle.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     b"Content-Length: 1000\r\n\r\n{")
+        deadline = time.monotonic() + 5
+        children = ""
+        while time.monotonic() < deadline:
+            snapshot = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,command="],
+                capture_output=True, text=True, check=True).stdout
+            children = "\n".join(
+                line for line in snapshot.splitlines()
+                if len(line.split(None, 2)) == 3 and
+                line.split(None, 2)[1] == str(stack.process.pid))
+            if "er-proxy-client" in children:
+                break
+            time.sleep(.05)
+        self.assertIn("er-proxy-client", children)
+        idle.close()
+        stack.close()
+        self.assertFalse(shared.exists())
+
 
 class InstalledCProxyTests(unittest.TestCase):
     def test_install_proxy_installs_the_c_binary(self):

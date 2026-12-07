@@ -40,6 +40,7 @@ CONVERSATION_ID = re.compile(r"^[0-9A-Fa-f]{16}$")
 THINK_END = "</think>"
 THINK_MARKER = re.compile(r"^</?think>$")
 REASONING_EVENT_BYTES = 2000
+REASONING_EVENT_INTERVAL = 0.1
 
 
 class NativeError(Exception):
@@ -660,18 +661,20 @@ class NativeServer:
         split = Reasoning(turn.reasoning)
         calls, finish, first = 0, "stop", True
         dashboard_reasoning = ""
+        dashboard_reasoning_at = None
 
         def reasoning_chunk():
-            nonlocal dashboard_reasoning
+            nonlocal dashboard_reasoning, dashboard_reasoning_at
             if not dashboard_reasoning or self.events is None:
                 dashboard_reasoning = ""
                 return
             text, dashboard_reasoning = dashboard_reasoning, ""
             self.events.publish({"type": "reasoning", "conversation": conversation or "",
                                  "model": turn.model, "text": text})
+            dashboard_reasoning_at = time.monotonic()
 
         def dashboard(chunk):
-            nonlocal dashboard_reasoning
+            nonlocal dashboard_reasoning, dashboard_reasoning_at
             if self.events is None:
                 return
             dashboard_reasoning += chunk
@@ -690,6 +693,10 @@ class NativeServer:
                 text, dashboard_reasoning = dashboard_reasoning[:cut], dashboard_reasoning[cut:]
                 self.events.publish({"type": "reasoning", "conversation": conversation or "",
                                      "model": turn.model, "text": text})
+                dashboard_reasoning_at = time.monotonic()
+            if dashboard_reasoning and (dashboard_reasoning_at is None or
+                                        time.monotonic() - dashboard_reasoning_at >= REASONING_EVENT_INTERVAL):
+                reasoning_chunk()
 
         def pieces(found):
             for channel, text in found:

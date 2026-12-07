@@ -8,6 +8,7 @@
  * makes are the same in both (tests/test_parity.py). A reader that falls behind loses its oldest events. */
 #define EVENTS_KEEP 256
 #define EVENTS_TEXT_BYTES 2000 /* the longest arguments or result text an event carries */
+#define EVENTS_REASONING_INTERVAL_MS 100
 
 typedef struct {
     unsigned long sequence;

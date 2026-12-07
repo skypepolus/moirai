@@ -54,6 +54,7 @@ typedef struct {
     int interactive;
     int approved_edits;
     int approved_commands;
+    char deferred_input[4096];
 } Chat;
 
 typedef struct {
@@ -860,8 +861,24 @@ static int gateway_approval(Chat* chat, const char* name, const char* summary,
             struct pollfd items[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
             int ready = poll(items, 2, 250);
             if (ready > 0 && items[1].revents & POLLIN) {
-                char answer[32];
+                char answer[4096];
                 if (fgets(answer, sizeof answer, stdin) && approval_id[0]) {
+                    if (answer[0] == '/') {
+                        snprintf(chat->deferred_input, sizeof chat->deferred_input, "%s", answer);
+                        Buf decide = {0};
+                        buf_puts(&decide, "{\"v\":1,\"op\":\"approval.decide\",\"id\":");
+                        json_put_str(&decide, approval_id);
+                        buf_puts(&decide, ",\"decision\":\"withdraw\",\"by\":\"terminal\"}");
+                        JVal* reply = native_unary(chat, decide.p);
+                        buf_free(&decide);
+                        const JVal* approval = json_get(reply, "approval");
+                        if (!approval) approval = json_get(json_get(reply, "error"), "approval");
+                        const JVal* state = json_get(approval, "state");
+                        int result = streq(state, "approved") ? 1 : streq(state, "suspend") ? 2 : 0;
+                        json_free(reply);
+                        close(fd);
+                        return result;
+                    }
                     const char* wire = answer[0] == 'a' || answer[0] == 'y' ? "approve" :
                                        answer[0] == 's' && !strcmp(name, "run_command") ? "suspend" : "deny";
                     Buf decide = {0};
@@ -1520,7 +1537,16 @@ int main(int argc, char** argv) {
             fputs("you> ", stdout);
             fflush(stdout);
         }
-        ssize_t n = getline(&line, &cap, stdin);
+        ssize_t n;
+        if (chat.deferred_input[0]) {
+            free(line);
+            line = strdup(chat.deferred_input);
+            cap = line ? strlen(line) + 1 : 0;
+            chat.deferred_input[0] = 0;
+            n = line ? (ssize_t)strlen(line) : -1;
+        } else {
+            n = getline(&line, &cap, stdin);
+        }
         if (n < 0) break;
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (!n) continue;

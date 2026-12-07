@@ -27,6 +27,7 @@
 #include "engine_gc.h"
 #include "events.h"
 #include "images.h"
+#include "ipc.h"
 #include "mcp.h"
 #include "proc.h"
 #include "native.h"
@@ -36,6 +37,7 @@
 #include "registry.h"
 #include "json.h"
 #include "settings.h"
+#include "supervisor.h"
 #include "wakeups.h"
 #include "wire.h"
 
@@ -971,18 +973,37 @@ static void put_event_text(Buf* fields, const char* key, const char* text, size_
 }
 
 /* `arguments` as compact JSON when it parses (as python's json.dumps writes it), else as it came. */
-static void publish_tool_call(const Model* model, const char* conversation, unsigned long call, const char* tool,
-                              const char* arguments, size_t arguments_n) {
+static void publish_tool_call_owner(const Model* model, const char* conversation, unsigned long call, const char* tool,
+                                    const char* arguments, size_t arguments_n, int client_owned) {
     Buf fields = {0}, compact = {0};
     JVal* parsed = json_parse(arguments, arguments_n);
     if (parsed) json_put_value(&compact, parsed);
     else buf_put(&compact, arguments, arguments_n);
     json_free(parsed);
     put_event_common(&fields, call, conversation, model, tool);
+    if (client_owned) buf_puts(&fields, ",\"owner\":\"client\"");
     put_event_text(&fields, "arguments", compact.p ? compact.p : "", compact.n);
     events_publish("tool_call", conversation, fields.p);
     buf_free(&fields);
     buf_free(&compact);
+}
+
+static void publish_tool_call(const Model* model, const char* conversation, unsigned long call, const char* tool,
+                              const char* arguments, size_t arguments_n) {
+    publish_tool_call_owner(model, conversation, call, tool, arguments, arguments_n, 0);
+}
+
+static void publish_client_tool_calls(const Model* model, const char* conversation, const Reply* reply) {
+    if (!reply->qwen) {
+        publish_tool_call_owner(model, conversation, events_next_call(), reply->call_name,
+                                reply->call_arguments, reply->call_arguments_n, 1);
+        return;
+    }
+    for (size_t i = 0; i < reply->ncalls; i++) {
+        const QwenCall* call = &reply->calls[i];
+        publish_tool_call_owner(model, conversation, events_next_call(), call->name,
+                                call->arguments, call->arguments_n, 1);
+    }
 }
 
 static void publish_tool_result(const Model* model, const char* conversation, unsigned long call, const char* tool,
@@ -2256,6 +2277,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         rc = -1;
         snprintf(err, sizeof err, "MCP tool request limit exceeded");
     }
+    if (rc == 0 && has_tool_call && n_client_tools && client_tools[0].client_owned)
+        publish_client_tool_calls(model, managed ? managed : "", &r);
     if (r.client && rc == 0 && has_tool_call) {
         Buf record = {0};
         client_calls_record(&record, &r);
@@ -2805,7 +2828,10 @@ int host_reasoning_open(const char* name, int thinking) {
     return 0;
 }
 
-int host_stopping(void) { return stop_requested; }
+int host_stopping(void) {
+    GatewayIpc* shared = ipc_gateway();
+    return stop_requested || (shared && (shared->stop || !ipc_parent_alive()));
+}
 
 void host_note_disconnect(void) { coord_note_disconnect_drained(&coord); }
 
@@ -2822,14 +2848,66 @@ static void on_signal(int sig) {
     "       %s --list-models|--discover [--prefix DIR]\n" \
     "       %s --config FILE --gc-sessions [--delete] [--min-age-days N] [--other-ownership-root DIR]\n"
 
+static int supervisor_config(const char* path, uint32_t* queue_limit, uint32_t* queue_wait_ms) {
+    FILE* file = fopen(path, "rb");
+    if (!file) return -1;
+    Buf text = {0};
+    char bytes[8192];
+    size_t n;
+    while ((n = fread(bytes, 1, sizeof bytes, file)) != 0) buf_put(&text, bytes, n);
+    int read_error = ferror(file);
+    fclose(file);
+    JVal* root = read_error ? NULL : json_parse(text.p ? text.p : "", text.n);
+    buf_free(&text);
+    if (!root || root->type != J_OBJ) {
+        json_free(root);
+        fprintf(stderr, "moirai: cannot read configuration %s\n", path);
+        return -1;
+    }
+    const JVal* queue = json_get(root, "queue_limit");
+    const JVal* wait = json_get(root, "queue_wait");
+    long limit = queue && queue->type == J_NUM ? (long)queue->num : 2;
+    long seconds = wait && wait->type == J_NUM ? (long)wait->num : 30;
+    if (limit < 0 || limit > 100 || seconds <= 0) {
+        fprintf(stderr, "moirai: invalid timeout or queue setting\n");
+        json_free(root);
+        return -1;
+    }
+    *queue_limit = (uint32_t)limit;
+    *queue_wait_ms = (uint32_t)seconds * 1000;
+    const JVal* socket = json_get(root, "socket");
+    const char* socket_path = json_str(socket);
+    if (!native_spec && socket_path) native_spec = strdup(socket_path);
+    json_free(root);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3 && !strcmp(argv[1], "__moirai-client")) {
+        const char* shared_path = getenv("MOIRAI_GATEWAY_IPC");
+        if (!shared_path || ipc_gateway_open(shared_path)) return 1;
+        if (ipc_worker_add(getpid(), 1) < 0) {
+            ipc_close();
+            return 1;
+        }
+        int result = native_client_main(3, argv[2]);
+        ipc_worker_remove(getpid(), 1);
+        ipc_close();
+        return result;
+    }
+    int state_worker = argc >= 2 && !strcmp(argv[1], "__moirai-state");
+    int argument_start = state_worker ? 2 : 1;
+    if (state_worker) {
+        const char* shared_path = getenv("MOIRAI_GATEWAY_IPC");
+        if (!shared_path || ipc_gateway_open(shared_path)) return 1;
+    }
     const char* config = NULL;
     int check_config = 0, show_config = 0;
     const char* prefix = NULL;
     int list_models = 0, discover = 0, gc_sessions = 0, gc_remove = 0, min_age_days = 1;
     const char* gc_roots[9];
     size_t ngc_roots = 1; /* [0] is the configured ownership_root */
-    for (int i = 1; i < argc; i++) {
+    for (int i = argument_start; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) config = argv[++i];
         else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) prefix = argv[++i];
         else if (!strcmp(argv[i], "--list-models")) list_models = 1;
@@ -2865,12 +2943,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (show_config) return print_config(config);
-    pthread_mutex_init(&coord.lock, NULL);
-    pthread_mutex_init(&coord.admission, NULL);
-    pthread_cond_init(&coord.admission_cond, NULL);
-    coord.conversation_fd = -1;
-    coord.owner_fd = -1;
-    if (load_config(config) != 0) return 1;
+    uint32_t supervisor_queue_limit = 2, supervisor_queue_wait_ms = 30000;
+    if (state_worker || check_config || gc_sessions) {
+        pthread_mutex_init(&coord.lock, NULL);
+        pthread_mutex_init(&coord.admission, NULL);
+        pthread_cond_init(&coord.admission_cond, NULL);
+        coord.conversation_fd = -1;
+        coord.owner_fd = -1;
+        if (load_config(config) != 0) return 1;
+    } else if (supervisor_config(config, &supervisor_queue_limit, &supervisor_queue_wait_ms)) {
+        return 1;
+    }
     if (check_config) {
         printf("configuration is valid: %s\n", config);
         return 0;
@@ -2884,6 +2967,37 @@ int main(int argc, char** argv) {
         EngineSweep sweep = {coord.root, gc_roots, ngc_roots, gc_remove, min_age_days};
         return engine_sweep(&sweep);
     }
+    char* serving_path = NULL;
+    if (!native_spec || !strcmp(native_spec, "default")) {
+        char why[256] = "";
+        char* root = settings_moirai_root(why, sizeof why);
+        if (root) {
+            Buf b = {0};
+            buf_printf(&b, "%s/run/moirai.sock", root);
+            serving_path = strdup(b.p);
+            buf_free(&b);
+            free(root);
+        } else {
+            fprintf(stderr, "moirai: %s\n", why);
+            return 1;
+        }
+    } else {
+        serving_path = expand(native_spec);
+    }
+    if (!serving_path) return 1;
+    if (!state_worker) {
+        char executable[PATH_MAX];
+        uint32_t executable_size = sizeof executable;
+        if (_NSGetExecutablePath(executable, &executable_size)) {
+            fprintf(stderr, "moirai: cannot locate the multicall executable\n");
+            free(serving_path);
+            return 1;
+        }
+        int result = gateway_supervise(executable, config, serving_path,
+                                       supervisor_queue_limit, supervisor_queue_wait_ms);
+        free(serving_path);
+        return result;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -2892,35 +3006,24 @@ int main(int argc, char** argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    {    /* the native protocol: the gateway's only interface */
-        char* path = NULL;
-        if (!native_spec || !strcmp(native_spec, "default")) {
-            char why[256] = "";
-            char* root = settings_moirai_root(why, sizeof why);
-            if (root) {
-                Buf b = {0};
-                buf_printf(&b, "%s/run/moirai.sock", root);
-                path = strdup(b.p);
-                buf_free(&b);
-                free(root);
-            } else {
-                fprintf(stderr, "moirai: %s\n", why);
-            }
-        } else {
-            path = expand(native_spec);
-        }
-        if (!path || native_start(path) != 0) {
-            fprintf(stderr, "moirai: cannot serve the native protocol\n");
-            return 1;
-        }
-        fprintf(stderr, "moirai: native protocol on %s\n", path);
-        free(path);
+    if (native_start(serving_path) != 0) {
+        fprintf(stderr, "moirai: cannot serve the state-worker protocol\n");
+        free(serving_path);
+        return 1;
     }
-    if (wake_enabled && !wake_scheduler_start(&wake_config, deliver_wake, NULL, &stop_requested))
+    WakeScheduler* wake = NULL;
+    if (wake_enabled && !(wake = wake_scheduler_start(&wake_config, deliver_wake, NULL, &stop_requested)))
         fprintf(stderr, "moirai: cannot start the wake-up scheduler\n");
 
-    while (!stop_requested) poll(NULL, 0, 500);
+    while (!stop_requested) {
+        GatewayIpc* shared = ipc_gateway();
+        if (shared && (shared->stop || !ipc_parent_alive())) break;
+        native_service(100);
+        coord_idle_tick(&coord);
+        wake_scheduler_poll(wake, (double)time(NULL));
+    }
     native_stop();
+    free(serving_path);
     {
         const char* open_conversation = coord_managed_id(&coord);
         char sid[SESSION_ID_LEN + 1];
@@ -2930,5 +3033,7 @@ int main(int argc, char** argv) {
         }
     }
     coord_close(&coord);
+    wake_scheduler_free(wake);
+    ipc_close();
     return 0;
 }

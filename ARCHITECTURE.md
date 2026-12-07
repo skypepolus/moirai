@@ -45,13 +45,17 @@ directly.
 - **C99 runtime gateway:** `src/main.c` owns configuration and the shared chat
   state machine, `src/coord.c` owns process/session lifecycle, `src/wire.c`
   handles the engine protocol, and `src/native.c` serves the native protocol.
-  It uses POSIX processes, pipes, polling, Unix sockets, and pthreads, plus
-  SQLite for native history search.
+  `moirai` is a multicall process supervisor: one public-socket process, one
+  state worker, and a `posix_spawn` client worker per exchange. Their
+  file-backed shared mapping carries queue state, events and approvals; SQLite
+  provides native history search.
 - **C99 proxy:** `src/proxy.c` is the installed HTTP server. It owns host/port
   binding, explicit managed and persisted stateless managed completion
   requests, the unmanaged fallback, OpenAI message/error shapes, streaming SSE,
   tools, CORS and bearer authentication. It connects to either gateway through
-  the native protocol.
+  the native protocol. A supervisor accepts HTTP and spawns a multicall client
+  worker for each connection; its transcript mapping is held in file-backed
+  shared memory and persisted as before.
 - **Python reference proxy:** `moirai/proxy.py` is the parity oracle for
   transcript normalization, mapping state and OpenAI response behavior.
 
@@ -80,8 +84,12 @@ operations through the proxy.
 3. In default `--stateless managed` mode, the proxy fingerprints completed
    transcript/reply pairs and either continues the matching managed
    conversation, seeds a new one with a compatible history, or falls back to an
-   unmanaged native turn. `--stateless unmanaged` always uses the unmanaged
-   path. The proxy keeps its mapping separately from the gateway.
+   unmanaged native turn. An exact miss may also use a unique, strict suffix of
+   the earlier canonical user-message hashes when a client truncated the
+   beginning of its transcript. Those bounded hashes are kept in private
+   per-conversation sidecar files beside the proxy mapping, not in gateway
+   state or in the fixed proxy SHM. `--stateless unmanaged` always uses the
+   unmanaged path. The proxy keeps its mapping separately from the gateway.
 4. The gateway validates the native frame, acquires bounded generation
    admission and conversation ownership, selects the configured model, and
    finds or creates the matching engine session. A changed model or transcript

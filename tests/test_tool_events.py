@@ -51,6 +51,15 @@ class Stream:
                 self.changed.wait(left)
             return list(self.events)
 
+    def wait_for_type(self, name, seconds=20):
+        deadline = time.time() + seconds
+        with self.changed:
+            while True:
+                found = [(kind, event) for kind, event in self.events if kind == name]
+                if found or time.time() >= deadline:
+                    return found
+                self.changed.wait(deadline - time.time())
+
     def close(self):
         self.exchange.close()
 
@@ -59,6 +68,100 @@ def shape(event):
     """An event without what differs between runs and gateways: the sequence, the clock, the conversation, the time taken."""
     kept = {key: value for key, value in event.items() if key not in ("sequence", "time", "conversation", "seconds")}
     return kept
+
+
+class LiveEventTests(unittest.TestCase):
+    def test_reasoning_arrives_while_the_model_is_still_generating(self):
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_REASONING_STAGE": "1"})
+            stream = Stream(fixture)
+            result = []
+            request = threading.Thread(
+                target=lambda: result.append(fixture.run({
+                    "model": "qwen", "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "think first"}],
+                })), daemon=True)
+            request.start()
+            try:
+                self.assertTrue(stream.subscribed, (implementation, stream.first))
+                deadline = time.monotonic() + 10
+                waiting = []
+                while not waiting and time.monotonic() < deadline:
+                    waiting = list((fixture.root / "sessions").glob("*/reasoning_waiting"))
+                    if not waiting:
+                        time.sleep(0.02)
+                self.assertTrue(waiting, (implementation, "the fake model did not reach its held reasoning"))
+                events = stream.wait_for_type("reasoning", seconds=2)
+                self.assertTrue(events, (implementation, "reasoning was buffered until the reply ended"))
+                self.assertTrue(request.is_alive(), (implementation, "the reply ended before the live event"))
+                self.assertIn("Plannin", events[0][1]["text"])
+            finally:
+                for waiting in (fixture.root / "sessions").glob("*/reasoning_waiting"):
+                    waiting.with_name("reasoning_release").touch()
+                request.join(timeout=10)
+                stream.close()
+                fixture.close()
+            self.assertEqual(result[0]["status"], 200, (implementation, result))
+
+    def test_client_owned_tool_calls_are_published_live(self):
+        call = ("<function=read_file>\n<parameter=path>\nREADME.md\n"
+                "</parameter>\n</function>")
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "parameters": {
+                "type": "object", "properties": {"path": {"type": "string"}},
+            },
+        }}]
+        outcomes = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([call])})
+            stream = Stream(fixture)
+            try:
+                self.assertTrue(stream.subscribed, (implementation, stream.first))
+                result = fixture.run({
+                    "model": "qwen", "moirai_session_id": "new", "tools": tools,
+                    "messages": [{"role": "user", "content": "read the file"}],
+                })
+                self.assertEqual(result["status"], 200, (implementation, result))
+                calls = stream.wait_for_type("tool_call", seconds=5)
+                self.assertEqual(len(calls), 1, (implementation, stream.events))
+                event = calls[0][1]
+                self.assertEqual((event["owner"], event["model"], event["tool"]),
+                                 ("client", "qwen", "read_file"))
+                self.assertEqual(json.loads(event["arguments"]), {"path": "README.md"})
+                self.assertNotIn("result", event)
+                outcomes.append(shape(event))
+            finally:
+                stream.close()
+                fixture.close()
+        self.assertEqual(*outcomes)
+
+    def test_non_qwen_client_owned_tool_calls_are_published_live(self):
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "parameters": {
+                "type": "object", "properties": {"path": {"type": "string"}},
+            },
+        }}]
+        outcomes = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
+            stream = Stream(fixture)
+            try:
+                result = fixture.run({
+                    "model": "granite", "moirai_session_id": "new", "tools": tools,
+                    "messages": [{"role": "user", "content": "read the file"}],
+                })
+                self.assertEqual(result["status"], 200, (implementation, result))
+                calls = stream.wait_for_type("tool_call", seconds=5)
+                self.assertEqual(len(calls), 1, (implementation, stream.events))
+                event = calls[0][1]
+                self.assertEqual((event["owner"], event["model"], event["tool"]),
+                                 ("client", "granite", "read_file"))
+                self.assertEqual(json.loads(event["arguments"]), {"path": "README.md"})
+                outcomes.append(shape(event))
+            finally:
+                stream.close()
+                fixture.close()
+        self.assertEqual(*outcomes)
 
 
 @unittest.skipUnless(importlib.util.find_spec("mcp"), "MCP dependencies required")

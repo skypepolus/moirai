@@ -1,48 +1,46 @@
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <netinet/in.h>
-#include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <CommonCrypto/CommonDigest.h>
 
 #include "buf.h"
+#include "ipc.h"
 #include "json.h"
+
+extern char** environ;
 
 #define MAX_REQUEST_BYTES (32u << 20)
 #define MAX_HEADER_BYTES (64u << 10)
 #define MAX_FRAME_BYTES (32u << 20)
 #define SESSION_ID_LEN 16
-
-typedef struct Known {
-    char key[65], conversation[SESSION_ID_LEN + 1];
-    int messages;
-    struct Known* next;
-} Known;
+#define USER_STATE_VERSION 1
+#define USER_HISTORY_LIMIT 128
 
 typedef struct {
     int enabled;
     int persist;
     char path[PATH_MAX];
+    char user_path[PATH_MAX];
     size_t limit;
-    Known* known;
-    char opened[SESSION_ID_LEN + 1];
-    int attempts;
-    char running[64][SESSION_ID_LEN + 1];
-    size_t n_running;
-    int warned;
 } Mapping;
 
 typedef struct {
@@ -53,18 +51,9 @@ typedef struct {
     char** allowed_origins;
     size_t n_origins;
     char* config_default_model;
-    pthread_mutex_t lock;
-    char* default_model;
-    int workers;
-    pthread_cond_t workers_done;
     Mapping mapping;
     int reasoning_field;
 } Proxy;
-
-typedef struct {
-    int fd;
-    Proxy* proxy;
-} Client;
 
 static volatile sig_atomic_t stopping;
 static int listener_global = -1;
@@ -76,7 +65,8 @@ static void usage(const char* program) {
             "          [--stateless managed|unmanaged] [--state FILE|off]\n"
             "          [--reasoning think|field]\n"
             "\nThe C proxy supports explicit moirai_session_id requests, stateless\n"
-            "managed transcript mapping, and stateless unmanaged requests.\n", program);
+            "managed transcript mapping (with FILE.users suffix state), and\n"
+            "stateless unmanaged requests.\n", program);
 }
 
 static int streq(const JVal* value, const char* wanted) {
@@ -155,26 +145,19 @@ static char* read_file(const char* path, size_t* size) {
     return data;
 }
 
-static void mapping_free(Proxy* proxy) {
-    Known* item = proxy->mapping.known;
-    while (item) {
-        Known* next = item->next;
-        free(item);
-        item = next;
-    }
-    proxy->mapping.known = NULL;
-}
-
 static int mapping_save_locked(Proxy* proxy) {
     Mapping* mapping = &proxy->mapping;
-    if (!mapping->enabled || !mapping->persist || !mapping->path[0]) return 0;
+    ProxyIpc* shared = ipc_proxy();
+    if (!mapping->enabled || !mapping->persist || !mapping->path[0] || !shared) return 0;
     Buf state = {0};
     buf_puts(&state, "{\"version\":1,\"opened\":");
-    if (mapping->opened[0]) json_put_str(&state, mapping->opened);
+    if (shared->opened[0]) json_put_str(&state, shared->opened);
     else buf_puts(&state, "null");
     buf_puts(&state, ",\"known\":[");
     int comma = 0;
-    for (Known* item = mapping->known; item; item = item->next) {
+    for (uint32_t index = 0; index < shared->known_count; index++) {
+        IpcProxyKnown* item = &shared->known[index];
+        if (!item->used) continue;
         if (comma) buf_putc(&state, ',');
         buf_putc(&state, '[');
         json_put_str(&state, item->key);
@@ -193,10 +176,10 @@ static int mapping_save_locked(Proxy* proxy) {
     if (ok && rename(temporary, mapping->path)) ok = 0;
     if (!ok) {
         unlink(temporary);
-        if (!mapping->warned) {
+        if (!shared->warned) {
             fprintf(stderr, "moirai-proxy: cannot keep its state in %s: %s\n",
                     mapping->path, strerror(errno));
-            mapping->warned = 1;
+            shared->warned = 1;
         }
     }
     buf_free(&state);
@@ -205,7 +188,8 @@ static int mapping_save_locked(Proxy* proxy) {
 
 static void mapping_load(Proxy* proxy) {
     Mapping* mapping = &proxy->mapping;
-    if (!mapping->enabled || !mapping->persist || !mapping->path[0]) return;
+    ProxyIpc* shared = ipc_proxy();
+    if (!mapping->enabled || !mapping->persist || !mapping->path[0] || !shared) return;
     size_t n;
     char* text = read_file(mapping->path, &n);
     if (!text) return;
@@ -219,9 +203,8 @@ static void mapping_load(Proxy* proxy) {
     const JVal* opened = json_get(state, "opened");
     if (opened && opened->type == J_STR && valid_session(opened->str) &&
         strcmp(opened->str, "new"))
-        snprintf(mapping->opened, sizeof mapping->opened, "%s", opened->str);
+        snprintf(shared->opened, sizeof shared->opened, "%s", opened->str);
     const JVal* known = json_get(state, "known");
-    size_t count = 0;
     for (size_t i = 0; known && known->type == J_ARR && i < known->count; i++) {
         const JVal* row = known->items[i];
         if (!row || row->type != J_ARR || row->count != 3) continue;
@@ -230,28 +213,15 @@ static void mapping_load(Proxy* proxy) {
             conversation->type != J_STR || !valid_session(conversation->str) ||
             !strcmp(conversation->str, "new") || !messages || messages->type != J_NUM ||
             messages->num < 0) continue;
-        Known* item = calloc(1, sizeof *item);
-        if (!item) break;
+        if (shared->known_count >= IPC_PROXY_MAPPINGS ||
+            shared->known_count >= mapping->limit) break;
+        IpcProxyKnown* item = &shared->known[shared->known_count];
+        memset(item, 0, sizeof *item);
+        item->used = 1;
         memcpy(item->key, key->str, 64);
         snprintf(item->conversation, sizeof item->conversation, "%s", conversation->str);
         item->messages = (int)messages->num;
-        Known** tail = &mapping->known;
-        while (*tail) tail = &(*tail)->next;
-        *tail = item;
-        count++;
-    }
-    while (count > mapping->limit && mapping->known) {
-        Known* at = mapping->known;
-        while (at->next && at->next->next) at = at->next;
-        Known* old = at->next;
-        if (!old) {
-            mapping->known = NULL;
-            free(at);
-        } else {
-            at->next = NULL;
-            free(old);
-        }
-        count--;
+        shared->known_count++;
     }
     json_free(state);
 }
@@ -398,77 +368,434 @@ static void fingerprint_key(const CC_SHA256_CTX* hash, char out[65]) {
     out[64] = 0;
 }
 
-static Known* mapping_pop(Proxy* proxy, const char* key) {
-    Known** link = &proxy->mapping.known;
-    while (*link) {
-        if (!strcmp((*link)->key, key)) {
-            Known* found = *link;
-            *link = found->next;
-            found->next = NULL;
+typedef struct {
+    size_t count;
+    char values[USER_HISTORY_LIMIT][65];
+} UserSequence;
+
+typedef struct {
+    char conversation[SESSION_ID_LEN + 1];
+    char model[256];
+    int messages;
+    UserSequence users;
+} UserRecord;
+
+static int user_warning_emitted;
+
+static void user_state_warning(const char* message) {
+    if (user_warning_emitted) return;
+    fprintf(stderr, "moirai-proxy: cannot use truncated-transcript state: %s\n", message);
+    user_warning_emitted = 1;
+}
+
+static int user_state_path(char out[PATH_MAX], const char* directory, const char* name) {
+    int written = snprintf(out, PATH_MAX, "%s/%s", directory, name);
+    return written > 0 && written < PATH_MAX ? 0 : -1;
+}
+
+static int ensure_user_directory(Proxy* proxy) {
+    Mapping* mapping = &proxy->mapping;
+    if (!mapping->enabled || !mapping->persist || !mapping->user_path[0]) return -1;
+    if (mkdir(mapping->user_path, 0700) && errno != EEXIST) return -1;
+    struct stat info;
+    if (lstat(mapping->user_path, &info) ||
+        !S_ISDIR(info.st_mode) || info.st_uid != getuid() ||
+        (info.st_mode & 077)) return -1;
+    return 0;
+}
+
+static int user_lock(const char* path, int operation) {
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (fchmod(fd, 0600)) {
+        close(fd);
+        return -1;
+    }
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != getuid() ||
+        (info.st_mode & 077)) {
+        close(fd);
+        errno = EACCES;
+        return -1;
+    }
+    while (flock(fd, operation)) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static void user_unlock(int fd) {
+    if (fd >= 0) close(fd);
+}
+
+static int user_fingerprint(const JVal* message, char out[65]) {
+    if (!streq(json_get(message, "role"), "user")) return 0;
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    feed_native_message(&hash, message);
+    fingerprint_key(&hash, out);
+    return 1;
+}
+
+static void user_sequence_append(UserSequence* sequence, const char* value) {
+    if (sequence->count == USER_HISTORY_LIMIT) {
+        memmove(&sequence->values[0], &sequence->values[1],
+                (USER_HISTORY_LIMIT - 1) * sizeof sequence->values[0]);
+        sequence->count--;
+    }
+    snprintf(sequence->values[sequence->count++], 65, "%s", value);
+}
+
+static void user_sequence_from_history(const JVal* history, UserSequence* sequence) {
+    memset(sequence, 0, sizeof *sequence);
+    for (size_t i = 0; history && history->type == J_ARR && i < history->count; i++) {
+        char value[65];
+        if (user_fingerprint(history->items[i], value))
+            user_sequence_append(sequence, value);
+    }
+}
+
+static int user_record_read(const char* path, const char* conversation, UserRecord* out) {
+    struct stat info;
+    if (lstat(path, &info)) return 0;
+    if (!S_ISREG(info.st_mode) || info.st_uid != getuid() || (info.st_mode & 077)) {
+        errno = EACCES;
+        return -1;
+    }
+    size_t length;
+    char* text = read_file(path, &length);
+    if (!text) return 0;
+    JVal* record = json_parse(text, length);
+    free(text);
+    const JVal* version = json_get(record, "version");
+    const JVal* stored_conversation = json_get(record, "conversation");
+    const JVal* model = json_get(record, "model");
+    const JVal* messages = json_get(record, "messages");
+    const JVal* users = json_get(record, "users");
+    int valid = record && version && version->type == J_NUM &&
+        version->num == USER_STATE_VERSION &&
+        streq(stored_conversation, conversation) &&
+        model && model->type == J_STR && model->len < sizeof out->model &&
+        messages && messages->type == J_NUM && messages->num >= 0 &&
+        messages->num <= INT_MAX && messages->num == (int)messages->num &&
+        users && users->type == J_ARR && users->count <= USER_HISTORY_LIMIT;
+    if (valid) {
+        memset(out, 0, sizeof *out);
+        snprintf(out->conversation, sizeof out->conversation, "%s", conversation);
+        snprintf(out->model, sizeof out->model, "%.*s", (int)model->len, model->str);
+        out->messages = (int)messages->num;
+        for (size_t i = 0; i < users->count; i++) {
+            const JVal* item = users->items[i];
+            if (!item || item->type != J_STR || !valid_hex_key(item->str, item->len)) {
+                valid = 0;
+                break;
+            }
+            memcpy(out->users.values[i], item->str, 64);
+            out->users.values[i][64] = 0;
+        }
+        out->users.count = users->count;
+    }
+    json_free(record);
+    return valid ? 1 : -1;
+}
+
+static int user_sequence_suffix(const UserRecord* record, const UserSequence* wanted) {
+    if (!wanted->count || wanted->count >= record->users.count) return 0;
+    for (size_t i = 0; i < wanted->count; i++) {
+        size_t stored = record->users.count - wanted->count + i;
+        if (strcmp(record->users.values[stored], wanted->values[i])) return 0;
+    }
+    return 1;
+}
+
+static int user_record_load(Proxy* proxy, const char* conversation, UserRecord* out) {
+    if (!proxy->mapping.user_path[0]) return 0;
+    if (ensure_user_directory(proxy)) {
+        user_state_warning(strerror(errno));
+        return 0;
+    }
+    char global[PATH_MAX], session_path[PATH_MAX], session_lock[PATH_MAX], session_record[PATH_MAX];
+    if (user_state_path(global, proxy->mapping.user_path, ".lock") ||
+        user_state_path(session_path, proxy->mapping.user_path, conversation) ||
+        snprintf(session_lock, sizeof session_lock, "%s.lock", session_path) >= (int)sizeof session_lock ||
+        snprintf(session_record, sizeof session_record, "%s.json", session_path) >= (int)sizeof session_record)
+        return 0;
+    int global_fd = user_lock(global, LOCK_SH);
+    if (global_fd < 0) {
+        user_state_warning(strerror(errno));
+        return 0;
+    }
+    int session_fd = user_lock(session_lock, LOCK_SH);
+    if (session_fd < 0) {
+        user_state_warning(strerror(errno));
+        user_unlock(global_fd);
+        return 0;
+    }
+    int result = user_record_read(session_record, conversation, out);
+    user_unlock(session_fd);
+    user_unlock(global_fd);
+    if (result < 0) user_state_warning("an invalid user-history record was ignored");
+    return result > 0;
+}
+
+static int user_record_suffix(Proxy* proxy, const JVal* history, const char* model, UserRecord* out) {
+    UserSequence wanted;
+    user_sequence_from_history(history, &wanted);
+    if (!wanted.count || !proxy->mapping.user_path[0]) return 0;
+    if (ensure_user_directory(proxy)) {
+        user_state_warning(strerror(errno));
+        return 0;
+    }
+    char global[PATH_MAX];
+    if (user_state_path(global, proxy->mapping.user_path, ".lock")) return 0;
+    int global_fd = user_lock(global, LOCK_EX);
+    if (global_fd < 0) {
+        user_state_warning(strerror(errno));
+        return 0;
+    }
+    DIR* directory = opendir(proxy->mapping.user_path);
+    if (!directory) {
+        user_state_warning(strerror(errno));
+        user_unlock(global_fd);
+        return 0;
+    }
+    int matches = 0;
+    for (struct dirent* entry = readdir(directory); entry; entry = readdir(directory)) {
+        size_t name_n = strlen(entry->d_name);
+        if (name_n != SESSION_ID_LEN + 5 || strcmp(entry->d_name + SESSION_ID_LEN, ".json"))
+            continue;
+        char conversation[SESSION_ID_LEN + 1];
+        memcpy(conversation, entry->d_name, SESSION_ID_LEN);
+        conversation[SESSION_ID_LEN] = 0;
+        if (!valid_session(conversation) || !strcmp(conversation, "new"))
+            continue;
+        char session_path[PATH_MAX], session_lock[PATH_MAX], session_record[PATH_MAX];
+        if (user_state_path(session_path, proxy->mapping.user_path, conversation) ||
+            snprintf(session_lock, sizeof session_lock, "%s.lock", session_path) >= (int)sizeof session_lock ||
+            snprintf(session_record, sizeof session_record, "%s.json", session_path) >= (int)sizeof session_record)
+            continue;
+        int session_fd = user_lock(session_lock, LOCK_SH);
+        if (session_fd < 0) {
+            user_state_warning(strerror(errno));
+            continue;
+        }
+        UserRecord current;
+        memset(&current, 0, sizeof current);
+        int result = user_record_read(session_record, conversation, &current);
+        user_unlock(session_fd);
+        if (result < 0) {
+            user_state_warning("an invalid user-history record was ignored");
+            continue;
+        }
+        if (result > 0 && !strcmp(current.model, model) && user_sequence_suffix(&current, &wanted)) {
+            if (++matches > 1) break;
+            *out = current;
+        }
+    }
+    closedir(directory);
+    user_unlock(global_fd);
+    return matches == 1;
+}
+
+static void user_records_prune(Proxy* proxy) {
+    char global[PATH_MAX];
+    if (user_state_path(global, proxy->mapping.user_path, ".lock")) return;
+    int fd = user_lock(global, LOCK_EX);
+    if (fd < 0) return;
+    size_t count = 0;
+    for (;;) {
+        DIR* directory = opendir(proxy->mapping.user_path);
+        if (!directory) break;
+        char oldest[PATH_MAX] = "";
+        struct timespec oldest_time = {0, 0};
+        count = 0;
+        for (struct dirent* entry = readdir(directory); entry; entry = readdir(directory)) {
+            size_t name_n = strlen(entry->d_name);
+            if (name_n != SESSION_ID_LEN + 5 || strcmp(entry->d_name + SESSION_ID_LEN, ".json"))
+                continue;
+            char path[PATH_MAX];
+            if (user_state_path(path, proxy->mapping.user_path, entry->d_name)) continue;
+            struct stat info;
+            if (lstat(path, &info)) continue;
+            count++;
+            if (!oldest[0] || info.st_mtimespec.tv_sec < oldest_time.tv_sec ||
+                (info.st_mtimespec.tv_sec == oldest_time.tv_sec &&
+                 info.st_mtimespec.tv_nsec < oldest_time.tv_nsec)) {
+                snprintf(oldest, sizeof oldest, "%s", path);
+                oldest_time = info.st_mtimespec;
+            }
+        }
+        closedir(directory);
+        if (count <= proxy->mapping.limit || !oldest[0]) break;
+        char lock[PATH_MAX];
+        size_t oldest_n = strlen(oldest);
+        if (oldest_n < 5 || snprintf(lock, sizeof lock, "%.*s.lock",
+                                    (int)(oldest_n - 5), oldest) >= (int)sizeof lock) break;
+        if (unlink(oldest) && errno != ENOENT) break;
+        if (unlink(lock) && errno != ENOENT) break;
+    }
+    user_unlock(fd);
+}
+
+static int user_record_save(Proxy* proxy, const char* model, const char* conversation,
+                            int messages, const UserSequence* users) {
+    if (ensure_user_directory(proxy)) return -1;
+    char global[PATH_MAX], session_path[PATH_MAX], session_lock[PATH_MAX], record[PATH_MAX], temporary[PATH_MAX];
+    if (user_state_path(global, proxy->mapping.user_path, ".lock") ||
+        user_state_path(session_path, proxy->mapping.user_path, conversation) ||
+        snprintf(session_lock, sizeof session_lock, "%s.lock", session_path) >= (int)sizeof session_lock ||
+        snprintf(record, sizeof record, "%s.json", session_path) >= (int)sizeof record ||
+        snprintf(temporary, sizeof temporary, "%s.%ld.tmp", session_path, (long)getpid()) >= (int)sizeof temporary)
+        return -1;
+    int global_fd = user_lock(global, LOCK_SH);
+    if (global_fd < 0) return -1;
+    int session_fd = user_lock(session_lock, LOCK_EX);
+    if (session_fd < 0) {
+        user_unlock(global_fd);
+        return -1;
+    }
+    UserRecord old;
+    memset(&old, 0, sizeof old);
+    int old_result = user_record_read(record, conversation, &old);
+    if (old_result < 0) user_state_warning("an invalid user-history record was replaced");
+    if (old_result > 0 && old.messages > messages) {
+        user_unlock(session_fd);
+        user_unlock(global_fd);
+        return 0;
+    }
+    int created = old_result == 0;
+    Buf json = {0};
+    buf_puts(&json, "{\"version\":1,\"conversation\":");
+    json_put_str(&json, conversation);
+    buf_puts(&json, ",\"model\":");
+    json_put_str(&json, model);
+    buf_printf(&json, ",\"messages\":%d,\"users\":[", messages);
+    for (size_t i = 0; i < users->count; i++) {
+        if (i) buf_putc(&json, ',');
+        json_put_string(&json, users->values[i], 64);
+    }
+    buf_puts(&json, "]}");
+    unlink(temporary);
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int okay = fd >= 0 && fchmod(fd, 0600) == 0 &&
+        write_all(fd, json.p, json.n) == 0 && fsync(fd) == 0;
+    if (fd >= 0 && close(fd)) okay = 0;
+    if (okay && rename(temporary, record)) okay = 0;
+    if (okay) {
+        int directory = open(proxy->mapping.user_path, O_RDONLY);
+        if (directory >= 0) {
+            if (fsync(directory)) okay = 0;
+            close(directory);
+        }
+    } else {
+        unlink(temporary);
+    }
+    buf_free(&json);
+    user_unlock(session_fd);
+    user_unlock(global_fd);
+    if (!okay) return -1;
+    if (created) user_records_prune(proxy);
+    return 0;
+}
+
+static IpcProxyKnown* mapping_pop(Proxy* proxy, const char* key) {
+    (void)proxy;
+    ProxyIpc* shared = ipc_proxy();
+    if (!shared) return NULL;
+    for (uint32_t i = 0; i < shared->known_count; i++) {
+        if (shared->known[i].used && !strcmp(shared->known[i].key, key)) {
+            IpcProxyKnown* found = malloc(sizeof *found);
+            if (!found) return NULL;
+            *found = shared->known[i];
+            if (i + 1 < shared->known_count)
+                memmove(&shared->known[i], &shared->known[i + 1],
+                        (shared->known_count - i - 1) * sizeof shared->known[0]);
+            shared->known_count--;
+            memset(&shared->known[shared->known_count], 0, sizeof shared->known[0]);
             return found;
         }
-
-        link = &(*link)->next;
     }
     return NULL;
 }
 
 static int mapping_running_locked(Proxy* proxy, const char* conversation) {
-    for (size_t i = 0; i < proxy->mapping.n_running; i++)
-        if (!strcmp(proxy->mapping.running[i], conversation)) return 1;
+    (void)proxy;
+    ProxyIpc* shared = ipc_proxy();
+    if (!shared) return 0;
+    for (size_t i = 0; i < shared->n_running; i++)
+        if (!strcmp(shared->running[i], conversation)) return 1;
     return 0;
 }
 
 static int mapping_generating(Proxy* proxy) {
-    pthread_mutex_lock(&proxy->lock);
-    int result = proxy->mapping.attempts > 1;
-    pthread_mutex_unlock(&proxy->lock);
+    (void)proxy;
+    if (ipc_lock()) return 0;
+    ProxyIpc* shared = ipc_proxy();
+    int result = shared && shared->attempts > 1;
+    ipc_unlock();
     return result;
 }
 
 static void mapping_started(Proxy* proxy, const char* conversation) {
-    pthread_mutex_lock(&proxy->lock);
-    Mapping* mapping = &proxy->mapping;
-    int changed = strcmp(mapping->opened, conversation);
-    snprintf(mapping->opened, sizeof mapping->opened, "%s", conversation);
+    if (ipc_lock()) return;
+    ProxyIpc* shared = ipc_proxy();
+    int changed = shared && strcmp(shared->opened, conversation);
+    if (!shared) {
+        ipc_unlock();
+        return;
+    }
+    snprintf(shared->opened, sizeof shared->opened, "%s", conversation);
     if (!mapping_running_locked(proxy, conversation) &&
-        mapping->n_running < sizeof mapping->running / sizeof mapping->running[0]) {
-        snprintf(mapping->running[mapping->n_running], sizeof mapping->running[0], "%s", conversation);
-        mapping->n_running++;
+        shared->n_running < IPC_PROXY_RUNNING) {
+        snprintf(shared->running[shared->n_running],
+                 sizeof shared->running[0], "%s", conversation);
+        shared->n_running++;
     }
     if (changed) mapping_save_locked(proxy);
-    pthread_mutex_unlock(&proxy->lock);
+    ipc_unlock();
 }
 
 static void mapping_finished(Proxy* proxy, const char* conversation) {
-    pthread_mutex_lock(&proxy->lock);
-    Mapping* mapping = &proxy->mapping;
+    (void)proxy;
+    if (ipc_lock()) return;
+    ProxyIpc* shared = ipc_proxy();
+    if (!shared) {
+        ipc_unlock();
+        return;
+    }
     if (conversation && *conversation) {
-        for (size_t i = 0; i < mapping->n_running; i++) {
-            if (!strcmp(mapping->running[i], conversation)) {
-                strcpy(mapping->running[i], mapping->running[mapping->n_running - 1]);
-                mapping->n_running--;
+        for (size_t i = 0; i < shared->n_running; i++) {
+            if (!strcmp(shared->running[i], conversation)) {
+                strcpy(shared->running[i], shared->running[shared->n_running - 1]);
+                shared->n_running--;
                 break;
             }
         }
     }
-    if (mapping->attempts) mapping->attempts--;
-    pthread_mutex_unlock(&proxy->lock);
+    if (shared->attempts) shared->attempts--;
+    ipc_unlock();
 }
 
 static char* mapping_prepare(Proxy* proxy, const char* target) {
-    pthread_mutex_lock(&proxy->lock);
-    Mapping* mapping = &proxy->mapping;
-    mapping->attempts++;
+    if (ipc_lock()) return NULL;
+    ProxyIpc* shared = ipc_proxy();
+    if (!shared) {
+        ipc_unlock();
+        return NULL;
+    }
+    shared->attempts++;
     char* previous = NULL;
-    if (mapping->opened[0] &&
-        (!target || strcmp(mapping->opened, target)) &&
-        !mapping_running_locked(proxy, mapping->opened)) {
-        previous = str_dup_n(mapping->opened, strlen(mapping->opened));
-        mapping->opened[0] = 0;
+    if (shared->opened[0] &&
+        (!target || strcmp(shared->opened, target)) &&
+        !mapping_running_locked(proxy, shared->opened)) {
+        previous = str_dup_n(shared->opened, strlen(shared->opened));
+        shared->opened[0] = 0;
         mapping_save_locked(proxy);
     }
-    pthread_mutex_unlock(&proxy->lock);
+    ipc_unlock();
     if (previous) {
         Buf request = {0};
         buf_puts(&request, "{\"v\":1,\"op\":\"conversation.release\",\"id\":");
@@ -484,26 +811,22 @@ static char* mapping_prepare(Proxy* proxy, const char* target) {
 }
 
 static void mapping_remember(Proxy* proxy, const char* key, const char* conversation, int messages) {
-    Known* old = mapping_pop(proxy, key);
-    Known* item = old ? old : calloc(1, sizeof *item);
-    if (!item) return;
+    ProxyIpc* shared = ipc_proxy();
+    if (!shared) return;
+    free(mapping_pop(proxy, key));
+    if (shared->known_count >= IPC_PROXY_MAPPINGS ||
+        shared->known_count >= proxy->mapping.limit) {
+        shared->known_count = shared->known_count ? shared->known_count - 1 : 0;
+        if (shared->known_count)
+            memmove(&shared->known[0], &shared->known[1],
+                    shared->known_count * sizeof shared->known[0]);
+    }
+    IpcProxyKnown* item = &shared->known[shared->known_count++];
+    memset(item, 0, sizeof *item);
+    item->used = 1;
     snprintf(item->key, sizeof item->key, "%s", key);
     snprintf(item->conversation, sizeof item->conversation, "%s", conversation);
     item->messages = messages;
-    item->next = NULL;
-    Known** last = &proxy->mapping.known;
-    size_t count = 1;
-    while (*last) {
-        last = &(*last)->next;
-        count++;
-    }
-    *last = item;
-    while (count > proxy->mapping.limit && proxy->mapping.known) {
-        Known* oldest = proxy->mapping.known;
-        proxy->mapping.known = oldest->next;
-        free(oldest);
-        count--;
-    }
     mapping_save_locked(proxy);
 }
 
@@ -696,6 +1019,31 @@ static void turn_with_conversation(Buf* out, const JVal* request, const char* co
     buf_putc(out, '}');
 }
 
+static int slash_command_content(const JVal* content) {
+    size_t offset = 0;
+    if (!content) return 0;
+    if (content->type == J_STR) {
+        if (content->len < 2 || content->str[0] != '/') return 0;
+        for (size_t i = 1; i < content->len; i++)
+            if (!isprint((unsigned char)content->str[i])) return 0;
+        return 1;
+    }
+    if (content->type != J_ARR) return 0;
+    for (size_t i = 0; i < content->count; i++) {
+        const JVal* part = content->items[i];
+        if (!part || part->type != J_OBJ || !streq(json_get(part, "type"), "text"))
+            return 0;
+        const JVal* text = json_get(part, "text");
+        if (!text || text->type != J_STR) return 0;
+        for (size_t j = 0; j < text->len; j++) {
+            unsigned char byte = (unsigned char)text->str[j];
+            if (offset == 0 && byte != '/') return 0;
+            if (offset && !isprint(byte)) return 0;
+            offset++;
+        }
+    }
+    return offset > 1;
+}
 
 static int native_turn(Buf* out, const JVal* body, int* managed) {
     const JVal* messages = json_get(body, "messages");
@@ -874,17 +1222,27 @@ static JVal* native_unary(Proxy* proxy, const char* request) {
 }
 
 static const char* proxy_default_model(Proxy* proxy) {
-    pthread_mutex_lock(&proxy->lock);
-    if (!proxy->default_model) {
+    ProxyIpc* shared = ipc_proxy();
+    if (!shared) return proxy->config_default_model;
+    if (ipc_lock()) return proxy->config_default_model;
+    if (!shared->default_model[0]) {
         JVal* models = native_unary(proxy, "{\"v\":1,\"op\":\"models\"}");
         const JVal* value = json_get(models, "default");
-        if (value && value->type == J_STR)
-            proxy->default_model = str_dup_n(value->str, value->len);
+        if (value && value->type == J_STR && value->len < sizeof shared->default_model)
+            snprintf(shared->default_model, sizeof shared->default_model, "%.*s",
+                     (int)value->len, value->str);
         json_free(models);
     }
-    const char* result = proxy->default_model ? proxy->default_model : proxy->config_default_model;
-    pthread_mutex_unlock(&proxy->lock);
-    return result;
+    const char* result = shared->default_model[0] ? shared->default_model :
+        proxy->config_default_model;
+    size_t length = result ? strlen(result) : 0;
+    char* copy = result ? str_dup_n(result, length) : NULL;
+    ipc_unlock();
+    if (copy) {
+        free(proxy->config_default_model);
+        proxy->config_default_model = copy;
+    }
+    return proxy->config_default_model;
 }
 
 static void response_headers(int fd, int status, const char* content_type, const char* origin,
@@ -1099,6 +1457,13 @@ static void stream_raw(int fd, const char* json) {
     buf_free(&out);
 }
 
+static void response_unknown_command(int fd, const char* origin, Proxy* proxy) {
+    static const char body[] =
+        "{\"error\":{\"message\":\"unknown command; slash-prefixed prompts are only commands in moirai-chat\","
+        "\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"unknown_command\"}}";
+    response_text_json(fd, 400, body, origin, proxy, NULL);
+}
+
 static int collect_chat(int fd, Proxy* proxy, const JVal* body, int stream,
                         const char* origin) {
     Buf request = {0}, current = {0};
@@ -1114,16 +1479,29 @@ static int collect_chat(int fd, Proxy* proxy, const JVal* body, int stream,
         buf_free(&request);
         return 0;
     }
+    const JVal* input = json_get(request_json, "input");
+    if (streq(json_get(input, "role"), "user") &&
+        slash_command_content(json_get(input, "content"))) {
+        response_unknown_command(fd, origin, proxy);
+        json_free(request_json);
+        buf_free(&request);
+        return 0;
+    }
     const JVal* model_value = json_get(body, "model");
     const char* model = model_value && model_value->type == J_STR ?
         model_value->str : proxy_default_model(proxy);
     if (!model) model = "unknown";
     Mapping* mapping = &proxy->mapping;
-    Known* found = NULL;
+    IpcProxyKnown* found = NULL;
     CC_SHA256_CTX base_hash;
     int mapped = mapping->enabled && !managed;
     const JVal* history = json_get(request_json, "history");
-    const JVal* input = json_get(request_json, "input");
+    int tool_results = input && streq(json_get(input, "role"), "tool_results");
+    UserSequence history_users;
+    user_sequence_from_history(history, &history_users);
+    UserRecord continued_record;
+    memset(&continued_record, 0, sizeof continued_record);
+    int continued = 0;
     char session_prefix[65] = {0};
     if (mapped) {
         CC_SHA256_Init(&base_hash);
@@ -1135,12 +1513,29 @@ static int collect_chat(int fd, Proxy* proxy, const JVal* body, int stream,
         for (size_t i = 0; history && history->type == J_ARR && i < history->count; i++)
             feed_native_message(&base_hash, history->items[i]);
         fingerprint_key(&base_hash, session_prefix);
-        pthread_mutex_lock(&proxy->lock);
+        ipc_lock();
         found = mapping_pop(proxy, session_prefix);
         if (found) mapping_save_locked(proxy);
-        pthread_mutex_unlock(&proxy->lock);
+        ipc_unlock();
+        if (found) {
+            UserRecord stored;
+            if (user_record_load(proxy, found->conversation, &stored) &&
+                !strcmp(stored.model, model) && stored.messages == found->messages) {
+                continued_record = stored;
+                continued = 1;
+            }
+        } else if (!tool_results && history_users.count &&
+                   user_record_suffix(proxy, history, model, &continued_record)) {
+            found = calloc(1, sizeof *found);
+            if (found) {
+                found->used = 1;
+                snprintf(found->conversation, sizeof found->conversation, "%s",
+                         continued_record.conversation);
+                found->messages = continued_record.messages;
+                continued = 1;
+            }
+        }
     }
-    int tool_results = input && streq(json_get(input, "role"), "tool_results");
     int attempt = 0;
     int total_attempts = mapped
         ? (found ? (tool_results ? 2 : 3) : (tool_results ? 1 : 2))
@@ -1384,6 +1779,52 @@ try_attempt:
         native = -1;
     }
     if (calls.p) buf_putc(&calls, ']');
+    if (mapped && completed && session[0]) {
+        CC_SHA256_CTX final_hash = base_hash;
+        if (input && input->type == J_OBJ) {
+            const JVal* input_role = json_get(input, "role");
+            if (streq(input_role, "tool_results")) {
+                const JVal* results = json_get(input, "results");
+                for (size_t i = 0; results && results->type == J_ARR && i < results->count; i++) {
+                    Buf tool = {0};
+                    buf_puts(&tool, "{\"role\":\"tool\",\"call\":");
+                    json_put_value(&tool, json_get(results->items[i], "call"));
+                    buf_puts(&tool, ",\"content\":");
+                    json_put_value(&tool, json_get(results->items[i], "content"));
+                    buf_putc(&tool, '}');
+                    JVal* msg = json_parse(tool.p, tool.n);
+                    if (msg) feed_native_message(&final_hash, msg);
+                    json_free(msg);
+                    buf_free(&tool);
+                }
+            } else {
+                feed_native_message(&final_hash, input);
+            }
+        }
+        Buf final_content = {0};
+        if (!proxy->reasoning_field) {
+            buf_put(&final_content, reasoning.p, reasoning.n);
+            if (reasoning.n && content.n) buf_puts(&final_content, "</think>\n\n");
+        }
+        buf_put(&final_content, content.p, content.n);
+        feed_openai_assistant(&final_hash, final_content.p ? final_content.p : "",
+                              final_content.n, &calls);
+        buf_free(&final_content);
+        char key[65];
+        fingerprint_key(&final_hash, key);
+        ipc_lock();
+        mapping_remember(proxy, key, session, end_messages);
+        ipc_unlock();
+        UserSequence final_users;
+        if (continued && !strcmp(continued_record.conversation, session))
+            final_users = continued_record.users;
+        else
+            final_users = history_users;
+        char user[65];
+        if (user_fingerprint(input, user)) user_sequence_append(&final_users, user);
+        if (user_record_save(proxy, model, session, end_messages, &final_users))
+            user_state_warning(strerror(errno));
+    }
     if (stream) {
         write_all(fd, "data: [DONE]\n\n", 13);
     }
@@ -1432,43 +1873,6 @@ try_attempt:
         buf_free(&headers);
         buf_free(&final_content);
         buf_free(&body);
-    }
-    if (mapped && completed && session[0]) {
-        CC_SHA256_CTX final_hash = base_hash;
-        if (input && input->type == J_OBJ) {
-            const JVal* input_role = json_get(input, "role");
-            if (streq(input_role, "tool_results")) {
-                const JVal* results = json_get(input, "results");
-                for (size_t i = 0; results && results->type == J_ARR && i < results->count; i++) {
-                    Buf tool = {0};
-                    buf_puts(&tool, "{\"role\":\"tool\",\"call\":");
-                    json_put_value(&tool, json_get(results->items[i], "call"));
-                    buf_puts(&tool, ",\"content\":");
-                    json_put_value(&tool, json_get(results->items[i], "content"));
-                    buf_putc(&tool, '}');
-                    JVal* msg = json_parse(tool.p, tool.n);
-                    if (msg) feed_native_message(&final_hash, msg);
-                    json_free(msg);
-                    buf_free(&tool);
-                }
-            } else {
-                feed_native_message(&final_hash, input);
-            }
-        }
-        Buf final_content = {0};
-        if (!proxy->reasoning_field) {
-            buf_put(&final_content, reasoning.p, reasoning.n);
-            if (reasoning.n && content.n) buf_puts(&final_content, "</think>\n\n");
-        }
-        buf_put(&final_content, content.p, content.n);
-        feed_openai_assistant(&final_hash, final_content.p ? final_content.p : "",
-                              final_content.n, &calls);
-        buf_free(&final_content);
-        char key[65];
-        fingerprint_key(&final_hash, key);
-        pthread_mutex_lock(&proxy->lock);
-        mapping_remember(proxy, key, session, end_messages);
-        pthread_mutex_unlock(&proxy->lock);
     }
     mapping_finished(proxy, session);
     buf_free(&content);
@@ -1594,11 +1998,7 @@ static const char* read_failure_reason(int error) {
     return "read_error";
 }
 
-static void* handle_client(void* opaque) {
-    Client* client = opaque;
-    int fd = client->fd;
-    Proxy* proxy = client->proxy;
-    free(client);
+static int handle_client(int fd, Proxy* proxy) {
     Buf input = {0};
     Buf headers = {0};
     Buf body = {0};
@@ -1763,11 +2163,7 @@ done:
     buf_free(&body);
     buf_free(&input);
     close(fd);
-    pthread_mutex_lock(&proxy->lock);
-    proxy->workers--;
-    if (!proxy->workers) pthread_cond_broadcast(&proxy->workers_done);
-    pthread_mutex_unlock(&proxy->lock);
-    return NULL;
+    return 0;
 }
 
 static void signal_stop(int sig) {
@@ -1849,7 +2245,50 @@ static int load_config(Proxy* proxy, const char* path) {
     return 0;
 }
 
+static int spawn_client(const char* executable, const char* ipc_path, int fd,
+                        int argc, char** argv, pid_t* pid) {
+    char** arguments = calloc((size_t)argc + 3, sizeof *arguments);
+    if (!arguments) return -1;
+    arguments[0] = "er-proxy-client";
+    arguments[1] = "__moirai-proxy-client";
+    arguments[2] = (char*)ipc_path;
+    for (int i = 1; i < argc; i++) arguments[i + 2] = argv[i];
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    int rc = posix_spawn_file_actions_init(&actions);
+    if (!rc) rc = posix_spawnattr_init(&attributes);
+    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fd, 3);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions, 3);
+    if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO);
+    if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO);
+    if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+#pragma clang diagnostic pop
+    if (!rc && fd != 3) rc = posix_spawn_file_actions_addclose(&actions, fd);
+    if (!rc) rc = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (!rc) rc = posix_spawn(pid, executable, &actions, &attributes, arguments, environ);
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    free(arguments);
+    if (rc) {
+        errno = rc;
+        return -1;
+    }
+    return 0;
+}
+
+static void free_proxy(Proxy* proxy) {
+    free(proxy->auth_token_env);
+    free(proxy->config_default_model);
+    for (size_t i = 0; i < proxy->n_origins; i++) free(proxy->allowed_origins[i]);
+    free(proxy->allowed_origins);
+}
+
 int main(int argc, char** argv) {
+    int worker = argc >= 3 && !strcmp(argv[1], "__moirai-proxy-client");
+    const char* ipc_path = worker ? argv[2] : NULL;
+    int argument_start = worker ? 3 : 1;
     Proxy proxy;
     memset(&proxy, 0, sizeof proxy);
     strcpy(proxy.host, "127.0.0.1");
@@ -1857,20 +2296,18 @@ int main(int argc, char** argv) {
     proxy.mapping.enabled = 1;
     proxy.mapping.persist = 1;
     proxy.mapping.limit = 1024;
-    pthread_mutex_init(&proxy.lock, NULL);
-    pthread_cond_init(&proxy.workers_done, NULL);
     char* path = default_socket_path();
     snprintf(proxy.socket_path, sizeof proxy.socket_path, "%s", path);
     free(path);
     const char* config = NULL;
     int explicit_origins = 0;
-    for (int i = 1; i < argc; i++)
+    for (int i = argument_start; i < argc; i++)
         if (!strcmp(argv[i], "--config") && i + 1 < argc) config = argv[++i];
     if (config && load_config(&proxy, config)) {
         fprintf(stderr, "moirai-proxy: cannot read configuration %s\n", config);
         return 1;
     }
-    for (int i = 1; i < argc; i++) {
+    for (int i = argument_start; i < argc; i++) {
         if (!strcmp(argv[i], "--socket") && i + 1 < argc) snprintf(proxy.socket_path, sizeof proxy.socket_path, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) snprintf(proxy.host, sizeof proxy.host, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) proxy.port = atoi(argv[++i]);
@@ -1927,14 +2364,38 @@ int main(int argc, char** argv) {
             snprintf(proxy.mapping.path, sizeof proxy.mapping.path, "%.*s/proxy-mapping.json",
                      (int)(slash - proxy.socket_path), proxy.socket_path);
     }
-    mapping_load(&proxy);
+    if (proxy.mapping.enabled && proxy.mapping.persist && proxy.mapping.path[0] &&
+        snprintf(proxy.mapping.user_path, sizeof proxy.mapping.user_path, "%s.users",
+                 proxy.mapping.path) >= (int)sizeof proxy.mapping.user_path) {
+        fprintf(stderr, "moirai-proxy: truncated-transcript state path is too long\n");
+        free_proxy(&proxy);
+        return 2;
+    }
     int non_loopback = strcmp(proxy.host, "127.0.0.1") && strcmp(proxy.host, "::1") &&
                        strcmp(proxy.host, "localhost");
     if (non_loopback && (!proxy.auth_token_env || !proxy.n_origins)) {
         fprintf(stderr, "moirai-proxy: a non-loopback host requires an auth token and allowed origins\n");
         return 2;
     }
-
+    if (worker) {
+        if (ipc_proxy_open(ipc_path)) {
+            fprintf(stderr, "moirai-proxy: cannot attach shared state %s\n", ipc_path);
+            free_proxy(&proxy);
+            return 1;
+        }
+        int result = handle_client(3, &proxy);
+        ipc_close();
+        free_proxy(&proxy);
+        return result;
+    }
+    char owned_ipc[PATH_MAX];
+    if (snprintf(owned_ipc, sizeof owned_ipc, "%s.proxy-ipc",
+                 proxy.mapping.enabled && proxy.mapping.path[0] ?
+                 proxy.mapping.path : proxy.socket_path) >= (int)sizeof owned_ipc) {
+        fprintf(stderr, "moirai-proxy: shared-state path is too long\n");
+        free_proxy(&proxy);
+        return 1;
+    }
     int listener = socket(strchr(proxy.host, ':') ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
         perror("moirai-proxy: socket");
@@ -1964,7 +2425,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (listen(listener, 64)) {
+    if (listen(listener, IPC_WORKERS)) {
         perror("moirai-proxy: listen");
         close(listener);
         return 1;
@@ -1975,19 +2436,48 @@ int main(int argc, char** argv) {
         close(listener);
         return 1;
     }
+    unlink(owned_ipc);
+    if (ipc_proxy_create(owned_ipc, (uint32_t)proxy.mapping.limit)) {
+        fprintf(stderr, "moirai-proxy: cannot create shared state %s: %s\n",
+                owned_ipc, strerror(errno));
+        close(listener);
+        free_proxy(&proxy);
+        return 1;
+    }
+    ipc_lock();
+    mapping_load(&proxy);
+    ipc_unlock();
     signal(SIGTERM, signal_stop);
     signal(SIGINT, signal_stop);
     signal(SIGPIPE, SIG_IGN);
     fprintf(stderr, "moirai-proxy: listening on http://%s:%d/v1, for the gateway at %s\n",
             proxy.host, proxy.port, proxy.socket_path);
     listener_global = listener;
+    char executable[PATH_MAX];
+    uint32_t executable_size = sizeof executable;
+    if (_NSGetExecutablePath(executable, &executable_size)) {
+        fprintf(stderr, "moirai-proxy: cannot locate the multicall executable\n");
+        close(listener);
+        ipc_close();
+        unlink(owned_ipc);
+        free_proxy(&proxy);
+        return 1;
+    }
+    pid_t workers[IPC_WORKERS] = {0};
     while (!stopping) {
-        Client* client = calloc(1, sizeof *client);
-        if (!client) break;
-        client->fd = accept(listener, NULL, NULL);
-        client->proxy = &proxy;
-        if (client->fd < 0) {
-            free(client);
+        for (size_t i = 0; i < IPC_WORKERS; i++) {
+            if (!workers[i]) continue;
+            int status;
+            pid_t done = waitpid(workers[i], &status, WNOHANG);
+            if (done == workers[i]) {
+                workers[i] = 0;
+                ipc_lock();
+                if (ipc_proxy()->workers) ipc_proxy()->workers--;
+                ipc_unlock();
+            }
+        }
+        int client = accept(listener, NULL, NULL);
+        if (client < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 struct timespec delay = {0, 50000000};
@@ -1997,56 +2487,79 @@ int main(int argc, char** argv) {
             if (!stopping) break;
             continue;
         }
-        int client_flags = fcntl(client->fd, F_GETFL, 0);
-        if (client_flags < 0 || fcntl(client->fd, F_SETFL, client_flags & ~O_NONBLOCK)) {
+        int client_flags = fcntl(client, F_GETFL, 0);
+        if (client_flags < 0 || fcntl(client, F_SETFL, client_flags & ~O_NONBLOCK)) {
             perror("moirai-proxy: configure client socket");
-            close(client->fd);
-            free(client);
+            close(client);
             continue;
         }
         struct timeval timeout = {5, 0};
-        if (setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout)) {
+        if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout)) {
             perror("moirai-proxy: configure client timeout");
-            close(client->fd);
-            free(client);
+            close(client);
             continue;
         }
-        pthread_t thread;
-        pthread_mutex_lock(&proxy.lock);
-        proxy.workers++;
-        pthread_mutex_unlock(&proxy.lock);
-        if (pthread_create(&thread, NULL, handle_client, client)) {
-            close(client->fd);
-            free(client);
-            pthread_mutex_lock(&proxy.lock);
-            proxy.workers--;
-            if (!proxy.workers) pthread_cond_broadcast(&proxy.workers_done);
-            pthread_mutex_unlock(&proxy.lock);
-        } else {
-            pthread_detach(thread);
+        size_t slot = IPC_WORKERS;
+        for (size_t i = 0; i < IPC_WORKERS; i++) {
+            if (!workers[i]) {
+                slot = i;
+                break;
+            }
         }
+        if (slot == IPC_WORKERS) {
+            close(client);
+            continue;
+        }
+        pid_t child = -1;
+        if (spawn_client(executable, owned_ipc, client, argc, argv, &child)) {
+            perror("moirai-proxy: cannot spawn client worker");
+            close(client);
+            continue;
+        }
+        close(client);
+        workers[slot] = child;
+        ipc_lock();
+        ipc_proxy()->workers++;
+        if (ipc_proxy()->workers > ipc_proxy()->worker_peak)
+            ipc_proxy()->worker_peak = ipc_proxy()->workers;
+        ipc_unlock();
     }
     close(listener);
-    pthread_mutex_lock(&proxy.lock);
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 8;
-    while (proxy.workers) {
-        int rc = pthread_cond_timedwait(&proxy.workers_done, &proxy.lock, &deadline);
-        if (rc == ETIMEDOUT) break;
+    ipc_lock();
+    ipc_proxy()->stop = 1;
+    ipc_unlock();
+    time_t deadline = time(NULL) + 8;
+    size_t live = 1;
+    while (live && time(NULL) < deadline) {
+        live = 0;
+        for (size_t i = 0; i < IPC_WORKERS; i++) {
+            if (!workers[i]) continue;
+            int status;
+            pid_t done = waitpid(workers[i], &status, WNOHANG);
+            if (done == workers[i]) {
+                workers[i] = 0;
+            } else {
+                live++;
+            }
+        }
+        if (live) nanosleep(&(struct timespec){0, 50000000}, NULL);
     }
-    if (proxy.workers) {
-        pthread_mutex_unlock(&proxy.lock);
-        _exit(0);    /* process teardown is the safe join for a backend that never drains */
+    for (size_t i = 0; i < IPC_WORKERS; i++) {
+        if (!workers[i]) continue;
+        kill(workers[i], SIGTERM);
+        time_t worker_deadline = time(NULL) + 1;
+        pid_t done = 0;
+        while (done == 0 && time(NULL) < worker_deadline) {
+            done = waitpid(workers[i], NULL, WNOHANG);
+            if (done == 0) nanosleep(&(struct timespec){0, 50000000}, NULL);
+        }
+        if (!done || done < 0) {
+            kill(workers[i], SIGKILL);
+            while (waitpid(workers[i], NULL, 0) < 0 && errno == EINTR) {}
+        }
     }
-    pthread_mutex_unlock(&proxy.lock);
-    free(proxy.auth_token_env);
-    free(proxy.config_default_model);
-    free(proxy.default_model);
-    for (size_t i = 0; i < proxy.n_origins; i++) free(proxy.allowed_origins[i]);
-    free(proxy.allowed_origins);
-    pthread_cond_destroy(&proxy.workers_done);
-    pthread_mutex_destroy(&proxy.lock);
-    mapping_free(&proxy);
+    ipc_close();
+    unlink(owned_ipc);
+    free_proxy(&proxy);
     return 0;
 }

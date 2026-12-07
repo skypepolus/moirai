@@ -11,7 +11,6 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +26,7 @@
 #include "buf.h"
 #include "conversations.h"
 #include "events.h"
+#include "ipc.h"
 #include "json.h"
 #include "session_id.h"
 
@@ -353,21 +353,52 @@ static void op_approval_decide(Peer* peer, const JVal* req) {
         send_error(peer, 0, "not_found", "no such approval", NULL);
         return;
     }
-    Buf body = {0}, target = {0};
-    buf_puts(&body, "{\"decision\":");
     const JVal* decision = json_get(req, "decision");
-    if (decision) json_put_value(&body, decision);
-    else buf_puts(&body, "null");
+    const char* choice = json_str(decision);
     const JVal* by = json_get(req, "by");
-    if (by) {
-        buf_puts(&body, ",\"by\":");
-        json_put_value(&body, by);
+    const char* who = by ? json_str(by) : "";
+    if (by && !who) {
+        send_invalid(peer, 0, "by must be a string", "by");
+        return;
     }
-    buf_putc(&body, '}');
-    buf_printf(&target, "/v1/moirai/approvals/%s", text);
-    ask(peer, "POST", target.p, body.p, body.n, FIELD_APPROVAL, 1);
-    buf_free(&body);
-    buf_free(&target);
+    Buf approval = {0};
+    char err[256] = "";
+    int status = approvals_decide(text, choice, who ? who : "", &approval, err, sizeof err);
+    if (status) {
+        const char* code = status == 400 ? "invalid_request" :
+            status == 404 ? "not_found" : status == 409 ? "conflict" : "internal";
+        Buf extra = {0};
+        if (approval.n) {
+            buf_puts(&extra, "\"approval\":");
+            buf_put(&extra, approval.p, approval.n);
+        }
+        send_error(peer, 0, code, err, extra.p);
+        buf_free(&extra);
+        buf_free(&approval);
+        return;
+    }
+    Buf reply = {0};
+    buf_puts(&reply, "{\"ok\":true,\"approval\":");
+    buf_put(&reply, approval.p, approval.n);
+    buf_putc(&reply, '}');
+    send_buf(peer, &reply);
+    buf_free(&reply);
+    buf_free(&approval);
+}
+
+static void op_approval_list(Peer* peer) {
+    Buf approvals = {0};
+    approvals_list(&approvals);
+    if (approvals.n > 1 && approvals.p[0] == '{' && approvals.p[approvals.n - 1] == '}') {
+        Buf reply = {0};
+        buf_puts(&reply, "{\"ok\":true,");
+        buf_put(&reply, approvals.p + 1, approvals.n - 1);
+        send_buf(peer, &reply);
+        buf_free(&reply);
+    } else {
+        send_error(peer, 0, "internal", "the approval list is unavailable", NULL);
+    }
+    buf_free(&approvals);
 }
 
 /* ---- events and approvals (their own modules) ------------------------------------------------------------------- */
@@ -484,6 +515,7 @@ typedef struct {
     int reasoning, done, leading; /* the splitter of the reasoning from the answer */
     Buf held;
     Buf dashboard_reasoning;
+    int dashboard_reasoning_at;
 } Turn;
 
 /* A managed turn's `started` frame goes out when the turn has begun: the chat handler writes its stream head before it
@@ -515,6 +547,7 @@ static void publish_dashboard_reasoning_one(Turn* t) {
     json_put_string(&fields, t->dashboard_reasoning.p, n);
     events_publish("reasoning", t->conversation, fields.p);
     buf_free(&fields);
+    t->dashboard_reasoning_at = monotonic_ms();
     memmove(t->dashboard_reasoning.p, t->dashboard_reasoning.p + n,
             t->dashboard_reasoning.n - n);
     t->dashboard_reasoning.n -= n;
@@ -529,6 +562,9 @@ static void emit_text(Turn* t, const char* kind, const char* s, size_t n) {
     ensure_started(t);
     if (!strcmp(kind, "reasoning")) {
         buf_put(&t->dashboard_reasoning, s, n);
+        if (!t->dashboard_reasoning_at ||
+            monotonic_ms() - t->dashboard_reasoning_at >= EVENTS_REASONING_INTERVAL_MS)
+            publish_dashboard_reasoning_one(t);
         while (t->dashboard_reasoning.n >= EVENTS_TEXT_BYTES)
             publish_dashboard_reasoning_one(t);
     } else {
@@ -1076,7 +1112,7 @@ static void dispatch(Peer* peer, const JVal* req) {
     else if (!strcmp(name, "conversation.title")) op_session_action(peer, req, "title");
     else if (!strcmp(name, "conversation.release")) op_session_action(peer, req, "release");
     else if (!strcmp(name, "conversation.suspend")) op_session_action(peer, req, "suspend");
-    else if (!strcmp(name, "approval.list")) ask(peer, "GET", "/v1/moirai/approvals", "", 0, WRAP, 0);
+    else if (!strcmp(name, "approval.list")) op_approval_list(peer);
     else if (!strcmp(name, "approval.decide")) op_approval_decide(peer, req);
     else if (!strcmp(name, "turn")) op_turn(peer, req);
     else if (!strcmp(name, "events.subscribe")) op_events(peer, req);
@@ -1128,34 +1164,223 @@ static void serve_connection(int fd) {
     json_free(req);
 }
 
-static void* connection_main(void* arg) {
-    int fd = (int)(intptr_t)arg;
-    serve_connection(fd);
-    close(fd);
-    return NULL;
+static int state_connect(const char* path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un address = {0};
+    address.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof address.sun_path) {
+        close(fd);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(address.sun_path, path);
+    if (connect(fd, (struct sockaddr*)&address, sizeof address)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void shared_metrics(Peer* peer) {
+    GatewayIpc* state = ipc_gateway();
+    if (!state) {
+        send_error(peer, 0, "internal", "gateway shared state is unavailable", NULL);
+        return;
+    }
+    ipc_lock();
+    Buf out = {0};
+    buf_printf(&out,
+               "{\"ok\":true,\"metrics\":{\"generations_started\":%u,\"active_generations\":%u,"
+               "\"busy_rejections\":%u,\"queue_rejections\":%u,\"queue_timeouts\":%u,"
+               "\"queued_requests\":%u,\"disconnects_drained\":%u}}",
+               state->generations, state->generation_active, state->busy_rejections,
+               state->queue_rejections, state->queue_timeouts, state->turn_waiting,
+               state->disconnects_drained);
+    ipc_unlock();
+    send_buf(peer, &out);
+    buf_free(&out);
+}
+
+static int wait_state_started(int fd, int timeout_ms) {
+    int deadline = monotonic_ms() + timeout_ms;
+    for (;;) {
+        GatewayIpc* state = ipc_gateway();
+        if (state && (state->stop || !ipc_parent_alive())) return -2;
+        int remaining = deadline - monotonic_ms();
+        if (remaining <= 0) return -1;
+        struct pollfd descriptor = {fd, POLLIN, 0};
+        int ready;
+        do ready = poll(&descriptor, 1, remaining);
+        while (ready < 0 && errno == EINTR);
+        if (ready <= 0) return -1;
+        unsigned char marker;
+        ssize_t n = read(fd, &marker, 1);
+        if (n < 0 && errno == EINTR) continue;
+        return n == 1 && marker == 0xa1 ? 1 : -1;
+    }
+}
+
+static int relay_state(int client, int state) {
+    int client_open = 1;
+    char buffer[65536];
+    for (;;) {
+        if (client_open && peer_closed(client)) client_open = 0;
+        struct pollfd descriptor = {state, POLLIN, 0};
+        int ready;
+        do ready = poll(&descriptor, 1, 200);
+        while (ready < 0 && errno == EINTR);
+        if (ready < 0) return -1;
+        if (!ready) continue;
+        ssize_t n = read(state, buffer, sizeof buffer);
+        if (!n) return client_open ? 0 : 1;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (client_open && write_fd(client, buffer, (size_t)n)) client_open = 0;
+    }
+}
+
+int native_client_main(int fd, const char* state_socket) {
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(fd, &uid, &gid) != 0 || uid != geteuid()) return 0;
+    Peer peer = {fd, 0};
+    int wait = request_wait_ms();
+    unsigned char head[4];
+    int r = read_exact(fd, head, 4, wait);
+    if (r == 0 || r == -1) return 0;
+    if (r == -2) {
+        send_error(&peer, 0, "timeout", "no request arrived in time", NULL);
+        return 0;
+    }
+    uint32_t length = ((uint32_t)head[0] << 24) | ((uint32_t)head[1] << 16) |
+                      ((uint32_t)head[2] << 8) | head[3];
+    if (length == 0 || length > MAX_FRAME) {
+        send_error(&peer, 0, "invalid_frame", "a frame is from 1 byte to 32 MiB", NULL);
+        return 0;
+    }
+    char* request = malloc(length + 1);
+    if (!request) return 1;
+    r = read_exact(fd, request, length, wait);
+    if (r != 1) {
+        if (r == -2) send_error(&peer, 0, "timeout", "no request arrived in time", NULL);
+        free(request);
+        return 0;
+    }
+    request[length] = '\0';
+    JVal* parsed = json_parse(request, length);
+    if (!parsed || parsed->type != J_OBJ) {
+        send_error(&peer, 0, "invalid_frame", "a frame is one UTF-8 JSON object", NULL);
+        json_free(parsed);
+        free(request);
+        return 0;
+    }
+    const JVal* operation = json_get(parsed, "op");
+    const char* op = json_str(operation);
+    if (!op) {
+        send_invalid(&peer, 0, "op must be a string", "op");
+        json_free(parsed);
+        free(request);
+        return 0;
+    }
+    if (!strcmp(op, "hello")) {
+        op_hello(&peer);
+        json_free(parsed);
+        free(request);
+        return 0;
+    }
+    if (!strcmp(op, "metrics")) {
+        shared_metrics(&peer);
+        json_free(parsed);
+        free(request);
+        return 0;
+    }
+    GatewayIpc* shared = ipc_gateway();
+    if ((!strcmp(op, "ready") || !strcmp(op, "session.current")) && shared) {
+        if (shared->turn_active) {
+            if (!strcmp(op, "ready")) {
+                send_text(&peer, "{\"ok\":true,\"ready\":false,\"status\":\"generating\"}");
+                json_free(parsed);
+                free(request);
+                return 0;
+            }
+        }
+    }
+    if (!strcmp(op, "events.subscribe") || !strcmp(op, "approval.request") ||
+        !strcmp(op, "approval.list") || !strcmp(op, "approval.decide")) {
+        dispatch(&peer, parsed);
+        json_free(parsed);
+        free(request);
+        return 0;
+    }
+    int turn = !strcmp(op, "turn");
+    int started = 0, queued = 0;
+    if (turn) {
+        queued = shared ? ipc_turn_reserve(shared->queue_limit, getpid()) : -1;
+        if (queued < 0) {
+            if (json_get(parsed, "conversation"))
+                send_error(&peer, 1, "conversation_busy",
+                           "the gateway is answering another conversation", "\"retry_after\":1");
+            else
+                send_error(&peer, 1, "queue_full", "generation queue is full", "\"retry_after\":1");
+            json_free(parsed);
+            free(request);
+            return 0;
+        }
+    }
+    int state = state_connect(state_socket);
+    if (state < 0) {
+        if (turn) ipc_turn_finished(started);
+        send_error(&peer, turn, "shutting_down", "the gateway is unavailable", NULL);
+        json_free(parsed);
+        free(request);
+        return 1;
+    }
+    int sent = write_fd(state, head, sizeof head) || write_fd(state, request, length);
+    json_free(parsed);
+    free(request);
+    if (sent) {
+        close(state);
+        if (turn) ipc_turn_finished(started);
+        send_error(&peer, turn, "internal", "the gateway request could not be forwarded", NULL);
+        return 1;
+    }
+    int ack = wait_state_started(state, shared && shared->queue_wait_ms ?
+                                 (int)shared->queue_wait_ms : 20000);
+    if (ack != 1) {
+        close(state);
+        if (turn) {
+            ipc_lock();
+            if (ack == -1 && ipc_gateway()) ipc_gateway()->queue_timeouts++;
+            ipc_unlock();
+            ipc_turn_finished(started);
+            send_error(&peer, 1, "busy", "generation queue wait expired", "\"retry_after\":1");
+        } else {
+            send_error(&peer, 0, "timeout", "the gateway did not accept the request", NULL);
+        }
+        return ack < 0 ? 0 : 1;
+    }
+    if (turn) {
+        ipc_turn_started(queued);
+        started = 1;
+    }
+    int disconnected = relay_state(fd, state);
+    close(state);
+    if (turn) ipc_turn_finished(started);
+    if (disconnected > 0 && turn) {
+        ipc_lock();
+        if (ipc_gateway()) ipc_gateway()->disconnects_drained++;
+        ipc_unlock();
+    }
+    return disconnected < 0 ? 1 : 0;
 }
 
 /* ---- the socket ------------------------------------------------------------------------------------------------- */
 
 static int listener = -1, lock_fd = -1;
 static char bound_path[SOCKET_LIMIT + 8];
-static volatile int closing;
-static pthread_t accept_thread;
-static int accepting;
-
-static void* accept_main(void* arg) {
-    (void)arg;
-    while (!closing && !host_stopping()) {
-        struct pollfd pfd = {listener, POLLIN, 0};
-        if (poll(&pfd, 1, 500) <= 0) continue;
-        int fd = accept(listener, NULL, NULL);
-        if (fd < 0) continue;
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, connection_main, (void*)(intptr_t)fd) == 0) pthread_detach(thread);
-        else close(fd);
-    }
-    return NULL;
-}
 
 static int make_private_directory(char* directory) {
     for (char* slash = directory + 1; *slash; slash++) {
@@ -1220,21 +1445,35 @@ int native_start(const char* path) {
     mode_t old = umask(0177);
     int bound = bind(listener, (struct sockaddr*)&addr, sizeof addr);
     umask(old);
-    if (bound != 0 || chmod(path, 0600) != 0 || listen(listener, 16) != 0) {
+    if (bound != 0 || chmod(path, 0600) != 0 || listen(listener, IPC_WORKERS) != 0) {
         fprintf(stderr, "moirai: cannot serve %s: %s\n", path, strerror(errno));
         close(listener);
         listener = -1;
         return -1;
     }
     snprintf(bound_path, sizeof bound_path, "%s", path);
-    accepting = pthread_create(&accept_thread, NULL, accept_main, NULL) == 0;
-    return accepting ? 0 : -1;
+    return 0;
+}
+
+int native_service(int timeout_ms) {
+    struct pollfd pfd = {listener, POLLIN, 0};
+    int ready;
+    do ready = poll(&pfd, 1, timeout_ms);
+    while (ready < 0 && errno == EINTR);
+    if (ready <= 0) return ready < 0 ? -1 : 0;
+    int fd = accept(listener, NULL, NULL);
+    if (fd < 0) return 0;
+    unsigned char accepted = 0xa1;
+    if (write_fd(fd, &accepted, 1)) {
+        close(fd);
+        return 0;
+    }
+    serve_connection(fd);
+    close(fd);
+    return 1;
 }
 
 void native_stop(void) {
-    closing = 1;
-    if (accepting) pthread_join(accept_thread, NULL);
-    accepting = 0;
     if (listener >= 0) {
         close(listener);
         listener = -1;

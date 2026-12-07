@@ -6,8 +6,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <poll.h>
 #include <pthread.h>
+#include <poll.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdarg.h>
@@ -1072,8 +1072,9 @@ static int embedder_error(Hx* h, Embedder* e, const char* message) {
 }
 
 /*
- * The gateway is multithreaded, so the embedder is started with posix_spawn (see
- * proc.h). Its stderr goes to a temporary file so a failure can be reported.
+ * Children are always started with posix_spawn (see proc.h), so the gateway never
+ * forks from a live runtime. Its stderr goes to a temporary file so a failure
+ * can be reported.
  */
 static int embedder_start(Hx* h, Embedder* e) {
     if (e->pid > 0) return 0;

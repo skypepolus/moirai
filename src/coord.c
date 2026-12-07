@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -22,6 +23,7 @@
 #include "buf.h"
 #include "compaction.h"
 #include "images.h"
+#include "ipc.h"
 #include "json.h"
 #include "retrieval.h"
 #include "wire.h"
@@ -41,6 +43,9 @@ struct Session {
 
 static Session* session_resume(Coord* c, const Model* model, const char* id, char* err, size_t errlen);
 static void seed_session_messages(Coord* c);
+static volatile sig_atomic_t stopping;
+
+#define STOP_COMMAND_MS 3000
 
 static void sleep_ms(int ms) {
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
@@ -60,6 +65,8 @@ static void settle_suspended(Coord* c) {
 
 static void stop_idle_watch(Coord* c) {
     __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
+    c->idle_due_ms = 0;
+    c->idle_model = NULL;
 }
 
 static int acquire_generation(Coord* c, char* err, size_t errlen) {
@@ -159,8 +166,27 @@ static int run_extra(const Cmd* c, const char* sid, const char* const* extra,
         close(pin[1]);
         fds[0].fd = -1;
     }
+    long stop_deadline = 0;
+    int timed_out = 0;
     while (fds[0].fd >= 0 || fds[1].fd >= 0 || fds[2].fd >= 0) {
-        if (poll(fds, 3, -1) < 0 && errno != EINTR) break;
+        /* A requested shutdown bounds a frontend/shutdown helper, then the model itself is reaped below. */
+        if (stopping && !stop_deadline) stop_deadline = now_ms() + STOP_COMMAND_MS;
+        int wait = -1;
+        if (stop_deadline) {
+            long remaining = stop_deadline - now_ms();
+            if (remaining <= 0) {
+                timed_out = 1;
+                break;
+            }
+            wait = remaining > INT_MAX ? INT_MAX : (int)remaining;
+        }
+        int ready = poll(fds, 3, wait);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) break;
+        if (!ready) {
+            timed_out = 1;
+            break;
+        }
         if (fds[0].fd >= 0 && fds[0].revents) {
             ssize_t w = (fds[0].revents & POLLOUT) ? write(pin[1], in + sent, in_n - sent) : -1;
             if (w > 0) sent += (size_t)w;
@@ -181,8 +207,44 @@ static int run_extra(const Cmd* c, const char* sid, const char* const* extra,
             }
         }
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
+    for (int i = 0; i < 3; i++) {
+        if (fds[i].fd >= 0) close(fds[i].fd);
+    }
+    int status = 0, reaped = 0;
+    while (!reaped) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+            reaped = 1;
+            break;
+        }
+        if (done < 0 && errno == EINTR) continue;
+        if (done < 0) break;
+        if (stopping && !stop_deadline) stop_deadline = now_ms() + STOP_COMMAND_MS;
+        if (stop_deadline && now_ms() >= stop_deadline) {
+            timed_out = 1;
+            break;
+        }
+        sleep_ms(20);
+    }
+    if (timed_out) {
+        kill(pid, SIGTERM);
+        long kill_deadline = now_ms() + 1000;
+        while (!reaped && now_ms() < kill_deadline) {
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == pid) reaped = 1;
+            else if (done < 0 && errno != EINTR) break;
+            else sleep_ms(50);
+        }
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            reaped = 1;
+        }
+        return -1;
+    }
+    if (!reaped) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -195,8 +257,6 @@ static void trim(Buf* b) {
     while (b->n && (b->p[b->n - 1] == '\n' || b->p[b->n - 1] == '\r' || b->p[b->n - 1] == ' '))
         b->p[--b->n] = '\0';
 }
-
-static volatile sig_atomic_t stopping;
 
 void coord_request_stop(void) { stopping = 1; }
 
@@ -495,6 +555,11 @@ static int session_reply(Coord* c, Session* s, CoordEmit emit, void* ctx, int* e
     wire_parser_init(&parser);
     long deadline = now_ms() + c->reply_ms;
     while (!r.end) {
+        if (stopping) {
+            snprintf(err, errlen, "the gateway is shutting down");
+            wire_parser_free(&parser);
+            return -1;
+        }
         struct pollfd pfd = {s->out_fd, POLLIN, 0};
         int p = poll(&pfd, 1, 200);
         if (p == 0 && !stopping && now_ms() < deadline) continue;
@@ -2245,6 +2310,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     }
     c->generations++;
     c->active = 1;
+    ipc_generation_started();
     stop_idle_watch(c);
     if (c->cur) c->cur->awaiting_results = 0;
     resume_suspended(c, model);
@@ -2277,6 +2343,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
             }
             pthread_mutex_unlock(&c->lock);
             c->active = 0;
+            ipc_generation_finished();
             pthread_mutex_lock(&c->admission);
             pthread_cond_signal(&c->admission_cond);
             pthread_mutex_unlock(&c->admission);
@@ -2510,6 +2577,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     }
     pthread_mutex_unlock(&c->lock);
     c->active = 0;
+    ipc_generation_finished();
     pthread_mutex_lock(&c->admission);
     pthread_cond_signal(&c->admission_cond);
     pthread_mutex_unlock(&c->admission);
@@ -2695,53 +2763,27 @@ int coord_suspend_waiting(Coord* c, const char* session_id, char* err, size_t er
     return rc;
 }
 
-typedef struct {
-    Coord* c;
-    const Model* model;
-    unsigned long epoch;
-    int (*under_pressure)(void);
-} IdleWatch;
-
-static void* idle_watch_main(void* argument) {
-    IdleWatch watch = *(IdleWatch*)argument;
-    free(argument);
-    Coord* c = watch.c;
-    long period = (long)(watch.model->idle_seconds * 1000);
-    if (period < 1) period = 1;
-    for (;;) {
-        long until = now_ms() + period;
-        while (now_ms() < until) {
-            if (__atomic_load_n(&c->idle_epoch, __ATOMIC_SEQ_CST) != watch.epoch) return NULL;
-            sleep_ms(period < 50 ? (int)period : 50);
-        }
-        if (!watch.under_pressure()) continue;    /* it may come later: the wait goes on */
-        if (pthread_mutex_trylock(&c->lock) != 0) continue;    /* a request runs: it ends the watch itself */
-        int done = 0;
-        if (__atomic_load_n(&c->idle_epoch, __ATOMIC_SEQ_CST) != watch.epoch) {
-            done = 1;
-        } else if (c->managed && c->cur && c->cur->model == watch.model && c->cur->id[0]) {
-            suspend_current(c, "memory pressure while the client runs its tools");
-            done = 1;
-        }
-        pthread_mutex_unlock(&c->lock);
-        if (done) return NULL;
-    }
-}
-
 void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void)) {
     if (model->idle_seconds <= 0 || !under_pressure) return;
     c->under_pressure = under_pressure;
-    IdleWatch* watch = calloc(1, sizeof *watch);
-    watch->c = c;
-    watch->model = model;
-    watch->under_pressure = under_pressure;
-    watch->epoch = __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, idle_watch_main, watch) != 0) {
-        free(watch);
-        return;
+    c->idle_model = model;
+    long period = (long)(model->idle_seconds * 1000);
+    c->idle_due_ms = now_ms() + (period > 0 ? period : 1);
+    __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
+}
+
+void coord_idle_tick(Coord* c) {
+    if (!c->idle_model || !c->idle_due_ms || now_ms() < c->idle_due_ms) return;
+    long period = (long)(c->idle_model->idle_seconds * 1000);
+    c->idle_due_ms = now_ms() + (period > 0 ? period : 1);
+    if (!c->under_pressure || !c->under_pressure()) return;
+    if (pthread_mutex_trylock(&c->lock) != 0) return;
+    if (c->managed && c->cur && c->cur->model == c->idle_model && c->cur->id[0]) {
+        suspend_current(c, "memory pressure while the client runs its tools");
+        c->idle_model = NULL;
+        c->idle_due_ms = 0;
     }
-    pthread_detach(thread);
+    pthread_mutex_unlock(&c->lock);
 }
 
 int coord_readiness(Coord* c, const char* model) {

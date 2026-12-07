@@ -13,7 +13,7 @@
  * messages and events (tests/test_wakeups.py runs the same scenarios against both).
  *
  * The model arms a wake-up with the `timer` and `alarm` tools of moirai-timers, which only keeps the schedule file.
- * A thread of the gateway reads that file; when a wake-up is due it asks the gateway (through WakeDeliver) to run a
+ * The gateway's event loop reads that file; when a wake-up is due it asks the gateway (through WakeDeliver) to run a
  * turn of the wake-up's conversation whose message is the note, and publishes what the model answered on
  * GET /v1/moirai/events. A wake-up is delivered at most once: it is marked fired when its turn starts.
  */
@@ -82,11 +82,13 @@ typedef int (*WakeDeliver)(void* context, const WakeEntry* entry, const char* me
 /* Called by a delivery when its turn is certain to run: marks the entry fired. Returns 0 when it no longer was pending. */
 int wake_started(WakeOutcome* outcome);
 
-/* Starts the thread (it ends when *stop becomes nonzero). `config` is copied. */
+/* Creates a scheduler for the gateway's event loop. `config` is copied. */
 WakeScheduler* wake_scheduler_start(const WakeConfig* config, WakeDeliver deliver, void* context,
                                     volatile sig_atomic_t* stop);
-/* One pass over what is due, as the thread does it every poll_seconds (for tests of the logic). */
+/* One pass over what is due, as the event loop does every poll_seconds (for tests of the logic). */
 void wake_scheduler_tick(WakeScheduler* scheduler, double now);
+/* Runs a tick when the configured poll interval has elapsed. */
+void wake_scheduler_poll(WakeScheduler* scheduler, double now);
 void wake_scheduler_free(WakeScheduler* scheduler);
 
 #endif

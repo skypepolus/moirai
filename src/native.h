@@ -7,10 +7,14 @@
  * exchanges against both. The protocol is served beside the HTTP endpoints, and for now by asking them (main.c, host_*)
  * for what they already answer. */
 
-/* Starts serving on `path` (absolute, at most 103 bytes, in a directory only the user can use): takes the lock
- * <path>.lock, replaces a stale socket, binds it with mode 0600 and accepts in a thread. 0, or -1 with the reason on
- * stderr. native_stop closes it and removes the socket. */
+/* Starts a state worker's private native listener on `path` (absolute, at most 103 bytes, in a directory only the
+ * user can use): takes the lock <path>.lock, replaces a stale socket, and binds it with mode 0600. */
 int native_start(const char* path);
+/* Accepts and serves at most one state-worker request. Returns 1 when one completed, 0 on timeout, -1 on failure. */
+int native_service(int timeout_ms);
+/* Runs the public per-connection multicall worker. fd is the inherited client socket and state_socket is the private
+ * listener owned by the state process. */
+int native_client_main(int fd, const char* state_socket);
 void native_stop(void);
 
 /* ---- implemented in main.c ---- */

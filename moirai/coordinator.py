@@ -1050,8 +1050,10 @@ class Coordinator:
                     continue
                 else:
                     if event[0] == "client_tool_call":
-                        called.append({"name": event[1]["function"]["name"],
-                                       "arguments": json.loads(event[1]["function"]["arguments"])})
+                        name = event[1]["function"]["name"]
+                        arguments = json.loads(event[1]["function"]["arguments"])
+                        self._tool_started(session, name, arguments, client_owned=True)
+                        called.append({"name": name, "arguments": arguments})
                     else:    # the calls are recorded after the reply, not as part of it
                         self._collect_segment(event, assistant, controls, segments)
                 yield event
@@ -1334,13 +1336,16 @@ class Coordinator:
             return text, False
         return data[:Coordinator.EVENT_TEXT_BYTES].decode("utf-8", "ignore"), True
 
-    def _tool_started(self, session, name, arguments):
+    def _tool_started(self, session, name, arguments, client_owned=False):
         """Publishes a model's tool call as it starts; returns what `_tool_finished` needs."""
         call = next(self._tool_calls)
         if self.events is not None:
             text, cut = self._event_text(arguments)
-            self.events.publish({"type": "tool_call", "call": call, "conversation": self._conversation_id(),
-                                 "model": session.model, "tool": name, "arguments": text, "truncated": cut})
+            event = {"type": "tool_call", "call": call, "conversation": self._conversation_id(),
+                     "model": session.model, "tool": name, "arguments": text, "truncated": cut}
+            if client_owned:
+                event["owner"] = "client"
+            self.events.publish(event)
         return call, time.monotonic()
 
     def _tool_finished(self, session, started, name, ok, result):

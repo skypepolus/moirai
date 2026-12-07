@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Added (OpenAI client prefix truncation)
+
+- Stateless managed proxy requests now survive clients such as Continue that
+  truncate the beginning of a replayed transcript. After an exact miss, the
+  Python and C proxies compare a strict suffix of canonical user-message hashes
+  in private `proxy-mapping.json.users`-style sidecar files. A unique
+  same-model match continues the native conversation with only the newest input
+  and `expect_messages`; ambiguous, equal-length and tool-result cases retain
+  the existing replay fallback. Raw prompts are not stored.
+
+### Changed (live dashboard model activity)
+
+- Both gateways now publish the first available reasoning chunk immediately and
+  flush later thinking every 100 ms or 2,000 bytes. Validated client-owned tool
+  calls are emitted on the same native event stream and labeled
+  `owner: "client"`; the dashboard follows them over its existing UDS connection
+  without polling conversation files.
+
+### Fixed (OpenAI slash commands stay local)
+
+- The Python and C proxies now return HTTP 400 `unknown_command` for a
+  printable ASCII slash-prefixed newest user prompt before resolving a model,
+  mapping a transcript or connecting to the gateway. Older history and trailing
+  tool results remain normal inputs.
+
+### Changed (the C runtimes use processes, not threads)
+
+- `moirai` and `moirai-proxy` are now multicall supervisors. Each accepted
+  Unix/HTTP connection runs in a `posix_spawn` worker; the gateway's state
+  worker is the sole owner of model and conversation state. Queue counters,
+  events, approvals and proxy transcript mapping use private file-backed shared
+  memory, so worker crashes cannot strand in-process locks.
+
+### Fixed (bounded gateway shutdown)
+
+- SIGTERM now interrupts an active C-gateway reply stream, and frontend or
+  shutdown helpers receive a three-second bounded teardown window before they
+  are terminated and reaped. A long in-flight generation therefore cannot hold
+  the dashboard's Stop operation indefinitely.
+
 ### Changed (SQLite is vendored)
 
 - The C gateway now builds with the checked-in SQLite amalgamation in

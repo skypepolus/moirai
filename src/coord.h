@@ -91,6 +91,8 @@ typedef struct {
         char call_id[64];
     } suspended;
     unsigned long idle_epoch; /* changes whenever a watcher for such a wait is to stop */
+    long idle_due_ms;
+    const Model* idle_model;
     int (*under_pressure)(void); /* what coord_watch_results was last given, to watch again after a refused request */
     /* The summary compaction last made for the managed conversation, and what it covers. */
     struct {
@@ -179,6 +181,8 @@ void coord_note_engine(Coord* c);
  * for model->idle_seconds and `under_pressure` says memory is short, its engine is stopped (the next request starts it
  * again, in the same engine session). Checked again every model->idle_seconds while there is no pressure. */
 void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void));
+/* Runs due idle-suspension work from the gateway's single-process event loop. */
+void coord_idle_tick(Coord* c);
 
 /* Stops the engine of the open conversation `session_id` at its client's request, while the client runs the tools its
  * last reply called (the next request starts it again). 0 on success (also when it is already suspended); -1 when the

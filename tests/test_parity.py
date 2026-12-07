@@ -1286,6 +1286,75 @@ class ParityTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_c_shutdown_bounds_a_stuck_shutdown_helper(self):
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_SHUTDOWN_DELAY": "25"})
+        try:
+            self.assertEqual(fixture.run({
+                "model": "fake", "messages": [{"role": "user", "content": "hello"}]
+            })["status"], 200)
+            started = time.monotonic()
+            fixture.process.send_signal(signal.SIGTERM)
+            fixture.process.wait(timeout=10)
+            self.assertLess(time.monotonic() - started, 10)
+        finally:
+            fixture.close()
+
+    def test_c_shutdown_interrupts_a_streaming_reply(self):
+        fixture = GatewayFixture("c", {
+            "FAKE_MOIRAE_STREAM_FOREVER": "1",
+            "FAKE_MOIRAE_SHUTDOWN_DELAY": "25",
+        })
+        request = threading.Thread(target=lambda: fixture.run({
+            "model": "fake", "messages": [{"role": "user", "content": "hello"}]
+        }), daemon=True)
+        try:
+            request.start()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if list((fixture.root / "sessions").glob("*/output.pid")):
+                    time.sleep(.2)
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("the model did not start")
+            started = time.monotonic()
+            fixture.process.send_signal(signal.SIGTERM)
+            fixture.process.wait(timeout=10)
+            self.assertLess(time.monotonic() - started, 10)
+            request.join(timeout=10)
+            self.assertFalse(request.is_alive())
+        finally:
+            fixture.close()
+
+    def test_c_gateway_uses_multicall_workers_and_file_backed_shared_state(self):
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_HOLD_REPLY": "1"})
+        request = threading.Thread(target=lambda: fixture.run({
+            "model": "fake", "messages": [{"role": "user", "content": "hello"}]
+        }), daemon=True)
+        try:
+            shared = Path(fixture.socket + ".ipc")
+            self.assertTrue(shared.is_file())
+            self.assertEqual(shared.stat().st_mode & 0o777, 0o600)
+            request.start()
+            deadline = time.monotonic() + 10
+            commands = []
+            while time.monotonic() < deadline and "er-native-client" not in "\n".join(commands):
+                snapshot = subprocess.run(
+                    ["ps", "-axo", "pid=,ppid=,command="],
+                    capture_output=True, text=True, check=True).stdout.splitlines()
+                commands = [line for line in snapshot if line.strip().split(None, 2)[:1] and
+                            len(line.strip().split(None, 2)) == 3 and
+                            line.strip().split(None, 2)[1] == str(fixture.process.pid)]
+                time.sleep(.05)
+            self.assertTrue(any("er-native-client" in line for line in commands), commands)
+            self.assertTrue(any("er-state-worker" in line for line in commands), commands)
+        finally:
+            for directory in Path(fixture.root / "sessions").iterdir():
+                (directory / "release").touch()
+            request.join(timeout=10)
+            fixture.close()
+        self.assertFalse(shared.exists())
+
     def test_c_wrong_session_root_fails_fast(self):
         elsewhere = tempfile.mkdtemp(prefix="moirai-wrong-root-")
         self.addCleanup(lambda: __import__("shutil").rmtree(elsewhere, ignore_errors=True))

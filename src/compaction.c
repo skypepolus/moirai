@@ -7,7 +7,6 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +30,6 @@
 #define CHUNK_BYTES 32768
 #define PIECE_BYTES (CHUNK_BYTES - 64)
 
-static pthread_mutex_t tokenizer_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t token_buffer[4 * CHUNK_BYTES];
 static unsigned char work_buffer[ANANKE_BPE_WORK_SIZE(CHUNK_BYTES)];
 
@@ -70,7 +68,7 @@ static size_t characters(const char* s, size_t n) {
     return count;
 }
 
-/* Tokens of one piece of text; the caller holds tokenizer_lock. */
+/* Tokens of one piece of text; the state process is single-threaded. */
 static long text_tokens(const Compaction* c, const char* text, size_t n) {
     long total = 0;
     size_t from = 0;
@@ -100,7 +98,6 @@ static long text_tokens(const Compaction* c, const char* text, size_t n) {
 long compaction_wire_tokens(const Compaction* c, const char* wire, size_t n) {
     long total = 0;
     size_t i = 0;
-    pthread_mutex_lock(&tokenizer_lock);
     while (i < n && total >= 0) {
         unsigned char kind = (unsigned char)wire[i];
         if (kind == FRAME_STX || kind == FRAME_ETX) {
@@ -124,7 +121,6 @@ long compaction_wire_tokens(const Compaction* c, const char* wire, size_t n) {
         }
         i = end < n ? end + 1 : n;
     }
-    pthread_mutex_unlock(&tokenizer_lock);
     return total;
 }
 
@@ -290,9 +286,7 @@ static int load_vocabulary(Compaction* c, const char* path, char* err, size_t er
         snprintf(err, errlen, "compaction aot_vocabulary cannot be mapped");
         return -1;
     }
-    pthread_mutex_lock(&tokenizer_lock);
     long probe = text_tokens(c, "hello world", 11);
-    pthread_mutex_unlock(&tokenizer_lock);
     if (probe <= 0) {
         snprintf(err, errlen, "compaction aot_vocabulary is invalid: it does not tokenize text");
         return -1;

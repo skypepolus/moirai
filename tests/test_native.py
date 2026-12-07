@@ -3,10 +3,13 @@
 the Python gateway's own socket code."""
 import json
 import os
+from pathlib import Path
+import signal
 import shutil
 import socket
 import stat
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -142,6 +145,61 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(exchange(fixture, op("metrics"))[0]["metrics"]["disconnects_drained"], 1)
         self.each(scenario, {"FAKE_MOIRAE_HOLD_REPLY": "1"})
 
+    def test_killed_c_client_worker_does_not_reopen_generation_capacity(self):
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_HOLD_REPLY": "1"})
+        try:
+            first = connect(fixture.socket)
+            send(first, turn(input=USER("first")))
+            deadline = time.monotonic() + 10
+            while not list(Path(fixture.root / "sessions").glob("*/waiting")):
+                self.assertLess(time.monotonic(), deadline, "the engine did not start")
+                time.sleep(.05)
+            children = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,command="],
+                capture_output=True, text=True, check=True).stdout.splitlines()
+            worker = next(int(line.split(None, 2)[0]) for line in children
+                          if len(line.split(None, 2)) == 3 and
+                          line.split(None, 2)[1] == str(fixture.process.pid) and
+                          "er-native-client" in line)
+            os.kill(worker, signal.SIGKILL)
+            first.close()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                refused = exchange(fixture, turn(input=USER("second")))
+                if refused[-1].get("error", {}).get("code") == "queue_full":
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("the crashed worker cleared the generation reservation")
+            for directory in Path(fixture.root / "sessions").iterdir():
+                (directory / "release").touch()
+            stop = threading.Event()
+
+            def release_replies():
+                while not stop.is_set():
+                    for directory in Path(fixture.root / "sessions").iterdir():
+                        (directory / "release").touch()
+                    time.sleep(.05)
+
+            releaser = threading.Thread(target=release_replies, daemon=True)
+            releaser.start()
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    reply = exchange(fixture, turn(input=USER("third")))
+                    if reply[-1].get("event") == "end":
+                        break
+                    self.assertEqual(reply[-1].get("error", {}).get("code"), "queue_full")
+                    time.sleep(.05)
+                else:
+                    self.fail("the drained generation never released capacity")
+            finally:
+                stop.set()
+                releaser.join()
+            self.assertEqual(joined(reply), "echo: third")
+        finally:
+            fixture.close()
+
     def test_events_follow_the_gateway_and_can_be_filtered(self):
         def scenario(fixture):
             everything, filtered = connect(fixture.socket), connect(fixture.socket)
@@ -175,10 +233,14 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(joined(frames, "reasoning"), "Plan it.\n")
             conversation = frames[0]["conversation"]
             events.settimeout(5)
-            shown = receive(events)
-            self.assertEqual((shown["event"], shown["type"], shown["conversation"], shown["model"],
-                              shown["text"]), ("gateway", "reasoning", conversation, "qwen", "Plan it.\n"))
-            self.assertLessEqual(len(shown["text"].encode("utf-8")), 2000)
+            chunks = []
+            while len("".join(event["text"] for event in chunks)) < len("Plan it.\n"):
+                chunks.append(receive(events))
+            self.assertEqual("".join(event["text"] for event in chunks), "Plan it.\n")
+            for shown in chunks:
+                self.assertEqual((shown["event"], shown["type"], shown["conversation"], shown["model"]),
+                                 ("gateway", "reasoning", conversation, "qwen"))
+                self.assertLessEqual(len(shown["text"].encode("utf-8")), 2000)
             events.close()
         self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
 

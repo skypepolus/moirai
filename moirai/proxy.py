@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import errno
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -32,9 +34,11 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
 import threading
 import time
+import tempfile
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +50,14 @@ SESSION_ID = re.compile(r"^[0-9A-Fa-f]{16}$")
 REASONING_MODES = ("think", "field")
 STATELESS_MODES = ("unmanaged", "managed")
 BUSY_WAIT = 30.0    # seconds a request waits for another chat's reply before it is told the gateway is busy
+USER_STATE_VERSION = 1
+USER_HISTORY_LIMIT = 128
+USER_RECORD_SUFFIX = ".json"
+USER_LOCK_SUFFIX = ".lock"
+
+
+class UnknownCommand(BadRequest):
+    pass
 
 
 # ---- OpenAI request to native turn ----
@@ -166,6 +178,19 @@ def native_tools(body):
     return [] if result and choice == "none" else result
 
 
+def _slash_command(content):
+    if isinstance(content, str):
+        text = content
+    elif (isinstance(content, list) and
+          all(isinstance(part, dict) and part.get("type") == "text" and
+              isinstance(part.get("text"), str) for part in content)):
+        text = "".join(part["text"] for part in content)
+    else:
+        return False
+    return (len(text) > 1 and text.startswith("/") and
+            all(0x20 <= byte <= 0x7e for byte in text[1:].encode("utf-8")))
+
+
 def native_turn(body):
     """The native `turn` request for an OpenAI body, and whether it is a managed turn. Raises BadRequest."""
     messages = body.get("messages")
@@ -217,6 +242,8 @@ def native_turn(body):
         request["conversation"] = session
     elif history:
         request["history"] = history
+    if entry["role"] == "user" and _slash_command(entry["content"]):
+        raise UnknownCommand("unknown command; slash-prefixed prompts are only commands in moirai-chat")
     return request, managed
 
 
@@ -245,6 +272,14 @@ def _feed(hasher, message):
                              separators=(",", ":")).encode("utf-8") + b"\n")
 
 
+def _user_fingerprint(message):
+    if message.get("role") != "user":
+        return None
+    value = json.dumps(_canonical(message), ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":")).encode("utf-8") + b"\n"
+    return hashlib.sha256(value).hexdigest()
+
+
 class Mapping:
     """A client that sends its whole transcript each time, served from managed conversations.
 
@@ -258,8 +293,11 @@ class Mapping:
     With a `path` the fingerprints, and the conversation left open, are kept in that file (private, written whole and
     renamed in place at every change), so that a restarted proxy goes on with the chats it had: a fingerprint that is
     stale by then (the gateway's records were removed, or another client moved the conversation) is refused by
-    `expect_messages` like any other. A fingerprint hashes the whole transcript, and that is the file's only content
-    besides conversation IDs and counts. One proxy keeps a file; two on the same gateway would overwrite each other's."""
+    `expect_messages` like any other. A strict user-message suffix match has a separate proxy-only fallback for clients
+    that truncate the beginning of a transcript. It reads `path + ".users"`: one private, atomically replaced record per
+    conversation containing a bounded chain of user-content hashes, never the user text. The chain must be longer than
+    the client's retained user history, and a match must identify one conversation. One proxy keeps these files; two on
+    the same gateway would overwrite each other's mapping."""
 
     FALLBACK = ("conflict", "conversation_busy", "not_found", "unsupported", "invalid_request")
     STATE_VERSION = 1
@@ -268,13 +306,208 @@ class Mapping:
         self.gateway = gateway
         self.limit = limit
         self.path = path
+        self.user_directory = path + ".users" if path else None
         self.known = collections.OrderedDict()
         self.opened = None      # the conversation this proxy last used, which the gateway may still hold open
         self.running = set()    # conversations with a turn in flight: releasing one would wait for the reply
         self.attempts = 0       # requests sent to the gateway that have not been answered or given up
         self.lock = threading.Lock()
         self.warned = False
+        self.user_warned = False
         self._load()
+
+    def _user_warning(self, error):
+        if not self.user_warned:
+            self.user_warned = True
+            print("moirai-proxy: cannot use truncated-transcript state in %s: %s" %
+                  (self.user_directory, error), file=sys.stderr)
+
+    def _ensure_user_directory(self):
+        if not self.user_directory:
+            return False
+        os.makedirs(self.user_directory, mode=0o700, exist_ok=True)
+        info = os.lstat(self.user_directory)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise OSError("the directory must be private and owned by the current user")
+        return True
+
+    @contextlib.contextmanager
+    def _user_lock(self, path, operation):
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077):
+                raise OSError("%s must be a private file" % path)
+            fcntl.flock(descriptor, operation)
+            yield
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _valid_user_record(record, conversation):
+        users = record.get("users") if isinstance(record, dict) else None
+        return (
+            isinstance(record, dict) and record.get("version") == USER_STATE_VERSION
+            and record.get("conversation") == conversation
+            and isinstance(record.get("model"), str)
+            and type(record.get("messages")) is int and record["messages"] >= 0
+            and isinstance(users, list) and len(users) <= USER_HISTORY_LIMIT
+            and all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+                    for item in users)
+        )
+
+    def _read_user_record(self, conversation):
+        path = os.path.join(self.user_directory, conversation + USER_RECORD_SUFFIX)
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077):
+                raise OSError("%s must be a private file" % path)
+            with os.fdopen(descriptor, encoding="utf-8") as source:
+                descriptor = None
+                record = json.load(source)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        if not self._valid_user_record(record, conversation):
+            raise ValueError("invalid user-history record for %s" % conversation)
+        return record
+
+    def user_history(self, messages):
+        result = [fingerprint for fingerprint in (_user_fingerprint(message) for message in messages)
+                  if fingerprint is not None]
+        return result[-USER_HISTORY_LIMIT:]
+
+    def suffix_match(self, history, model):
+        """The one current conversation whose stored user history ends in the client's retained history."""
+        users = self.user_history(history)
+        if not users or not self.user_directory:
+            return None
+        try:
+            self._ensure_user_directory()
+            global_lock = os.path.join(self.user_directory, USER_LOCK_SUFFIX)
+            with self._user_lock(global_lock, fcntl.LOCK_EX):
+                found = None
+                for entry in os.scandir(self.user_directory):
+                    record = self._suffix_candidate(entry, users, model)
+                    if record is None:
+                        continue
+                    if found is not None:
+                        return None
+                    found = record
+                return found
+        except (OSError, ValueError, TypeError) as error:
+            self._user_warning(error)
+            return None
+
+    def _suffix_candidate(self, entry, users, model):
+        if not entry.name.endswith(USER_RECORD_SUFFIX):
+            return None
+        conversation = entry.name[:-len(USER_RECORD_SUFFIX)]
+        if not SESSION_ID.fullmatch(conversation):
+            return None
+        lock = os.path.join(self.user_directory, conversation + USER_LOCK_SUFFIX)
+        try:
+            with self._user_lock(lock, fcntl.LOCK_SH):
+                record = self._read_user_record(conversation)
+        except (OSError, ValueError, TypeError) as error:
+            self._user_warning(error)
+            return None
+        if record is None or record["model"] != model:
+            return None
+        kept = record["users"]
+        if len(users) >= len(kept) or kept[-len(users):] != users:
+            return None
+        return record
+
+    def load_users(self, conversation, model):
+        if not self.user_directory:
+            return None
+        try:
+            self._ensure_user_directory()
+            global_lock = os.path.join(self.user_directory, USER_LOCK_SUFFIX)
+            with self._user_lock(global_lock, fcntl.LOCK_SH):
+                lock = os.path.join(self.user_directory, conversation + USER_LOCK_SUFFIX)
+                with self._user_lock(lock, fcntl.LOCK_SH):
+                    record = self._read_user_record(conversation)
+            if record is not None and record["model"] == model:
+                return record
+        except (OSError, ValueError, TypeError) as error:
+            self._user_warning(error)
+        return None
+
+    def _prune_user_records(self):
+        entries = []
+        for entry in os.scandir(self.user_directory):
+            if (not entry.name.endswith(USER_RECORD_SUFFIX)
+                    or not SESSION_ID.fullmatch(entry.name[:-len(USER_RECORD_SUFFIX)])):
+                continue
+            try:
+                entries.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.path))
+            except FileNotFoundError:
+                pass
+        for _, path in sorted(entries)[:max(0, len(entries) - self.limit)]:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path[:-len(USER_RECORD_SUFFIX)] + USER_LOCK_SUFFIX)
+
+    def remember_users(self, model, conversation, messages, users):
+        if not self.user_directory:
+            return
+        temporary = None
+        try:
+            self._ensure_user_directory()
+            global_lock = os.path.join(self.user_directory, USER_LOCK_SUFFIX)
+            with self._user_lock(global_lock, fcntl.LOCK_SH):
+                lock = os.path.join(self.user_directory, conversation + USER_LOCK_SUFFIX)
+                with self._user_lock(lock, fcntl.LOCK_EX):
+                    try:
+                        old = self._read_user_record(conversation)
+                    except (OSError, ValueError, TypeError) as error:
+                        self._user_warning(error)
+                        old = None
+                    if old and old["messages"] > messages:
+                        return
+                    created = old is None
+                    record = {
+                        "version": USER_STATE_VERSION,
+                        "conversation": conversation,
+                        "model": model,
+                        "messages": messages,
+                        "users": users[-USER_HISTORY_LIMIT:],
+                    }
+                    descriptor, temporary = tempfile.mkstemp(
+                        prefix="." + conversation + "-", suffix=".tmp", dir=self.user_directory)
+                    try:
+                        os.fchmod(descriptor, 0o600)
+                        with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                            json.dump(record, target, separators=(",", ":"))
+                            target.flush()
+                            os.fsync(target.fileno())
+                        os.replace(temporary, os.path.join(
+                            self.user_directory, conversation + USER_RECORD_SUFFIX))
+                        temporary = None
+                        directory = os.open(self.user_directory, os.O_RDONLY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+                    finally:
+                        if temporary is not None:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(temporary)
+            if created:
+                with self._user_lock(global_lock, fcntl.LOCK_EX):
+                    self._prune_user_records()
+        except (OSError, ValueError, TypeError) as error:
+            self._user_warning(error)
 
     # -- the file --
 
@@ -339,6 +572,17 @@ class Mapping:
             found = self.known.pop(hasher.hexdigest(), None)
             if found:
                 self._save()
+        history_users = self.user_history(history)
+        continued = None
+        if found is None and request["input"]["role"] == "user" and history_users:
+            suffix = self.suffix_match(history, model)
+            if suffix is not None:
+                found = (suffix["conversation"], suffix["messages"])
+                continued = suffix
+        elif found is not None:
+            continued = self.load_users(found[0], model)
+            if continued is not None and continued["messages"] != found[1]:
+                continued = None
         base = {key: value for key, value in request.items() if key != "history"}
         base["model"] = model
         attempts = []
@@ -347,7 +591,7 @@ class Mapping:
         if request["input"]["role"] != "tool_results":
             attempts.append(dict(base, conversation="new", **({"history": history} if history else {})))
         attempts.append(request)
-        return attempts, Tracked(self, hasher, tail)
+        return attempts, Tracked(self, hasher, tail, model, history_users, continued)
 
     def prepare(self, attempt):
         """A gateway holds one conversation open: release the one this proxy left there before another is used."""
@@ -396,10 +640,13 @@ class Mapping:
 class Tracked:
     """The fingerprint of a managed turn's transcript so far, to finish with the reply."""
 
-    def __init__(self, mapping, hasher, tail):
+    def __init__(self, mapping, hasher, tail, model, history_users, continued):
         self.mapping = mapping
         self.hasher = hasher
         self.tail = tail
+        self.model = model
+        self.history_users = history_users
+        self.continued = continued
 
     def done(self, reply, end):
         """The conversation now holds the tail and `reply` (an OpenAI assistant message): find it by that next time."""
@@ -414,6 +661,15 @@ class Tracked:
         for message in self.tail + [assistant]:
             _feed(hasher, message)
         self.mapping.remember(hasher.hexdigest(), conversation, messages)
+        if (self.continued and self.continued["conversation"] == conversation):
+            users = list(self.continued["users"])
+        else:
+            users = list(self.history_users)
+        for message in self.tail:
+            fingerprint = _user_fingerprint(message)
+            if fingerprint is not None:
+                users.append(fingerprint)
+        self.mapping.remember_users(self.model, conversation, messages, users)
 
 
 # ---- native events to the OpenAI response ----
@@ -617,6 +873,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise BadRequest("the request body must be a JSON object")
             request, managed = native_turn(body)
+        except UnknownCommand:
+            return self._json(400, {"error": {
+                "message": "unknown command; slash-prefixed prompts are only commands in moirai-chat",
+                "type": "invalid_request_error", "param": "messages", "code": "unknown_command",
+            }})
         except (BadRequest, ValueError) as error:
             return self._error(400, "bad request: %s" % error)
         model = body.get("model") or self.gateway.default_model()
@@ -814,7 +1075,8 @@ def main(argv=None):
                              "never compacts")
     parser.add_argument("--state", metavar="FILE|off",
                         help="where a managed proxy keeps what it knows of its chats, so that a restart goes on with "
-                             "them (default: proxy-mapping.json beside the gateway's socket; off: nowhere)")
+                             "them, including user-hash sidecars at FILE.users "
+                             "(default: proxy-mapping.json beside the gateway's socket; off: nowhere)")
     parser.add_argument("--reasoning", choices=REASONING_MODES,
                         help="think: the reasoning is content ended by </think>, as the gateway's HTTP reply has it "
                              "(default); field: a reasoning_content field of its own")

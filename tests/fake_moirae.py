@@ -190,6 +190,16 @@ elif role == "output":
         if os.path.exists(p):
             text = open(p).read()
             os.remove(p)
+            if os.environ.get("FAKE_MOIRAE_STREAM_FOREVER"):
+                out.write(b"\x02")
+                out.flush()
+                while not os.path.exists(os.path.join(d, "stop")) and not orphaned():
+                    out.write(b"\x1ea\x1a")
+                    out.flush()
+                    time.sleep(0.02)
+                out.write(b"\x04")
+                out.flush()
+                continue
             if os.environ.get("FAKE_MOIRAE_HOLD_REPLY"):
                 open(os.path.join(d, "waiting"), "w").close()
                 wait_for(os.path.join(d, "release"))
@@ -226,6 +236,14 @@ elif role == "output":
             if os.environ.get("FAKE_MOIRAE_EMPTY_CALL"):
                 # The model starts a call and stops: some words, an opening marker and nothing else.
                 out.write(b"\x02\x1eOk.\x1a\x1d<tool_call>\x1a\x03")
+                out.flush()
+                continue
+            if os.environ.get("FAKE_MOIRAE_REASONING_STAGE"):
+                out.write(b"\x02\x1ePlanning live.\x1a")
+                out.flush()
+                open(os.path.join(d, "reasoning_waiting"), "w").close()
+                wait_for(os.path.join(d, "reasoning_release"))
+                out.write(b"\x1d</think>\x1a\x1eThe live answer.\x1a\x03")
                 out.flush()
                 continue
             if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):
@@ -315,7 +333,7 @@ elif role == "output":
     out.write(b"\x04")
 elif role == "shutdown":
     open(os.path.join(d, "stop"), "w").close()
-    time.sleep(0.2)
+    time.sleep(float(os.environ.get("FAKE_MOIRAE_SHUTDOWN_DELAY", "0.2")))
     if os.environ.get("FAKE_MOIRAE_SHUTDOWN_FAIL"):
         print("simulated shutdown failure", file=sys.stderr)
         sys.exit(1)

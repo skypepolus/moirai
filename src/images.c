@@ -3,7 +3,6 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +16,6 @@ typedef struct {
     unsigned long used; /* the store's clock when the picture was last added or staged */
 } Stored;
 
-static pthread_mutex_t store_lock = PTHREAD_MUTEX_INITIALIZER;
 static Stored* store;
 static size_t store_count, store_capacity, store_bytes;
 static unsigned long store_clock;
@@ -175,7 +173,6 @@ void picture_add(Buf* out, const uint8_t* data, size_t size, int video) {
         memmove(name + 1, name, PICTURE_NAME_N - 1);
         name[0] = 'v';
     }
-    pthread_mutex_lock(&store_lock);
     size_t found = store_count;
     for (size_t i = 0; i < store_count; i++) {
         if (!strcmp(store[i].name, name)) {
@@ -215,7 +212,6 @@ void picture_add(Buf* out, const uint8_t* data, size_t size, int video) {
             store_drop(oldest);
         }
     }
-    pthread_mutex_unlock(&store_lock);
     buf_puts(out, PICTURE_OPEN);
     buf_put(out, name, PICTURE_NAME_N);
     buf_puts(out, PICTURE_CLOSE);
@@ -287,7 +283,6 @@ int picture_stage(const char* session_directory, const char* name, char* err, si
         snprintf(err, errlen, "the session path is too long");
         return -1;
     }
-    pthread_mutex_lock(&store_lock);
     Stored* picture = NULL;
     for (size_t i = 0; i < store_count; i++) {
         if (!strcmp(store[i].name, name)) {
@@ -321,6 +316,5 @@ int picture_stage(const char* session_directory, const char* name, char* err, si
         close(fd);
         unlink(temporary);
     }
-    pthread_mutex_unlock(&store_lock);
     return rc;
 }

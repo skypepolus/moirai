@@ -162,6 +162,39 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(http_call(stack.url, "/v1/other", {})[0], 404)
 
+    def test_slash_commands_are_rejected_before_forwarding(self):
+        stack = Stack(self)
+        for content, stream in (("/unknown command", False),
+                                ([{"type": "text", "text": "/multi"},
+                                  {"type": "text", "text": " command"}], True),
+                                ("//not an escape in the proxy", False)):
+            with self.subTest(content=content, stream=stream):
+                result = stack.via.run({"model": "no-such-model", "stream": stream,
+                                        "messages": [{"role": "user", "content": content}]})
+                self.assertEqual(result["status"], 400)
+                error = result["body"]["error"]
+                self.assertEqual((error["type"], error["param"], error["code"]),
+                                 ("invalid_request_error", "messages", "unknown_command"))
+                self.assertIn("unknown command", error["message"])
+        self.assertEqual(stack.fixture.state(), [], "the rejected turns never reached an engine")
+
+        history = stack.via.run({"model": "fake", "messages": [
+            {"role": "user", "content": "/old input"}, {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "a normal input"}]})
+        self.assertEqual(history["status"], 200, "only the newest effective user input is checked")
+        non_printable = stack.via.run({"model": "fake", "messages": [
+            {"role": "user", "content": "/one\nline"}]})
+        self.assertEqual(non_printable["status"], 200, "the slash form is only printable command-shaped text")
+
+        call = {"id": "call_1", "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\": \"README.md\"}"}}
+        tool_stack = Stack(self, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        tools = tool_stack.via.run({"model": "qwen", "tools": TOOLS, "messages": [
+            {"role": "user", "content": "read it"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "/tool output"}]})
+        self.assertEqual(tools["status"], 200, "a trailing tool result is not a user command")
+
     def test_a_reply_that_ends_badly_is_reported_as_on_the_gateway(self):
         payload = {"messages": [{"role": "user", "content": "a prompt that is long"}]}
         stack = Stack(self, {"FAKE_MOIRAE_REPLY_ETB": "1"})
@@ -310,6 +343,9 @@ class ProxyTests(unittest.TestCase):
         lonely = stack.start(os.path.join(stack.fixture.socket_directory, "nobody"))
         self.addCleanup(lambda: (lonely.terminate(), lonely.wait(timeout=30), lonely.stderr.close()))
         url = stack.proxy_url
+        status, _, raw = http_call(url, "/v1/chat/completions", {
+            "model": "fake", "messages": [{"role": "user", "content": "/no gateway needed"}]})
+        self.assertEqual((status, json.loads(raw)["error"]["code"]), (400, "unknown_command"))
         for path, body in (("/health", None), ("/v1/models", None), ("/v1/chat/completions",
                                                                      {"messages": [{"role": "user", "content": "hi"}]})):
             with self.subTest(path=path):
@@ -368,6 +404,111 @@ class StatelessTests(unittest.TestCase):
         self.assertEqual(list(counts), [session], "one conversation, not one per request")
         self.assertEqual(counts[session], 9, "the system message, then each request added its tail and the reply, and no earlier message again")
 
+    def test_a_client_can_truncate_the_prefix_and_keep_the_native_conversation(self):
+        stack = self.stack()
+        transcript = [{"role": "user", "content": "one"}]
+        first, session = self.ask(stack, transcript)
+        second, again = self.ask(stack, transcript + [first, {"role": "user", "content": "two"}])
+        self.assertEqual(again, session)
+
+        retained = [{"role": "user", "content": "two"}, second,
+                    {"role": "user", "content": "three"}]
+        third, continued = self.ask(stack, retained)
+        self.assertEqual(continued, session,
+                         "a retained suffix of the user turns identifies the existing conversation")
+        exact = self.ask(stack, retained + [third, {"role": "user", "content": "four"}])[1]
+        self.assertEqual(exact, session)
+        self.assertEqual(self.conversations(stack)[session], 8,
+                         "the truncated assistant/user prefix was not replayed into the native conversation")
+        directory = Path(stack.fixture.socket_directory) / "proxy-mapping.json.users"
+        records = list(directory.glob("*.json"))
+        self.assertTrue(records)
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        for record in records:
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            state = record.read_text()
+            self.assertNotIn('"one"', state, "the file keeps fingerprints, not user text")
+            self.assertNotIn('"two"', state)
+            self.assertEqual(len(json.loads(state)["users"]), 4,
+                             "exact hits preserve the older user suffix stored by the proxy")
+
+    def test_truncated_user_state_survives_a_proxy_restart(self):
+        stack = self.stack()
+        transcript = [{"role": "user", "content": "one"}]
+        first, session = self.ask(stack, transcript)
+        transcript += [first, {"role": "user", "content": "two"}]
+        reply, again = self.ask(stack, transcript)
+        self.assertEqual(again, session)
+        self.restart(stack)
+
+        retained = [{"role": "user", "content": "two"}, reply,
+                    {"role": "user", "content": "three"}]
+        _, continued = self.ask(stack, retained)
+        self.assertEqual(continued, session)
+
+    def test_a_damaged_user_sidecar_falls_back_to_replay(self):
+        stack = self.stack()
+        first, session = self.ask(stack, [{"role": "user", "content": "one"}])
+        second, again = self.ask(stack, [
+            {"role": "user", "content": "one"}, first,
+            {"role": "user", "content": "two"},
+        ])
+        self.assertEqual(again, session)
+        directory = Path(stack.fixture.socket_directory) / "proxy-mapping.json.users"
+        record = next(directory.glob("*.json"))
+        record.write_text("{damaged")
+
+        _, replayed = self.ask(stack, [
+            {"role": "user", "content": "two"}, second,
+            {"role": "user", "content": "three"},
+        ])
+        self.assertNotIn(replayed, (None, session))
+        valid = []
+        for candidate in directory.glob("*.json"):
+            try:
+                valid.append(json.loads(candidate.read_text()))
+            except ValueError:
+                pass
+        self.assertTrue(any(entry["conversation"] != session for entry in valid),
+                        "the normal replay created state for its new conversation")
+
+    def test_a_truncated_user_suffix_must_identify_one_conversation(self):
+        stack = self.stack()
+        sessions = set()
+        replies = {}
+        for first in ("left", "right"):
+            reply, session = self.ask(stack, [{"role": "user", "content": first}])
+            reply, again = self.ask(stack, [
+                {"role": "user", "content": first}, reply,
+                {"role": "user", "content": "same"},
+            ])
+            self.assertEqual(again, session)
+            sessions.add(session)
+            replies[first] = reply
+        self.assertEqual(len(sessions), 2)
+
+        edited = dict(replies["left"], content="the client changed the assistant history")
+        _, result = self.ask(stack, [
+            {"role": "user", "content": "same"}, edited,
+            {"role": "user", "content": "next"},
+        ])
+        self.assertNotIn(result, sessions,
+                         "two retained user chains are ambiguous, so the proxy replays into a new conversation")
+
+    def test_state_off_does_not_enable_truncated_user_matching(self):
+        stack = self.stack()
+        self.restart(stack, "--stateless", "managed", "--state", "off")
+        transcript = [{"role": "user", "content": "one"}]
+        first, session = self.ask(stack, transcript)
+        second, again = self.ask(stack, transcript + [first, {"role": "user", "content": "two"}])
+        self.assertEqual(again, session)
+        _, continued = self.ask(stack, [
+            {"role": "user", "content": "two"}, second,
+            {"role": "user", "content": "three"},
+        ])
+        self.assertNotEqual(continued, session)
+        self.assertFalse((Path(stack.fixture.socket_directory) / "proxy-mapping.json.users").exists())
+
     def test_a_reply_sent_back_without_its_reasoning_still_continues(self):
         stack = self.stack()
         transcript = [{"role": "user", "content": "one"}]
@@ -416,6 +557,32 @@ class StatelessTests(unittest.TestCase):
         again, second = self.ask(stack, transcript + [reply, {"role": "user", "content": "two"}])
         self.assertNotIn(second, (None, session), "expect_messages refused the append: a new conversation takes the transcript")
 
+    def test_a_stale_user_suffix_is_refused_by_expect_messages(self):
+        stack = self.stack()
+        first, session = self.ask(stack, [{"role": "user", "content": "one"}])
+        second, again = self.ask(stack, [
+            {"role": "user", "content": "one"}, first,
+            {"role": "user", "content": "two"},
+        ])
+        self.assertEqual(again, session)
+        stack.gateway.unary({"op": "conversation.release", "id": session})
+        exchange = stack.gateway.turn({
+            "model": "qwen", "conversation": session,
+            "input": {"role": "user", "content": "changed elsewhere"},
+        })
+        while (frame := exchange.frame()) and frame.get("event") not in ("end", "error"):
+            pass
+        exchange.close()
+        self.assertEqual(frame["event"], "end", frame)
+        stack.gateway.unary({"op": "conversation.release", "id": session})
+
+        _, replayed = self.ask(stack, [
+            {"role": "user", "content": "two"}, second,
+            {"role": "user", "content": "three"},
+        ])
+        self.assertNotIn(replayed, (None, session),
+                         "the suffix found the session, but the gateway refused its stale message count")
+
     def test_tool_results_continue_the_conversation_that_made_the_calls(self):
         stack = self.stack({"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
         transcript = [{"role": "user", "content": "read it"}]
@@ -432,6 +599,18 @@ class StatelessTests(unittest.TestCase):
                     {"role": "tool", "tool_call_id": "call_1", "content": "# README"}]
         _, session = self.ask(stack, messages, tools=TOOLS)
         self.assertIsNone(session)
+
+    def test_truncated_tool_history_does_not_use_user_suffix_matching(self):
+        stack = self.stack({"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        transcript = [{"role": "user", "content": "read it"}]
+        reply, session = self.ask(stack, transcript, tools=TOOLS)
+        messages = [reply, {
+            "role": "tool", "tool_call_id": reply["tool_calls"][0]["id"],
+            "content": "# README",
+        }]
+        _, continued = self.ask(stack, messages, tools=TOOLS)
+        self.assertIsNone(continued, "tool results need exact pending-call history, not a user suffix")
+        self.assertIn(session, self.conversations(stack))
 
     def test_a_chat_waits_for_the_reply_of_another_chat(self):
         stack = self.stack({"FAKE_MOIRAE_HOLD_REPLY": "1"})

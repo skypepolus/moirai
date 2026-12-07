@@ -1,13 +1,15 @@
 #include "approvals.h"
 
 #include <ctype.h>
-#include <pthread.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "events.h"
+#include "ipc.h"
 
 #define MAX_PENDING 64
 #define MAX_ENTRIES 256
@@ -21,17 +23,28 @@
 enum { PENDING, APPROVED, DENIED, SUSPEND, WITHDRAWN, ABANDONED };
 static const char* const STATE_NAME[] = {"pending", "approved", "denied", "suspend", "withdrawn", "abandoned"};
 
-typedef struct {
-    int used;
-    char id[17], conversation[17], tool[TOOL_BYTES + 1], by[65];
-    char *summary, *detail;
-    int can_suspend, state;
-    double polled, decided;
-} Entry;
+typedef IpcApproval Entry;
+static Entry local_entries[MAX_ENTRIES];
 
-static Entry entries[MAX_ENTRIES];
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static Entry* entries_value(void) {
+    GatewayIpc* state = ipc_gateway();
+    return state ? state->approvals : local_entries;
+}
+
+static int approvals_lock(void) {
+    return ipc_gateway() ? ipc_lock() : 0;
+}
+
+static void approvals_unlock(void) {
+    if (ipc_gateway()) ipc_unlock();
+}
+
+static void approval_sleep(double seconds) {
+    long nanos = (long)(seconds * 1e9);
+    if (nanos > 50000000L) nanos = 50000000L;
+    struct timespec delay = {0, nanos};
+    while (nanosleep(&delay, &delay) && errno == EINTR) {}
+}
 
 static double now_seconds(void) {
     struct timespec ts;
@@ -46,15 +59,16 @@ static double abandon_seconds(void) {
 }
 
 /* `text` cut to at most `limit` bytes without splitting a UTF-8 character. */
-static char* clipped(const char* text, size_t n, size_t limit) {
+static size_t clipped(char* out, size_t size, const char* text, size_t n) {
+    if (!size) return 0;
+    size_t limit = size - 1;
     if (n > limit) {
         n = limit;
         while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
     }
-    char* copy = malloc(n + 1);
-    memcpy(copy, text, n);
-    copy[n] = '\0';
-    return copy;
+    memcpy(out, text, n);
+    out[n] = '\0';
+    return n;
 }
 
 static void entry_json(Buf* out, const Entry* e) {
@@ -94,24 +108,20 @@ typedef struct {
 
 static void copy_entry(Entry* to, const Entry* from) {
     *to = *from;
-    to->summary = strdup(from->summary);
-    to->detail = strdup(from->detail);
 }
 
 static void free_copy(Entry* e) {
-    free(e->summary);
-    free(e->detail);
+    (void)e;
 }
 
 static void drop(Entry* e) {
-    free(e->summary);
-    free(e->detail);
     memset(e, 0, sizeof *e);
 }
 
 /* Under the lock: abandons the questions nobody polls for and forgets the old answers. Returns how many events are
  * to be published (their copies in `events`, at most MAX_ENTRIES). */
 static size_t expire(Pending* events) {
+    Entry* entries = entries_value();
     double now = now_seconds(), limit = abandon_seconds();
     size_t count = 0;
     for (int i = 0; i < MAX_ENTRIES; i++) {
@@ -138,6 +148,7 @@ static void flush(Pending* events, size_t count) {
 }
 
 static Entry* find(const char* id) {
+    Entry* entries = entries_value();
     char upper[17];
     size_t n = strlen(id);
     if (n != 16) return NULL;
@@ -184,7 +195,8 @@ int approvals_request(const JVal* body, Buf* out, char* err, size_t errlen) {
     }
     const JVal* can = json_get(body, "can_suspend");
     Pending* events = calloc(MAX_ENTRIES, sizeof *events);
-    pthread_mutex_lock(&lock);
+    approvals_lock();
+    Entry* entries = entries_value();
     size_t count = expire(events);
     int pending = 0, slot = -1;
     for (int i = 0; i < MAX_ENTRIES; i++) {
@@ -192,7 +204,7 @@ int approvals_request(const JVal* body, Buf* out, char* err, size_t errlen) {
         if (!entries[i].used && slot < 0) slot = i;
     }
     if (pending >= MAX_PENDING || slot < 0) {
-        pthread_mutex_unlock(&lock);
+        approvals_unlock();
         flush(events, count);
         free(events);
         snprintf(err, errlen, "too many approvals are waiting");
@@ -208,15 +220,15 @@ int approvals_request(const JVal* body, Buf* out, char* err, size_t errlen) {
     snprintf(e->id, sizeof e->id, "%016llX", random_id);
     for (size_t i = 0; i < 16; i++) e->conversation[i] = (char)toupper((unsigned char)conversation[i]);
     memcpy(e->tool, tool, tool_n);
-    e->summary = clipped(summary, summary_n, SUMMARY_BYTES);
-    e->detail = clipped(detail, detail_n, DETAIL_BYTES);
+    clipped(e->summary, SUMMARY_BYTES + 1, summary, summary_n);
+    clipped(e->detail, DETAIL_BYTES + 1, detail, detail_n);
     e->can_suspend = can && can->type == J_BOOL && can->boolean;
     e->state = PENDING;
     e->polled = now_seconds();
     entry_json(out, e);
     Entry copy;
     copy_entry(&copy, e);
-    pthread_mutex_unlock(&lock);
+    approvals_unlock();
     flush(events, count);
     free(events);
     publish("approval_request", &copy);
@@ -226,7 +238,8 @@ int approvals_request(const JVal* body, Buf* out, char* err, size_t errlen) {
 
 void approvals_list(Buf* out) {
     Pending* events = calloc(MAX_ENTRIES, sizeof *events);
-    pthread_mutex_lock(&lock);
+    approvals_lock();
+    Entry* entries = entries_value();
     size_t count = expire(events);
     buf_puts(out, "{\"approvals\":[");
     int first = 1;
@@ -237,7 +250,7 @@ void approvals_list(Buf* out) {
         entry_json(out, &entries[i]);
     }
     buf_puts(out, "]}");
-    pthread_mutex_unlock(&lock);
+    approvals_unlock();
     flush(events, count);
     free(events);
 }
@@ -249,7 +262,7 @@ int approvals_get(const char* id, double wait, Buf* out, char* err, size_t errle
     Pending* events = calloc(MAX_ENTRIES, sizeof *events);
     size_t count = 0;
     int rc = 0;
-    pthread_mutex_lock(&lock);
+    approvals_lock();
     for (;;) {
         count += expire(events + count);
         Entry* e = find(id);
@@ -264,18 +277,12 @@ int approvals_get(const char* id, double wait, Buf* out, char* err, size_t errle
             entry_json(out, e);
             break;
         }
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
         double slice = remaining < 1.0 ? remaining : 1.0;
-        until.tv_sec += (time_t)slice;
-        until.tv_nsec += (long)((slice - (double)(time_t)slice) * 1e9);
-        if (until.tv_nsec >= 1000000000L) {
-            until.tv_sec++;
-            until.tv_nsec -= 1000000000L;
-        }
-        pthread_cond_timedwait(&changed, &lock, &until);
+        approvals_unlock();
+        approval_sleep(slice);
+        approvals_lock();
     }
-    pthread_mutex_unlock(&lock);
+    approvals_unlock();
     flush(events, count);
     free(events);
     return rc;
@@ -292,7 +299,7 @@ int approvals_decide(const char* id, const char* decision, const char* by, Buf* 
         return 400;
     }
     Pending* events = calloc(MAX_ENTRIES, sizeof *events);
-    pthread_mutex_lock(&lock);
+    approvals_lock();
     size_t count = expire(events);
     Entry* e = find(id);
     int rc = 0;
@@ -321,9 +328,8 @@ int approvals_decide(const char* id, const char* decision, const char* by, Buf* 
         entry_json(out, e);
         copy_entry(&copy, e);
         publish_it = 1;
-        pthread_cond_broadcast(&changed);
     }
-    pthread_mutex_unlock(&lock);
+    approvals_unlock();
     flush(events, count);
     free(events);
     if (publish_it) {

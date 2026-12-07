@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -422,7 +421,7 @@ struct WakeScheduler {
     WakeDeliver deliver;
     void* context;
     volatile sig_atomic_t* stop;
-    pthread_t thread;
+    double next_tick;
     Retry* retries;
     size_t nretries;
 };
@@ -565,22 +564,6 @@ void wake_scheduler_tick(WakeScheduler* s, double now) {
     wake_entries_free(due, count);
 }
 
-static void* scheduler_main(void* arg) {
-    WakeScheduler* s = arg;
-    while (!*s->stop) {
-        double waited = 0;
-        while (waited < s->config.poll_seconds && !*s->stop) {
-            double step = s->config.poll_seconds - waited < 0.05 ? s->config.poll_seconds - waited : 0.05;
-            struct timespec pause = {0, (long)(step * 1e9)};
-            nanosleep(&pause, NULL);
-            waited += step;
-        }
-        if (*s->stop) break;
-        wake_scheduler_tick(s, wall_seconds());
-    }
-    return NULL;
-}
-
 static char* copy_string(const char* s) { return s ? strdup(s) : NULL; }
 
 WakeScheduler* wake_scheduler_start(const WakeConfig* config, WakeDeliver deliver, void* context,
@@ -592,12 +575,14 @@ WakeScheduler* wake_scheduler_start(const WakeConfig* config, WakeDeliver delive
     s->deliver = deliver;
     s->context = context;
     s->stop = stop;
-    if (pthread_create(&s->thread, NULL, scheduler_main, s) != 0) {
-        wake_scheduler_free(s);
-        return NULL;
-    }
-    pthread_detach(s->thread);
+    s->next_tick = monotonic_seconds() + config->poll_seconds;
     return s;
+}
+
+void wake_scheduler_poll(WakeScheduler* s, double now) {
+    if (!s || *s->stop || monotonic_seconds() < s->next_tick) return;
+    wake_scheduler_tick(s, now);
+    s->next_tick = monotonic_seconds() + s->config.poll_seconds;
 }
 
 void wake_scheduler_free(WakeScheduler* s) {

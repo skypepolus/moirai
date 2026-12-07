@@ -248,6 +248,9 @@ network: it owns the OpenAI shapes (messages, `tool_calls`, finish reasons, erro
 `host`, `port`, `allowed_origins`, `auth_token_env`, `socket` and `stateless`. It serves `POST /v1/chat/completions`, `GET /v1/models`,
 `/health` (503 when the gateway is gone) and `/ready`; the native protocol's conversation, event, approval and metrics operations are
 **not** passed on (they reveal the history; `moirai-chat` and the dashboard use the socket for them).
+An effective newest user message made of a leading `/` followed by printable ASCII text is rejected locally with HTTP
+400 and `error.code` `unknown_command`; slash commands are only implemented by `moirai-chat`. Older transcript text and
+trailing tool results are not treated as commands.
 
 `moirai_session_id` ("new" or an ID) is a managed turn, with the ID in the response and in `X-Moirai-Session-Id` as on the
 gateway. Any other request replays its transcript, and `--stateless` (or `"stateless"` in the configuration) says what
@@ -256,7 +259,11 @@ gets the conversation record, compaction, memory and the checkpointed resume. `u
 (`messages[:-1]` as the history, the last message, or the run of tool messages at the end, as the input), which is what the
 gateway's plain request is, and keeps no record and never compacts. Under `managed`: the proxy fingerprints (model, then each message) the transcript it sent to a
 conversation and the reply it got, and a request whose earlier messages match continues that conversation with only its
-new tail and `expect_messages`; otherwise it starts a `new` conversation seeded with the transcript (`history`; a tool
+new tail and `expect_messages`. If a client such as Continue truncated only the beginning of its transcript, an exact miss
+also tries a proxy-only suffix match: the retained earlier `user` messages must be a strict suffix of one conversation's
+longer user-history hash chain. A unique match continues that conversation with only the newest input and
+`expect_messages`; equal-length histories, ambiguous matches and tool-result continuations do not use this relaxed path.
+Otherwise it starts a `new` conversation seeded with the transcript (`history`; a tool
 result that has no conversation to continue is not seeded); and when the gateway refuses either (a conversation that
 changed, a restart, a model that cannot take a seed, a conversation open elsewhere) it runs the request unmanaged as it
 did. A reply's reasoning and surrounding blank space do not matter to the match, and a fingerprint is used once, so a
@@ -266,11 +273,14 @@ another chat's reply is in progress (a request waits up to 30 s for it, as the g
 with `Retry-After`); a managed reply has `X-Moirai-Session-Id`. The fingerprints, and the conversation the proxy left open, are kept in
 `proxy-mapping.json` beside the gateway's socket (`--state FILE`, `"state"` in the configuration, `--state off` for no
 persistent file while retaining the in-memory mapping until that proxy exits;
-mode 0600, only hashes, conversation IDs and counts), so that a restarted proxy goes on with its chats and releases what it
-left open; keep one proxy per gateway. Because a managed conversation adds the gateway's default
+mode 0600, only hashes, conversation IDs and counts). The retained user chains are private mode-0600 files under
+`FILE.users` (by default `proxy-mapping.json.users`), one per conversation, with at most 128 user-content hashes; no prompt
+text is stored. Per-file locks protect concurrent proxy workers, and a restarted proxy can still recognize a truncated
+client transcript. Keep one proxy per gateway. Because a managed conversation adds the gateway's default
 system prompt and runs its memory and MCP tools, replies can differ a little from an unmanaged turn (a Qwen3.8 answered
 "The secret ticket is TKT-4471." where the unmanaged turn said "TKT-4471"). It was run against real Qwen3.8-27B (Q4_K_M)
-through the C gateway before it became the default; see ROADMAP, Phase 17, for what that showed. Filtering what a client replays comes next. Notes on the OpenAI shapes: the `developer` role is always a system message; a
+through the C gateway before it became the default; see ROADMAP, Phase 17, for what that showed. Filtering replayed
+assistant/tool content is still separate work. Notes on the OpenAI shapes: the `developer` role is always a system message; a
 `chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
 finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by
@@ -874,8 +884,7 @@ servers like the scratchpad) give a model with MCP orchestration a sense of time
   wake-up, and `alarm now` gives the time. Only one wake-up is pending per conversation, and none can be armed while
   the model is answering one.
 
-The tool servers run only while a call does, so the gateway keeps the time. With a `wakeups` section it runs a
-scheduler thread: when a wake-up is due it adds a message to that managed conversation, "Your timer fired", the
+The tool servers run only while a call does, so the gateway keeps the time. With a `wakeups` section its state worker polls a scheduler in the event loop: when a wake-up is due it adds a message to that managed conversation, "Your timer fired", the
 note and a reminder that the message comes from the model's own timer and not from the user, and runs a turn
 with it. The reply is part of the conversation like any other, and is published on the event stream. Add
 `mcp_servers`, the tools in a model's `mcp_orchestration`, and `wakeups`:
@@ -912,15 +921,19 @@ has `type` `wakeup` (`id`, `kind`, `conversation`, `model`, `note`, `due`, the m
 or `wakeup_failed` (the same and an `error`), and a `sequence` number. A client that is not connected misses the event but the reply is in the conversation. Both
 gateways have wake-ups and publish tool calls (below).
 
-**Tool calls.** Whenever a model calls an MCP tool or searches the conversation history, both gateways publish two
-events, sharing a `call` number: `tool_call` (`conversation`, `model`, `tool` as `server/tool` or
+**Tool calls and live reasoning.** Whenever a model calls an MCP tool or searches the conversation history, both
+gateways publish two events, sharing a `call` number: `tool_call` (`conversation`, `model`, `tool` as `server/tool` or
 `history_semantic_search`, `arguments` as compact JSON text, `truncated`) as the call starts, and `tool_result`
 (the same, `ok`, `seconds`, and `result` as text) as it ends. `ok` is false when the call could not be made or the
-tool reported `isError`. `arguments` and `result` are cut to 2,000 bytes (never inside a UTF-8 character), with
-`truncated` set. A gateway publishes to whoever is connected and keeps nothing; the events are in the stream only
-while a client reads it, and the full record is in the conversation (`tool_events`). The stream carries tool
-arguments and results, so it is native-only: the proxy does not pass the events on.
-`tests/test_tool_events.py` runs both gateways against a real MCP server and compares the events.
+tool reported `isError`. A validated client-owned OpenAI tool request publishes the same `tool_call` shape with
+`owner: "client"`; because the gateway does not execute it, it does not invent a `tool_result`.
+
+While a reasoning model is generating, both gateways publish `reasoning` events. The first available chunk is sent
+immediately and later chunks are flushed every 100 ms or at the 2,000-byte bound, so a connected dashboard follows the
+turn without waiting for its final answer. `reasoning`, arguments and results are cut at 2,000 bytes (never inside a
+UTF-8 character), with `truncated` set for tool data. The event stream is ephemeral and native-only: the proxy does not
+expose it, and reasoning is never added to the canonical conversation record. `tests/test_tool_events.py` compares
+server/client tool events and verifies that reasoning arrives before a held reply completes.
 
 ### Read-only conversation history MCP server
 
@@ -1398,8 +1411,12 @@ Run them with the MCP environment using
 
 ## C99 version
 
-`src/` holds the gateway in C99 with POSIX (posix_spawn, poll, pthreads, sockets) and SQLite for native history.
-It reads the same config file and serves the common native protocol and
+`src/` holds the gateway in C99 with POSIX (posix_spawn, poll, sockets,
+file-backed shared mappings) and SQLite for native history. `build/moirai` is a
+multicall executable: the public supervisor accepts clients, a state worker owns
+the model/conversation state, and `posix_spawn` creates a process per exchange.
+The C proxy uses the same supervisor/client-worker shape, with its managed
+transcript map in private shared memory. It reads the same config file and serves the common native protocol and
 recorded session-reuse surface. Current readiness, `session.current` detail, and
 tool-result byte-counting deltas are documented in
 [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md) and [ROADMAP.md](ROADMAP.md).

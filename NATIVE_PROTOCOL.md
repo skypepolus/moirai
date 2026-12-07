@@ -51,8 +51,12 @@ A stream socket of the `AF_UNIX` family (`SOCK_STREAM`), served by the gateway i
   closes one whose effective user is not its own. The modes above are the first line, this is the second; there is no token
   and no origin, because a web page cannot open a Unix socket. Any client that gets in may use every operation, so
   anything that listens on the network (the proxy) decides what it passes on (section 10).
-- **Threads.** One connection, one thread. The generation lock and the queue
-  (`queue_limit`, `queue_wait`) are as they are.
+- **Processes.** The installed C99 gateway is a multicall binary. Its public
+  supervisor accepts with one process, a state worker owns the canonical
+  conversation/model state, and each connection runs as a `posix_spawn` client
+  worker. Queue admission, events and approvals are in a private 0600
+  file-backed shared mapping. The generation queue (`queue_limit`,
+  `queue_wait`) has the same observable behavior.
 - **Remote use.** The socket is local. Another machine reaches it through the proxy, or through `ssh -L` forwarding of the
   socket, not directly. Decided: `moirai-chat` is a same-machine client for now. It speaks this protocol over the socket
   and has no network mode (the former `--url`, `--token-env` and use from another machine went with the HTTP endpoints); a
@@ -297,11 +301,14 @@ event until the client closes:
 `{"event": "gateway", "sequence": 12, "time": "...", "type": "tool_call", ...}`
 
 The fields besides `event` are today's event objects, unchanged, so the dashboard's code for them carries over. `type` is one
-of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result` (a tool the
-gateway runs for the model: arguments and results are cut at a few KiB, with `truncated`), `reasoning` (bounded live
-thinking chunks with `model` and `text`), `compaction_progress`, `suspended`, `approval_request` and
-`approval_decided`. `conversation` filters. `sequence` rises by one per event for the gateway as a whole, so a gap shows that
-a slow reader lost the oldest events (the queue keeps 256); there is no replay in version 1.
+of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result`, `reasoning`,
+`compaction_progress`, `suspended`, `approval_request` and `approval_decided`. Server-executed tools publish `tool_call`
+followed by `tool_result`; arguments and results are cut at a few KiB, with `truncated`. A validated call the OpenAI
+client must execute publishes `tool_call` with `owner: "client"` and no fabricated `tool_result`. `reasoning` carries
+`model` and `text`; the gateway publishes the first available chunk at once, then flushes at most 100 ms apart (or at the
+2,000-byte bound), so a connected dashboard can follow generation before the reply ends. `conversation` filters. `sequence`
+rises by one per event for the gateway as a whole, so a gap shows that a slow reader lost the oldest events (the queue keeps
+256); there is no replay in version 1.
 
 ### 8.4 Approvals
 
@@ -324,7 +331,8 @@ run; the dashboard or another client answers. Today's poll (`wait`, a 60-second 
 The installed C proxy (`src/proxy.c`) and Python reference (`moirai/proxy.py`) implement the first two steps of
 section 14: every OpenAI request is one unmanaged
 turn (`--stateless unmanaged`), or, by default, is mapped onto managed conversations (`--stateless managed`, below).
-The transcript filter is not built.
+Content filtering of replayed assistant/tool messages is not built. Prefix truncation of ordinary user turns is handled
+by the proxy's user-hash suffix fallback.
 
 The proxy is outside this protocol's scope, and its own document follows its first version. What the protocol must let it
 do, and does:
@@ -340,6 +348,9 @@ do, and does:
   releases the conversation it left open before it uses another (a gateway holds one), except one that is answering, and
   reads `conflict`, `conversation_busy`, `not_found`, `unsupported` and `invalid_request` before the first event as "try the
   next way". A `conversation_busy` while another of its requests is with the gateway is a retry (`queue_full`) to its client.
+  An exact miss may use a proxy-local, strict suffix match of canonical earlier `user`-message hashes. The stored chain
+  must be longer, the match must identify exactly one conversation, and tool-result continuations still require an exact
+  match. The sidecars are bounded, hashed and private; this does not change the native operation.
 - **Filtering a replayed transcript.** The proxy chooses what goes into `history` and what is left out, by a stable rule
   (once dropped, always dropped, so the text the model sees only grows at its end and the KV cache stays valid). A tool call
   and its result are kept or dropped together. The gateway sees only what it is given and does not know that anything was

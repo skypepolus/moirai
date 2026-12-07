@@ -6,7 +6,7 @@ LDLIBS = -lpthread
 SQLITE_SRC = third_party/sqlite/sqlite3.c
 SQLITE_HDR = third_party/sqlite/sqlite3.h
 C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
-SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c src/wakeups.c src/qwen_tools.c src/conversations.c src/approvals.c src/native.c $(TOKENIZER_SRC) $(SQLITE_SRC)
+SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c src/wakeups.c src/qwen_tools.c src/conversations.c src/approvals.c src/native.c src/ipc.c src/supervisor.c $(TOKENIZER_SRC) $(SQLITE_SRC)
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h $(SQLITE_HDR)
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 
@@ -137,9 +137,9 @@ install-client-python:
 	@: > "$(CLIENT_DIR)/__init__.py"
 	@install -m 755 moirai-chat.sh "$(PREFIX)/bin/moirai-chat" && echo "installed $(PREFIX)/bin/moirai-chat"
 
-build/moirai-proxy: src/proxy.c src/json.c src/buf.c src/*.h
+build/moirai-proxy: src/proxy.c src/json.c src/buf.c src/ipc.c src/*.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) src/proxy.c src/json.c src/buf.c -o $@ -lpthread
+	$(CC) $(CFLAGS) src/proxy.c src/json.c src/buf.c src/ipc.c -o $@
 
 install-proxy: build/moirai-proxy
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
