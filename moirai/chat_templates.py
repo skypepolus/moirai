@@ -81,6 +81,8 @@ QWEN3_5_TOOLS_TAIL = (
     "multiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
     "- Function calls MUST follow the specified format: an inner <function=...></function> block must be "
     "nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n"
+    "- Use only parameters listed in the function schema\n"
+    "- Follow each parameter's declared type; write non-string values as JSON without surrounding quotes\n"
     "- You may provide optional reasoning for your function call in natural language BEFORE the function "
     "call, but NOT after\n- If there is no function call available, answer the question like normal with "
     "your current knowledge and do not tell the user about function calls\n</IMPORTANT>")

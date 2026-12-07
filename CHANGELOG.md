@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed (quoted Qwen tool parameters)
+
+- Qwen client-owned tool calls now accept one JSON-quoted value layer when the
+  inner value matches a declared non-string type. For example, a `"180"` Bash
+  timeout is emitted to Continue as the number `180`, and `"true"`, array and
+  object values behave the same way. Both C and Python retain strict failures
+  for values that still do not match the schema, and identify the parameter in
+  the error without exposing its content.
+
 ### Added (OpenAI client prefix truncation)
 
 - Stateless managed proxy requests now survive clients such as Continue that

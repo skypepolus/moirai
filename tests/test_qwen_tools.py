@@ -50,6 +50,12 @@ class ParsingTests(unittest.TestCase):
         events = call("local/sum", parameter("either", "seven"), parameter("n", "3"))
         self.assertEqual(self.parse(events)[0][1], {"either": "seven", "n": 3})
 
+    def test_json_quoted_non_string_parameters_take_their_schema_type(self):
+        events = call("local/sum", parameter("values", '"[1, 2]"'),
+                      parameter("n", '"3.0"'), parameter("flag", '"true"'))
+        self.assertEqual(self.parse(events), [("local/sum", {
+            "values": [1, 2], "n": 3, "flag": True})])
+
     def test_several_calls_keep_their_order_and_text_before_the_first_is_ignored(self):
         events = [("text", "I will look."), *call("local/echo", parameter("text", "a")),
                   *call("local/none"), ("text", "\n")]
@@ -109,6 +115,8 @@ class PromptTests(unittest.TestCase):
         self.assertTrue(text.startswith("<|im_start|>system\nReasoning effort is set to xhigh."))
         self.assertIn('<tools>\n{"type": "function", "function": {"name": "local/echo", "description": '
                       '"Echo é", "parameters": {"type": "object", ', text)
+        self.assertIn("- Use only parameters listed in the function schema", text)
+        self.assertIn("write non-string values as JSON without surrounding quotes", text)
         self.assertIn("</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
                       "<|im_start|>assistant\n<think>\n", text)
 
@@ -214,7 +222,10 @@ class RoundTripTests(unittest.TestCase):
         for reason, calls in cases.items():
             with self.subTest(reason):
                 outcome = self.run_model(calls)
-                self.assertEqual(outcome["result"]["message"], "invalid or failed MCP tool call: " + reason)
+                expected = reason
+                if reason == "a tool call parameter does not fit its schema":
+                    expected = "a tool call parameter 'count' does not fit its schema"
+                self.assertEqual(outcome["result"]["message"], "invalid or failed MCP tool call: " + expected)
                 # The reply that was too long to run is refused before any of its calls runs.
                 self.assertEqual(outcome["calls"], "")
 
@@ -514,6 +525,15 @@ class ClientToolTests(unittest.TestCase):
         self.assertEqual(reply["status"], 200)
         self.assertEqual(len(self.calls_of(reply)), 8)
 
+    def test_json_quoted_client_numbers_are_coerced_to_the_schema_type(self):
+        call = ("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                '<parameter=days>\n"3"\n</parameter>\n</function>')
+        outcome = self.conversation([call], [self.asking()])
+        reply = outcome["replies"][0]
+        self.assertEqual(reply["status"], 200, reply)
+        arguments = self.calls_of(reply)[0]["function"]["arguments"]
+        self.assertEqual(json.loads(arguments), {"city": "Paris", "days": 3})
+
     def test_a_rejected_client_reply_is_non_retryable_and_not_committed(self):
         for implementation in self.MANAGED:
             with self.subTest(implementation=implementation):
@@ -580,7 +600,10 @@ class ClientToolTests(unittest.TestCase):
                 reply = outcome["replies"][0]
                 self.assertEqual(reply["status"], 422)
                 self.assertEqual(reply["body"]["error"]["code"], "invalid_tool_output")
-                self.assertEqual(reply["body"]["error"]["message"], "invalid client tool request: " + reason)
+                expected = reason
+                if reason == "a tool call parameter does not fit its schema":
+                    expected = "a tool call parameter 'days' does not fit its schema"
+                self.assertEqual(reply["body"]["error"]["message"], "invalid client tool request: " + expected)
 
     def managed(self, session=None, tools=None):
         """A managed request: the user's message to a new conversation, or (with `session`) the results of the calls."""

@@ -991,8 +991,10 @@ static void put_qwen3_5_tools_tail(Buf* p) {
                 "<function=...></function> block must be nested within ");
     CTL(p, "<tool_call>");
     CTL(p, "</tool_call>");
-    buf_puts(p, " XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your "
-                "function call in natural language BEFORE the function call, but NOT after\n- If there is no "
+    buf_puts(p, " XML tags\n- Required parameters MUST be specified\n- Use only parameters listed in the function "
+                "schema\n- Follow each parameter's declared type; write non-string values as JSON without "
+                "surrounding quotes\n- You may provide optional reasoning for your function call in natural "
+                "language BEFORE the function call, but NOT after\n- If there is no "
                 "function call available, answer the question like normal with your current knowledge and do not "
                 "tell the user about function calls\n</IMPORTANT>");
 }

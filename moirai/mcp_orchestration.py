@@ -259,7 +259,7 @@ def _json_kinds(value):
     if isinstance(value, int):
         return ("integer", "number")
     if isinstance(value, float):
-        return ("number",)
+        return ("integer", "number") if value.is_integer() else ("number",)
     if isinstance(value, str):
         return ("string",)
     return ("array",) if isinstance(value, list) else ("object",)
@@ -275,6 +275,10 @@ def _qwen_argument(text, schema):
         value = _strict_json(text.strip())
         if any(kind in kinds for kind in _json_kinds(value)):
             return value
+        if isinstance(value, str) and "string" not in kinds:
+            unquoted = _strict_json(value.strip())
+            if any(kind in kinds for kind in _json_kinds(unquoted)):
+                return unquoted
     except (ValueError, RecursionError):
         pass
     if "string" in kinds:
@@ -298,7 +302,10 @@ def _qwen_parameters(body, schema):
         value = value[1:] if value.startswith("\n") else value
         value = value[:-1] if value.endswith("\n") else value
         entry = properties.get(name) if isinstance(properties, dict) else None
-        arguments[name] = _qwen_argument(value, entry)
+        try:
+            arguments[name] = _qwen_argument(value, entry)
+        except ValueError:
+            raise ValueError("a tool call parameter '%s' does not fit its schema" % name) from None
         body = body[end + len("</parameter>"):].lstrip()
     return arguments
 

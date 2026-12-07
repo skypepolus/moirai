@@ -1,6 +1,7 @@
 #include "qwen_tools.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +102,20 @@ static int has_duplicate_keys(const JVal* value) {
     return 0;
 }
 
+static int argument_kind(const JVal* value) {
+    switch (value->type) {
+        case J_NULL: return K_NULL;
+        case J_BOOL: return K_BOOL;
+        case J_STR: return K_STRING;
+        case J_ARR: return K_ARRAY;
+        case J_OBJ: return K_OBJECT;
+        case J_NUM:
+            return isfinite(value->num) && value->num == floor(value->num)
+                ? K_INTEGER | K_NUMBER : K_NUMBER;
+        default: return 0;
+    }
+}
+
 /* Appends the parameter's value to `out` as JSON; 0 when it does not fit the schema. */
 static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema) {
     int kinds = 0, names = 0, only_string = 0;
@@ -132,23 +147,17 @@ static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema
     JVal* value = json_parse(start, length);
     int fits = 0;
     if (value && !has_duplicate_keys(value)) {
-        int mask = 0;
-        switch (value->type) {
-            case J_NULL: mask = K_NULL; break;
-            case J_BOOL: mask = K_BOOL; break;
-            case J_STR: mask = K_STRING; break;
-            case J_ARR: mask = K_ARRAY; break;
-            case J_OBJ: mask = K_OBJECT; break;
-            default: {
-                int whole = 1;
-                for (size_t i = 0; i < length; i++)
-                    if (start[i] == '.' || start[i] == 'e' || start[i] == 'E') whole = 0;
-                mask = whole ? K_INTEGER | K_NUMBER : K_NUMBER;
-            }
-        }
+        int mask = argument_kind(value);
         if (mask & kinds) {
             json_put_value_spaced(out, value);
             fits = 1;
+        } else if (value->type == J_STR && !(kinds & K_STRING)) {
+            JVal* unquoted = json_parse(value->str, value->len);
+            if (unquoted && !has_duplicate_keys(unquoted) && (argument_kind(unquoted) & kinds)) {
+                json_put_value_spaced(out, unquoted);
+                fits = 1;
+            }
+            json_free(unquoted);
         }
     }
     json_free(value);
@@ -211,7 +220,11 @@ static int put_parameters(Buf* out, const char* body, size_t n, const JVal* sche
         json_put_string(out, name, name_n);
         buf_puts(out, ": ");
         if (!put_argument(out, value, value_n, entry)) {
-            *error = "a tool call parameter does not fit its schema";
+            static char detail[192];
+            snprintf(detail, sizeof detail,
+                     "a tool call parameter '%.*s' does not fit its schema",
+                     (int)(name_n < 80 ? name_n : 80), name);
+            *error = detail;
             ok = 0;
         }
         seen = realloc(seen, (nseen + 1) * sizeof *seen);
