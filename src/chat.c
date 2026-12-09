@@ -36,6 +36,7 @@ extern char **environ;
 #define MAX_EDIT_BYTES (2u << 20)
 #define DEFAULT_TIMEOUT 60
 #define MAX_TIMEOUT 600
+#define DEFAULT_TOOL_ROUNDS 40
 
 typedef struct {
     char socket_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
@@ -45,6 +46,8 @@ typedef struct {
     int hide_reasoning;
     int no_thinking;
     int no_events;
+    int color;
+    int tool_rounds;
     char* effort;
     char workspace[PATH_MAX];
     int read_only;
@@ -78,9 +81,10 @@ static const char HELP[] =
 
 static void usage(const char* program) {
     fprintf(stderr,
-            "usage: %s [--socket PATH] [--model ID] [--resume ID | --last] [--list]\n"
+            "usage: %s [--home ABSOLUTE_PATH | --socket PATH] [--model ID] [--resume ID | --last] [--list]\n"
             "          [--keep] [--effort low|medium|xhigh] [--no-think]\n"
             "          [--hide-reasoning] [--no-events]\n"
+            "          [--tool-rounds N]\n"
             "          [--workspace DIR] [--read-only] [--yes]\n"
             "          [--approvals terminal|gateway|both] [--suspend auto|ask|never]\n", program);
 }
@@ -216,13 +220,13 @@ static JVal* unary(Chat* chat, const char* op, const char* extra) {
     return reply;
 }
 
-static char* default_socket_path(void) {
+static char* default_socket_path(const char* explicit_home) {
     const char* root = getenv("MOIRAI_PATH");
-    const char* suite = getenv("MYTH_OF_ER_HOME");
     const char* home = getenv("HOME");
     Buf path = {0};
-    if (root && *root) buf_printf(&path, "%s/run/moirai.sock", root);
-    else if (suite && *suite) buf_printf(&path, "%s/.moirai/run/moirai.sock", suite);
+    if (explicit_home && *explicit_home)
+        buf_printf(&path, "%s/.moirai/run/moirai.sock", explicit_home);
+    else if (root && *root) buf_printf(&path, "%s/run/moirai.sock", root);
     else buf_printf(&path, "%s/.moirai/run/moirai.sock", home && *home ? home : ".");
     char* value = str_dup_n(path.p, path.n);
     buf_free(&path);
@@ -698,6 +702,8 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
         return NULL;
     }
     close(descriptors[1]);
+    fputs("  [run_command] start\n", stdout);
+    fflush(stdout);
     Buf output = {0};
     int status = 0, ended = 0, timed_out = 0;
     time_t deadline = time(NULL) + timeout;
@@ -729,6 +735,8 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
                 buf_put(&output, rest, (size_t)got);
     }
     close(descriptors[0]);
+    fputs("  [run_command] end\n", stdout);
+    fflush(stdout);
     char* clipped = clipped_output(&output);
     Buf result = {0};
     if (timed_out) buf_printf(&result, "timed out after %d s\n", timeout);
@@ -1063,7 +1071,8 @@ done:
     return result;
 }
 
-static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t n_calls) {
+static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t n_calls,
+                         int stopped) {
     buf_puts(request, "{\"v\":1,\"op\":\"turn\",\"model\":");
     json_put_str(request, chat->model);
     buf_puts(request, ",\"conversation\":");
@@ -1078,7 +1087,7 @@ static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t
         buf_puts(request, "{\"call\":");
         json_put_str(request, calls[i].id);
         buf_puts(request, ",\"content\":");
-        json_put_str(request, result);
+        json_put_str(request, stopped ? "error: stopped by the client" : result);
         buf_putc(request, '}');
         free(result);
     }
@@ -1254,7 +1263,11 @@ static int send_turn(Chat* chat, const char* text) {
     buf_putc(&input, '}');
     int first_round = 1;
     ToolCall calls[32];
-    for (int round = 0; round < 40; round++) {
+    for (int round = 0; round <= chat->tool_rounds; round++) {
+        int closing = round == chat->tool_rounds;
+        if (closing)
+            printf("(stopped after %d rounds of tool calls; say go on to continue)\n",
+                   chat->tool_rounds);
         Buf request = {0};
         if (first_round) {
             buf_puts(&request, "{\"v\":1,\"op\":\"turn\",\"model\":");
@@ -1294,6 +1307,7 @@ static int send_turn(Chat* chat, const char* text) {
         while (1) {
             JVal* frame = native_frame(fd);
             if (!frame) {
+                if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
                 close(fd);
                 fprintf(stderr, "\nmoirai-chat: the gateway closed the connection\n");
                 for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
@@ -1306,6 +1320,7 @@ static int send_turn(Chat* chat, const char* text) {
                 if (id && id->type == J_STR)
                     snprintf(chat->session, sizeof chat->session, "%.*s", (int)id->len, id->str);
             } else if (streq(event, "reasoning")) {
+                if (!reasoning && !chat->hide_reasoning && chat->color) fputs("\033[90m", stdout);
                 reasoning = 1;
                 const JVal* piece = json_get(frame, "text");
                 if (!chat->hide_reasoning && piece && piece->type == J_STR) {
@@ -1316,7 +1331,10 @@ static int send_turn(Chat* chat, const char* text) {
                 const JVal* piece = json_get(frame, "text");
                 if (piece && piece->type == J_STR) {
                     if (reasoning) {
-                        if (!chat->hide_reasoning) fputs("</think>\n\n", stdout);
+                        if (!chat->hide_reasoning) {
+                            if (chat->color) fputs("\033[0m", stdout);
+                            fputs("</think>\n\n", stdout);
+                        }
                         reasoning = 0;
                     }
                     fwrite(piece->str, 1, piece->len, stdout);
@@ -1327,6 +1345,7 @@ static int send_turn(Chat* chat, const char* text) {
                 printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
             } else if (streq(event, "tool_call")) {
                 if (n_calls >= sizeof calls / sizeof calls[0]) {
+                    if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
                     json_free(frame);
                     close(fd);
                     fprintf(stderr, "moirai-chat: too many tool calls\n");
@@ -1344,10 +1363,17 @@ static int send_turn(Chat* chat, const char* text) {
                     snprintf(call->name, sizeof call->name, "%s", name->str);
                 json_put_value(&call->arguments, arguments);
             } else if (streq(event, "end")) {
+                if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+                reasoning = 0;
                 json_free(frame);
                 close(fd);
                 putchar('\n');
                 if (!n_calls) {
+                    buf_free(&input);
+                    return 0;
+                }
+                if (closing) {
+                    for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
                     buf_free(&input);
                     return 0;
                 }
@@ -1358,12 +1384,14 @@ static int send_turn(Chat* chat, const char* text) {
                     return -1;
                 }
                 Buf next = {0};
-                tool_request(chat, &next, calls, n_calls);
+                tool_request(chat, &next, calls, n_calls,
+                             round + 1 == chat->tool_rounds);
                 for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
                 buf_free(&input);
                 input = next;
                 break;
             } else if (streq(event, "error")) {
+                if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
                 gateway_error(frame);
                 json_free(frame);
                 close(fd);
@@ -1377,8 +1405,7 @@ static int send_turn(Chat* chat, const char* text) {
         first_round = 0;
     }
     buf_free(&input);
-    fprintf(stderr, "moirai-chat: too many tool rounds\n");
-    return -1;
+    return 0;
 }
 
 static int command(Chat* chat, char* line) {
@@ -1440,17 +1467,23 @@ static int command(Chat* chat, char* line) {
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
-    Chat chat = {0};
+    Chat chat = {.tool_rounds = DEFAULT_TOOL_ROUNDS};
     int list = 0, last = 0, explicit_resume = 0;
+    char explicit_home[PATH_MAX] = "";
+    int explicit_socket = 0;
     char* resume = NULL;
-    char* path = default_socket_path();
-    const char* environment_socket = getenv("MOIRAI_SOCKET");
-    snprintf(chat.socket_path, sizeof chat.socket_path, "%s",
-             environment_socket && *environment_socket ? environment_socket : path);
-    free(path);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--socket") && i + 1 < argc)
+        if (!strcmp(argv[i], "--socket") && i + 1 < argc) {
             snprintf(chat.socket_path, sizeof chat.socket_path, "%s", argv[++i]);
+            explicit_socket = 1;
+        } else if (!strcmp(argv[i], "--home") && i + 1 < argc) {
+            const char* home = argv[++i];
+            if (home[0] != '/' || strlen(home) >= sizeof explicit_home) {
+                fprintf(stderr, "moirai-chat: --home must be an absolute path\n");
+                return 2;
+            }
+            snprintf(explicit_home, sizeof explicit_home, "%s", home);
+        }
         else if (!strcmp(argv[i], "--model") && i + 1 < argc) {
             i++;
             chat.model = str_dup_n(argv[i], strlen(argv[i]));
@@ -1464,6 +1497,16 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--hide-reasoning")) chat.hide_reasoning = 1;
         else if (!strcmp(argv[i], "--no-think")) chat.no_thinking = 1;
         else if (!strcmp(argv[i], "--no-events")) chat.no_events = 1;
+        else if ((!strcmp(argv[i], "--tool-rounds") || !strcmp(argv[i], "--max-tool-rounds")) &&
+                 i + 1 < argc) {
+            char* end = NULL;
+            long rounds = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end || rounds < 1 || rounds > INT_MAX) {
+                fprintf(stderr, "moirai-chat: --tool-rounds must be a positive integer\n");
+                return 2;
+            }
+            chat.tool_rounds = (int)rounds;
+        }
         else if (!strcmp(argv[i], "--workspace") && i + 1 < argc) {
             if (!realpath(argv[++i], chat.workspace)) {
                 fprintf(stderr, "moirai-chat: %s is not a directory\n", argv[i]);
@@ -1506,6 +1549,14 @@ int main(int argc, char** argv) {
         usage(argv[0]);
         return 2;
     }
+    if (!explicit_socket) {
+        const char* environment_socket = explicit_home[0] ? NULL : getenv("MOIRAI_SOCKET");
+        char* path = default_socket_path(explicit_home);
+        snprintf(chat.socket_path, sizeof chat.socket_path, "%s",
+                 environment_socket && *environment_socket ? environment_socket : path);
+        free(path);
+    }
+    chat.color = isatty(STDOUT_FILENO) && !getenv("NO_COLOR");
     if (list) return print_conversations(&chat, 50) ? 1 : 0;
     if (last) {
         JVal* reply = unary(&chat, "conversation.list", "\"limit\":1");

@@ -328,6 +328,10 @@ class Turn:
         self.session_id = conversation
         self.tools = tools or None
         self.thinking, self.effort = thinking, effort
+        compaction = request.get("compaction", True)
+        if type(compaction) is not bool:
+            raise NativeError("invalid_request", "compaction must be true or false", param="compaction")
+        self.compaction = compaction
         default = CATALOG.get(template, {}).get("thinking", True)
         self.reasoning = bool(features["reasoning_control"] and (default if thinking is None else thinking))
 
@@ -635,7 +639,7 @@ class NativeServer:
             with coordinator.admission(lambda: peer_closed(conn)):
                 generation = coordinator.generate(
                     turn.model, turn.messages, turn.session_id, turn.tools, _admitted=True, thinking=turn.thinking,
-                    effort=turn.effort, expect_messages=turn.expect,
+                    effort=turn.effort, expect_messages=turn.expect, allow_compaction=turn.compaction,
                     progress=lambda fields: send(dict(fields, event="progress", kind="compaction")))
                 try:
                     conversation = None

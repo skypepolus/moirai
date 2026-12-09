@@ -11,7 +11,7 @@ except ImportError:  # optional: see requirements-test.txt
     raise unittest.SkipTest("the tokenizers package is not installed")
 
 from moirai import compaction
-from moirai.coordinator import Coordinator, EngineError
+from moirai.coordinator import Coordinator, EngineError, _session_usage
 from moirai.ownership import OwnershipError
 
 
@@ -61,7 +61,9 @@ class CompactionTests(unittest.TestCase):
             compaction.validate_config(auto, "test-template")
             for bad, message in ((dict(auto, reserve_tokens=100), "reserve_tokens"),
                                  (dict(auto, summary_chunk_chars=100), "summary_chunk_chars"),
-                                 (dict(auto, managed_only="yes"), "managed_only")):
+                                 (dict(auto, managed_only="yes"), "managed_only"),
+                                 (dict(auto, post_turn_fraction=0), "post_turn_fraction"),
+                                 (dict(auto, post_turn_fraction=1.1), "post_turn_fraction")):
                 with self.assertRaisesRegex(ValueError, message):
                     compaction.validate_config(bad, "test-template")
         self.assertEqual(compaction.budget(auto, 65536), 59536)
@@ -76,6 +78,27 @@ class CompactionTests(unittest.TestCase):
             self.assertFalse(compaction.needed(auto, "granite-4.0-h-small", [("user", "hello")], None))
             tokenizer.encode.return_value.ids = list(range(59536))
             self.assertFalse(compaction.needed(auto, "granite-4.0-h-small", [("user", "hello")], 65536))
+
+    def test_post_turn_checkpoint_uses_the_engine_usage_at_the_configured_fraction(self):
+        config = dict(self.config, post_turn_fraction=0.5)
+        self.assertFalse(compaction.post_turn_needed(config, 499, 2000))
+        self.assertTrue(compaction.post_turn_needed(config, 500, 2000))
+        automatic = {key: value for key, value in config.items() if key != "context_tokens"}
+        self.assertFalse(compaction.post_turn_needed(automatic, 999, 2000))
+        self.assertTrue(compaction.post_turn_needed(automatic, 1000, 2000))
+
+    def test_session_usage_reads_absolute_offsets_and_context_limit(self):
+        session = "00000000000000AA"
+        directory = Path(self.directory.name) / session
+        directory.mkdir()
+        meta = bytearray(56)
+        meta[:8] = b"MOIRAE01"
+        meta[8:12] = (4).to_bytes(4, "little")
+        meta[24:32] = (7).to_bytes(8, "little")
+        meta[32:40] = (507).to_bytes(8, "little")
+        meta[48:52] = (1000).to_bytes(4, "little")
+        (directory / "context.meta").write_bytes(meta)
+        self.assertEqual(_session_usage(self.directory.name, session), (500, 1000))
 
     def test_a_summary_request_takes_what_fits_the_context_with_the_summary_before_it(self):
         config = {"summary_max_chars": 12000, "summary_chunk_chars": 36000}
@@ -377,6 +400,10 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(coordinator._live_excerpts("target", per_turn, messages[:4] + [("user", "zebra?")]), "")
         other, _, _ = self.retrieval_state(reuse_live=False)
         self.assertEqual(other._live_excerpts("target", per_turn, messages), "", "the summary is in another session")
+        coordinator.models["target"]["history_memory"] = {}
+        self.assertIn("Biscuit", coordinator._live_excerpts(
+            "target", per_turn, messages, client_tools=True))
+        self.assertEqual(coordinator._live_excerpts("target", per_turn, messages), "")
         with self.assertRaises(ValueError):
             compaction.validate_retrieval({"mode": "lexical", "per_turn": "yes"})
 
@@ -398,6 +425,9 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(coordinator._excerpts("target", config, messages[:4], "zebra crossing"), [])
         coordinator.models["target"]["history_memory"] = {}
         self.assertEqual(coordinator._excerpts("target", config, messages[:4], "my cat"), [])
+        recalled = coordinator._excerpts("target", config, messages[:4], "my cat", client_tools=True)
+        self.assertEqual(recalled[0][1], "user")
+        self.assertIn("Biscuit", recalled[0][2])
         coordinator.models["target"].pop("history_memory")
         self.assertEqual(coordinator._excerpts("target", dict(self.config), messages[:4], "my cat"), [])
 

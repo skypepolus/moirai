@@ -1096,7 +1096,7 @@ free(roles);
 return -1;
     }
 
-    buf_puts(out, "{\"v\":1,\"op\":\"turn\"");
+    buf_puts(out, "{\"v\":1,\"op\":\"turn\",\"compaction\":false");
     if (model) {
 buf_puts(out, ",\"model\":");
 json_put_value(out, model);

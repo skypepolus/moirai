@@ -1,14 +1,16 @@
 """A chat client for a running gateway, with the conversation kept by the gateway.
 
-    python -m moirai.chat [--socket PATH] [--model ID] [--resume ID | --last] [--list]
+    python -m moirai.chat [--home ABSOLUTE_PATH | --socket PATH] [--model ID] [--resume ID | --last] [--list]
 
 It sends each message as the one new user message of a managed conversation, so the gateway holds the history, its search,
 compaction, replay and wake-ups, and it reads the conversation list and a conversation's messages from the gateway. It
 also shows the tool calls and wake-ups of its conversation as they happen. It needs only the Python standard library.
 
-It talks to the gateway's native protocol (NATIVE_PROTOCOL.md) on its Unix socket, on this machine: `--socket PATH`, or
-$MOIRAI_SOCKET, or without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`) when it is there (a gateway
-serves it). There is no HTTP mode: a gateway has no HTTP endpoints, and the OpenAI proxy is for other clients.
+It talks to the gateway's native protocol (NATIVE_PROTOCOL.md) on its Unix socket, on this machine: `--socket PATH`,
+`--home PATH/.moirai`, `$MOIRAI_SOCKET`, or without either the gateway's default socket
+(`$MOIRAI_PATH/run/moirai.sock`, otherwise `~/.moirai/run/moirai.sock`) when it is there. Unlike the rest of the suite,
+the chat client does not read `$MYTH_OF_ER_HOME`; an explicit `--home` keeps test trees predictable. There is no HTTP
+mode: a gateway has no HTTP endpoints, and the OpenAI proxy is for other clients.
 
 The conversation stays open in the gateway while the client runs (a gateway holds one at a time, and a wake-up is
 delivered only into the open one); `/quit` releases it unless `--keep` is given.
@@ -126,6 +128,7 @@ class Chat:
         self.thinking = None
         self.show_reasoning = True
         self.show_events = True
+        self.tool_rounds = MAX_ROUNDS
         self._compaction_said = None    # (phase, part, when) of the last line about a compaction
         self.attachments = []
         self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
@@ -142,7 +145,8 @@ class Chat:
     def say(self, text="", end="\n", style=None):
         with self.lock:
             if style and self.color:
-                text = "\033[%sm%s\033[0m" % ({"dim": "2", "warn": "33", "tool": "36", "wake": "35"}[style], text)
+                text = "\033[%sm%s\033[0m" % (
+                    {"dim": "2", "reasoning": "90", "warn": "33", "tool": "36", "wake": "35"}[style], text)
             self.out.write(text + end)
             self.out.flush()
 
@@ -254,13 +258,14 @@ class Chat:
             context = "\n\n".join("[File: %s]\n%s" % (path, content) for path, content in self.attachments)
             text = context + "\n\n" + text
         results = None
-        for _ in range(MAX_ROUNDS):
+        for _ in range(self.tool_rounds):
             calls = self._round(text, results)
             self.attachments.clear()
             if not calls:
                 return
             results = [{"role": "tool", "tool_call_id": call["id"], "content": self._run_call(call)} for call in calls]
-        self.say("(stopped after %d rounds of tool calls; say go on to continue)" % MAX_ROUNDS, style="warn")
+        self.say("(stopped after %d rounds of tool calls; say go on to continue)" % self.tool_rounds,
+                 style="warn")
         # The last calls still need their results, or the conversation cannot go on from them.
         self._round(None, [{"role": "tool", "tool_call_id": call["id"], "content": "error: stopped by the client"}
                            for call in calls])
@@ -330,7 +335,13 @@ class Chat:
         if name == "run_command" and (decision == "suspend" or arguments.get("suspend") is True):
             note = self._suspend_for(arguments, chosen=decision == "suspend")
         try:
-            result = self.workspace.call(name, arguments)
+            if name == "run_command":
+                self.say("  [run_command] start", style="tool")
+            try:
+                result = self.workspace.call(name, arguments)
+            finally:
+                if name == "run_command":
+                    self.say("  [run_command] end", style="tool")
         except KeyboardInterrupt:
             return "error: interrupted by the user"
         if note:
@@ -507,7 +518,7 @@ class Chat:
             return False
         if part == "answer" and last == "think" and self.show_reasoning:
             self.say("")
-        self.say(_printable(words), end="", style="dim" if part == "think" else None)
+        self.say(_printable(words), end="", style="reasoning" if part == "think" else None)
         return True
 
     # ---- commands ----
@@ -640,18 +651,41 @@ def _lines(interactive):
 
 def choose_client(args):
     """The client for the gateway the options name: a socket, $MOIRAI_SOCKET, or the default socket."""
-    path = args.socket or os.environ.get("MOIRAI_SOCKET")
+    home = getattr(args, "home", None)
+    if home is not None:
+        home = os.path.expanduser(home)
+        if not os.path.isabs(home):
+            raise GatewayError("--home must be an absolute path")
+    path = args.socket
+    if path is None and home is not None:
+        path = default_socket(home=home)
     if path is None:
-        path = default_socket()
+        path = os.environ.get("MOIRAI_SOCKET")
+    if path is None:
+        path = default_socket(use_suite_home=False)
         if not os.path.exists(path):
-            raise GatewayError("no gateway is listening at %s (start one, or give --socket PATH)" % path)
+            raise GatewayError(
+                "no gateway is listening at %s (start one, or give --socket PATH or --home PATH)" % path)
     return NativeClient(os.path.expanduser(path))
+
+
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="moirai.chat", description=__doc__.split("\n")[0])
     parser.add_argument("--socket", metavar="PATH", help="the gateway's native socket (default $MOIRAI_SOCKET, else the "
                         "gateway's default socket)")
+    parser.add_argument("--home", metavar="ABSOLUTE_PATH",
+                        help="use PATH/.moirai/run/moirai.sock; unlike the gateway, moirai-chat does not use "
+                             "$MYTH_OF_ER_HOME")
     parser.add_argument("--model", help="the model of a new conversation (default: the gateway's first)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--resume", metavar="ID", help="go on with a conversation (a prefix of its ID will do)")
@@ -661,6 +695,9 @@ def main(argv=None):
     parser.add_argument("--effort", choices=("low", "medium", "xhigh"), help="the reasoning effort (Qwen3.8)")
     parser.add_argument("--no-think", action="store_true", help="no reasoning before the answer (Qwen3.8)")
     parser.add_argument("--hide-reasoning", action="store_true", help="show only the answer")
+    parser.add_argument("--tool-rounds", "--max-tool-rounds", dest="tool_rounds", type=positive_int,
+                        default=MAX_ROUNDS, metavar="N",
+                        help="maximum client-tool rounds for one message (default: %d)" % MAX_ROUNDS)
     parser.add_argument("--workspace", metavar="DIR", help="give the model tools (read_file, search, edit_file, "
                         "run_command) that run here, in DIR, and not on the gateway (Qwen, Granite-H and RWKV-7 models)")
     parser.add_argument("--read-only", action="store_true", help="with --workspace: only the tools that read")
@@ -685,6 +722,7 @@ def main(argv=None):
                 color=sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     chat.effort, chat.thinking = args.effort, False if args.no_think else None
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events
+    chat.tool_rounds = args.tool_rounds
     chat.approval = "yes" if args.yes else "ask"
     chat.suspend_policy = args.suspend
     chat.approvals = args.approvals

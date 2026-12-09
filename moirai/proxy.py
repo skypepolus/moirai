@@ -208,7 +208,7 @@ def native_turn(body):
         history, entry = converted[:-1], converted[-1]
     else:
         raise BadRequest("the last message must come from the user or a tool")
-    request = {"input": entry}
+    request = {"input": entry, "compaction": False}
     model = body.get("model")
     if "model" in body:
         if not isinstance(model, str):

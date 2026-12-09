@@ -24,11 +24,14 @@ class BadRequest(Exception):
 
 # ---- the native protocol, from the client's side ----
 
-def default_socket():
-    root = os.environ.get("MOIRAI_PATH")
-    if not root:
-        suite = os.environ.get("MYTH_OF_ER_HOME")
-        root = os.path.join(suite, ".moirai") if suite else "~/.moirai"
+def default_socket(home=None, use_suite_home=True):
+    if home is not None:
+        root = os.path.join(os.path.abspath(os.path.expanduser(home)), ".moirai")
+    else:
+        root = os.environ.get("MOIRAI_PATH")
+        if not root:
+            suite = os.environ.get("MYTH_OF_ER_HOME") if use_suite_home else None
+            root = os.path.join(suite, ".moirai") if suite else "~/.moirai"
     return os.path.join(os.path.expanduser(root), "run", "moirai.sock")
 
 

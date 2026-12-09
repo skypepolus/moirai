@@ -406,25 +406,79 @@ class UnitTests(unittest.TestCase):
     def test_the_client_is_chosen_by_the_option_the_environment_and_the_default_socket(self):
         import argparse
         from unittest import mock
-        with tempfile.TemporaryDirectory() as home:
-            default = Path(home) / ".moirai" / "run" / "moirai.sock"
-            env = {"MYTH_OF_ER_HOME": home}
+        with tempfile.TemporaryDirectory() as suite, tempfile.TemporaryDirectory() as ignored:
+            default = Path(suite) / ".moirai" / "run" / "moirai.sock"
+            ignored_socket = Path(ignored) / ".moirai" / "run" / "moirai.sock"
+            env = {"MYTH_OF_ER_HOME": ignored, "HOME": suite}
 
-            def pick(socket=None, **more):
+            def pick(socket=None, home=None, **more):
                 with mock.patch.dict(os.environ, dict(env, **more)):
                     for name in ("MOIRAI_PATH", "MOIRAI_SOCKET"):
                         if name not in more:
                             os.environ.pop(name, None)
-                    return chat.choose_client(argparse.Namespace(socket=socket))
+                    return chat.choose_client(argparse.Namespace(socket=socket, home=home))
 
-            with self.assertRaises(chat.GatewayError):
-                pick()    # no socket named and none at the default place: there is no other way to reach a gateway
             default.parent.mkdir(parents=True)
             default.touch()
-            self.assertEqual(pick().path, str(default), "the gateway's default socket, once it is there")
+            ignored_socket.parent.mkdir(parents=True)
+            ignored_socket.touch()
+            self.assertEqual(pick().path, str(default), "chat ignores MYTH_OF_ER_HOME and uses the real home")
+            self.assertEqual(pick(home=ignored).path, str(ignored_socket), "--home explicitly selects a test tree")
             self.assertEqual(pick(socket="/s/x.sock").path, "/s/x.sock")
             self.assertEqual(pick(MOIRAI_SOCKET="/s/y.sock").path, "/s/y.sock")
             self.assertEqual(pick(socket="/s/x.sock", MOIRAI_SOCKET="/s/y.sock").path, "/s/x.sock", "an option beats a variable")
+            with self.assertRaisesRegex(chat.GatewayError, "--home must be an absolute path"):
+                pick(home="relative")
+
+    def test_reasoning_uses_gray_ansi_color_and_answers_stay_normal(self):
+        out = io.StringIO()
+        shown = chat.Chat(NativeClient("/nowhere"), out, color=True)
+        shown._write("think", "private plan", "answer")
+        shown._write("answer", "public answer", "think")
+        self.assertIn("\033[90mprivate plan\033[0m", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("\npublic answer"))
+
+    def test_tool_round_limit_is_per_client_and_can_be_overridden(self):
+        from unittest import mock
+        out = io.StringIO()
+        shown = chat.Chat(NativeClient("/nowhere"), out)
+        shown.tool_rounds = 2
+        calls = [{"id": "call_1", "name": "read_file", "arguments": "{}"}]
+        with mock.patch.object(shown, "_round", side_effect=[calls, calls, []]) as turn, \
+                mock.patch.object(shown, "_run_call", return_value="contents"):
+            shown.send("read it")
+        self.assertEqual(turn.call_count, 3)
+        self.assertIn("stopped after 2 rounds", out.getvalue())
+
+    def test_run_command_reports_flushed_start_and_end_boundaries(self):
+        from unittest import mock
+
+        class RecordingOutput(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.snapshots = []
+
+            def flush(self):
+                self.snapshots.append(self.getvalue())
+                super().flush()
+
+        out = RecordingOutput()
+        shown = chat.Chat(mock.Mock(), out)
+        shown.workspace = mock.Mock()
+        shown.workspace.describe.return_value = ("run: true", "")
+        shown.workspace.needs_approval.return_value = False
+        shown.workspace.call.side_effect = lambda *_args: (
+            self.assertTrue(any("[run_command] start" in text for text in out.snapshots)),
+            "exit code 0\n",
+        )[1]
+        shown.memory_text = mock.Mock(return_value="")
+        result = shown._run_call({
+            "id": "call_1",
+            "name": "run_command",
+            "arguments": '{"command":"true"}',
+        })
+        self.assertEqual(result, "exit code 0\n")
+        self.assertTrue(any("[run_command] end" in text for text in out.snapshots))
 
     def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
         text = "I think so.\n</think>\n\nThe answer."

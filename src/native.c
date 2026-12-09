@@ -897,6 +897,11 @@ static void op_turn(Peer* peer, const JVal* req) {
         send_invalid(peer, 1, "expect_messages is a count, for a turn of an existing conversation", "expect_messages");
         return;
     }
+    const JVal* compaction = json_get(req, "compaction");
+    if (compaction && compaction->type != J_BOOL) {
+        send_invalid(peer, 1, "compaction must be true or false", "compaction");
+        return;
+    }
     const JVal* history = json_get(req, "history");
     if (history && history->type != J_NULL) {
         if (history->type != J_ARR) {
@@ -956,6 +961,10 @@ static void op_turn(Peer* peer, const JVal* req) {
         json_put_str(&body, conversation);
     }
     if (existing && expect && expect->type == J_NUM) buf_printf(&body, ",\"moirai_expect_messages\":%ld", (long)expect->num);
+    if (compaction) {
+        buf_puts(&body, ",\"moirai_compaction\":");
+        json_put_value(&body, compaction);
+    }
     const JVal* thinking = json_get(req, "thinking");
     if (thinking && thinking->type != J_NULL) {
         buf_puts(&body, ",\"enable_thinking\":");

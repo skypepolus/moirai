@@ -12,6 +12,7 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "buf.h"
 #include "coord.h"
@@ -23,6 +24,7 @@ typedef struct Compaction {
     int summary_chunk_chars; /* the conversation one summary request takes; summary_max_chars when not set */
     int managed_only;        /* compact managed conversations only; other requests are left as they are */
     int summary_in_session;  /* a live session that holds the conversation is asked to summarize it */
+    double post_turn_fraction; /* 0 disables; otherwise checkpoint after a completed turn at this fraction */
     void* vocabulary; /* read-only mapping of the AOT vocabulary */
     size_t vocabulary_size;
     struct Retrieval* retrieval; /* the earlier messages that match the question; NULL when not configured */
@@ -48,6 +50,9 @@ long compaction_wire_tokens(const Compaction* compaction, const char* wire, size
  * used when no context_tokens is configured; with neither, or a context too small to judge, nothing is needed.
  */
 int compaction_needed(const Compaction* compaction, long tokens, unsigned limit);
+
+/* Whether a completed engine turn has crossed the configured post-turn checkpoint. */
+int compaction_post_turn_needed(const Compaction* compaction, uint64_t used, unsigned limit);
 
 /*
  * The most characters one summary request takes of the conversation. It has to fit the engine's context with the

@@ -17,7 +17,8 @@ from .ownership import OwnershipError
 
 ALLOWED = {
     "tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens", "recent_messages",
-    "summary_max_chars", "summary_chunk_chars", "summary_in_session", "managed_only", "retrieval",
+    "summary_max_chars", "summary_chunk_chars", "summary_in_session", "managed_only",
+    "post_turn_fraction", "retrieval",
 }
 RETRIEVAL_DEFAULTS = {"provider": "native", "limit": 2, "mode": "hybrid", "min_score": 0.25}
 RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score",
@@ -67,6 +68,10 @@ def validate_config(config, template, transfer=False):
     for flag in ("managed_only", "summary_in_session"):
         if type(config.get(flag, False)) is not bool:
             raise ValueError("compaction %s must be true or false" % flag)
+    fraction = config.get("post_turn_fraction")
+    if fraction is not None and (type(fraction) not in (int, float)
+                                 or isinstance(fraction, bool) or not 0 < fraction <= 1):
+        raise ValueError("compaction post_turn_fraction must be greater than 0 and at most 1")
     if "retrieval" in config:
         validate_retrieval(config["retrieval"])
     path = os.path.abspath(os.path.expanduser(tokenizer))
@@ -135,6 +140,13 @@ def budget(config, limit=None):
 def needed(config, template, messages, limit=None):
     room = budget(config, limit)
     return room is not None and estimate_tokens(config, template, messages) > room
+
+
+def post_turn_needed(config, used, limit=None):
+    """Whether a completed engine turn has crossed the configured post-turn checkpoint."""
+    fraction = config.get("post_turn_fraction")
+    context = config.get("context_tokens") or limit
+    return (fraction is not None and context is not None and used >= context * fraction)
 
 
 def chunk_chars(config, limit=None):

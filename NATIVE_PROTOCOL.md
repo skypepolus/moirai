@@ -172,7 +172,8 @@ The one streaming operation that runs the model.
  "input": {"role": "user", "content": "Hello"},
  "tools": [{"name": "read_file", "description": "...", "parameters": {"type": "object"}}],
  "thinking": true, "effort": "medium",
- "expect_messages": 12}
+ "expect_messages": 12,
+ "compaction": true}
 ```
 
 | Field | |
@@ -184,12 +185,13 @@ The one streaming operation that runs the model.
 | `tools` | the client's own tools (a model with `capabilities.client_tools`). Empty or absent: none. There is no `tool_choice`: the proxy drops `none` by sending no tools, and the gateway does not force a call |
 | `thinking`, `effort` | for a model with `capabilities.reasoning_control`; `effort` is `low`, `medium` or `xhigh`; the others ignore them. As today, a conversation keeps the effort of its first turn |
 | `expect_messages` | **new.** With an ID: the turn is refused with `conflict` unless the conversation has exactly this many canonical messages now |
+| `compaction` | optional boolean, true by default. `false` bypasses both pre-turn and post-turn compaction for this request. Both OpenAI proxies always send false while post-turn compaction is being validated |
 
 ### 7.2 Managed and unmanaged
 
 A **managed** turn (`conversation` is `new` or an ID) is what `moirai_session_id` is today: the gateway keeps the
-conversation record, and its history search, compaction, MCP orchestration, wake-ups, replay on another model and
-checkpointed resume all apply. It takes one `input` and, for `new`, an optional `history`.
+conversation record, and its history search, compaction (unless this turn opts out), MCP orchestration, wake-ups,
+replay on another model and checkpointed resume all apply. It takes one `input` and, for `new`, an optional `history`.
 
 An **unmanaged** turn has no `conversation`. It is today's plain request: the gateway keeps no record and applies none of
 those (as `compaction` with `managed_only`, history memory and MCP orchestration already refuse or skip a plain
@@ -302,7 +304,10 @@ event until the client closes:
 
 The fields besides `event` are today's event objects, unchanged, so the dashboard's code for them carries over. `type` is one
 of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result`, `reasoning`,
-`compaction_progress`, `suspended`, `approval_request` and `approval_decided`. Server-executed tools publish `tool_call`
+`compaction_progress`, `context_usage`, `suspended`, `approval_request` and `approval_decided`.
+`context_usage` is published after each completed managed turn with `model`, `used_tokens`, `context_tokens` and
+`percent` from the active engine session's metadata; a post-turn compaction publishes again for the replacement session.
+Server-executed tools publish `tool_call`
 followed by `tool_result`; arguments and results are cut at a few KiB, with `truncated`. A validated call the OpenAI
 client must execute publishes `tool_call` with `owner: "client"` and no fabricated `tool_result`. `reasoning` carries
 `model` and `text`; the gateway publishes the first available chunk at once, then flushes at most 100 ms apart (or at the
@@ -339,7 +344,7 @@ do, and does:
 
 - **OpenAI request to a turn.** `messages[:-1]` to `history`, the last to `input` (or the run of `tool` messages at the end to
   `tool_results`, which an unmanaged turn may continue a transcript with), `tools` unwrapped, `chat_template_kwargs.enable_thinking`
-  and `reasoning_effort` to `thinking` and `effort`, `stream: false` by reading to `end`.
+  and `reasoning_effort` to `thinking` and `effort`, `stream: false` by reading to `end`, and `compaction: false`.
 - **Reply back.** `text` to `content`, `reasoning` to its own field or the `<think>` text a client expects, `tool_call` to
   `tool_calls` (arguments serialised), `finish` to `finish_reason`, `error` to a status by section 5's last column.
 - **Stateless to managed.** The proxy fingerprints the messages it sent to a conversation and the ones it received, and a

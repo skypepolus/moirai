@@ -166,9 +166,15 @@ void render_rwkv_tool_result(const char* output, size_t n, Buf* out);
 void coord_render_qwen_tool_response(const Model* model, const char* const* texts, const size_t* lengths, size_t n,
                                      Reasoning reasoning, Buf* out);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                            ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
+                            ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction, CoordEmit emit,
                             void* ctx, CoordReplyValidate validate, int* end, char* err,
                             size_t errlen);
+/* After a completed managed turn, summarizes and retires a session at its configured checkpoint.
+ * Returns 1 when a replacement was started, 0 when no checkpoint was due or possible, and -1 on a
+ * non-fatal checkpoint failure (the original session was retained or resumed). */
+int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
+                            ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
+                            char* err, size_t errlen);
 int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
                         int* end, char* err, size_t errlen);
 int coord_suspend(Coord* c, char* id, size_t id_len,
@@ -176,6 +182,10 @@ int coord_suspend(Coord* c, char* id, size_t id_len,
 int coord_resume(Coord* c, const Model* model, const char* id,
                  char* err, size_t errlen);
 void coord_note_engine(Coord* c);
+/* Whether the current engine session has consumed the canonical revision in its link. */
+int coord_engine_seeded(Coord* c);
+/* Publishes the active managed session's actual token usage. Returns 1 when an event was sent. */
+int coord_publish_context_usage(Coord* c, const Model* model);
 
 /* Starts watching the conversation that just ended a reply with calls for the client's tools: when no request has come
  * for model->idle_seconds and `under_pressure` says memory is short, its engine is stopped (the next request starts it

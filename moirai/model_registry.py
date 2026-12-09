@@ -171,7 +171,8 @@ def history_memory_config(prefix):
 # for the next reply and the tool results that follow it, the conversation per summary request (when the live
 # session cannot summarize itself, which is what summary_in_session asks it to do).
 QWEN_COMPACTION = {"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": True,
-                   "summary_in_session": True}
+                   "summary_in_session": True, "post_turn_fraction": 0.5,
+                   "retrieval": {"mode": "lexical", "limit": 2, "per_turn": True}}
 
 
 def compaction_config(spec, prefix):

@@ -63,6 +63,8 @@ class QueueTimeoutError(BusyError):
 
 # The engine marks a session whose context or history is full in its metadata (PROTOCOL.md).
 _META_MAGIC, _META_VERSION, _META_STATUS = b"MOIRAE01", 4, 52
+_META_FILE = "context.meta"
+_META_START_OFFSET, _META_END_OFFSET = 24, 32
 _META_CONTEXT_LIMIT = 48
 _STATUS_FULL = (4, 5)  # context full, history full
 
@@ -71,7 +73,7 @@ def _session_is_full(session_root, session_id):
     """Whether the engine marked this session full, so the next prompt would be refused."""
     if not isinstance(session_id, str):
         return False
-    path = os.path.join(os.path.expanduser(session_root), session_id, "context.meta")
+    path = os.path.join(os.path.expanduser(session_root), session_id, _META_FILE)
     try:
         with open(path, "rb") as source:
             meta = source.read(_META_STATUS + 4)
@@ -86,7 +88,7 @@ def _session_context_limit(session_root, session_id):
     """The context limit the engine wrote into the session's metadata, or None."""
     if not isinstance(session_id, str):
         return None
-    path = os.path.join(os.path.expanduser(session_root), session_id, "context.meta")
+    path = os.path.join(os.path.expanduser(session_root), session_id, _META_FILE)
     try:
         with open(path, "rb") as source:
             meta = source.read(_META_CONTEXT_LIMIT + 4)
@@ -96,6 +98,25 @@ def _session_context_limit(session_root, session_id):
             or int.from_bytes(meta[8:12], "little") != _META_VERSION):
         return None
     return int.from_bytes(meta[_META_CONTEXT_LIMIT:_META_CONTEXT_LIMIT + 4], "little") or None
+
+
+def _session_usage(session_root, session_id):
+    """The completed session's (used tokens, context limit), or (None, None)."""
+    if not isinstance(session_id, str):
+        return None, None
+    path = os.path.join(os.path.expanduser(session_root), session_id, _META_FILE)
+    try:
+        with open(path, "rb") as source:
+            meta = source.read(_META_STATUS + 4)
+    except OSError:
+        return None, None
+    if (len(meta) != _META_STATUS + 4 or meta[:8] != _META_MAGIC
+            or int.from_bytes(meta[8:12], "little") != _META_VERSION):
+        return None, None
+    start = int.from_bytes(meta[_META_START_OFFSET:_META_START_OFFSET + 8], "little")
+    end = int.from_bytes(meta[_META_END_OFFSET:_META_END_OFFSET + 8], "little")
+    limit = int.from_bytes(meta[_META_CONTEXT_LIMIT:_META_CONTEXT_LIMIT + 4], "little")
+    return (end - start if end >= start else None), (limit or None)
 
 
 def _discard_engine_session(session_root, session_id):
@@ -537,7 +558,8 @@ class Coordinator:
                 self._metrics["mcp_tool_seconds_max"], elapsed)
 
     def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False,
-                 thinking=None, effort=None, progress=None, expect_messages=None):
+                 thinking=None, effort=None, progress=None, expect_messages=None,
+                 allow_compaction=True):
         """Yields ("text", s) / ("control", name) events, then ("end", reason).
 
         `thinking` (a bool) and `effort` ("xhigh", "medium" or "low") are per-request choices for a model
@@ -566,6 +588,8 @@ class Coordinator:
             raise EngineError("MCP orchestration requires a managed conversation")
         compaction = self.models[model].get("compaction")
         transfer = self.models[model].get("transfer")
+        if not allow_compaction:
+            compaction = transfer = None
         if compaction is not None and compaction.get("managed_only") and session_id is None:
             compaction = None   # a default for managed conversations; other requests are left as they are
         if (compaction is not None or transfer is not None) and session_id is None:
@@ -607,15 +631,16 @@ class Coordinator:
             preface = ""
             prompt_messages, reuse, summary, compacted = self._maybe_compact(
                 model, template, prompt_messages, reuse, compaction or transfer,
-                keep_live=compaction is None)
+                keep_live=compaction is None, client_tools=client_tools)
             if compacted:
                 session = self._session
                 self._note_progress("reading")
                 yield ("warning", "conversation context compacted; canonical history "
                                  "remains unchanged")
             if (reuse and session_id is not None and (compaction or transfer) is not None and memory is None
-                    and orchestration is None and client_tools is None):
-                preface = self._live_excerpts(model, compaction or transfer, canonical_messages)
+                    and orchestration is None):
+                preface = self._live_excerpts(
+                    model, compaction or transfer, canonical_messages, client_tools is not None)
             tool_catalog = None
             if orchestration is not None and not reuse:
                 from . import mcp_orchestration
@@ -638,20 +663,34 @@ class Coordinator:
                                   canonical_messages, message, raw_template, reuse,
                                   session_id is not None, memory, orchestration,
                                   client_tools)
-            if not compacted:
-                yield from turn
-            else:
-                try:
-                    for event in turn:
-                        if self._compaction:
-                            self._note_progress("done")   # the first of the reply: the new session has read its prompt
-                            self._compaction = {}
-                        yield event
-                finally:
-                    getattr(turn, "close", lambda: None)()   # a generator's cleanup is not left to its collection
+            terminal = None
+            try:
+                for event in turn:
+                    if event[0] == "end":
+                        terminal = event
+                        continue
+                    if compacted and self._compaction:
+                        self._note_progress("done")
+                        self._compaction = {}
+                    yield event
+                if terminal is not None and terminal[1] != "CAN" and session_id is not None:
+                    self._publish_context_usage(model)
+                    checkpoint = self._checkpoint_after_turn(model, compaction)
+                    if checkpoint == "saved":
+                        yield ("warning", "conversation context compacted; canonical history remains unchanged")
+                    elif checkpoint not in (None, "not_needed"):
+                        yield ("warning", checkpoint)
+                    if checkpoint != "not_needed":
+                        self._publish_context_usage(model)
+                if terminal is not None:
+                    yield terminal
+            finally:
+                getattr(turn, "close", lambda: None)()
+                if compacted:
                     self._compaction = {}
 
-    def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False):
+    def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False,
+                       client_tools=None):
         """Applies the conversation's summary and, when the result outgrows the budget, refreshes it.
 
         The summary covers the first `covers` canonical messages. Later turns send it with the
@@ -684,7 +723,8 @@ class Coordinator:
                 return effective, True, state["summary"], False
             # A fresh engine session is seeded from the summary, so give it the exact messages the
             # summary replaced that bear on the question too.
-            excerpts = self._excerpts(model, config, prompt_messages[:state["covers"]], prompt_messages[-1][1])
+            excerpts = self._excerpts(model, config, prompt_messages[:state["covers"]], prompt_messages[-1][1],
+                                      client_tools is not None)
             return (compaction.compacted_messages(state["summary"], raw, excerpts), False,
                     state["summary"], False)
         old, recent = compaction.split(config, raw)
@@ -701,10 +741,71 @@ class Coordinator:
             compaction.save_state(self._conversation.directory, self._rolling)
         except (OSError, ValueError) as exc:
             print("moirai: could not save the compaction summary: %s" % exc, file=sys.stderr)
-        excerpts = self._excerpts(model, config, prompt_messages[:covers], prompt_messages[-1][1])
+        excerpts = self._excerpts(model, config, prompt_messages[:covers], prompt_messages[-1][1],
+                                  client_tools is not None)
         return compaction.compacted_messages(summary, recent, excerpts), False, summary, True
 
-    def _live_excerpts(self, model, config, canonical):
+    def _checkpoint_after_turn(self, model, config):
+        """Closes a completed live session at its post-turn threshold and saves a rolling resume summary."""
+        if config is None or not config.get("post_turn_fraction"):
+            return "not_needed"
+        session = self._session
+        if (session is None or session.suspended or session.awaiting_results or session.turns == 0
+                or self._conversation is None):
+            return "not_needed"
+        from . import compaction
+
+        used, limit = _session_usage(self.session_root, session.id)
+        if used is None or not compaction.post_turn_needed(config, used, limit):
+            return "not_needed"
+        messages = self._conversation.messages()
+        state = self._rolling_summary(messages)
+        start = state["covers"] if state else 0
+        old, _recent = compaction.split(config, messages[start:])
+        if not old:
+            return "not_needed"
+        try:
+            summary = self._compact(
+                model, old, config, state["summary"] if state else None, limit, True)
+        except (OSError, OwnershipError, ValueError, RuntimeError) as exc:
+            print("moirai: post-turn context checkpoint failed; original session retained: %s" % exc,
+                  file=sys.stderr)
+            return "context checkpoint failed; the live conversation remains usable: %s" % exc
+        covers = start + len(old)
+        self._rolling = {
+            "conversation": self._conversation.id,
+            "covers": covers,
+            "digest": compaction.digest(messages[:covers]),
+            "summary": summary,
+            "engine": self._session.id,
+        }
+        try:
+            compaction.save_state(self._conversation.directory, self._rolling)
+        except (OSError, ValueError) as exc:
+            print("moirai: could not save the post-turn compaction summary: %s" % exc,
+                  file=sys.stderr)
+        self._note_progress("done")
+        self._compaction = {}
+        return "saved"
+
+    def _publish_context_usage(self, model):
+        """Publishes the active managed session's real token usage to the live event stream."""
+        session, conversation = self._session, self._conversation
+        if self.events is None or session is None or conversation is None or not session.managed:
+            return
+        used, limit = _session_usage(self.session_root, session.id)
+        if used is None or limit is None:
+            return
+        self.events.publish({
+            "type": "context_usage",
+            "conversation": conversation.id,
+            "model": model,
+            "used_tokens": used,
+            "context_tokens": limit,
+            "percent": round(min(100.0, used * 100.0 / limit), 2),
+        })
+
+    def _live_excerpts(self, model, config, canonical, client_tools=False):
         """Text to put before the new user message of a live session, or "".
 
         With `retrieval.per_turn`, a live session that holds the conversation's rolling summary is also
@@ -713,15 +814,17 @@ class Coordinator:
         """
         from . import compaction
         options = config.get("retrieval")
-        if not options or not options.get("per_turn") or self._session is None:
+        if (not options or not options.get("per_turn") or self._session is None
+                or not canonical or canonical[-1][0] != "user"):
             return ""
         state = self._rolling_summary(canonical)
         if state is None or state["engine"] != self._session.id:
             return ""
-        excerpts = self._excerpts(model, config, canonical[:state["covers"]], canonical[-1][1])
+        excerpts = self._excerpts(
+            model, config, canonical[:state["covers"]], canonical[-1][1], client_tools)
         return compaction.excerpt_text(excerpts, "the question below") + "\n\nThe question:\n" if excerpts else ""
 
-    def _excerpts(self, model, config, summarized, question):
+    def _excerpts(self, model, config, summarized, question, client_tools=False):
         """Messages of `summarized` that bear on `question`, as (position, role, text), or [] without retrieval.
 
         The embedder is started and stopped here: this runs only when an engine session is seeded from a
@@ -732,7 +835,8 @@ class Coordinator:
         if not options:
             return []
         settings = self.models[model]
-        if settings.get("history_memory") is not None or settings.get("mcp_orchestration") is not None:
+        if not client_tools and (settings.get("history_memory") is not None
+                                 or settings.get("mcp_orchestration") is not None):
             return []  # history search is the model's own tool where it has one; orchestration prompts carry the bare summary
         from . import compaction, history_vectors, retrieval
         mode = options.get("mode", compaction.RETRIEVAL_DEFAULTS["mode"])

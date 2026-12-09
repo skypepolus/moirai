@@ -130,6 +130,12 @@ int compaction_needed(const Compaction* c, long tokens, unsigned limit) {
     return tokens > (long)limit - c->reserve_tokens;
 }
 
+int compaction_post_turn_needed(const Compaction* c, uint64_t used, unsigned limit) {
+    uint64_t context = c->context_tokens ? (uint64_t)c->context_tokens : limit;
+    return c->post_turn_fraction > 0 && context &&
+           (double)used >= (double)context * c->post_turn_fraction;
+}
+
 int compaction_chunk_chars(const Compaction* c, unsigned limit) {
     long size = c->summary_chunk_chars;
     long context = c->context_tokens ? c->context_tokens : (long)limit;
@@ -259,7 +265,7 @@ static int style_supports_compaction(const char* style) {
 static int has_supported_fields_only(const JVal* object) {
     static const char* const allowed[] = {"tokenizer", "aot_vocabulary", "context_tokens", "reserve_tokens",
                                           "recent_messages", "summary_max_chars", "summary_chunk_chars",
-                                          "managed_only", "summary_in_session", "retrieval"};
+                                          "managed_only", "summary_in_session", "post_turn_fraction", "retrieval"};
     for (size_t i = 0; i < object->count; i++) {
         int found = 0;
         for (size_t j = 0; j < sizeof allowed / sizeof allowed[0]; j++)
@@ -325,6 +331,7 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
     const JVal* chunk = json_get(object, "summary_chunk_chars");
     const JVal* managed = json_get(object, "managed_only");
     const JVal* in_session = json_get(object, "summary_in_session");
+    const JVal* post_turn = json_get(object, "post_turn_fraction");
     if (context && (!whole_number(context, &c->context_tokens) || c->context_tokens < 512)) {
         snprintf(err, errlen, "compaction context_tokens must be at least 512");
     } else if ((reserve && !whole_number(reserve, &c->reserve_tokens)) || c->reserve_tokens < 128 ||
@@ -343,10 +350,13 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
         snprintf(err, errlen, "compaction managed_only must be true or false");
     } else if (in_session && in_session->type != J_BOOL) {
         snprintf(err, errlen, "compaction summary_in_session must be true or false");
+    } else if (post_turn && (post_turn->type != J_NUM || post_turn->num <= 0 || post_turn->num > 1)) {
+        snprintf(err, errlen, "compaction post_turn_fraction must be greater than 0 and at most 1");
     } else if (load_vocabulary(c, vocabulary_path, err, errlen) == 0) {
         if (!chunk) c->summary_chunk_chars = c->summary_max_chars;
         c->managed_only = managed && managed->boolean;
         c->summary_in_session = in_session && in_session->boolean;
+        c->post_turn_fraction = post_turn ? post_turn->num : 0;
         *out = c;
         return 0;
     }

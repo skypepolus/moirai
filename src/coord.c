@@ -35,6 +35,7 @@ struct Session {
     int out_fd;
     ChatMessage* messages;
     size_t nmessages;
+    int seeded; /* the engine has consumed the canonical record represented by messages */
     int effort; /* the reasoning effort (an index of REASONING_EFFORTS) the conversation's first prompt asked for */
     char* tools_key; /* the client's tools a Qwen3.8 session's first prompt listed; NULL for any other */
     int awaiting_results; /* its last reply called the client's tools, whose results have not come */
@@ -380,6 +381,29 @@ static unsigned session_context_limit(const Coord* c, const char* id) {
     return meta[48] | meta[49] << 8 | meta[50] << 16 | (unsigned)meta[51] << 24;
 }
 
+/* The completed session's used history tokens and context limit from context.meta. */
+static int session_usage(const Coord* c, const char* id, uint64_t* used, unsigned* limit) {
+    char path[1024];
+    unsigned char meta[56];
+    snprintf(path, sizeof path, "%s/%s/context.meta", c->root, id);
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t got = fread(meta, 1, sizeof meta, f);
+    fclose(f);
+    if (got != sizeof meta || memcmp(meta, "MOIRAE01", 8) != 0 ||
+        (unsigned)(meta[8] | meta[9] << 8 | meta[10] << 16 | (unsigned)meta[11] << 24) != 4)
+        return -1;
+    uint64_t start = 0, end = 0;
+    for (int i = 0; i < 8; i++) {
+        start |= (uint64_t)meta[24 + i] << (8 * i);
+        end |= (uint64_t)meta[32 + i] << (8 * i);
+    }
+    if (end < start) return -1;
+    *used = end - start;
+    *limit = meta[48] | meta[49] << 8 | meta[50] << 16 | (unsigned)meta[51] << 24;
+    return 0;
+}
+
 void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx) {
     c->progress = progress;
     c->progress_ctx = ctx;
@@ -633,6 +657,7 @@ static void remember(Session* s, ChatMessage* messages, size_t n,
     free(s->messages);
     s->messages = calloc(n + 1, sizeof *s->messages);
     s->nmessages = n + 1;
+    s->seeded = 1;
     for (size_t i = 0; i < n; i++) {
         s->messages[i].role = str_dup_n(messages[i].role, messages[i].role_n);
         s->messages[i].content = str_dup_n(messages[i].content, messages[i].content_n);
@@ -812,7 +837,7 @@ static ChatMessage* managed_messages(Coord* c, ChatMessage* incoming, size_t n,
         *total = c->cur->nmessages + n;
         return combined;
     }
-    if (!c->managed || c->cur) {
+    if (!c->managed) {
         *total = n;
         return incoming;
     }
@@ -2243,9 +2268,9 @@ static int over_budget(const Model* model, ChatMessage* messages, size_t n, unsi
  * the excerpts.
  */
 static void find_excerpts(const Model* model, const ChatMessage* summarized, size_t n, const ChatMessage* last,
-                          const char* subject, Buf* out) {
+                          const char* subject, int client_recall, Buf* out) {
     const Retrieval* retrieval = model->compaction ? model->compaction->retrieval : NULL;
-    if (!retrieval || model->history_json || model->mcp.nselected) return;
+    if (!retrieval || ((model->history_json || model->mcp.nselected) && !client_recall)) return;
     char err[512];
     /* The search sees "[picture]" where a message had a picture. */
     ChatMessage* seen = calloc(n ? n : 1, sizeof *seen);
@@ -2273,9 +2298,9 @@ static void find_excerpts(const Model* model, const ChatMessage* summarized, siz
 
 /* Adds the excerpts for the last message to the system message that carries the summary. */
 static void seed_excerpts(const Model* model, const ChatMessage* summarized, size_t n, const ChatMessage* last,
-                          Buf* summary_message) {
+                          int client_recall, Buf* summary_message) {
     Buf block = {0};
-    find_excerpts(model, summarized, n, last, "the latest question", &block);
+    find_excerpts(model, summarized, n, last, "the latest question", client_recall, &block);
     if (block.n) {
         buf_puts(summary_message, "\n\n");
         buf_put(summary_message, block.p, block.n);
@@ -2302,7 +2327,7 @@ static void resume_suspended(Coord* c, const Model* model) {
 }
 
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                            ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
+                            ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction, CoordEmit emit,
                             void* ctx, CoordReplyValidate validate, int* end, char* err,
                             size_t errlen) {
     int rc = -1;
@@ -2382,7 +2407,9 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     char retired[sizeof c->cur->id] = ""; /* the session compaction replaced, removed after a good turn */
     int compaction_failed = 0, did_compact = 0, conflict = 0;
     int opened = 0;
-    if (model->compaction && !c->managed && model->compaction->managed_only) {
+    if (!allow_compaction) {
+        /* OpenAI proxy turns deliberately keep their transcript and context behavior for now. */
+    } else if (model->compaction && !c->managed && model->compaction->managed_only) {
         /* A default for managed conversations; other requests are left as they are. */
     } else if (model->compaction) {
         if (!c->managed) {
@@ -2444,12 +2471,16 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                     if (!reuse) {
                         /* A fresh engine session is seeded from the summary, so give it the exact messages
                          * the summary replaced that bear on the question too. */
-                        seed_excerpts(model, effective, covers, last, &summary_message);
+                        seed_excerpts(model, effective, covers, last,
+                                     ntools && tools[0].client_owned, &summary_message);
                         compacted[0].content = summary_message.p;
                         compacted[0].content_n = summary_message.n;
-                    } else if (retrieval && retrieval->per_turn && !ntools) {
+                    } else if (retrieval && retrieval->per_turn &&
+                               (!ntools || tools[0].client_owned) &&
+                               role_is(last, "user")) {
                         Buf block = {0};
-                        find_excerpts(model, effective, covers, last, "the question below", &block);
+                        find_excerpts(model, effective, covers, last, "the question below",
+                                      ntools && tools[0].client_owned, &block);
                         if (block.n) {
                             buf_put(&turn, block.p, block.n);
                             buf_puts(&turn, "\n\nThe question:\n");
@@ -2479,7 +2510,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                     buf_free(&summary_message);
                     summary_message = (Buf){0};
                     compaction_summary_message(&fresh, &summary_message);
-                    seed_excerpts(model, effective, covers + nold, &effective[effective_n - 1], &summary_message);
+                    seed_excerpts(model, effective, covers + nold, &effective[effective_n - 1],
+                                 ntools && tools[0].client_owned, &summary_message);
                     size_t recent = raw_n - nold;
                     compacted = calloc(1 + recent, sizeof *compacted);
                     compacted[0] = (ChatMessage){system_role, summary_message.p, sizeof system_role - 1,
@@ -2592,7 +2624,94 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
     int admission = coord_admit(c, err, errlen);
     if (admission) return admission;
     return coord_generate_admitted(c, model, messages, n, tools, ntools, reasoning,
-                                    emit, ctx, NULL, end, err, errlen);
+                                    1, emit, ctx, NULL, end, err, errlen);
+}
+
+int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
+                            ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
+                            char* err, size_t errlen) {
+    (void)tools;
+    (void)ntools;
+    if (!allow_compaction || !c->managed || !model->compaction ||
+        model->compaction->post_turn_fraction <= 0)
+        return 0;
+    pthread_mutex_lock(&c->lock);
+    int result = 0;
+    if (!c->cur || c->cur->awaiting_results) goto done;
+
+    uint64_t used = 0;
+    unsigned limit = 0;
+    if (session_usage(c, c->cur->id, &used, &limit) != 0 ||
+        !compaction_post_turn_needed(model->compaction, used, limit))
+        goto done;
+
+    size_t total = 0;
+    ChatMessage* messages = managed_messages(c, NULL, 0, &total);
+    if (!messages || !total) {
+        snprintf(err, errlen, "context checkpoint has no completed conversation");
+        result = -1;
+        goto done;
+    }
+    if (!(c->rolling.summary && !strcmp(c->rolling.conversation, c->managed_id))) rolling_load(c);
+    size_t covers = 0;
+    if (c->rolling.summary && c->rolling.covers <= total &&
+        !strcmp(c->rolling.conversation, c->managed_id)) {
+        char digest[65];
+        compaction_digest(messages, c->rolling.covers, digest);
+        if (!strcmp(digest, c->rolling.digest)) covers = c->rolling.covers;
+    }
+    ChatMessage* raw = messages + covers;
+    size_t raw_n = total - covers;
+    size_t nold = compaction_split(model->compaction, raw, raw_n);
+    if (!nold) {
+        for (size_t i = 0; i < total; i++) {
+            free(messages[i].role);
+            free(messages[i].content);
+        }
+        free(messages);
+        goto done;
+    }
+
+    Buf prior = {0}, fresh = {0};
+    if (covers) buf_put(&prior, c->rolling.summary, c->rolling.summary_n);
+    char retired[64] = "";
+    int status = compact(c, model, 1, raw, nold, &prior, limit, 1, &fresh,
+                         retired, sizeof retired, err, errlen);
+    if (status != 0) {
+        result = -1;
+        fprintf(stderr, "moirai: post-turn context checkpoint failed; original session retained: %s\n", err);
+    } else {
+        free(c->rolling.summary);
+        c->rolling.summary = malloc(fresh.n + 1);
+        if (!c->rolling.summary) {
+            snprintf(err, errlen, "out of memory saving context checkpoint");
+            result = -1;
+        } else {
+            memcpy(c->rolling.summary, fresh.p ? fresh.p : "", fresh.n);
+            c->rolling.summary[fresh.n] = '\0';
+            c->rolling.summary_n = fresh.n;
+            c->rolling.covers = covers + nold;
+            compaction_digest(messages, c->rolling.covers, c->rolling.digest);
+            snprintf(c->rolling.conversation, sizeof c->rolling.conversation, "%s", c->managed_id);
+            snprintf(c->rolling.engine, sizeof c->rolling.engine, "%s", c->cur->id);
+            rolling_save(c);
+            note_progress(c, "done", -1);
+            c->compacting.active = 0;
+            if (emit)
+                emit(ctx, 2, COMPACTION_WARNING_MESSAGE, sizeof COMPACTION_WARNING_MESSAGE - 1);
+            result = 1;
+        }
+    }
+    buf_free(&prior);
+    buf_free(&fresh);
+    for (size_t i = 0; i < total; i++) {
+        free(messages[i].role);
+        free(messages[i].content);
+    }
+    free(messages);
+done:
+    pthread_mutex_unlock(&c->lock);
+    return result;
 }
 
 int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
@@ -2644,11 +2763,40 @@ void coord_note_engine(Coord* c) {
     pthread_mutex_unlock(&c->lock);
 }
 
+int coord_engine_seeded(Coord* c) {
+    pthread_mutex_lock(&c->lock);
+    int seeded = c->cur && c->cur->seeded;
+    pthread_mutex_unlock(&c->lock);
+    return seeded;
+}
+
+int coord_publish_context_usage(Coord* c, const Model* model) {
+    pthread_mutex_lock(&c->lock);
+    uint64_t used = 0;
+    unsigned limit = 0;
+    int published = c->managed && c->cur &&
+                    session_usage(c, c->cur->id, &used, &limit) == 0 && limit;
+    if (published) {
+        double percent = limit ? (double)used * 100.0 / (double)limit : 0;
+        if (percent > 100.0) percent = 100.0;
+        Buf fields = {0};
+        buf_puts(&fields, "\"model\":");
+        json_put_string(&fields, model->name, model->name_n);
+        buf_printf(&fields, ",\"used_tokens\":%llu,\"context_tokens\":%u,\"percent\":%.2f",
+                   (unsigned long long)used, limit, percent);
+        events_publish("context_usage", c->managed_id, fields.p);
+        buf_free(&fields);
+    }
+    pthread_mutex_unlock(&c->lock);
+    return published;
+}
+
 static Session* session_resume(Coord* c, const Model* model, const char* id,
                                char* err, size_t errlen) {
     static const char* const output_args[] = {"--stream", "--no-color", NULL};
     Session* session = calloc(1, sizeof *session);
     session->model = model;
+    session->seeded = 1;
     session->out_fd = -1;
     snprintf(session->id, sizeof session->id, "%s", id);
     if (!session_dir_exists(c, session->id, err, errlen)) {

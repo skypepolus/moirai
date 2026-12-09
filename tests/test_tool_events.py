@@ -71,6 +71,34 @@ def shape(event):
 
 
 class LiveEventTests(unittest.TestCase):
+    def test_context_usage_reports_the_real_engine_percentage_in_both(self):
+        outcomes = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(implementation, {
+                "FAKE_MOIRAE_TRACK_USAGE": "1",
+                "FAKE_MOIRAE_CONTEXT_LIMIT": "1024",
+            })
+            stream = Stream(fixture)
+            try:
+                result = fixture.run({
+                    "model": "qwen", "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "hello context"}],
+                })
+                self.assertEqual(result["status"], 200, (implementation, result))
+                usage = stream.wait_for_type("context_usage", seconds=5)
+                self.assertTrue(usage, (implementation, stream.events))
+                event = usage[-1][1]
+                self.assertEqual(event["context_tokens"], 1024)
+                self.assertGreater(event["used_tokens"], 0)
+                self.assertEqual(event["percent"], round(
+                    min(100.0, event["used_tokens"] * 100.0 / 1024), 2))
+                self.assertEqual(event["model"], "qwen")
+                outcomes.append(shape(event))
+            finally:
+                stream.close()
+                fixture.close()
+        self.assertEqual(*outcomes)
+
     def test_reasoning_arrives_while_the_model_is_still_generating(self):
         for implementation in ("python", "c"):
             fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_REASONING_STAGE": "1"})

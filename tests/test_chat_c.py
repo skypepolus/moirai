@@ -90,6 +90,158 @@ class CChatTests(unittest.TestCase):
             self.assertNotIn("you>", done.stdout)
         self.each(scenario)
 
+    def test_home_explicitly_selects_the_socket_instead_of_myth_home(self):
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {})
+                try:
+                    with tempfile.TemporaryDirectory(prefix="moirai-chat-home-") as home:
+                        target = Path(home) / ".moirai" / "run" / "moirai.sock"
+                        target.parent.mkdir(parents=True)
+                        target.symlink_to(fixture.socket)
+                        ignored = tempfile.TemporaryDirectory(prefix="moirai-chat-ignored-")
+                        self.addCleanup(ignored.cleanup)
+                        ignored_target = Path(ignored.name) / ".moirai" / "run" / "moirai.sock"
+                        ignored_target.parent.mkdir(parents=True)
+                        ignored_target.symlink_to(fixture.socket)
+                        environment = dict(os.environ, MYTH_OF_ER_HOME=ignored.name)
+                        environment.pop("MOIRAI_PATH", None)
+                        environment.pop("MOIRAI_SOCKET", None)
+                        done = subprocess.run(
+                            [str(ROOT / "build" / "moirai-chat"), "--home", home,
+                             "--model", "fake", "--list"],
+                            capture_output=True, text=True, cwd=ROOT, env=environment, timeout=30)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        home_only = tempfile.TemporaryDirectory(prefix="moirai-chat-real-home-")
+                        self.addCleanup(home_only.cleanup)
+                        without_home = subprocess.run(
+                            [str(ROOT / "build" / "moirai-chat"), "--model", "fake", "--list"],
+                            capture_output=True, text=True, cwd=ROOT,
+                            env=dict(environment, HOME=home_only.name), timeout=30)
+                        self.assertEqual(without_home.returncode, 1)
+                        self.assertIn(str(Path(home_only.name) / ".moirai" / "run" / "moirai.sock"),
+                                      without_home.stderr)
+                finally:
+                    fixture.close()
+
+    def test_tool_round_option_is_positive(self):
+        bad = subprocess.run(
+            [str(ROOT / "build" / "moirai-chat"), "--tool-rounds", "0", "--list"],
+            capture_output=True, text=True, cwd=ROOT, timeout=30)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("positive integer", bad.stderr)
+
+    def test_tool_round_limit_stops_at_the_overridden_value(self):
+        call = ("<function=read_file>\n<parameter=path>\nnote.txt\n"
+                "</parameter>\n</function>")
+        fixture = GatewayFixture("c", {
+            "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call]),
+            "FAKE_MOIRAE_QWEN_ALWAYS": "1",
+        })
+        try:
+            with tempfile.TemporaryDirectory() as workspace:
+                Path(workspace, "note.txt").write_text("the note\n")
+                clients = {
+                    "python": [__import__("sys").executable, "-m", "moirai.chat"],
+                    "c": [str(ROOT / "build" / "moirai-chat")],
+                }
+                for name, command in clients.items():
+                    with self.subTest(client=name):
+                        done = subprocess.run(
+                            command + ["--socket", fixture.socket, "--model", "qwen",
+                                       "--workspace", workspace, "--tool-rounds", "1"],
+                            input="read it\n/quit\n", capture_output=True, text=True,
+                            cwd=ROOT, timeout=60)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertIn("stopped after 1 rounds", done.stdout)
+        finally:
+            fixture.close()
+
+    def test_reasoning_is_gray_only_when_stdout_is_a_terminal(self):
+        fixture = GatewayFixture("c", {})
+        master = slave = None
+        try:
+            master, slave = pty.openpty()
+            output = bytearray()
+
+            def read_terminal():
+                while True:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    output.extend(chunk)
+
+            reader = threading.Thread(target=read_terminal, daemon=True)
+            reader.start()
+            process = subprocess.Popen(
+                [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                 "--model", "qwen"],
+                stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                cwd=ROOT)
+            os.write(master, b"think about it\n/quit\n")
+            _, error = process.communicate(timeout=60)
+            os.close(slave)
+            slave = None
+            reader.join(timeout=5)
+            self.assertIn(b"\033[90m", output)
+            self.assertIn(b"\033[0m", output)
+            self.assertEqual(process.returncode, 0, error)
+            plain = subprocess.run(
+                [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                 "--model", "qwen"],
+                input=b"plain stream\n/quit\n", capture_output=True, cwd=ROOT, timeout=60)
+            self.assertNotIn(b"\033[90m", plain.stdout)
+        finally:
+            if master is not None:
+                os.close(master)
+            if slave is not None:
+                os.close(slave)
+            fixture.close()
+
+    def test_run_command_start_and_end_are_visible_while_the_command_runs(self):
+        call = ("<function=run_command>\n<parameter=command>"
+                "sleep 2; printf done\n</parameter>\n</function>")
+        fixture = GatewayFixture("c", {
+            "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call]),
+        })
+        try:
+            with tempfile.TemporaryDirectory() as workspace:
+                clients = {
+                    "python": [__import__("sys").executable, "-m", "moirai.chat"],
+                    "c": [str(ROOT / "build" / "moirai-chat")],
+                }
+                for name, command in clients.items():
+                    with self.subTest(client=name):
+                        process = subprocess.Popen(
+                            command + ["--socket", fixture.socket, "--model", "qwen",
+                                       "--workspace", workspace, "--yes"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            cwd=ROOT)
+                        self.assertIsNotNone(process.stdin)
+                        self.assertIsNotNone(process.stdout)
+                        process.stdin.write(b"run it\n/quit\n")
+                        process.stdin.flush()
+                        seen = bytearray()
+                        deadline = time.monotonic() + 1.5
+                        while b"[run_command] start" not in seen and time.monotonic() < deadline:
+                            ready, _, _ = __import__("select").select(
+                                [process.stdout], [], [], 0.1)
+                            if ready:
+                                seen.extend(os.read(process.stdout.fileno(), 65536))
+                        self.assertIn(b"[run_command] start", seen)
+                        self.assertIsNone(process.poll(), "the start boundary was not visible until the command exited")
+                        rest, error = process.communicate(timeout=30)
+                        output = bytes(seen) + rest
+                        self.assertEqual(process.returncode, 0, error)
+                        self.assertLess(output.index(b"[run_command] start"),
+                                        output.index(b"[run_command] end"))
+                        self.assertIn(b"exit code 0", output)
+        finally:
+            fixture.close()
+
     def test_read_file_client_tool_round_trip(self):
         def scenario(fixture):
             with tempfile.TemporaryDirectory() as workspace:

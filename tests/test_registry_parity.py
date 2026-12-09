@@ -129,7 +129,9 @@ class RegistryParityTests(unittest.TestCase):
                     # No context_tokens: the context is the one the installed engine was built with.
                     self.assertEqual(models["qwen3.8-27b-q4_k_m"]["compaction"], {
                         "tokenizer": tokenizer, "aot_vocabulary": vocabulary, "reserve_tokens": 6000,
-                        "summary_chunk_chars": 36000, "managed_only": True, "summary_in_session": True})
+                        "summary_chunk_chars": 36000, "managed_only": True, "summary_in_session": True,
+                        "post_turn_fraction": 0.5,
+                        "retrieval": {"mode": "lexical", "limit": 2, "per_turn": True}})
 
     def test_a_qwen_precision_uses_its_own_tools_and_an_older_install_the_shared_ones(self):
         """moirae builds each Qwen3.5/3.8 precision's session tools with its context limit beside its backend; an install

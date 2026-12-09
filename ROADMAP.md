@@ -274,13 +274,21 @@ remains future work.
   `compaction.tokenizer`; `tests/test_compaction_parity.py`) and is on by
   default for discovered Qwen3.5/3.8 models (`--discover` and the dashboard's
   gateway start): `managed_only`, `reserve_tokens` 6000, `summary_chunk_chars`
-  36000, `summary_in_session`, and no `context_tokens`, so the limit is the one
-  the engine build wrote into its session metadata. With `summary_in_session`
-  the live Qwen session summarizes itself from its KV cache instead of reading
-  the older prefix again in temporary sessions. The summary rolls forward and is
-  saved beside the conversation as `compaction.json`. Each step is reported as a
-  `compaction_progress` event and a streamed `: moirai-progress` SSE comment
-  (`moirai-chat` and the dashboard show them); the prefill of the new session
+  36000, `summary_in_session`, `post_turn_fraction: 0.5`, lexical fallback
+  retrieval, and no `context_tokens`, so the limit is the one the engine build
+  wrote into its session metadata. A completed native managed turn checkpoints
+  at half actual engine usage: the live Qwen session summarizes from its KV
+  cache, cleanly stops, and leaves an unseeded replacement. The next request
+  resumes with the summary, recent complete messages, instrumentation and
+  exact history excerpts when client tools replace gateway history search, then
+  refreshes those excerpts before later user prompts.
+  Pending client-tool results defer the checkpoint. OpenAI proxies explicitly
+  opt out for now. The summary rolls forward and is saved beside the
+  conversation as `compaction.json`; the unseeded link remains safe across
+  gateway restart. Each step is reported as a
+  `compaction_progress` event and a streamed native `progress` frame
+  (`moirai-chat` and the dashboard show them); OpenAI proxies opt out, and the
+  prefill of the new session
   reports no progress yet (root `TODO.md`, item 7).
 - Moving a conversation to another model: the Python gateway checks the target's
   context and uses the rolling summary only when the whole conversation does not

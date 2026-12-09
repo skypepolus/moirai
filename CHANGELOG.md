@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Changed (chat overrides and context meter)
+
+- Python and C `moirai-chat` now take an explicit absolute `--home` for
+  test/install trees and no longer use `$MYTH_OF_ER_HOME` for their socket.
+  Reasoning is gray in color terminals, and
+  `--tool-rounds` / `--max-tool-rounds` overrides the client-owned tool-loop cap.
+- Both gateways publish real `context_usage` after managed turns. The Ananke
+  Activity tab and terminal/TUI show a persistent percentage meter with used and
+  limit token counts, including the replacement session after compaction.
+
+### Changed (native half-context checkpoints)
+
+- Discovered Qwen3.5/3.8 configurations now checkpoint a completed native
+  managed turn at half of the engine's actual context usage. The live session
+  summarizes itself, shuts down cleanly, and leaves an unseeded replacement; the
+  next request seeds that session with the rolling summary, recent complete
+  messages, instrumentation and exact lexical history recall when client tools
+  are in use; relevant excerpts are also refreshed before later user prompts.
+  Pending client-tool results are never split across a checkpoint,
+  and an unseeded link survives gateway restart without being mistaken for a
+  resumable KV cache. Python and C OpenAI proxies opt out of Moirai compaction
+  for now.
+
 ### Fixed (quoted Qwen tool parameters)
 
 - Qwen client-owned tool calls now accept one JSON-quoted value layer when the

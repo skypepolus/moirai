@@ -32,6 +32,18 @@ owner_pid = parent_of(parent_pid)
 next_owner_check = 0
 
 
+def metadata(end=0, start=0, status=0):
+    data = bytearray(296)
+    data[0:8] = b"MOIRAE01"
+    data[8:12] = (4).to_bytes(4, "little")
+    data[12:16] = (296).to_bytes(4, "little")
+    data[24:32] = start.to_bytes(8, "little")
+    data[32:40] = end.to_bytes(8, "little")
+    data[48:52] = int(os.environ.get("FAKE_MOIRAE_CONTEXT_LIMIT", "0")).to_bytes(4, "little")
+    data[52:56] = status.to_bytes(4, "little")
+    return data
+
+
 def orphaned():
     global next_owner_check
     if parent_pid == 1 or os.getppid() != parent_pid:
@@ -67,15 +79,10 @@ if role == "session_create":
     sid = "%016X" % random.getrandbits(48)  # the clock repeats within a millisecond
     os.makedirs(os.path.join(root, sid), mode=0o700)
     print(sid)
-    if os.environ.get("FAKE_MOIRAE_CONTEXT_LIMIT"):
+    if os.environ.get("FAKE_MOIRAE_CONTEXT_LIMIT") or os.environ.get("FAKE_MOIRAE_TRACK_USAGE"):
         # The engine writes its build's context limit into the metadata (include/qwen_session.h: offset 48).
-        meta = bytearray(296)
-        meta[0:8] = b"MOIRAE01"
-        meta[8:12] = (4).to_bytes(4, "little")
-        meta[12:16] = (296).to_bytes(4, "little")
-        meta[48:52] = int(os.environ["FAKE_MOIRAE_CONTEXT_LIMIT"]).to_bytes(4, "little")
         with open(os.path.join(root, sid, "context.meta"), "wb") as f:
-            f.write(meta)
+            f.write(metadata())
 elif role == "backend":
     socket_path = os.path.join(d, "backend.sock")
     try:
@@ -113,15 +120,15 @@ elif role == "input":
         frames_path = os.path.join(d, "input_frames")
         used = os.path.getsize(frames_path) if os.path.exists(frames_path) else 0
         full_after = os.environ.get("FAKE_MOIRAE_FULL_AFTER")
-        if full_after and used + len(data) > int(full_after):
+        full = full_after and used + len(data) > int(full_after)
+        if full:
             # The reply to this prompt fills the session: mark it full the way the engine does, in the
             # layout of include/qwen_session.h (magic, version 4, struct size, status at offset 52).
-            meta = bytearray(296)
-            meta[0:8] = b"MOIRAE01"
-            meta[8:12] = (4).to_bytes(4, "little")
-            meta[12:16] = (296).to_bytes(4, "little")
-            meta[48:52] = int(os.environ.get("FAKE_MOIRAE_CONTEXT_LIMIT", "0")).to_bytes(4, "little")
-            meta[52:56] = (4).to_bytes(4, "little")
+            meta = metadata(used + len(data), status=4)
+            with os.fdopen(os.open(meta_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(meta)
+        elif os.environ.get("FAKE_MOIRAE_TRACK_USAGE"):
+            meta = metadata(used + len(data))
             with os.fdopen(os.open(meta_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
                 f.write(meta)
         with open(frames_path, "ab") as f:
@@ -267,7 +274,9 @@ elif role == "output":
                     out.flush()
                     continue
             if os.environ.get("FAKE_MOIRAE_QWEN_CALLS") and (
-                    "<tool_response>" not in text or os.environ.get("FAKE_MOIRAE_QWEN_ALWAYS")):
+                    "<tool_response>" not in text or os.environ.get("FAKE_MOIRAE_QWEN_ALWAYS")) and (
+                    "Summarize this whole conversation so far" not in text and
+                    "<earlier_conversation>" not in text):
                 # Qwen3.8's reply that calls tools: reasoning, a few words, then each call (the JSON
                 # list of FAKE_MOIRAE_QWEN_CALLS holds the text of each) between the call markers.
                 out.write(b"\x02\x1ePlan it.\n\x1a\x1d</think>\x1a\x1e\n\nChecking.\n\n\x1a")
@@ -309,6 +318,10 @@ elif role == "output":
                     open(marker, "w").close()
                 out.write(b"\x02\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
                           (b"\x18" if failing else b"\x17" if os.environ.get("FAKE_MOIRAE_SUMMARY_CUT") else b"\x03"))
+                out.flush()
+                continue
+            if os.environ.get("FAKE_MOIRAE_SHORT_REPLY"):
+                out.write(b"\x02\x1eok\x1a\x03")
                 out.flush()
                 continue
             if os.environ.get("FAKE_MOIRAE_BROKEN_CHARACTER"):

@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -44,8 +46,9 @@ def receive_all(peer):
 
 
 class Stack:
-    def __init__(self, test, implementation="python", env=None, args=(), process_env=None):
-        self.fixture = GatewayFixture(implementation, env or {})
+    def __init__(self, test, implementation="python", env=None, args=(), process_env=None,
+                 **fixture_options):
+        self.fixture = GatewayFixture(implementation, env or {}, **fixture_options)
         test.addCleanup(self.fixture.close)
         self.port = free_port()
         self.url = "http://127.0.0.1:%d" % self.port
@@ -241,6 +244,38 @@ class CProxyTests(unittest.TestCase):
                 self.assertEqual(reply["choices"][0]["message"]["content"], "echo: hello")
                 self.assertEqual(bool(reply.get("moirai_session_id")), managed)
                 self.assertEqual(bool(headers.get("X-Moirai-Session-Id")), False)
+
+    def test_openai_turns_disable_native_post_turn_compaction(self):
+        temporary = tempfile.TemporaryDirectory(prefix="moirai-proxy-c-")
+        self.addCleanup(temporary.cleanup)
+        from tests.test_compaction_parity import CONVERTER, synthetic_tokenizer
+        directory = Path(temporary.name)
+        trail = directory / "trail"
+        tokenizer = synthetic_tokenizer(directory)
+        vocabulary = directory / "vocabulary.bin"
+        subprocess.run([sys.executable, str(CONVERTER), "--input", str(tokenizer), "--output",
+                        str(vocabulary), "--control-tokens-output", str(directory / "tokens.c")],
+                       check=True, stdout=subprocess.DEVNULL)
+        compaction = {
+            "tokenizer": str(tokenizer), "aot_vocabulary": str(vocabulary),
+            "context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
+            "post_turn_fraction": 0.5, "summary_in_session": True,
+        }
+        stack = Stack(self, "c", {
+            "FAKE_MOIRAE_TRAIL": str(trail),
+            "FAKE_MOIRAE_TRACK_USAGE": "1",
+            "FAKE_MOIRAE_CONTEXT_LIMIT": "1024",
+            "FAKE_MOIRAE_SHORT_REPLY": "1",
+        }, compaction=compaction, compaction_template="qwen3.8-27b")
+        session = "new"
+        for text in ("alpha " * 40, "beta " * 40):
+            status, _, reply = stack.chat({
+                "model": "granite", "moirai_session_id": session,
+                "messages": [{"role": "user", "content": text}],
+            })
+            self.assertEqual(status, 200)
+            session = reply["moirai_session_id"]
+        self.assertEqual(len(trail.read_text().split("\n--\n")[:-1]), 2)
 
     def test_managed_turn_can_continue_by_id(self):
         stack = Stack(self, "c")

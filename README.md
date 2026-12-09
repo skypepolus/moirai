@@ -296,12 +296,15 @@ the proxy against a gateway, and `tests/test_parity.py` and the other gateway te
 
 `moirai-chat` is a C99 chat client that lets the gateway keep the conversation; `python3 -m moirai.chat` remains the
 Python reference with additional interactive commands and event handling. It
-talks to the gateway's native protocol on its Unix socket, on the same machine: `--socket PATH`, or `$MOIRAI_SOCKET`, or
-without either the gateway's default socket (`$MOIRAI_PATH/run/moirai.sock`); it says so when there is none. There is no
+talks to the gateway's native protocol on its Unix socket, on the same machine: `--socket PATH`, or `--home ABSOLUTE_PATH`
+for `PATH/.moirai/run/moirai.sock`, or `$MOIRAI_SOCKET`, or the gateway's default socket
+(`$MOIRAI_PATH/run/moirai.sock`, otherwise `~/.moirai/run/moirai.sock`); it says so when there is none. The chat clients
+deliberately ignore `$MYTH_OF_ER_HOME`, so `--home` is the explicit option for test installations. There is no
 HTTP mode, so a chat client on another machine is an OpenAI client of the proxy:
 
 ```bash
 moirai-chat --model qwen3.8-27b-q4_k_m                               # a new conversation
+moirai-chat --home /tmp/my-test-home --list                          # use /tmp/my-test-home/.moirai
 moirai-chat --list                                                   # the newest conversations
 moirai-chat --last                                                   # go on with the newest
 moirai-chat --resume 09B4                                            # or one, by a prefix of its ID
@@ -320,8 +323,10 @@ instead installs the Python reference launcher under the same command name.
 
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
 compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
-model's reasoning dimmed, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
-happen. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
+model's reasoning in gray, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
+happen. `--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
+is 40. Before an approved `run_command` executes and immediately after it exits (or times out), the client prints and
+flushes `[run_command] start` / `[run_command] end`. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
 and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
 events. The socket's permissions are its access control; neither client has HTTP mode.
 `tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.
@@ -1161,10 +1166,17 @@ line change the time or turn it off); it writes the setting into the configurati
 started by hand, without the dashboard, has it only where its configuration says so.
 
 When the rendered active transcript exceeds `context_tokens - reserve_tokens`,
-Moirai closes the active engine session, asks temporary same-model sessions to
-summarize only the older prefix, then starts a fresh session with that system
-summary and the recent messages. The canonical conversation and vector history
-are not rewritten. A compaction warning is visible to the client.
+Moirai closes the active engine session, summarizes the older prefix, then starts
+a fresh session with that system summary and the recent messages. With
+`post_turn_fraction`, a native managed turn can instead finish first and use the
+actual `end_offset - start_offset` engine usage for an earlier checkpoint. The
+default Qwen discovery configuration sets this fraction to 0.5. Moirai then asks
+the live Qwen session for a summary, saves it, cleanly shuts the session down and
+leaves an unseeded replacement. The next native request installs the summary,
+recent complete messages, current request and its tool/effort instrumentation.
+The checkpoint waits while client-owned tool results are pending, so a call and
+its result are never split. The canonical conversation and vector history are
+not rewritten. A compaction warning is visible to the client.
 
 The summary rolls forward. The gateway remembers what it covers, and later turns send it with
 the messages after it, so it is refreshed only when that compacted prompt outgrows the budget
@@ -1180,16 +1192,22 @@ the digest of the messages it covers still matches the conversation, so a stale,
 is ignored and costs one new summary, in runs.
 
 **Progress.** A compaction reports how it goes, in both gateways. Each step is a `compaction_progress` event on
-the native `events.subscribe` operation and, for an OpenAI request through the proxy, an SSE comment line
-(`: moirai-progress {...}`) on the response that
-causes it; an OpenAI-compatible client ignores a comment, and it keeps the connection alive through a long
-compaction. The fields: `phase` (`summarizing`, `starting` the new session, `reading` the summary and the recent messages
-into it, `done` when its reply begins, or `failed`), `mode` (`session` when the live session summarizes itself, `runs`
+the native `events.subscribe` operation and a streamed native `progress` frame. The OpenAI proxies currently send
+`compaction: false`, so an OpenAI-compatible request keeps the existing no-compaction behavior while this
+post-turn resume path is being tested. The fields: `phase` (`summarizing`, `starting` the new session, `reading` the
+summary and the recent messages
+into it, `done` when the replacement is ready to answer or be seeded, or `failed`), `mode` (`session` when the live
+session summarizes itself, `runs`
 for temporary sessions), `part` and `parts` (the run being summarized, of how many), `tokens` (the pieces of the summary
 written so far, in `summarizing`, reported about once a second) and `seconds` since the compaction began. `moirai-chat`
 prints a line for each step and the dashboard's terminal view lists the compactions that go on beside the tool calls.
 A request that is not streamed has only the events. There is no percentage: the length of a summary is not known
 beforehand, and the prefill of the new session reports no progress yet (`TODO.md`, item 7).
+
+After every completed managed turn, both gateways publish `context_usage` with the
+active engine's real `used_tokens`, `context_tokens` and `percent`, and the
+conversation/model IDs. The dashboard shows this as a persistent meter in
+Activity and keeps it separate from the reasoning/tool event rows.
 
 If summarization or replacement fails, Moirai attempts to resume the original
 clean engine session and reports the error; it does not silently discard the
@@ -1203,7 +1221,7 @@ A thinking model's summary is requested with its thinking off, so the summary is
 and take the values shown above when left out. The tokenizer and configured
 limits are preflighted at startup.
 
-Three more options suit a model with a long context:
+The remaining options suit a model with a long context:
 
 - **`context_tokens` may be left out.** The context is then the limit the installed engine was built with, which it writes
   into every session's metadata (`context.meta`, offset 48), and both gateways read it from the session. An engine
@@ -1225,12 +1243,25 @@ Three more options suit a model with a long context:
   before. The summary covers more than the older messages (the recent ones too, which are also kept as they were).
 - **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
   otherwise an error for a request that is not a managed conversation.
+- **`post_turn_fraction`** is a number greater than zero and at most one. After a
+  completed native managed turn, usage at this fraction of the engine context
+  triggers a checkpoint before the next request. It reads the actual history
+  offsets from `context.meta`, not an estimate of the rendered messages. If a
+  clean checkpoint cannot be made, the original session is retained or resumed
+  and the completed turn is not failed.
+- **`retrieval` with client-owned tools.** A fresh summary-seeded session normally
+  uses the model's own `history_semantic_search` tool. A request with client-owned
+  tools cannot also offer that gateway tool through the current protocol, so the
+  discovered Qwen configuration uses lexical retrieval to put up to two exact
+  matching messages beside the summary on resume and before later user prompts.
 
 Discovery (`--discover`, which the dashboard's gateway start uses) gives each installed Qwen3.5/3.8 model this
 configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_vocab_aot.bin` are installed:
 `{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
+"post_turn_fraction": 0.5, "retrieval": {"mode": "lexical", "limit": 2, "per_turn": true},
 "tokenizer": ..., "aot_vocabulary": ...}`.
-So a long managed Qwen conversation compacts, at any context limit the engine was built with, instead of ending at it.
+So a long native managed Qwen conversation checkpoints at half of the engine's
+context and resumes from a persisted summary, at any compiled context limit.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

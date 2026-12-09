@@ -47,6 +47,88 @@ def synthetic_tokenizer(directory):
     return path
 
 
+def native_run(fixture, payload):
+    """Runs a compaction test on the native protocol, not the OpenAI proxy that opts out."""
+    def message(item):
+        copied = dict(item)
+        content = copied.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if part.get("type") == "image_url":
+                    parts.append({"type": "image", "url": part["image_url"]["url"]
+                                  if isinstance(part["image_url"], dict) else part["image_url"]})
+                elif part.get("type") == "video_url":
+                    parts.append({"type": "video", "url": part["video_url"]["url"]
+                                  if isinstance(part["video_url"], dict) else part["video_url"]})
+                else:
+                    parts.append(part)
+            copied["content"] = parts
+        return copied
+
+    body = dict(payload)
+    messages = [message(item) for item in body.pop("messages")]
+    trailing = []
+    while messages and messages[-1].get("role") == "tool":
+        trailing.append(messages.pop())
+    if trailing:
+        trailing.reverse()
+        request = {"model": body.get("model", "fake"), "input": {
+            "role": "tool_results",
+            "results": [{"call": item["tool_call_id"], "content": item["content"]}
+                        for item in trailing],
+        }}
+    else:
+        request = {"model": body.get("model", "fake"), "input": messages[-1]}
+        messages = messages[:-1]
+    if messages:
+        request["history"] = messages
+    if body.get("tools"):
+        request["tools"] = [tool["function"] for tool in body["tools"]]
+    session = body.get("moirai_session_id")
+    if session is not None:
+        request["conversation"] = session
+    exchange = fixture.stream("turn", **request)
+    frames = []
+    conversation = None
+    try:
+        while frame := exchange.frame():
+            frames.append(frame)
+            if frame.get("event") == "started":
+                conversation = frame["conversation"]
+            if frame.get("event") in ("end", "error"):
+                break
+    finally:
+        exchange.close()
+    terminal = frames[-1]
+    text, calls = [], []
+    for frame in frames:
+        if frame.get("event") == "warning":
+            text.append("\n[Memory warning: %s]\n" % frame["message"])
+        elif frame.get("event") == "text":
+            text.append(frame["text"])
+        elif frame.get("event") == "tool_call":
+            calls.append({
+                "id": frame["id"], "type": "function",
+                "function": {"name": frame["name"], "arguments": json.dumps(frame["arguments"])},
+            })
+    if terminal.get("event") == "error":
+        error = terminal["error"]
+        status = {"conflict": 409, "conversation_busy": 409, "context_length_exceeded": 400,
+                  "invalid_request": 400, "unsupported": 400}.get(error["code"], 502)
+        if conversation:
+            error["moirai_session_id"] = conversation
+        return {"status": status, "body": {"error": error}}
+    message = {"role": "assistant", "content": "".join(text)}
+    finish = {"length": "length", "tool_calls": "tool_calls"}.get(terminal["finish"], "stop")
+    if calls:
+        message["tool_calls"] = calls
+    body = {"choices": [{"index": 0, "message": message, "finish_reason": finish}]}
+    if conversation:
+        body["moirai_session_id"] = conversation
+    return {"status": 200, "body": body}
+
+
 class CompactionParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,11 +152,12 @@ class CompactionParityTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def fixture(self, implementation, trail, compaction=None, template=None, **env):
+    def fixture(self, implementation, trail, compaction=None, template=None, proxy_args=(), **env):
         env.update(FAKE_MOIRAE_TRAIL=str(trail), FAKE_MOIRAE_SUMMARY=env.pop("summary", SUMMARY))
         settings = {key: value for key, value in dict(self.compaction, **(compaction or {})).items()
                     if value is not None}   # None leaves a setting out
-        return GatewayFixture(implementation, env, compaction=settings, compaction_template=template)
+        return GatewayFixture(implementation, env, compaction=settings, compaction_template=template,
+                              proxy_args=proxy_args)
 
     @staticmethod
     def without_ids(reply):
@@ -91,8 +174,8 @@ class CompactionParityTests(unittest.TestCase):
         try:
             session, replies = "new", []
             for text in turns:
-                result = fixture.run({"model": "granite", "moirai_session_id": session,
-                                      "messages": [{"role": "user", "content": text}]})
+                result = native_run(fixture, {"model": "granite", "moirai_session_id": session,
+                                              "messages": [{"role": "user", "content": text}]})
                 replies.append(result)
                 if result["status"] == 200:
                     session = result["body"]["moirai_session_id"]
@@ -129,6 +212,158 @@ class CompactionParityTests(unittest.TestCase):
         # Compaction does not change the canonical conversation.
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
         self.assertIn("tell me about alpha", canonical[0][1])
+
+    def test_post_turn_checkpoint_resumes_from_summary_recent_messages_and_recall_in_both(self):
+        settings = {"context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True,
+                    "retrieval": {"mode": "lexical", "limit": 2}}
+        turns = [
+            "needle " + "alpha " * 40,
+            "beta " * 45,
+            "needle again",
+        ]
+        results = [
+            self.conversation(
+                implementation, turns, settings, template="qwen3.8-27b",
+                FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                FAKE_MOIRAE_SHORT_REPLY="1")
+            for implementation in ("python", "c")
+        ]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, canonical = results[1]
+        self.assertEqual([reply["status"] for reply in replies], [200, 200, 200])
+        self.assertTrue(any(
+            WARNING in reply["body"]["choices"][0]["message"]["content"]
+            for reply in replies[1:]))
+        summaries = [prompt for prompt in prompts
+                     if "Summarize this whole conversation so far" in prompt]
+        self.assertTrue(summaries, prompts)
+        seeded = next(prompt for prompt in reversed(prompts)
+                     if "Earlier conversation summary" in prompt and "needle again" in prompt)
+        self.assertIn("Earlier conversation summary", seeded)
+        self.assertIn("beta", seeded)
+        self.assertIn("needle again", seeded)
+        self.assertIn("Earlier messages that may be relevant", seeded)
+        self.assertIn("needle alpha", seeded)
+        self.assertEqual([role for role, _ in canonical],
+                         ["user", "assistant"] * 3)
+
+    def test_openai_proxy_turns_opt_out_of_checkpoint_compaction_in_both(self):
+        settings = {"context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True}
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("proxy-opt-out-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                    FAKE_MOIRAE_SHORT_REPLY="1", proxy_args=("--stateless", "managed"))
+                try:
+                    transcript, replies = [], []
+                    for text in ("alpha " * 40, "beta " * 40):
+                        transcript.append({"role": "user", "content": text})
+                        reply = fixture.run({
+                            "model": "granite", "messages": transcript})
+                        self.assertEqual(reply["status"], 200, reply)
+                        replies.append(reply)
+                        transcript.append(reply["body"]["choices"][0]["message"])
+                    self.assertFalse(any(
+                        WARNING in reply["body"]["choices"][0]["message"]["content"]
+                        for reply in replies))
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertEqual(len(prompts), 2, prompts)
+                finally:
+                    fixture.close()
+
+    def test_client_tool_boundary_is_finished_before_checkpoint_and_resume_recall_in_both(self):
+        settings = {"context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True,
+                    "retrieval": {"mode": "lexical", "limit": 2}}
+        tools = [{"type": "function", "function": {
+            "name": "read_file",
+            "description": "Read one file",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}},
+                          "required": ["path"]},
+        }}]
+        calls = json.dumps([
+            '<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>'
+        ])
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("checkpoint-tools-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_QWEN_CALLS=calls,
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                    FAKE_MOIRAE_SHORT_REPLY="1",
+                    MOIRAI_LIFECYCLE_FAKE_HISTORY="1")
+                try:
+                    first = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": "new", "tools": tools,
+                        "messages": [{"role": "user", "content": "needle " + "alpha " * 45}],
+                    })
+                    self.assertEqual(first["status"], 200, first)
+                    self.assertEqual(first["body"]["choices"][0]["finish_reason"], "tool_calls")
+                    self.assertFalse(any("Summarize this whole conversation" in prompt
+                                         for prompt in trail.read_text().split("\n--\n")[:-1]),
+                                     "a conversation waiting for tool results is not compacted")
+                    session = first["body"]["moirai_session_id"]
+                    call = first["body"]["choices"][0]["message"]["tool_calls"][0]
+                    second = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "README"}],
+                    })
+                    self.assertEqual(second["status"], 200, second)
+                    third = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "user", "content": "needle again"}],
+                    })
+                    self.assertEqual(third["status"], 200, third)
+                    seeded = next(
+                        prompt for prompt in trail.read_text().split("\n--\n")[:-1]
+                        if "Earlier conversation summary" in prompt and "needle again" in prompt)
+                    self.assertIn('"name": "read_file"', seeded)
+                    self.assertIn("Earlier messages that may be relevant", seeded)
+                    self.assertIn("needle alpha", seeded)
+                finally:
+                    fixture.close()
+
+    def test_post_turn_checkpoint_survives_gateway_restart_in_both(self):
+        settings = {"context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True,
+                    "retrieval": {"mode": "lexical", "limit": 2}}
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("checkpoint-restart-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                    FAKE_MOIRAE_SHORT_REPLY="1")
+                try:
+                    session = "new"
+                    for text in ("needle " + "alpha " * 40, "beta " * 45):
+                        result = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(result["status"], 200, result)
+                        session = result["body"]["moirai_session_id"]
+                    state_path = fixture.root / "ownership" / session / "compaction.json"
+                    self.assertTrue(state_path.is_file())
+                    fixture.restart(implementation)
+                    resumed = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session,
+                        "messages": [{"role": "user", "content": "needle after restart"}],
+                    })
+                    self.assertEqual(resumed["status"], 200, resumed)
+                    seeded = next(
+                        prompt for prompt in trail.read_text().split("\n--\n")[:-1]
+                        if "Earlier conversation summary" in prompt
+                        and "needle after restart" in prompt)
+                    self.assertIn("needle alpha", seeded)
+                finally:
+                    fixture.close()
 
     def test_a_picture_costs_its_tokens_and_is_a_placeholder_in_the_summary_in_both(self):
         """The summarizer cannot see a picture, so it is told there was one; the window is charged for it."""
@@ -176,8 +411,8 @@ class CompactionParityTests(unittest.TestCase):
             middle = (low + high) // 2
             fixture = self.fixture(implementation, Path(self.directory.name) / ("probe-%s-%d" % (implementation, middle)))
             try:
-                status = fixture.run({"model": "granite", "moirai_session_id": "new",
-                                      "messages": [{"role": "user", "content": "a" * middle}]})["status"]
+                status = native_run(fixture, {"model": "granite", "moirai_session_id": "new",
+                                              "messages": [{"role": "user", "content": "a" * middle}]})["status"]
             finally:
                 fixture.close()
             low, high = (middle, high) if status == 200 else (low, middle)
@@ -392,7 +627,8 @@ class CompactionParityTests(unittest.TestCase):
                 fixture = self.fixture(implementation, Path(self.directory.name) / ("managed-only-" + implementation),
                                        {"managed_only": True})
                 try:
-                    result = fixture.run({"model": "granite", "messages": [{"role": "user", "content": "hello"}]})
+                    result = native_run(fixture, {
+                        "model": "granite", "messages": [{"role": "user", "content": "hello"}]})
                     self.assertEqual(result["status"], 200)
                 finally:
                     fixture.close()
@@ -476,8 +712,8 @@ class CompactionParityTests(unittest.TestCase):
         fixture = self.fixture("c", trail, FAKE_MOIRAE_CREATE_FAIL_AT="3")
         try:
             def ask(text, session):
-                return fixture.run({"model": "granite", "moirai_session_id": session,
-                                    "messages": [{"role": "user", "content": text}]})
+                return native_run(fixture, {"model": "granite", "moirai_session_id": session,
+                                            "messages": [{"role": "user", "content": text}]})
 
             first = ask(self.message("alpha"), "new")
             session = first["body"]["moirai_session_id"]
@@ -502,8 +738,9 @@ class CompactionParityTests(unittest.TestCase):
                 try:
                     session = "new"
                     for topic in ("alpha", "beta", "gamma"):
-                        result = fixture.run({"model": "granite", "moirai_session_id": session,
-                                              "messages": [{"role": "user", "content": self.message(topic)}]})
+                        result = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session,
+                            "messages": [{"role": "user", "content": self.message(topic)}]})
                         self.assertEqual(result["status"], 200, result)
                         session = result["body"]["moirai_session_id"]
                     engines = [path for path in (fixture.root / "sessions").iterdir() if path.is_dir()]
@@ -553,8 +790,8 @@ class CompactionParityTests(unittest.TestCase):
                     if restarts[number] != implementation:
                         fixture.release(session)    # a handoff to the other gateway starts with the session released
                     fixture.restart(restarts[number])
-                result = fixture.run({"model": "granite", "moirai_session_id": session,
-                                      "messages": [{"role": "user", "content": text}]})
+                result = native_run(fixture, {"model": "granite", "moirai_session_id": session,
+                                              "messages": [{"role": "user", "content": text}]})
                 self.assertEqual(result["status"], 200, (number, result))
                 session = result["body"]["moirai_session_id"]
             return trail.read_text().split("\n--\n")[:-1], mark
@@ -592,8 +829,8 @@ class CompactionParityTests(unittest.TestCase):
                             record.write_text(json.dumps(data))
                             record.chmod(0o600)
                             fixture.restart()
-                        result = fixture.run({"model": "granite", "moirai_session_id": session,
-                                              "messages": [{"role": "user", "content": text}]})
+                        result = native_run(fixture, {"model": "granite", "moirai_session_id": session,
+                                                      "messages": [{"role": "user", "content": text}]})
                         self.assertEqual(result["status"], 200, (number, result))
                         session = result["body"]["moirai_session_id"]
                     prompts = trail.read_text().split("\n--\n")[:-1]
@@ -625,8 +862,9 @@ class CompactionParityTests(unittest.TestCase):
                                 data = json.loads(record.read_text())
                                 harm(record, data)
                                 fixture.restart()
-                            result = fixture.run({"model": "granite", "moirai_session_id": session,
-                                                  "messages": [{"role": "user", "content": text}]})
+                            result = native_run(fixture, {
+                                "model": "granite", "moirai_session_id": session,
+                                "messages": [{"role": "user", "content": text}]})
                             self.assertEqual(result["status"], 200, (number, result))
                             session = result["body"]["moirai_session_id"]
                         prompts = trail.read_text().split("\n--\n")[:-1]
@@ -659,7 +897,8 @@ class CompactionParityTests(unittest.TestCase):
             with self.subTest(implementation=implementation):
                 fixture = self.fixture(implementation, Path(self.directory.name) / "unmanaged")
                 try:
-                    result = fixture.run({"model": "granite", "messages": [{"role": "user", "content": "hello"}]})
+                    result = native_run(fixture, {
+                        "model": "granite", "messages": [{"role": "user", "content": "hello"}]})
                     self.assertEqual(result["status"], 502)
                     self.assertIn("compaction requires a managed conversation", json.dumps(result["body"]))
                 finally:
@@ -689,6 +928,9 @@ class CompactionParityTests(unittest.TestCase):
             (dict(valid, summary_chunk_chars=100), "compaction summary_chunk_chars must be between 512 and 400000"),
             (dict(valid, managed_only="yes"), "compaction managed_only must be true or false"),
             (dict(valid, summary_in_session=1), "compaction summary_in_session must be true or false"),
+            (dict(valid, post_turn_fraction=0), "compaction post_turn_fraction must be greater than 0 and at most 1"),
+            (dict(valid, post_turn_fraction=1.1),
+             "compaction post_turn_fraction must be greater than 0 and at most 1"),
         ]
         for implementation in ("python", "c"):
             self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",

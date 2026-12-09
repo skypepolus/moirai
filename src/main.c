@@ -664,7 +664,7 @@ static void identity_json(const Model* model, Buf* out) {
 }
 
 static int persist_engine_link(const Model* model, const char* engine_id,
-                               int turns, int active) {
+                               int turns, int active, int seeded) {
     char path[1024], temp[1024];
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              coord.ownership_root, coord.managed_id);
@@ -704,9 +704,13 @@ static int persist_engine_link(const Model* model, const char* engine_id,
     buf_puts(&updated, ",\"identity\":");
     buf_put(&updated, identity.p, identity.n);
     buf_puts(&updated, ",\"revision\":");
-    buf_printf(&updated, "%zu", messages->count);
-    buf_puts(&updated, ",\"digest\":");
-    json_put_string(&updated, digest, 64);
+    if (seeded) {
+        buf_printf(&updated, "%zu", messages->count);
+        buf_puts(&updated, ",\"digest\":");
+        json_put_string(&updated, digest, 64);
+    } else {
+        buf_puts(&updated, "null,\"digest\":null");
+    }
     buf_puts(&updated, "}]}");
     snprintf(temp, sizeof temp, "%s.tmp", path);
     FILE* target = fopen(temp, "w");
@@ -763,7 +767,10 @@ static int release_conversation(const char* session_id) {
     const char* active_name = coord_current_model(&coord);
     for (size_t i = 0; i < coord.nmodels; i++)
         if (active_name && !strcmp(coord.models[i].name, active_name)) active_model = &coord.models[i];
-    if (coord.engine_id[0] && active_model) persist_engine_link(active_model, coord.engine_id, 1, 0);
+    if (coord.engine_id[0] && active_model) {
+        int seeded = coord_engine_seeded(&coord);
+        persist_engine_link(active_model, coord.engine_id, seeded ? 1 : 0, 0, seeded);
+    }
     return coord_release(&coord, session_id);
 }
 
@@ -2142,9 +2149,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     if (c->on_start) c->on_start(c->on_start_context);
     coord_set_progress(&coord, on_progress, &r);
+    const JVal* compaction_setting = json_get(req, "moirai_compaction");
+    int allow_compaction = !compaction_setting || compaction_setting->boolean;
     int rc = coord_generate_admitted(
         &coord, model, conversation, nconv,
-        client_tools, n_client_tools, reasoning, on_piece, &r, validate_client_reply, &end, err,
+        client_tools, n_client_tools, reasoning, allow_compaction, on_piece, &r, validate_client_reply, &end, err,
         sizeof err);
     coord_set_progress(&coord, NULL, NULL);
     int has_tool_call = rc == 0 && (r.qwen ? qwen_called(&r, end, &rc, err, sizeof err) : parse_tool_call(&r));
@@ -2314,9 +2323,29 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         }
         has_tool_call = 0;
     }
+    int checkpointed = 0;
+    if (managed && rc == 0) coord_publish_context_usage(&coord, model);
+    if (managed && rc == 0 && !((r.client || granite_call) && has_tool_call)) {
+        coord_set_progress(&coord, on_progress, &r);
+        int checkpoint = coord_post_turn_compact(
+            &coord, model, allow_compaction, client_tools, n_client_tools,
+            on_piece, &r, err, sizeof err);
+        coord_set_progress(&coord, NULL, NULL);
+        if (checkpoint < 0) {
+            Buf warning = {0};
+            buf_puts(&warning, "context checkpoint failed; the live conversation remains usable: ");
+            buf_puts(&warning, err);
+            on_piece(&r, 2, warning.p, warning.n);
+            buf_free(&warning);
+        } else if (checkpoint == 1) {
+            checkpointed = 1;
+        }
+    }
+    if (checkpointed) coord_publish_context_usage(&coord, model);
     if (managed && rc == 0) {
         const char* engine_id = coord_current_engine(&coord);
-        if (engine_id && persist_engine_link(model, engine_id, 1, 1) != 0) {
+        int seeded = coord_engine_seeded(&coord);
+        if (engine_id && persist_engine_link(model, engine_id, seeded ? 1 : 0, 1, seeded) != 0) {
             rc = -1;
             snprintf(err, sizeof err, "failed to persist engine ownership link");
         }
