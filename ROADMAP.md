@@ -376,7 +376,7 @@ memory-pressure policy remain future work.
   keep a KV and state checkpoint on disk, so the restart prefills only what came
   after the last checkpoint (moirae/README.md, "Checkpoints of a Qwen3.8
   session"); other engines prefill the whole conversation again. The ananke
-  dashboard switches it on for Qwen models by default (60 s). It has run live
+  dashboard can enable it for Qwen models, but leaves it off by default. It has run live
   with forced pressure only, never under real memory pressure (root `TODO.md`).
 
 **Exit condition:** process ownership and cleanup are observable and tested;
