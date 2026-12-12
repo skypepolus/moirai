@@ -674,6 +674,8 @@ class Coordinator:
                         self._compaction = {}
                     yield event
                 if terminal is not None and terminal[1] != "CAN" and session_id is not None:
+                    if summary is not None:
+                        self._commit_rolling_engine(session)
                     self._publish_context_usage(model)
                     checkpoint = self._checkpoint_after_turn(model, compaction)
                     if checkpoint == "saved":
@@ -703,7 +705,7 @@ class Coordinator:
         from . import compaction
         limit = _session_context_limit(self.session_root, self._session.id) if self._session else None
         state = self._rolling_summary(prompt_messages)
-        if (state is not None and self._conversation.made_for_other_model(
+        if (state is not None and not reuse and self._conversation.made_for_other_model(
                 state["engine"], model, self.models[model], self.session_root)
                 and not compaction.needed(config, template, prompt_messages, limit)):
             # The summary was made for another model (this is a switch). The whole conversation fits
@@ -718,8 +720,7 @@ class Coordinator:
         if not full and not compaction.needed(config, template, effective, limit):
             if state is None:
                 return prompt_messages, reuse, None, False
-            live = self._session is not None and self._session.id == state["engine"]
-            if reuse and live:
+            if reuse:
                 return effective, True, state["summary"], False
             # A fresh engine session is seeded from the summary, so give it the exact messages the
             # summary replaced that bear on the question too.
@@ -744,6 +745,23 @@ class Coordinator:
         excerpts = self._excerpts(model, config, prompt_messages[:covers], prompt_messages[-1][1],
                                   client_tools is not None)
         return compaction.compacted_messages(summary, recent, excerpts), False, summary, True
+
+    def _commit_rolling_engine(self, session):
+        """Repairs a saved summary to name the exact live session that completed the seeded turn."""
+        from . import compaction
+
+        if (self._conversation is None or self._rolling is None
+                or self._rolling["conversation"] != self._conversation.id
+                or self._rolling["engine"] == session.id):
+            return
+        state = self._rolling_summary(self._conversation.messages())
+        if state is None or state["engine"] == session.id:
+            return
+        state["engine"] = session.id
+        try:
+            compaction.save_state(self._conversation.directory, state)
+        except (OSError, ValueError) as exc:
+            print("moirai: could not save the compacted session engine: %s" % exc, file=sys.stderr)
 
     def _checkpoint_after_turn(self, model, config):
         """Closes a completed live session at its post-turn threshold and saves a rolling resume summary."""
@@ -818,7 +836,7 @@ class Coordinator:
                 or not canonical or canonical[-1][0] != "user"):
             return ""
         state = self._rolling_summary(canonical)
-        if state is None or state["engine"] != self._session.id:
+        if state is None:
             return ""
         excerpts = self._excerpts(
             model, config, canonical[:state["covers"]], canonical[-1][1], client_tools)

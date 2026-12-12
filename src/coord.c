@@ -2406,6 +2406,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     Buf summary = {0}, summary_message = {0}, turn = {0};
     char retired[sizeof c->cur->id] = ""; /* the session compaction replaced, removed after a good turn */
     int compaction_failed = 0, did_compact = 0, conflict = 0;
+    int used_rolling_summary = 0;
     int opened = 0;
     if (!allow_compaction) {
         /* OpenAI proxy turns deliberately keep their transcript and context behavior for now. */
@@ -2446,8 +2447,9 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
              * see; compact then, if there is anything to compact. */
             int full = reuse && c->cur && compaction_split(model->compaction, raw, raw_n) > 0 &&
                        session_is_full(c, c->cur->id);
-            if (!model->compaction->context_tokens && !reuse && !full) {
-                /* The engine tells its context limit through a session; the one this turn needs is opened now. */
+            if (!model->compaction->context_tokens && !full &&
+                (!c->cur || c->cur->model != model)) {
+                /* A same-model session already knows its limit; replace it only when none fits the request. */
                 Session* fresh_session = NULL;
                 session_discard(c, c->cur);
                 c->cur = NULL;
@@ -2463,9 +2465,9 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                 compaction_failed = 1;
             } else if (!needed) {
                 if (rolled) {
+                    used_rolling_summary = 1;
                     prompt_messages = compacted;
                     prompt_n = measured_n;
-                    reuse = reuse && c->cur && !strcmp(c->cur->id, c->rolling.engine);
                     const ChatMessage* last = &effective[effective_n - 1];
                     const Retrieval* retrieval = model->compaction->retrieval;
                     if (!reuse) {
@@ -2520,6 +2522,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                     prompt_messages = compacted;
                     prompt_n = 1 + recent;
                     did_compact = 1;
+                    used_rolling_summary = 1;
                     reuse = 0; /* the replacement session starts empty */
                     free(c->rolling.summary);
                     c->rolling.summary = malloc(fresh.n + 1);
@@ -2543,7 +2546,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     Session* s = NULL;
     int kept = 0;
     if (!compaction_failed) {
-        if (!reuse && !did_compact && !opened) {
+        if (!reuse && !did_compact && !opened &&
+            (!c->cur || c->cur->model != model || c->cur->seeded)) {
             session_discard(c, c->cur);
             c->cur = session_open(c, model, err, errlen);
         }
@@ -2581,6 +2585,12 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         remember(s, effective, effective_n,
                  collector.text.p ? collector.text.p : "");
         write_managed_conversation(c, s->messages, s->nmessages);
+        if (used_rolling_summary && c->rolling.summary &&
+            !strcmp(c->rolling.conversation, c->managed_id) &&
+            strcmp(c->rolling.engine, s->id)) {
+            snprintf(c->rolling.engine, sizeof c->rolling.engine, "%s", s->id);
+            rolling_save(c);
+        }
         if (retired[0] && !engine_keep_requested()) engine_session_remove(c->root, retired);
     } else if (!kept) {
         if (c->cur && c->managed) {

@@ -248,6 +248,70 @@ class CompactionParityTests(unittest.TestCase):
         self.assertEqual([role for role, _ in canonical],
                          ["user", "assistant"] * 3)
 
+    def test_a_seeded_summary_keeps_its_live_session_and_repairs_a_stale_engine_in_both(self):
+        settings = {"context_tokens": None, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True}
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("seed-reuse-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="20000",
+                    FAKE_MOIRAE_SHORT_REPLY="1", FAKE_MOIRAE_CREATE_FAIL_AT="999")
+                try:
+                    session = "new"
+
+                    def ask(text):
+                        nonlocal session
+                        result = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(result["status"], 200, result)
+                        session = result["body"]["moirai_session_id"]
+                        return result
+
+                    ask("needle " + "alpha " * 2000)
+                    ask("beta")
+                    result = ask("needle again")
+                    session = result["body"]["moirai_session_id"]
+                    counter = Path(str(fixture.root / "sessions") + ".creates")
+                    state_path = fixture.root / "ownership" / session / "compaction.json"
+                    conversation_path = fixture.root / "ownership" / session / "conversation.json"
+                    state = json.loads(state_path.read_text())
+                    link = json.loads(conversation_path.read_text())["links"][-1]["id"]
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertEqual(int(counter.read_text()), 2,
+                                     "the checkpoint creates one replacement, not one per seed turn")
+                    self.assertEqual(sum("Earlier conversation summary" in prompt for prompt in prompts), 1)
+                    self.assertEqual(state["engine"], link)
+
+                    state["engine"] = "DEADBEEFCAFEBABE"
+                    state_path.write_text(json.dumps(state))
+                    state_path.chmod(0o600)
+                    fixture.restart(implementation)
+                    before = len(prompts)
+                    ask("delta " * 1333)
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    added = prompts[before:]
+                    self.assertEqual(len(added), 1, added)
+                    self.assertNotIn("Earlier conversation summary", added[0])
+                    self.assertNotIn("needle alpha", added[0])
+                    state = json.loads(state_path.read_text())
+                    link = json.loads(conversation_path.read_text())["links"][-1]["id"]
+                    self.assertEqual(state["engine"], link,
+                                     "the committed turn repairs the stale saved engine")
+                    self.assertEqual(int(counter.read_text()), 2,
+                                     "an exact live session remains reusable despite the stale engine ID")
+
+                    ask("continue after stale")
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertNotIn("Earlier conversation summary", prompts[-1])
+                    self.assertNotIn("delta", prompts[-1])
+                    self.assertEqual(int(counter.read_text()), 2)
+                finally:
+                    fixture.close()
+
     def test_openai_proxy_turns_opt_out_of_checkpoint_compaction_in_both(self):
         settings = {"context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
                     "post_turn_fraction": 0.5, "summary_in_session": True}

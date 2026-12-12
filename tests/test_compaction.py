@@ -399,7 +399,8 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(coordinator._live_excerpts("target", config, messages), "", "opt-in")
         self.assertEqual(coordinator._live_excerpts("target", per_turn, messages[:4] + [("user", "zebra?")]), "")
         other, _, _ = self.retrieval_state(reuse_live=False)
-        self.assertEqual(other._live_excerpts("target", per_turn, messages), "", "the summary is in another session")
+        self.assertIn("Biscuit", other._live_excerpts(
+            "target", per_turn, messages), "an exact live session can repair a stale summary engine")
         coordinator.models["target"]["history_memory"] = {}
         self.assertIn("Biscuit", coordinator._live_excerpts(
             "target", per_turn, messages, client_tools=True))
