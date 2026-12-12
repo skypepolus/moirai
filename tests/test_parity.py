@@ -158,10 +158,9 @@ class GatewayFixture:
             self._start_proxy()
         except AssertionError:
             if self.proxy:
-                self.proxy.terminate()
-            self.process.terminate()
+                self._reap(self.proxy)
             self.process.stderr.close()
-            self.process.wait(timeout=30)
+            self._reap(self.process)
             self.directory.cleanup()
             shutil.rmtree(self.socket_directory, ignore_errors=True)
             raise
@@ -219,8 +218,7 @@ class GatewayFixture:
         """Stops the gateway and starts it again on the same configuration and state, as the other
         implementation when one is named. The proxy stays: it finds the gateway again by its socket."""
         self.process.stderr.close()
-        self.process.terminate()
-        self.process.wait(timeout=30)
+        self._reap(self.process)
         if implementation:
             self.implementation = implementation
             self.launch = [sys.executable, "-m", "moirai"] if implementation == "python" else [str(C_GATEWAY)]
@@ -229,16 +227,35 @@ class GatewayFixture:
             self.command, cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self._wait_ready()
 
+    @staticmethod
+    def _reap(process, timeout=10):
+        """Stops `process`: SIGTERM first (a gateway uses it to shut its engines down), then SIGKILL if it is still
+        running, because a graceful shutdown can block on work that will never finish (a dead engine, a wedged turn).
+        Never returns with the process alive."""
+        if process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        process.kill()
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            print("warning: fixture process %d is not reaping after SIGKILL" % process.pid, file=sys.stderr)
+
     def close(self):
-        if self.proxy:
-            self.proxy.terminate()
-            self.proxy.wait(timeout=30)
-        if self.process.stderr:
-            self.process.stderr.close()
-        self.process.terminate()
-        self.process.wait(timeout=30)
-        self.directory.cleanup()
-        shutil.rmtree(self.socket_directory, ignore_errors=True)
+        try:
+            if self.proxy:
+                self._reap(self.proxy)
+            if self.process.stderr:
+                self.process.stderr.close()
+            self._reap(self.process)
+        finally:
+            self.directory.cleanup()
+            shutil.rmtree(self.socket_directory, ignore_errors=True)
 
     def run(self, payload):
         body = dict(payload)

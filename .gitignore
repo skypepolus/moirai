@@ -66,3 +66,6 @@ __pycache__/
 
 # Per-run live evaluation output (CI uploads these as artifacts)
 benchmarks/results/live-*.jsonl
+
+# third_party download artifacts (the amalgamation in third_party/sqlite/sqlite3.[ch] is the tracked source)
+third_party/sqlite/sqlite-amalgamation*

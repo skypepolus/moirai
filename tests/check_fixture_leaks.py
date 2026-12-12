@@ -22,7 +22,10 @@ def running_fixtures(output):
         except ValueError:
             continue
         if argv and argv[0] in ("er-state-worker", "er-native-client", "er-proxy-client"):
-            found.append(int(fields[0]))
+            # A live installation runs these binaries too; only fixture spawns (whose config or socket lives
+            # under one of the fixture's temporary roots) are leaks.
+            if any(prefix in " ".join(argv[1:]) for prefix in ("moirai-parity-", "moirai-paths-", "moirai-suite-")):
+                found.append(int(fields[0]))
         if not argv or not Path(argv[0]).name.lower().startswith("python"):
             continue
         if "-m" in argv:
