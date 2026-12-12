@@ -21,6 +21,15 @@ from moirai.native_wire import Gateway, Unavailable  # noqa: E402
 FAKE = str(ROOT / "tests" / "fake_moirae.py")
 
 
+# While post-turn compaction is being validated, both OpenAI proxies send the per-turn opt-out on every request
+# (moirai/moirai/proxy.py, moirai/src/proxy.c; NATIVE_PROTOCOL.md), so proxy turns compact nothing and these
+# proxy-path tests of compaction, transfer and retrieval semantics no longer hold. The same semantics are covered
+# against the native path by tests.test_compaction. See TODO.md item 1: when the opt-out is lifted, drop these
+# skips and delete test_proxy_turns_compact_nothing_while_the_opt_out_is_in_effect.
+SKIP_PROXY_COMPACTION = unittest.skip(
+    "skipped while the OpenAI proxies opt out of compaction (TODO.md item 1); the native coverage is tests.test_compaction")
+
+
 class OwnershipTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -419,12 +428,41 @@ class OwnershipTests(unittest.TestCase):
         self.release(sid)
         return prompt
 
+    def test_proxy_turns_compact_nothing_while_the_opt_out_is_in_effect(self):
+        """TODO.md item 1: while post-turn compaction is validated, proxy turns opt out of all compaction, so the
+        small model answers in full and no summary is written. This test must start failing when the opt-out is
+        lifted: re-enable the skipped tests then."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        path = self.root / "tokenizer.json"
+        tokenizer.save(str(path))
+        config = json.loads(self.config.read_text())
+        config["models"]["fake"] = dict(config["models"]["fake"], compaction={
+            "tokenizer": str(path), "context_tokens": 512, "reserve_tokens": 128,
+            "recent_messages": 2, "summary_max_chars": 100000})
+        self.config.write_text(json.dumps(config))
+        self.start_gateway()
+        text = " ".join(["cobalt"] * 150)
+        with self.completion("new", text) as response:
+            sid = json.load(response)["moirai_session_id"]
+        with self.completion(sid, text) as response:
+            self.assertEqual(response.status, 200)
+        self.assertFalse((self.ownership / sid / "compaction.json").exists(),
+                         "proxy turns opt out of compaction while post-turn compaction is validated")
+        self.release(sid)
+
+    @SKIP_PROXY_COMPACTION
     def test_a_switch_replays_everything_when_the_new_model_has_room(self):
         prompt = self.switch_after_compaction(100000)
         self.assertTrue(prompt.startswith("<|im_start|>system\nYou are a helpful assistant.<|im_end|>"), prompt[:200])
         # The fake model echoes its prompt, so its earlier replies hold the long messages too.
         self.assertGreaterEqual(prompt.count("cobalt"), 450, "both long messages were replayed in full")
 
+    @SKIP_PROXY_COMPACTION
     def test_a_switch_with_retrieval_also_carries_the_earlier_message_that_matches_the_question(self):
         prompt = self.switch_after_compaction(
             512, {"model_dir": "unused", "mode": "lexical"},
@@ -437,6 +475,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertTrue(prompt.rstrip().endswith("What is my cat called?<|im_end|>\n<|im_start|>assistant"),
                         prompt[-100:])
 
+    @SKIP_PROXY_COMPACTION
     def test_a_switch_into_mamba_continues_from_the_summary_and_the_matching_message(self):
         prompt = self.switch_after_compaction(
             512, {"model_dir": "unused", "mode": "lexical"}, opening="My cat is called Biscuit.\n\n",
@@ -445,6 +484,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertIn("[user]\nMy cat is called Biscuit.", prompt[prompt.index("may be relevant"):])
         self.assertTrue(prompt.rstrip().endswith("What is my cat called?[/INST]"), prompt[-80:])
 
+    @SKIP_PROXY_COMPACTION
     def test_a_switch_into_mamba_that_fits_replays_the_conversation(self):
         prompt = self.switch_after_compaction(100000, target_template="mamba-codestral-7b")
         self.assertTrue(prompt.startswith("<s>[INST]cobalt cobalt"), prompt[:60])
@@ -479,6 +519,7 @@ class OwnershipTests(unittest.TestCase):
         self.release(sid)
         return log
 
+    @SKIP_PROXY_COMPACTION
     def test_a_live_session_gets_the_earlier_message_that_matches_each_question_when_asked_to(self):
         log = self.live_turns(True)
         self.assertIn("Earlier messages that may be relevant to the question below", log, log[-600:])
@@ -486,14 +527,17 @@ class OwnershipTests(unittest.TestCase):
         self.assertIn("[user]\nMy cat is called Biscuit.", last)
         self.assertTrue(last.rstrip().endswith("The question:\nWhat is my cat called?"), last[-120:])
 
+    @SKIP_PROXY_COMPACTION
     def test_a_live_session_gets_no_per_turn_excerpts_unless_asked(self):
         self.assertNotIn("below (as they were said", self.live_turns(False))
 
+    @SKIP_PROXY_COMPACTION
     def test_a_switch_without_a_matching_message_carries_no_excerpts(self):
         prompt = self.switch_after_compaction(512, {"model_dir": "unused", "mode": "lexical"},
                                               question="zebra crossing?")
         self.assertNotIn("may be relevant", prompt)
 
+    @SKIP_PROXY_COMPACTION
     def test_a_switch_continues_from_the_summary_when_the_new_model_has_no_room(self):
         prompt = self.switch_after_compaction(512)
         self.assertTrue(prompt.startswith("<|im_start|>system\nEarlier conversation summary"), prompt[:200])
