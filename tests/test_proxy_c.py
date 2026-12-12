@@ -245,7 +245,9 @@ class CProxyTests(unittest.TestCase):
                 self.assertEqual(bool(reply.get("moirai_session_id")), managed)
                 self.assertEqual(bool(headers.get("X-Moirai-Session-Id")), False)
 
-    def test_openai_turns_disable_native_post_turn_compaction(self):
+    def test_openai_turns_take_native_post_turn_compaction(self):
+        """The interim opt-out is lifted: a managed C-proxy conversation that crosses the post-turn
+        checkpoint is compacted, and the next turn is seeded from the summary."""
         temporary = tempfile.TemporaryDirectory(prefix="moirai-proxy-c-")
         self.addCleanup(temporary.cleanup)
         from tests.test_compaction_parity import CONVERTER, synthetic_tokenizer
@@ -268,14 +270,19 @@ class CProxyTests(unittest.TestCase):
             "FAKE_MOIRAE_SHORT_REPLY": "1",
         }, compaction=compaction, compaction_template="qwen3.8-27b")
         session = "new"
-        for text in ("alpha " * 40, "beta " * 40):
+        for text in ("alpha " * 40, "beta " * 40, "gamma " * 40):
             status, _, reply = stack.chat({
                 "model": "granite", "moirai_session_id": session,
                 "messages": [{"role": "user", "content": text}],
             })
             self.assertEqual(status, 200)
             session = reply["moirai_session_id"]
-        self.assertEqual(len(trail.read_text().split("\n--\n")[:-1]), 2)
+        prompts = trail.read_text().split("\n--\n")[:-1]
+        self.assertTrue(any(
+            "Summarize this whole conversation so far" in prompt for prompt in prompts), prompts)
+        self.assertTrue(any(
+            "Earlier conversation summary" in prompt and "gamma " * 39 in prompt
+            for prompt in prompts), prompts)
 
     def test_managed_turn_can_continue_by_id(self):
         stack = Stack(self, "c")

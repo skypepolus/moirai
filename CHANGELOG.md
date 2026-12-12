@@ -22,8 +22,14 @@
   are in use; relevant excerpts are also refreshed before later user prompts.
   Pending client-tool results are never split across a checkpoint,
   and an unseeded link survives gateway restart without being mistaken for a
-  resumable KV cache. Python and C OpenAI proxies opt out of Moirai compaction
-  for now.
+  resumable KV cache.
+
+### Changed (OpenAI proxy compaction)
+
+- The interim per-turn compaction opt-out of the Python and C OpenAI proxies is
+  lifted: proxy turns now take Moirai compaction (pre-turn, and the post-turn
+  checkpoints on Qwen3.5/3.8) as native managed turns do, and the suite's
+  opt-out pins were replaced by tests that the proxies compact.
 
 ### Fixed (quoted Qwen tool parameters)
 

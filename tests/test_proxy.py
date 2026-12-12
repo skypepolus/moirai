@@ -233,7 +233,7 @@ class ProxyTests(unittest.TestCase):
         base = {"model": "qwen", "tools": TOOLS, "messages": [{"role": "user", "content": "read it"}]}
         request, _ = native_turn(base)
         self.assertEqual(request["effort"], "low")
-        self.assertFalse(request["compaction"])
+        self.assertNotIn("compaction", request)
         for extra in ({"reasoning_effort": "xhigh"}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}):
             with self.subTest(extra=extra):
                 request, _ = native_turn(dict(base, **extra))

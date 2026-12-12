@@ -282,12 +282,12 @@ remains future work.
   resumes with the summary, recent complete messages, instrumentation and
   exact history excerpts when client tools replace gateway history search, then
   refreshes those excerpts before later user prompts.
-  Pending client-tool results defer the checkpoint. OpenAI proxies explicitly
-  opt out for now. The summary rolls forward and is saved beside the
+  Pending client-tool results defer the checkpoint; OpenAI proxy turns take it
+  as well. The summary rolls forward and is saved beside the
   conversation as `compaction.json`; the unseeded link remains safe across
   gateway restart. Each step is reported as a
   `compaction_progress` event and a streamed native `progress` frame
-  (`moirai-chat` and the dashboard show them); OpenAI proxies opt out, and the
+  (`moirai-chat` and the dashboard show them); the
   prefill of the new session
   reports no progress yet (root `TODO.md`, item 7).
 - Moving a conversation to another model: the Python gateway checks the target's

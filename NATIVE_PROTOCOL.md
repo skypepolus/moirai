@@ -185,7 +185,7 @@ The one streaming operation that runs the model.
 | `tools` | the client's own tools (a model with `capabilities.client_tools`). Empty or absent: none. There is no `tool_choice`: the proxy drops `none` by sending no tools, and the gateway does not force a call |
 | `thinking`, `effort` | for a model with `capabilities.reasoning_control`; `effort` is `low`, `medium` or `xhigh`; the others ignore them. As today, a conversation keeps the effort of its first turn |
 | `expect_messages` | **new.** With an ID: the turn is refused with `conflict` unless the conversation has exactly this many canonical messages now |
-| `compaction` | optional boolean, true by default. `false` bypasses both pre-turn and post-turn compaction for this request. Both OpenAI proxies always send false while post-turn compaction is being validated |
+| `compaction` | optional boolean, true by default. `false` bypasses both pre-turn and post-turn compaction for this request |
 
 ### 7.2 Managed and unmanaged
 
@@ -344,7 +344,7 @@ do, and does:
 
 - **OpenAI request to a turn.** `messages[:-1]` to `history`, the last to `input` (or the run of `tool` messages at the end to
   `tool_results`, which an unmanaged turn may continue a transcript with), `tools` unwrapped, `chat_template_kwargs.enable_thinking`
-  and `reasoning_effort` to `thinking` and `effort`, `stream: false` by reading to `end`, and `compaction: false`.
+  and `reasoning_effort` to `thinking` and `effort`, `stream: false` by reading to `end`.
 - **Reply back.** `text` to `content`, `reasoning` to its own field or the `<think>` text a client expects, `tool_call` to
   `tool_calls` (arguments serialised), `finish` to `finish_reason`, `error` to a status by section 5's last column.
 - **Stateless to managed.** The proxy fingerprints the messages it sent to a conversation and the ones it received, and a

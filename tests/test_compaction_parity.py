@@ -312,30 +312,39 @@ class CompactionParityTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
-    def test_openai_proxy_turns_opt_out_of_checkpoint_compaction_in_both(self):
+    def test_openai_proxy_turns_take_checkpoint_compaction_in_both(self):
+        """The interim opt-out is lifted: a managed proxy conversation that crosses the post-turn
+        checkpoint is compacted, as the native one of
+        test_post_turn_checkpoint_resumes_from_summary_recent_messages_and_recall_in_both."""
         settings = {"context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
                     "post_turn_fraction": 0.5, "summary_in_session": True}
         for implementation in ("python", "c"):
             with self.subTest(implementation=implementation):
-                trail = Path(self.directory.name) / ("proxy-opt-out-" + implementation)
+                trail = Path(self.directory.name) / ("proxy-checkpoint-" + implementation)
                 fixture = self.fixture(
                     implementation, trail, settings, template="qwen3.8-27b",
                     FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
                     FAKE_MOIRAE_SHORT_REPLY="1", proxy_args=("--stateless", "managed"))
                 try:
                     transcript, replies = [], []
-                    for text in ("alpha " * 40, "beta " * 40):
+                    for text in ("alpha " * 40, "beta " * 40, "gamma " * 40):
                         transcript.append({"role": "user", "content": text})
                         reply = fixture.run({
                             "model": "granite", "messages": transcript})
                         self.assertEqual(reply["status"], 200, reply)
                         replies.append(reply)
                         transcript.append(reply["body"]["choices"][0]["message"])
-                    self.assertFalse(any(
+                    self.assertTrue(any(
                         WARNING in reply["body"]["choices"][0]["message"]["content"]
-                        for reply in replies))
+                        for reply in replies),
+                        "the turn after a checkpoint is seeded from the summary")
                     prompts = trail.read_text().split("\n--\n")[:-1]
-                    self.assertEqual(len(prompts), 2, prompts)
+                    self.assertTrue(any(
+                        "Summarize this whole conversation so far" in prompt
+                        for prompt in prompts), prompts)
+                    self.assertTrue(any(
+                        "Earlier conversation summary" in prompt and "gamma " * 39 in prompt
+                        for prompt in prompts), prompts)
                 finally:
                     fixture.close()
 
