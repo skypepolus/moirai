@@ -61,6 +61,12 @@ MODELS = (
           "qwen_weights_aot.bin", "granite_kernels.metallib", ("q4_k_m",)),
     _spec("qwen3.8-27b", "qwen3.8-27b", "qwen3_5", "qwen3.8-27b", "qwen3_5_backend",
           "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib"),
+    _spec("qwen3.8-27b-512k", "qwen3.8-27b-512k", "qwen3_5",
+          "qwen3.8-27b-512k", "qwen3_5_backend",
+          "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib", ("q4_k_m",),
+          weights_dir="qwen3.8-27b", asset_model="qwen3.8-27b",
+          vocabulary="qwen_vocab_aot.bin",
+          compaction={"context_tokens": 524288, "reserve_tokens": 262144}),
     _spec("qwen3.5-27b", "qwen3.5-27b", "qwen3_5", "qwen3.5-27b", "qwen3_5_backend",
           "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib"),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
@@ -188,9 +194,9 @@ QWEN_COMPACTION = {"reserve_tokens": 6000, "summary_chunk_chars": 36000, "manage
 def compaction_config(spec, prefix):
     """The managed-compaction setting for a model, or None while its tokenizer/vocabulary is missing.
 
-    Qwen profiles use the engine's compiled limit. A Granite Extended profile supplies
-    its 512K canonical context and 256K prompt reserve explicitly. Only managed
-    conversations are compacted; other requests are left as they are.
+    Ordinary Qwen profiles use the engine's compiled limit. Extended Qwen and Granite
+    profiles supply their 512K canonical context and 256K prompt reserve explicitly.
+    Only managed conversations are compacted; other requests are left as they are.
     """
     tokenizer = os.path.join(prefix, "models", spec.get("asset_model", spec["template"]),
                              "tokenizer.json")

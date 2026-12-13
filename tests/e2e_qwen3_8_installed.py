@@ -125,7 +125,8 @@ def main():
         require(path.exists(), "the installed tree is missing %s; run make install and install %s first"
                 % (path, args.model))
 
-    env = dict(os.environ, MYTH_OF_ER_HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
+    env = dict(os.environ, MYTH_OF_ER_HOME=str(home), MOIRAE_PATH=str(moirae),
+               MOIRAI_PATH=str(moirai), PYTHONDONTWRITEBYTECODE="1")
     running = dashboard_json(env, "gateways", "default")
     proxies = dashboard_json(env, "proxies", "default")
     require(not running and not proxies, "stop the existing gateway/proxy before running this smoke")

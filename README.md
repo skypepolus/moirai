@@ -1270,13 +1270,13 @@ configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_voc
 `{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
 "post_turn_fraction": 0.5, "retrieval": {"mode": "lexical", "limit": 2, "per_turn": true},
 "tokenizer": ..., "aot_vocabulary": ...}`.
-Granite 4.2 30B Extended uses the same settings with an explicit
-`context_tokens: 524288` and `reserve_tokens: 262144`.
+Granite 4.2 30B Extended and Qwen3.8-27B YaRN 512K use the same settings with
+an explicit `context_tokens: 524288` and `reserve_tokens: 262144`.
 So a long native managed conversation checkpoints at half of its compiled
-context and resumes from a persisted summary. Granite 4.2 30B Extended has a
-524,288-token managed context: the checkpoint threshold is 262,144 tokens and
-the active engine K/V allocation is capped below that model's compiled hard
-limit, leaving headroom for the summary or continuation.
+context and resumes from a persisted summary. Each extended profile has a
+524,288-token managed context and a 262,144-token checkpoint threshold. Granite
+caps its active K/V allocation below the hard limit; Qwen's hybrid engine can
+retain the full 32 GiB 512K K/V mapping.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

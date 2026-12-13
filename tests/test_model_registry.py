@@ -157,6 +157,25 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(config["compaction"]["reserve_tokens"], 262144)
         self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
 
+    def test_extended_qwen_reuses_the_27b_assets_and_compacts_at_half_context(self):
+        install(self.prefix, spec_for("qwen3.8-27b-512k"), "q4_k_m")
+        tokenizer = Path(self.prefix, "models", "qwen3.8-27b", "tokenizer.json")
+        tokenizer.parent.mkdir(parents=True, exist_ok=True)
+        tokenizer.write_text("{}")
+        config = model_registry.discover(self.prefix)["qwen3.8-27b-512k-q4_k_m"]
+        self.assertEqual(config["chat_template"], "qwen3.8-27b-512k")
+        self.assertEqual(config["backend"],
+                         "%s/bin/qwen3.8-27b-512k/q4_k_m/qwen3_5_backend" % self.prefix)
+        self.assertEqual(config["session_create"],
+                         "%s/bin/qwen3.8-27b-512k/q4_k_m/qwen3_5_session_create" % self.prefix)
+        self.assertTrue(config["compaction"]["tokenizer"].endswith(
+            "/models/qwen3.8-27b/tokenizer.json"))
+        self.assertTrue(config["compaction"]["aot_vocabulary"].endswith(
+            "/bin/qwen3.8-27b/qwen_vocab_aot.bin"))
+        self.assertEqual(config["compaction"]["context_tokens"], 524288)
+        self.assertEqual(config["compaction"]["reserve_tokens"], 262144)
+        self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
+
     def test_a_backend_without_its_kernels_or_weights_is_not_installed(self):
         spec = spec_for("mamba-codestral-7b")
         install(self.prefix, spec, "q4_k_m", kernels=False)
@@ -223,7 +242,7 @@ class CommandLineTests(unittest.TestCase):
             install(prefix, spec_for("zamba2-7b-instruct"), "fp16")
             code, out, err = self.run_main("--list-models", "--prefix", prefix)
             self.assertEqual(code, 0)
-            self.assertIn("1 of 44 models installed", err)
+            self.assertIn("1 of 45 models installed", err)
             lines = {line.split()[0]: line for line in out.splitlines()}
             self.assertIn("installed", lines["zamba2-7b-instruct-fp16"])
             self.assertIn("missing", lines["zamba2-7b-instruct-q8_0"])
@@ -244,6 +263,7 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(capabilities("qwen3.8-27b"), {
             "client_tools": True, "mcp_orchestration": True,
             "history_memory": True, "compaction": True, "reasoning_control": True, "vision": True})
+        self.assertEqual(capabilities("qwen3.8-27b-512k"), capabilities("qwen3.8-27b"))
         self.assertEqual(capabilities("qwen3.5-27b"), capabilities("qwen3.8-27b"))
         self.assertEqual(capabilities("granite-4.2-30b-512k"), {
             "client_tools": True, "mcp_orchestration": True,
@@ -264,7 +284,7 @@ class CapabilityTests(unittest.TestCase):
                          if capabilities(template)["client_tools"])
         self.assertEqual(enabled, [
             "granite-4.0-h-small", "granite-4.2-30b", "granite-4.2-30b-512k",
-            "granite-4.2-8b", "qwen3.5-27b", "qwen3.8-27b",
+            "granite-4.2-8b", "qwen3.5-27b", "qwen3.8-27b", "qwen3.8-27b-512k",
             "rwkv7-1.5b-20260805"])
 
 
