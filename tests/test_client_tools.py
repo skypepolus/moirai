@@ -54,6 +54,15 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.call("search", {"pattern": "", "glob": "*.py"}), "src/a.py")
         self.assertIn("no match", self.workspace.call("search", {"pattern": "absent"}))
         self.assertIn("not a regular expression", self.workspace.call("search", {"pattern": "("}))
+        self.assertIn("pattern='' with glob='*.md'",
+                      client_tools.SCHEMAS["search"]["description"])
+        for directory in (".venv", ".venv-vector", ".venv-1", "build"):
+            path = self.root / directory
+            path.mkdir(exist_ok=True)
+            (path / "generated.md").write_text("generated\n")
+        (self.root / "docs.md").write_text("real documentation\n")
+        self.assertEqual(self.workspace.call("search", {
+            "pattern": "", "glob": "*.md"}), "docs.md")
 
     def test_search_stops_at_its_limit(self):
         (self.root / "many.txt").write_text("hit\n" * 500)

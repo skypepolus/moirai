@@ -241,7 +241,7 @@ static const char* tool_schema(const char* name) {
     if (!strcmp(name, "read_file"))
         return "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file of the workspace. Long files are read in parts; lines are 1-based.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}";
     if (!strcmp(name, "search"))
-        return "{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search workspace text files with a regular expression, or list matching files with an empty pattern.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}}";
+        return "{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search workspace text files with a regular expression. To list files by name, use an empty pattern and a glob; for Markdown use pattern='' and glob='*.md', not pattern='*.md'. Virtual environments and build directories are skipped.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"a regular expression, or empty to list matching files\"},\"glob\":{\"type\":\"string\",\"description\":\"only matching paths, for example *.md\"},\"path\":{\"type\":\"string\",\"description\":\"the directory to search, relative to the workspace\"}},\"required\":[\"pattern\"]}}}";
     if (!strcmp(name, "edit_file"))
         return "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact text in a workspace file, or create one with empty old_text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}";
     if (!strcmp(name, "run_command"))
@@ -429,7 +429,7 @@ static int skipped_directory(const char* name) {
         ".venv", "venv", ".mypy_cache", ".pytest_cache", "build", "dist"};
     for (size_t i = 0; i < sizeof skipped / sizeof skipped[0]; i++)
         if (!strcmp(name, skipped[i])) return 1;
-    return 0;
+    return !strncmp(name, ".venv", 5);
 }
 
 static void search_directory(Chat* chat, const char* base, const char* relative_base,

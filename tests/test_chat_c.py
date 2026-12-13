@@ -279,20 +279,24 @@ class CChatTests(unittest.TestCase):
                     fixture.close()
 
     def test_search_client_tool_round_trip(self):
-        call = ("<function=search>\n<parameter=pattern>\nsecret\n</parameter>\n"
-                "<parameter=glob>\n*.txt\n</parameter>\n</function>")
+        call = ("<function=search>\n<parameter=pattern>\n</parameter>\n"
+                "<parameter=glob>\n*.md\n</parameter>\n</function>")
         fixture = GatewayFixture("c", {
             "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call])
         })
         try:
             with tempfile.TemporaryDirectory() as workspace:
-                Path(workspace, "one.txt").write_text("the secret is here\n")
-                Path(workspace, "two.py").write_text("secret but not selected\n")
+                Path(workspace, "one.md").write_text("docs\n")
+                Path(workspace, "two.py").write_text("not selected\n")
+                for directory in (".venv-vector", ".venv-1"):
+                    Path(workspace, directory).mkdir()
+                    Path(workspace, directory, "generated.md").write_text("generated\n")
                 done = run_chat(fixture, ["find it", "/quit"], "--model", "qwen",
                                 "--workspace", workspace)
                 self.assertEqual((done.returncode, done.stderr), (0, ""))
-                self.assertIn("one.txt:1:", done.stdout)
+                self.assertIn("one.md", done.stdout)
                 self.assertNotIn("two.py", done.stdout)
+                self.assertNotIn("generated.md", done.stdout)
         finally:
             fixture.close()
 

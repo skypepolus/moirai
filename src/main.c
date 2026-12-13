@@ -1289,6 +1289,13 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     char reason[160];
     if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, QWEN_MAX_CLIENT_CALLS,
                           r->calls, &r->ncalls, reason, sizeof reason)) {
+        if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))
+            fprintf(stderr, "moirai: rejected client tool frame "
+                    "(opened=%d closed=%zu inside=%d framing=%d stray=%d, body=%zu): %.*s\n",
+                    r->frame.opened, r->frame.closed, r->frame.inside, r->frame.framing,
+                    r->frame.stray, r->frame.bodies.n,
+                    (int)(r->frame.bodies.n < 1000 ? r->frame.bodies.n : 1000),
+                    r->frame.bodies.p ? r->frame.bodies.p : "");
         snprintf(err, errlen, "invalid client tool request: %s", reason);
         return -1;
     }

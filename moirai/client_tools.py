@@ -47,7 +47,9 @@ SCHEMAS = {
             "required": ["path"]}},
     "search": {
         "description": "Search the workspace's text files for a regular expression; each match is shown as "
-                       "path:line: text. With an empty pattern, list the files that match the glob instead.",
+                       "path:line: text. To find files by name, give an empty pattern and a glob; for Markdown, "
+                       "use pattern='' with glob='*.md', not pattern='*.md'. Virtual environments and build "
+                       "directories are skipped.",
         "parameters": {"type": "object", "properties": {
             "pattern": {"type": "string", "description": "a regular expression (empty to list files)"},
             "glob": {"type": "string", "description": "only files whose path matches, e.g. *.py or src/*.c"},
@@ -156,7 +158,9 @@ class Workspace:
             raise ToolError("the pattern is not a regular expression: %s" % error)
         found, files = [], 0
         for directory, names, filenames in os.walk(base):
-            names[:] = sorted(name for name in names if name not in SKIPPED_DIRECTORIES)
+            names[:] = sorted(
+                name for name in names
+                if name not in SKIPPED_DIRECTORIES and not name.startswith(".venv"))
             for filename in sorted(filenames):
                 full = Path(directory) / filename
                 relative = self.name(full)

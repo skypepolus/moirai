@@ -1786,6 +1786,11 @@ class Coordinator:
             calls = mcp_orchestration.parse_qwen_calls(
                 call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS)
         except ValueError as exc:
+            if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
+                detail = repr(call)
+                if len(detail) > 2000:
+                    detail = detail[:2000] + "..."
+                print("moirai: rejected client tool frame: %s" % detail, file=sys.stderr)
             raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
         yield from reply
         for name, arguments in calls:
