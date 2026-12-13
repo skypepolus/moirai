@@ -58,15 +58,16 @@ discovery lists the FP16 file under `~/.moirae/weights`.
 The proxy's `GET /v1/models` reports what each model supports under `moirai.capabilities`
 (`client_tools`, `mcp_orchestration`, `history_memory`, `compaction`, `reasoning_control` and `vision`), for both
 gateways. Client-owned tools and MCP orchestration are available for Granite 4.0 H
-Small, for RWKV-7 and for Qwen3.8 and Qwen3.5 (see "Qwen tool calls" below), in both gateways (history search is
-Granite's and Qwen's, see "History search for Qwen3.8" below). A request with tools for any other model is refused
+Small, Granite 4.2 (8B and 30B), RWKV-7, Qwen3.8 and Qwen3.5 (see "XML tool
+calls" below), in both gateways (history search is Granite's and Qwen's, see
+"History search for Qwen3.8" below). A request with tools for any other model is refused
 with HTTP 400 (before, the C gateway ignored the tools and the Python gateway
 answered 502).
 
-**Qwen3.8-27B thinks by default, and a request can choose.** A model with `reasoning_control` takes
+**Qwen3.8 and Granite 4.2 think by default, and a request can choose.** A model with `reasoning_control` takes
 `enable_thinking` (`false` starts the reply after an empty, closed `<think>` block) and
-`reasoning_effort` (`xhigh`, the default, `medium` or `low`: the line the model's chat template puts at the
-start of the system turn), at the top level of the request or in `chat_template_kwargs`, as Qwen's own
+`reasoning_effort` (`xhigh`, the default, `medium` or `low`: a system instruction for Qwen and a
+last-user-turn suffix for Granite 4.2), at the top level of the request or in `chat_template_kwargs`, as Qwen's own
 tooling sends them. Any other value is an HTTP 400; a model without `reasoning_control` ignores both. The
 reply holds the reasoning, then `</think>`, then the answer. The thinking choice applies to every turn, in
 a live session too (a later turn goes to it as a continuation of the history, not a new prompt). The effort is
@@ -729,9 +730,10 @@ confirmation. Output is JSON on stdout; diagnostics and prompts go to stderr.
 Arguments can be visible in process listings and diagnostics: do not pass
 secrets this way. Tool-reported errors produce a nonzero exit status.
 
-### Qwen tool calls
+### XML tool calls
 
-Qwen3.8 and Qwen3.5 take `mcp_orchestration` like Granite, with their own template's tool format, so the model
+Qwen3.8, Qwen3.5 and Granite 4.2 take `mcp_orchestration` with the same XML call shape, rendered according
+to each model's own template, so the model
 calls the tools as it was trained to. The tools are listed in the system turn (`# Tools`, one JSON object each); the
 model replies, after optional reasoning and words, with `<tool_call>` blocks of the form
 `<function=server/tool>` with a `<parameter=name>` block for each argument. Moirai reads them strictly: only the
@@ -760,7 +762,7 @@ Any other change (other tools, an edited reply) renders the history again in a n
 HTTP 422 with `code: "invalid_tool_output"` (`invalid client tool request: ...`); the canonical turn and engine link are
 not committed, so the response is not retried as a server failure.
 
-**Client-owned tools in a managed conversation** (Qwen3.8, Granite-H and RWKV-7) let the client user, who need not be the gateway's user, run
+**Client-owned tools in a managed conversation** (Qwen3.8, Granite 4.2, Granite-H and RWKV-7) let the client user, who need not be the gateway's user, run
 the tools on their own machine while the gateway keeps the conversation. The request has `moirai_session_id`, the
 `tools`, and either one new user message or the `tool` results of all the calls of the last reply (nothing else); the
 reply holds the calls as above, with `moirai_session_id`. The record holds the turn as `user`, `assistant` (the words),
@@ -1170,13 +1172,18 @@ Moirai closes the active engine session, summarizes the older prefix, then start
 a fresh session with that system summary and the recent messages. With
 `post_turn_fraction`, a native managed turn can instead finish first and use the
 actual `end_offset - start_offset` engine usage for an earlier checkpoint. The
-default Qwen discovery configuration sets this fraction to 0.5. Moirai then asks
-the live Qwen session for a summary, saves it, cleanly shuts the session down and
-leaves an unseeded replacement. The next native request installs the summary,
-recent complete messages, current request and its tool/effort instrumentation.
-The checkpoint waits while client-owned tool results are pending, so a call and
-its result are never split. The canonical conversation and vector history are
-not rewritten. A compaction warning is visible to the client.
+default Qwen discovery configurations and Granite 4.2 30B Extended set this fraction to 0.5.
+For an ordinary completed turn, Moirai asks the live session for a summary,
+saves it, cleanly shuts the session down and leaves an unseeded replacement.
+For a completed client-owned call, the same checkpoint is made in temporary
+sessions while the client executes the call; the pending `tool_calls` pair stays
+recent, and the next result seeds the replacement. For gateway-owned Qwen or
+Granite 4.2 tools, a completed call/result can checkpoint before the next model
+continuation, including the token estimate of the result. A stream's
+`</think>` marker is not an interruption point: that checkpoint is deferred
+until the reply, call or other complete engine boundary. The canonical
+conversation and vector history are not rewritten. A compaction warning is
+visible to the client.
 
 The summary rolls forward. The gateway remembers what it covers, and later turns send it with
 the messages after it, so it is refreshed only when that compacted prompt outgrows the budget
@@ -1233,22 +1240,25 @@ The remaining options suit a model with a long context:
   12,000 characters stalls the chat for minutes where four requests of 36,000 do not. It is capped to what fits the
   engine's context with the summary before it, counting a token for each character, and never below `summary_max_chars`.
   A single message longer than the request is still refused (HTTP 409).
-- **`summary_in_session: true`** (Qwen3.5/3.8) asks the live session, which already holds the conversation in its KV
+- **`summary_in_session: true`** (Qwen3.5/3.8 and Granite 4.2) asks the live session, which already holds the conversation in its KV
   cache, to summarize it, so a compaction costs the summary's reply (a few hundred tokens, about 20 s on Qwen3.8-27B)
   and the small prefill of the new session, where the runs above have to read the whole prefix again. The request is
   one more user turn, with thinking off, that asks for a summary of the whole conversation so far, the earlier summary
   included; it is not written into the conversation record, and the session is replaced afterwards. It applies only
   while the engine session is running and not full; after an idle suspend or a restart, with another template, or when
-  the model answers with a tool call or the reply fails, the older messages are summarized in temporary sessions as
+  the model is waiting for a client tool result, the turn is at an internal tool continuation, or the reply fails,
+  the older messages are summarized in temporary sessions as
   before. The summary covers more than the older messages (the recent ones too, which are also kept as they were).
 - **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
   otherwise an error for a request that is not a managed conversation.
 - **`post_turn_fraction`** is a number greater than zero and at most one. After a
-  completed native managed turn, usage at this fraction of the engine context
-  triggers a checkpoint before the next request. It reads the actual history
-  offsets from `context.meta`, not an estimate of the rendered messages. If a
-  clean checkpoint cannot be made, the original session is retained or resumed
-  and the completed turn is not failed.
+  completed native managed turn or tool call, usage at this fraction of the
+  context triggers a checkpoint at the next safe boundary. It reads the actual
+  history offsets from `context.meta`, not an estimate of the rendered messages;
+  an internal tool continuation also includes the projected result tokens. If a
+  clean internal-boundary checkpoint cannot be made, Moirai stops before sending
+  the continuation. A completed final turn retains its live session when that
+  checkpoint fails.
 - **`retrieval` with client-owned tools.** A fresh summary-seeded session normally
   uses the model's own `history_semantic_search` tool. A request with client-owned
   tools cannot also offer that gateway tool through the current protocol, so the
@@ -1260,8 +1270,13 @@ configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_voc
 `{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
 "post_turn_fraction": 0.5, "retrieval": {"mode": "lexical", "limit": 2, "per_turn": true},
 "tokenizer": ..., "aot_vocabulary": ...}`.
-So a long native managed Qwen conversation checkpoints at half of the engine's
-context and resumes from a persisted summary, at any compiled context limit.
+Granite 4.2 30B Extended uses the same settings with an explicit
+`context_tokens: 524288` and `reserve_tokens: 262144`.
+So a long native managed conversation checkpoints at half of its compiled
+context and resumes from a persisted summary. Granite 4.2 30B Extended has a
+524,288-token managed context: the checkpoint threshold is 262,144 tokens and
+the active engine K/V allocation is capped below that model's compiled hard
+limit, leaving headroom for the summary or continuation.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

@@ -27,6 +27,8 @@ typedef struct {
     int thinking;
     int reasoning_effort; /* the template has the reasoning-effort line (Qwen3.8 does, Qwen3.5 does not) */
     int preserve_thinking; /* the template keeps the reasoning of every earlier reply, not only the last turn's */
+    int granite_42; /* exact Granite 4.2 reasoning and tool-call replay rules */
+    int vision;
     Cmd create, backend, input, output, shutdown;
     MCPConfig mcp;
     int pressure_enabled;
@@ -175,8 +177,10 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
 int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
                             ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
                             char* err, size_t errlen);
-int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
-                        int* end, char* err, size_t errlen);
+int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
+                        const Buf* calls, const Buf* results, size_t nresults,
+                        ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,
+                        CoordEmit emit, void* ctx, int* end, char* err, size_t errlen);
 int coord_suspend(Coord* c, char* id, size_t id_len,
                   char* err, size_t errlen);
 int coord_resume(Coord* c, const Model* model, const char* id,

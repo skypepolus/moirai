@@ -74,6 +74,12 @@ MODELS = (
           "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib"),
     _spec("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
           "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib"),
+    _spec("granite-4.2-30b-512k", "granite-4.2/30b-512k", "granite",
+          "granite-4.2/30b-512k", "granite_backend", "qwen_weights_aot.bin",
+          "granite_kernels.metallib", ("q4_k_m",),
+          weights_dir="granite-4.2/30b", asset_model="granite-4.2-30b",
+          vocabulary="qwen_vocab_aot.bin",
+          compaction={"context_tokens": 524288, "reserve_tokens": 262144}),
     _spec("mamba-codestral-7b", "mamba-codestral-7b", "codestral",
           "mamba-codestral-7b", "codestral_backend", "granite_h_weights_aot.bin",
           "granite_h_kernels.metallib"),
@@ -144,14 +150,18 @@ def _paths(spec, precision, prefix):
     if spec.get("backend_in_precision_dir", True):
         backend = os.path.join(bin_root, spec["backend_dir"], precision,
                                spec["backend"])
-        weights = os.path.join(bin_root, spec["backend_dir"], precision,
+        weights = os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]), precision,
                                spec["weights"])
     else:
         backend = os.path.join(bin_root, spec["backend_dir"], spec["backend"])
         weights = os.path.join(prefix, spec["weights_path"])
     kernels = os.path.join(os.path.dirname(backend), spec["kernels"])
     files = dict(tools, backend=backend)
-    return files, [weights, kernels]
+    data = [weights, kernels]
+    if "vocabulary" in spec:
+        data.append(os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]),
+                                 spec["vocabulary"]))
+    return files, data
 
 
 def history_memory_config(prefix):
@@ -176,16 +186,22 @@ QWEN_COMPACTION = {"reserve_tokens": 6000, "summary_chunk_chars": 36000, "manage
 
 
 def compaction_config(spec, prefix):
-    """The `compaction` setting for a Qwen3.8 model, or None while its tokenizer or AOT vocabulary is missing.
+    """The managed-compaction setting for a model, or None while its tokenizer/vocabulary is missing.
 
-    It has no context_tokens, so the context is whatever the installed engine was built with. Only managed
+    Qwen profiles use the engine's compiled limit. A Granite Extended profile supplies
+    its 512K canonical context and 256K prompt reserve explicitly. Only managed
     conversations are compacted; other requests are left as they are.
     """
-    tokenizer = os.path.join(prefix, "models", spec["template"], "tokenizer.json")
-    vocabulary = os.path.join(prefix, "bin", spec["tools_dir"], "qwen_vocab_aot.bin")
+    tokenizer = os.path.join(prefix, "models", spec.get("asset_model", spec["template"]),
+                             "tokenizer.json")
+    vocabulary = os.path.join(prefix, "bin",
+                              spec.get("weights_dir", spec["tools_dir"]),
+                              spec.get("vocabulary", "qwen_vocab_aot.bin"))
     if not all(os.path.isfile(os.path.expanduser(path)) for path in (tokenizer, vocabulary)):
         return None
-    return dict(QWEN_COMPACTION, tokenizer=tokenizer, aot_vocabulary=vocabulary)
+    options = spec.get("compaction", QWEN_COMPACTION)
+    return dict(QWEN_COMPACTION, **options,
+                tokenizer=tokenizer, aot_vocabulary=vocabulary)
 
 
 def model_config(spec, precision, prefix=None):
@@ -206,6 +222,8 @@ def model_config(spec, precision, prefix=None):
         memory = history_memory_config(prefix)
         if memory:
             config["history_memory"] = memory
+    if (CATALOG.get(spec["template"], {}).get("style") == "qwen3_5"
+            or spec.get("compaction")):
         compaction = compaction_config(spec, prefix)
         if compaction:
             config["compaction"] = compaction

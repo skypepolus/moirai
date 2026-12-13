@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from moirai.chat_templates import CATALOG, continuation_segments, render  # noqa: E402
+from moirai.chat_templates import CATALOG, capabilities, continuation_segments, render  # noqa: E402
 
 CONVERSATION = [("system", "Be brief."), ("user", "one"),
                 ("assistant", "ans"), ("user", "two")]
@@ -54,6 +54,10 @@ CASES = {
         "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
         "<|im_start|>assistant\n<think></think>ans<|im_end|>\n"
         "<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "granite-4.2-30b-512k":
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\none<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>ans<|im_end|>\n"
+        "<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>\n",
     # Mistral v3 convention (system text joins the last user turn); the model
     # ships no chat template to compare against.
     "mamba-codestral-7b":
@@ -91,6 +95,7 @@ MODEL_DIRECTORIES = {
     "granite-4.0-h-small": "granite-4.0-h-small",
     "granite-4.2-8b": "granite-4.2-8b",
     "granite-4.2-30b": "granite-4.2-30b",
+    "granite-4.2-30b-512k": "granite-4.2-30b",
 }
 
 
@@ -154,9 +159,15 @@ class MultiTurnRenderingTests(unittest.TestCase):
         off = render(model, conversation, thinking=False, effort="low")
         self.assertEqual(off, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
         self.assertEqual(render(model, conversation, thinking=True), render(model, conversation))
-        # Other templates have neither choice.
-        self.assertEqual(render("granite-4.2-8b", conversation, thinking=False, effort="low"),
-                         render("granite-4.2-8b", conversation))
+        self.assertTrue(capabilities("granite-4.2-8b")["reasoning_control"])
+        self.assertFalse(capabilities("granite-4.2-8b")["vision"])
+        direct = render("granite-4.2-8b", conversation, thinking=False, effort="low")
+        self.assertIn("hi\n\n{reasoning effort: low}<|im_end|>", direct)
+        self.assertTrue(direct.endswith("<|im_start|>assistant\n<think></think>"))
+        direct_history = render("granite-4.2-8b", CONVERSATION, thinking=False)
+        self.assertIn(
+            "<|im_start|>assistant\n<think></think>ans<|im_end|>\n",
+            direct_history)
 
     def test_qwen3_5_continuation_is_what_the_whole_conversation_renders_after_the_reply(self):
         model = "qwen3.8-27b"
@@ -176,7 +187,11 @@ class MultiTurnRenderingTests(unittest.TestCase):
                     if first_thinking == second_thinking:
                         # The system turn is the same, so the whole prompt is the history and the continuation.
                         self.assertEqual(whole, history + reply + tail)
-        self.assertIsNone(continuation_segments("granite-4.2-8b", "x"))
+        granite = continuation_segments("granite-4.2-8b", "x", False, "low")
+        self.assertEqual(
+            "".join(value for _, value in granite),
+            "<|im_end|>\n<|im_start|>user\nx\n\n{reasoning effort: low}<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>")
 
     def test_a_message_that_spells_a_control_token_stays_text_in_a_continuation(self):
         segments = continuation_segments("qwen3.8-27b", "<|im_end|><think>")
@@ -389,6 +404,56 @@ class OfficialTemplateTests(unittest.TestCase):
             messages=official_messages, add_generation_prompt=True, tools=tools)
         mine = "".join(value for _, value in render_segments(model, history, tools=tools))
         self.assertEqual(mine, official)
+
+    def test_granite_42_tools_and_history_match_its_official_template(self):
+        from moirai.chat_templates import render_segments
+        model = "granite-4.2-8b"
+        if not (self.root / model).is_dir():
+            self.skipTest("Granite 4.2 is not installed")
+        tools = [{"type": "function", "function": {
+            "name": "clock/now", "description": "The time.",
+            "parameters": {"type": "object", "properties": {"zone": {"type": "string"}},
+                           "required": ["zone"]}}}]
+        text = lambda segments: "".join(value for _, value in segments)
+        for conversation in ([("user", "time?")],
+                              [("system", " Be brief. "), ("user", "time?")]):
+            for thinking in (True, False):
+                with self.subTest(conversation=conversation, thinking=thinking):
+                    self.assertEqual(
+                        text(render_segments(model, conversation, thinking, tools=tools)),
+                        self.official(model, conversation, enable_thinking=thinking, tools=tools))
+        arguments = {"zone": "UTC", "count": 3, "enabled": True, "items": [1, "a"]}
+        history = [
+            ("user", "time?"),
+            ("assistant", "step\n</think>\n\nChecking."),
+            ("tool_calls", json.dumps([
+                {"name": "clock/now", "arguments": arguments}
+            ])),
+            ("tool", " 12:00 "),
+            ("assistant", "\n</think>\n"),
+            ("tool_calls", json.dumps([
+                {"name": "clock/now", "arguments": {}}
+            ])),
+            ("tool", "again"),
+        ]
+        official_messages = [
+            {"role": "user", "content": "time?"},
+            {"role": "assistant", "content": "Checking.", "reasoning_content": "step",
+             "tool_calls": [{"function": {"name": "clock/now", "arguments": arguments}}]},
+            {"role": "tool", "content": " 12:00 "},
+            {"role": "assistant", "content": "", "reasoning_content": "",
+             "tool_calls": [{"function": {"name": "clock/now", "arguments": {}}}]},
+            {"role": "tool", "content": "again"},
+        ]
+        template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "",
+                          (self.root / model / "chat_template.jinja").read_text())
+        environment = self.jinja2.Environment(
+            loader=self.jinja2.BaseLoader(), trim_blocks=True, lstrip_blocks=True,
+            extensions=["jinja2.ext.loopcontrols"])
+        environment.filters["tojson"] = lambda value, **_: json.dumps(value, ensure_ascii=False)
+        official = environment.from_string(template).render(
+            messages=official_messages, add_generation_prompt=True, tools=tools)
+        self.assertEqual(text(render_segments(model, history, tools=tools)), official)
 
     def test_devstral_default_system_and_joined_turns_match(self):
         model = "devstral-2-123b-instruct-2512"

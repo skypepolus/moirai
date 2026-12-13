@@ -62,7 +62,8 @@ class RegistryParityTests(unittest.TestCase):
         populate(self.prefix, {
             "qwen2.5-32b-q4_k_m", "qwen2.5-32b-fp16", "granite-4.0-h-small-q8_0",
             "bitnet-b1.58-2b-4t", "deepseek-v2-lite-chat-fp16", "rwkv7-1.5b-20260805",
-            "jamba-v0.1-q4_k_m", "granite-4.2-30b-q8_0"})
+            "jamba-v0.1-q4_k_m", "granite-4.2-30b-q8_0",
+            "granite-4.2-30b-512k-q4_k_m"})
         args = ("--discover", "--prefix", self.prefix)
         py, c = python_output(*args), c_output(*args)
         self.assertEqual((c[0], c[2]), (py[0], py[2]))
@@ -167,6 +168,21 @@ class RegistryParityTests(unittest.TestCase):
                 expected = ({"own": "q4_k_m", "both": "q4_k_m", "shared": None}[layout])
                 for name, path in zip(names, found):
                     self.assertEqual(path, os.path.join(family, expected, name) if expected else os.path.join(family, name))
+
+    def test_extended_granite_compaction_matches_in_both_registries(self):
+        populate(self.prefix, {"granite-4.2-30b-512k-q4_k_m"})
+        tokenizer = os.path.join(
+            self.prefix, "models", "granite-4.2-30b", "tokenizer.json")
+        os.makedirs(os.path.dirname(tokenizer), exist_ok=True)
+        open(tokenizer, "w").close()
+        py, c = python_output("--discover", "--prefix", self.prefix), \
+            c_output("--discover", "--prefix", self.prefix)
+        self.assertEqual(json.loads(c[1]), json.loads(py[1]))
+        compaction = json.loads(py[1])["models"][
+            "granite-4.2-30b-512k-q4_k_m"]["compaction"]
+        self.assertEqual(compaction["context_tokens"], 524288)
+        self.assertEqual(compaction["reserve_tokens"], 262144)
+        self.assertEqual(compaction["post_turn_fraction"], 0.5)
 
     def test_a_qwen_precision_without_tools_in_either_place_is_missing_them(self):
         populate(self.prefix, {"qwen3.8-27b-q4_k_m"})

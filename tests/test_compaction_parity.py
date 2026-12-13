@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -152,12 +153,12 @@ class CompactionParityTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def fixture(self, implementation, trail, compaction=None, template=None, proxy_args=(), **env):
+    def fixture(self, implementation, trail, compaction=None, template=None, proxy_args=(), mcp=False, **env):
         env.update(FAKE_MOIRAE_TRAIL=str(trail), FAKE_MOIRAE_SUMMARY=env.pop("summary", SUMMARY))
         settings = {key: value for key, value in dict(self.compaction, **(compaction or {})).items()
                     if value is not None}   # None leaves a setting out
         return GatewayFixture(implementation, env, compaction=settings, compaction_template=template,
-                              proxy_args=proxy_args)
+                              proxy_args=proxy_args, mcp=mcp)
 
     @staticmethod
     def without_ids(reply):
@@ -247,6 +248,27 @@ class CompactionParityTests(unittest.TestCase):
         self.assertIn("needle alpha", seeded)
         self.assertEqual([role for role, _ in canonical],
                          ["user", "assistant"] * 3)
+
+    def test_extended_granite_compacts_its_live_session_at_half_context(self):
+        settings = {"context_tokens": 1024, "reserve_tokens": 128,
+                    "recent_messages": 2, "post_turn_fraction": 0.5,
+                    "summary_in_session": True}
+        results = [
+            self.conversation(
+                implementation, ["alpha " * 40, "beta " * 45, "needle again"],
+                settings, template="granite-4.2-30b-512k",
+                FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                FAKE_MOIRAE_SHORT_REPLY="1")
+            for implementation in ("python", "c")
+        ]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, _canonical = results[1]
+        self.assertTrue(any(
+            "Summarize this whole conversation so far" in prompt
+            for prompt in prompts))
+        self.assertTrue(any(
+            WARNING in reply["body"]["choices"][0]["message"]["content"]
+            for reply in replies[1:]))
 
     def test_a_seeded_summary_keeps_its_live_session_and_repairs_a_stale_engine_in_both(self):
         settings = {"context_tokens": None, "reserve_tokens": 128, "recent_messages": 2,
@@ -399,6 +421,165 @@ class CompactionParityTests(unittest.TestCase):
                     self.assertIn('"name": "read_file"', seeded)
                     self.assertIn("Earlier messages that may be relevant", seeded)
                     self.assertIn("needle alpha", seeded)
+                finally:
+                    fixture.close()
+
+    def test_granite_internal_tool_replays_at_the_boundary_before_its_continuation_in_both(self):
+        settings = {"context_tokens": 6000, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True}
+        call = ("<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n"
+                "</function>")
+        results = {}
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("granite-internal-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="granite-4.2-30b-512k",
+                    mcp=True, FAKE_MOIRAE_QWEN_CALLS=json.dumps([call]),
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="6000",
+                    FAKE_MOIRAE_SHORT_REPLY="1")
+                try:
+                    session = "new"
+                    replies = []
+                    for text in ("alpha " * 100, "beta " * 240):
+                        reply = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(reply["status"], 200, reply)
+                        replies.append(reply)
+                        session = reply["body"]["moirai_session_id"]
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    summary = next(i for i, prompt in enumerate(prompts)
+                                   if "<earlier_conversation>" in prompt)
+                    seeded = next(i for i, prompt in enumerate(prompts)
+                                  if "Earlier conversation summary" in prompt)
+                    self.assertGreaterEqual(summary, 3)
+                    self.assertEqual(seeded, summary + 1)
+                    self.assertIn("<function=local/echo>", prompts[seeded])
+                    self.assertIn("<tool_response>", prompts[seeded])
+                    self.assertIn(WARNING, replies[-1]["body"]["choices"][0]["message"]["content"])
+                    results[implementation] = (
+                        prompts, replies[-1]["body"]["choices"][0]["message"]["content"])
+                finally:
+                    fixture.close()
+        self.assertEqual(results["c"], results["python"])
+
+    def test_granite_client_call_checkpoints_pending_state_and_resumes_in_both(self):
+        settings = {"context_tokens": 6000, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True}
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "description": "Read one file",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}}, "required": ["path"]},
+        }}]
+        calls = json.dumps([
+            "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
+        ])
+        results = {}
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("granite-client-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="granite-4.2-30b-512k",
+                    FAKE_MOIRAE_QWEN_CALLS=calls, FAKE_MOIRAE_TRACK_USAGE="1",
+                    FAKE_MOIRAE_CONTEXT_LIMIT="6000", FAKE_MOIRAE_SHORT_REPLY="1")
+                try:
+                    first = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": "new", "tools": tools,
+                        "messages": [{"role": "user", "content": "alpha " * 100}],
+                    })
+                    self.assertEqual(first["status"], 200, first)
+                    session = first["body"]["moirai_session_id"]
+                    first_call = first["body"]["choices"][0]["message"]["tool_calls"][0]
+                    first_result = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "tool", "tool_call_id": first_call["id"],
+                                     "content": "README"}],
+                    })
+                    self.assertEqual(first_result["status"], 200, first_result)
+                    self.assertFalse(any("<earlier_conversation>" in prompt
+                                         for prompt in trail.read_text().split("\n--\n")[:-1]),
+                                     "the first call round remains below the checkpoint")
+
+                    second = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "user", "content": "beta " * 240}],
+                    })
+                    self.assertEqual(second["status"], 200, second)
+                    second_call = second["body"]["choices"][0]["message"]["tool_calls"][0]
+                    self.assertIn(
+                        WARNING, second["body"]["choices"][0]["message"]["content"])
+                    pending_prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertTrue(any("<earlier_conversation>" in prompt
+                                        for prompt in pending_prompts))
+                    self.assertFalse(any("Summarize this whole conversation so far" in prompt
+                                         for prompt in pending_prompts),
+                                     "a pending call is summarized outside the awaiting session")
+
+                    resumed = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "tool", "tool_call_id": second_call["id"],
+                                     "content": "README2"}],
+                    })
+                    self.assertEqual(resumed["status"], 200, resumed)
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    seeded = next(prompt for prompt in reversed(prompts)
+                                  if "Earlier conversation summary" in prompt)
+                    self.assertIn("<function=read_file>", seeded)
+                    self.assertIn("README2", seeded)
+                    results[implementation] = prompts
+                finally:
+                    fixture.close()
+        self.assertEqual(results["c"], results["python"])
+
+    def test_granite_reasoning_compaction_waits_for_the_completed_reply_in_both(self):
+        settings = {"context_tokens": 2500, "reserve_tokens": 128, "recent_messages": 2,
+                    "post_turn_fraction": 0.5, "summary_in_session": True}
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("granite-reasoning-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="granite-4.2-30b-512k",
+                    FAKE_MOIRAE_REASONING_STAGE="1", FAKE_MOIRAE_TRACK_USAGE="1",
+                    FAKE_MOIRAE_CONTEXT_LIMIT="2500")
+                try:
+                    session = "new"
+                    for turn, text in enumerate(("alpha " * 100, "beta " * 240)):
+                        for marker in (fixture.root / "sessions").glob("*/reasoning_*"):
+                            marker.unlink()
+                        output = []
+                        request = threading.Thread(
+                            target=lambda: output.append(native_run(fixture, {
+                                "model": "granite", "moirai_session_id": session,
+                                "messages": [{"role": "user", "content": text}],
+                            })), daemon=True)
+                        request.start()
+                        deadline = time.monotonic() + 10
+                        waiting = []
+                        while not waiting and time.monotonic() < deadline:
+                            waiting = list((fixture.root / "sessions").glob(
+                                "*/reasoning_waiting"))
+                            if not waiting:
+                                time.sleep(0.02)
+                        self.assertTrue(waiting, "the fake model did not pause in reasoning")
+                        before = trail.read_text().split("\n--\n")[:-1] if trail.exists() else []
+                        if turn:
+                            self.assertFalse(any(
+                                "Summarize this whole conversation so far" in prompt
+                                for prompt in before), "a streamed reasoning marker is not a safe checkpoint")
+                        waiting[0].with_name("reasoning_release").touch()
+                        request.join(timeout=15)
+                        self.assertFalse(request.is_alive())
+                        reply = output[0]
+                        self.assertEqual(reply["status"], 200, reply)
+                        session = reply["body"]["moirai_session_id"]
+                    self.assertIn(
+                        WARNING, reply["body"]["choices"][0]["message"]["content"])
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertTrue(any(
+                        "Summarize this whole conversation so far" in prompt
+                        for prompt in prompts))
                 finally:
                     fixture.close()
 
@@ -1008,6 +1189,9 @@ class CompactionParityTests(unittest.TestCase):
         for implementation in ("python", "c"):
             self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",
                                                                 "compaction": valid})[0], 0, implementation)
+            self.assertEqual(self.check_config(
+                implementation, {"chat_template": "granite-4.2-30b-512k",
+                                 "compaction": valid})[0], 0, implementation)
             without_context = {key: value for key, value in valid.items() if key != "context_tokens"}
             self.assertEqual(self.check_config(implementation, {"chat_template": "granite-4.0-h-small",
                                                                 "compaction": dict(without_context, managed_only=True,

@@ -124,6 +124,32 @@ def estimate_tokens(config, template, messages):
     return len(tokenizer.encode(rendered, add_special_tokens=False).ids) + media_tokens
 
 
+def wire_tokens(config, framed):
+    """Counts the text/control segments of one encoded engine prompt."""
+    tokenizer = tokenizer_instance(config["tokenizer"])
+    total, index = 0, 0
+    while index < len(framed):
+        kind = framed[index]
+        if kind in (0x02, 0x03):
+            index += 1
+            continue
+        if kind not in (0x1C, 0x1D, 0x1E, 0x1F):
+            raise ValueError("invalid engine frame")
+        end = framed.find(b"\x1a", index + 1)
+        if end < 0:
+            raise ValueError("unterminated engine frame segment")
+        value = framed[index + 1:end]
+        if kind == 0x1E:
+            total += len(tokenizer.encode(
+                value.decode("utf-8"), add_special_tokens=False).ids)
+        elif kind == 0x1C:
+            total += images.VIDEO_TOKENS if value.startswith(b"v") else images.IMAGE_TOKENS
+        else:
+            total += 1
+        index = end + 1
+    return total
+
+
 def budget(config, limit=None):
     """The tokens a prompt may take, or None when the context is not known (or too small to judge).
 
@@ -168,8 +194,11 @@ def split(config, messages):
     old, recent = [], list(messages)
     while len(recent) > recent_count:
         old.append(recent.pop(0))
-    while recent and recent[0][0] == "assistant":
+    while (recent and recent[0][0] == "assistant"
+           and not (len(recent) == 2 and recent[1][0] == "tool_calls")):
         old.append(recent.pop(0))
+    if recent and recent[0][0] == "tool_calls" and old and old[-1][0] == "assistant":
+        recent.insert(0, old.pop())
     if not old:
         return [], messages
     return old, recent

@@ -27,6 +27,9 @@ typedef struct {
     int precisions;
     int single_precision;
     int external; /* RWKV: weights and tokenizer live outside bin/ */
+    const char* weights_dir;
+    const char* asset_model;
+    int compaction;
 } ModelSpec;
 
 /* Programs named <prefix>_session_create, <prefix>_input_frontend, ... */
@@ -34,7 +37,7 @@ typedef struct {
                single) \
     {template_id, dir, prefix "_session_create", prefix "_input_frontend", \
      prefix "_output_frontend", prefix "_shutdown", backend_dir, backend, weights, kernels, \
-     precisions, single, 0}
+     precisions, single, 0, NULL, NULL, 0}
 
 static const ModelSpec MODELS[] = {
     FAMILY("qwen2.5-32b", "qwen2.5", "qwen", "qwen2.5/32b", "qwen_backend",
@@ -67,6 +70,11 @@ static const ModelSpec MODELS[] = {
            "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
     FAMILY("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
            "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
+    {"granite-4.2-30b-512k", "granite-4.2/30b-512k", "granite_session_create",
+     "granite_input_frontend", "granite_output_frontend", "granite_shutdown",
+     "granite-4.2/30b-512k", "granite_backend", "qwen_weights_aot.bin",
+     "granite_kernels.metallib", Q4_K_M, 0, 0, "granite-4.2/30b",
+     "granite-4.2-30b", 1},
     FAMILY("mamba-codestral-7b", "mamba-codestral-7b", "codestral", "mamba-codestral-7b",
            "codestral_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
            0),
@@ -82,7 +90,7 @@ static const ModelSpec MODELS[] = {
            "falcon3_kernels.metallib", FP16, 1),
     {"rwkv7-1.5b-20260805", "rwkv7", "rwkv7_session_create", "rwkv7_input", "rwkv7_output",
      "rwkv7_shutdown", "rwkv7", "rwkv7_backend", "weights/rwkv7-1.5b-20260805-fp16.aot",
-     "rwkv7_state.metallib", FP16, 1, 1},
+     "rwkv7_state.metallib", FP16, 1, 1, NULL, NULL, 0},
 };
 
 #define RWKV_TOKENIZER "models/rwkv7-1.5b-20260805/tokenizer.aot"
@@ -147,7 +155,8 @@ static size_t tool_path(char* out, size_t size, const char* prefix, const ModelS
 static size_t precision_tool_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
                                   const char* precision, const char* name) {
     size_t shared = tool_path(out, size, prefix, s, name);
-    if (strncmp(s->template_id, "qwen3.", 6) != 0) return shared;
+    if (strncmp(s->template_id, "qwen3.", 6) != 0 &&
+        strncmp(s->template_id, "granite-4.2-", 12) != 0) return shared;
     char own[1536];
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
@@ -165,6 +174,22 @@ static size_t backend_path(char* out, size_t size, const char* prefix, const Mod
     snprintf(bin, sizeof bin, "%s/bin", prefix);
     if (s->external) return join(out, size, bin, s->backend_dir, file, NULL);
     return join(out, size, bin, s->backend_dir, precision, file);
+}
+
+static size_t weights_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
+                           const char* precision) {
+    char bin[1024];
+    snprintf(bin, sizeof bin, "%s/bin", prefix);
+    if (s->external) return join(out, size, prefix, s->weights, NULL, NULL);
+    const char* directory = s->weights_dir ? s->weights_dir : s->backend_dir;
+    return join(out, size, bin, directory, precision, s->weights);
+}
+
+static size_t vocabulary_path(char* out, size_t size, const char* prefix, const ModelSpec* s) {
+    if (!s->weights_dir) return 0;
+    char bin[1024];
+    snprintf(bin, sizeof bin, "%s/bin", prefix);
+    return join(out, size, bin, s->weights_dir, "qwen_vocab_aot.bin", NULL);
 }
 
 static void note_missing(Entry* e, const char* path) {
@@ -198,9 +223,10 @@ static int collect(const char* prefix, Entry** out) {
             }
             backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->backend);
             if (!executable(path)) note_missing(e, path);
-            if (s->external) snprintf(path, sizeof path, "%s/%s", prefix, s->weights);
-            else backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->weights);
+            weights_path(path, sizeof path, prefix, s, ORDER[o].name);
             if (!regular(path)) note_missing(e, path);
+            if (vocabulary_path(path, sizeof path, prefix, s) && !regular(path))
+                note_missing(e, path);
             backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->kernels);
             if (!regular(path)) note_missing(e, path);
             e->installed = e->nmissing == 0;
@@ -323,16 +349,27 @@ int registry_discover(const char* prefix) {
                 json_put_str(&out, weights);
                 buf_putc(&out, '}');
             }
-            /* Compaction for managed conversations (compaction_config in moirai/model_registry.py): without
-             * context_tokens the context is whatever the installed engine was built with. */
+        }
+        if (!strncmp(s->template_id, "qwen3.", 6) || s->compaction) {
             char tokenizer[1536], vocabulary[1536];
-            snprintf(tokenizer, sizeof tokenizer, "%s/models/%s/tokenizer.json", prefix, s->template_id);
-            tool_path(vocabulary, sizeof vocabulary, prefix, s, "qwen_vocab_aot.bin");
+            snprintf(tokenizer, sizeof tokenizer, "%s/models/%s/tokenizer.json", prefix,
+                     s->asset_model ? s->asset_model : s->template_id);
+            if (s->weights_dir)
+                vocabulary_path(vocabulary, sizeof vocabulary, prefix, s);
+            else
+                tool_path(vocabulary, sizeof vocabulary, prefix, s, "qwen_vocab_aot.bin");
             if (regular(tokenizer) && regular(vocabulary)) {
-                buf_puts(&out, ",\n      \"compaction\": {\"reserve_tokens\": 6000, \"summary_chunk_chars\": 36000, "
-                               "\"managed_only\": true, \"summary_in_session\": true, \"post_turn_fraction\": 0.5, "
-                               "\"retrieval\": {\"mode\": \"lexical\", \"limit\": 2, \"per_turn\": true}, "
-                               "\"tokenizer\": ");
+                if (s->compaction)
+                    buf_puts(&out, ",\n      \"compaction\": {\"context_tokens\": 524288, "
+                                   "\"reserve_tokens\": 262144, \"summary_chunk_chars\": 36000, "
+                                   "\"managed_only\": true, \"summary_in_session\": true, "
+                                   "\"post_turn_fraction\": 0.5, ");
+                else
+                    buf_puts(&out, ",\n      \"compaction\": {\"reserve_tokens\": 6000, "
+                                   "\"summary_chunk_chars\": 36000, \"managed_only\": true, "
+                                   "\"summary_in_session\": true, \"post_turn_fraction\": 0.5, ");
+                buf_puts(&out, "\"retrieval\": {\"mode\": \"lexical\", \"limit\": 2, "
+                               "\"per_turn\": true}, \"tokenizer\": ");
                 json_put_str(&out, tokenizer);
                 buf_puts(&out, ", \"aot_vocabulary\": ");
                 json_put_str(&out, vocabulary);

@@ -61,6 +61,7 @@ class RegistryTests(unittest.TestCase):
         expected = {  # Makefile rule prefix -> (template, build directory)
             "granite_8b": ("granite-4.2-8b", "granite-4.2/8b"),
             "granite_30b": ("granite-4.2-30b", "granite-4.2/30b"),
+            "granite_30b_512k": ("granite-4.2-30b-512k", "granite-4.2/30b-512k"),
             "r1_llama_70b": ("deepseek-r1-distill-llama-70b",
                              "deepseek-r1-distill-llama-70b"),
             "qwen_72b": ("qwen2.5-72b", "qwen2.5/72b"),
@@ -138,7 +139,23 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(granite["backend"],
                          "%s/bin/granite-4.2/8b/q4_k_m/granite_backend" % self.prefix)
         self.assertEqual(granite["input_frontend"],
-                         "%s/bin/granite-4.2/8b/granite_input_frontend" % self.prefix)
+                         "%s/bin/granite-4.2/8b/q4_k_m/granite_input_frontend" % self.prefix)
+
+    def test_extended_granite_reuses_the_30b_assets_and_compacts_at_half_context(self):
+        install(self.prefix, spec_for("granite-4.2-30b-512k"), "q4_k_m")
+        tokenizer = Path(self.prefix, "models", "granite-4.2-30b", "tokenizer.json")
+        tokenizer.parent.mkdir(parents=True, exist_ok=True)
+        tokenizer.write_text("{}")
+        config = model_registry.discover(self.prefix)["granite-4.2-30b-512k-q4_k_m"]
+        self.assertEqual(config["backend"],
+                         "%s/bin/granite-4.2/30b-512k/q4_k_m/granite_backend" % self.prefix)
+        self.assertTrue(config["compaction"]["tokenizer"].endswith(
+            "/models/granite-4.2-30b/tokenizer.json"))
+        self.assertTrue(config["compaction"]["aot_vocabulary"].endswith(
+            "/bin/granite-4.2/30b/qwen_vocab_aot.bin"))
+        self.assertEqual(config["compaction"]["context_tokens"], 524288)
+        self.assertEqual(config["compaction"]["reserve_tokens"], 262144)
+        self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
 
     def test_a_backend_without_its_kernels_or_weights_is_not_installed(self):
         spec = spec_for("mamba-codestral-7b")
@@ -206,7 +223,7 @@ class CommandLineTests(unittest.TestCase):
             install(prefix, spec_for("zamba2-7b-instruct"), "fp16")
             code, out, err = self.run_main("--list-models", "--prefix", prefix)
             self.assertEqual(code, 0)
-            self.assertIn("1 of 43 models installed", err)
+            self.assertIn("1 of 44 models installed", err)
             lines = {line.split()[0]: line for line in out.splitlines()}
             self.assertIn("installed", lines["zamba2-7b-instruct-fp16"])
             self.assertIn("missing", lines["zamba2-7b-instruct-q8_0"])
@@ -228,6 +245,10 @@ class CapabilityTests(unittest.TestCase):
             "client_tools": True, "mcp_orchestration": True,
             "history_memory": True, "compaction": True, "reasoning_control": True, "vision": True})
         self.assertEqual(capabilities("qwen3.5-27b"), capabilities("qwen3.8-27b"))
+        self.assertEqual(capabilities("granite-4.2-30b-512k"), {
+            "client_tools": True, "mcp_orchestration": True,
+            "history_memory": True, "compaction": True,
+            "reasoning_control": True, "vision": False})
         self.assertFalse(any(capabilities("not-a-template").values()))
 
     def test_compaction_covers_the_hybrids_that_have_a_chat_template(self):
@@ -236,11 +257,15 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(capabilities("zamba2-7b-instruct")["compaction"])
         self.assertFalse(capabilities("jamba-v0.1")["compaction"])
         self.assertFalse(capabilities("mamba-codestral-7b")["compaction"])
+        self.assertTrue(capabilities("granite-4.2-30b-512k")["compaction"])
 
     def test_only_these_templates_offer_client_tools(self):
         enabled = sorted(template for template in CATALOG
                          if capabilities(template)["client_tools"])
-        self.assertEqual(enabled, ["granite-4.0-h-small", "qwen3.5-27b", "qwen3.8-27b", "rwkv7-1.5b-20260805"])
+        self.assertEqual(enabled, [
+            "granite-4.0-h-small", "granite-4.2-30b", "granite-4.2-30b-512k",
+            "granite-4.2-8b", "qwen3.5-27b", "qwen3.8-27b",
+            "rwkv7-1.5b-20260805"])
 
 
 if __name__ == "__main__":

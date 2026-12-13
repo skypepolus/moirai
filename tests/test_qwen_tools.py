@@ -115,8 +115,8 @@ class PromptTests(unittest.TestCase):
         self.assertTrue(text.startswith("<|im_start|>system\nReasoning effort is set to xhigh."))
         self.assertIn('<tools>\n{"type": "function", "function": {"name": "local/echo", "description": '
                       '"Echo é", "parameters": {"type": "object", ', text)
-        self.assertIn("- Use only parameters listed in the function schema", text)
-        self.assertIn("write non-string values as JSON without surrounding quotes", text)
+        self.assertIn("- Required parameters MUST be specified", text)
+        self.assertIn("If you choose to call a function ONLY reply", text)
         self.assertIn("</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
                       "<|im_start|>assistant\n<think>\n", text)
 

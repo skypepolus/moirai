@@ -139,7 +139,7 @@ def _format_messages(model, messages):
 def _frame_prompt(template, messages, reuse, preface="", thinking=None, effort=None):
     """The prompt for the engine. `preface` is text put before the new user message of a live session."""
     if reuse:
-        segments = continuation_segments(template, preface + messages[-1][1], thinking)
+        segments = continuation_segments(template, preface + messages[-1][1], thinking, effort)
         if segments is not None:
             return wire.encode_segments(segments), True
         return wire.encode_message(preface + messages[-1][1]), False
@@ -662,14 +662,14 @@ class Coordinator:
             turn = self._run_turn(session, conversation, template, messages,
                                   canonical_messages, message, raw_template, reuse,
                                   session_id is not None, memory, orchestration,
-                                  client_tools)
+                                  client_tools, compaction)
             terminal = None
             try:
                 for event in turn:
                     if event[0] == "end":
                         terminal = event
                         continue
-                    if compacted and self._compaction:
+                    if self._compaction:
                         self._note_progress("done")
                         self._compaction = {}
                     yield event
@@ -768,8 +768,7 @@ class Coordinator:
         if config is None or not config.get("post_turn_fraction"):
             return "not_needed"
         session = self._session
-        if (session is None or session.suspended or session.awaiting_results or session.turns == 0
-                or self._conversation is None):
+        if session is None or session.suspended or session.turns == 0 or self._conversation is None:
             return "not_needed"
         from . import compaction
 
@@ -784,7 +783,8 @@ class Coordinator:
             return "not_needed"
         try:
             summary = self._compact(
-                model, old, config, state["summary"] if state else None, limit, True)
+                model, old, config, state["summary"] if state else None, limit,
+                not session.awaiting_results)
         except (OSError, OwnershipError, ValueError, RuntimeError) as exc:
             print("moirai: post-turn context checkpoint failed; original session retained: %s" % exc,
                   file=sys.stderr)
@@ -802,6 +802,9 @@ class Coordinator:
         except (OSError, ValueError) as exc:
             print("moirai: could not save the post-turn compaction summary: %s" % exc,
                   file=sys.stderr)
+        if self._session.awaiting_results:
+            self._stop_idle_watch()
+            self._watch_for_results(self._session)
         self._note_progress("done")
         self._compaction = {}
         return "saved"
@@ -916,7 +919,7 @@ class Coordinator:
                 segments = tool_response_segments(
                     template, [content for _, content in prompt_messages[-tail:]], thinking)
             else:
-                segments = continuation_segments(template, preface + user, thinking)
+                segments = continuation_segments(template, preface + user, thinking, effort)
             return wire.encode_segments(segments), True
         if client_tools is not None:
             from . import mcp_orchestration
@@ -1087,6 +1090,11 @@ class Coordinator:
                 ownership_root=self.ownership_root,
                 conversation_id=self._conversation.id)
             replacement.managed = True
+            replacement.effort = session.effort
+            replacement.thinking = session.thinking
+            replacement.tools_key = session.tools_key
+            replacement.awaiting_results = session.awaiting_results
+            replacement.last_call_id = session.last_call_id
             self._conversation.replace_link(old_id, replacement, self.session_root, None)
             self._session = replacement
             _discard_engine_session(self.session_root, old_id)
@@ -1124,7 +1132,7 @@ class Coordinator:
 
     def _run_turn(self, session, conversation, template, messages, canonical,
                   message, raw_template, reuse, managed, memory, orchestration=None,
-                  client_tools=None):
+                  client_tools=None, compaction=None):
         assistant, controls, segments, tool_events, called = [], [], [], [], []
         reason = None
         qwen_calls = client_tools is not None and (self._style(session.model) == "qwen3_5" or managed)
@@ -1142,7 +1150,10 @@ class Coordinator:
             elif client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events, record=not managed)
             elif self._style(session.model) == "qwen3_5" and (memory is not None or orchestration is not None):
-                events = self._qwen_events(session, conversation, memory, orchestration, tool_events)
+                events = self._qwen_events(
+                    session, conversation, memory, orchestration, tool_events,
+                    model=session.model, canonical=canonical, compaction=compaction,
+                    template=template)
             elif memory is not None and orchestration is not None:
                 events = self._combined_events(session, conversation, memory, orchestration, tool_events)
             elif memory is not None:
@@ -1152,6 +1163,9 @@ class Coordinator:
             else:
                 events = session.events(self.reply_timeout)
             for event in events:
+                if event[0] == "_session_replaced":
+                    session = event[1]
+                    continue
                 if event[0] == "end":
                     reason = event[1]
                     if reason != "CAN":
@@ -1510,22 +1524,27 @@ class Coordinator:
                             "result": result["result"]})
         session.send(wire.encode_segments(framed), raw=True)
 
-    def _qwen_events(self, session, conversation, memory, config, tool_events):
+    def _qwen_events(self, session, conversation, memory, config, tool_events,
+                     model=None, canonical=None, compaction=None, template=None):
         """A Qwen3.8 turn with history search and/or MCP tools: a reply that calls them is not shown, the results of
         its calls (in order) go back in one turn, and the first reply that makes no call is the answer."""
         from . import history_memory, mcp_orchestration
 
         registry, schemas, allowed, mcp_limit = None, {}, set(), 0
+        catalog = []
         if config is not None:
             registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
+            catalog.extend(tools)
             allowed = self._orchestration_tools or {tool["name"] for tool in tools}
             schemas = {tool["name"]: tool.get("inputSchema") for tool in tools}
             mcp_limit = config.get("max_rounds", mcp_orchestration.MAX_ROUNDS)
         callable_tools = {name: schemas.get(name) for name in allowed}
         if memory is not None:
             callable_tools[history_memory.TOOL_NAME] = history_memory.TOOL["function"]["parameters"]
-        template = self.models.get(session.model, {}).get("chat_template", session.model)
+            catalog.append(history_memory.qwen_tool())
+        template = template or self.models.get(session.model, {}).get("chat_template", session.model)
         history_calls = mcp_rounds = 0
+        continuation = []
         while True:
             events, reason = self._bounded_reply_events(session, "tool model output")
             reply, call = self._split_qwen_call(events)
@@ -1554,7 +1573,75 @@ class Coordinator:
                 else:
                     text = self._qwen_mcp_call(session, registry, name, arguments, tool_events)
                 texts.append(text)
-            session.send(wire.encode_segments(tool_response_segments(template, texts, session.thinking)), raw=True)
+            assistant = "".join(
+                text for kind, text in reply
+                if kind == "text" or (kind == "control" and text in ("<think>", "</think>")))
+            continuation.extend([
+                ("assistant", assistant),
+                ("tool_calls", json.dumps([
+                    {"name": name, "arguments": arguments}
+                    for name, arguments in calls
+                ], ensure_ascii=False, separators=(",", ":"), allow_nan=False)),
+                *[("tool", text) for text in texts],
+            ])
+            response = wire.encode_segments(tool_response_segments(template, texts, session.thinking))
+            replacement = self._checkpoint_tool_continuation(
+                model, session, template, canonical, continuation, catalog, compaction, response)
+            if replacement is None:
+                session.send(response, raw=True)
+            else:
+                session = replacement
+                yield ("warning", "conversation context compacted; canonical history remains unchanged")
+                yield ("_session_replaced", session)
+
+    def _checkpoint_tool_continuation(self, model, session, template, canonical,
+                                      continuation, catalog, config, response):
+        """Replay an internal Qwen tool round in a compacted replacement session when its usage crosses the
+        post-turn threshold. The call and all of its results remain recent; only older canonical messages are
+        summarized."""
+        if config is None or not config.get("post_turn_fraction") or not canonical:
+            return None
+        from . import compaction, mcp_orchestration
+
+        used, limit = _session_usage(self.session_root, session.id)
+        projected = compaction.wire_tokens(config, response)
+        if used is None or not compaction.post_turn_needed(config, used + projected, limit):
+            return None
+        state = self._rolling_summary(canonical)
+        start = state["covers"] if state else 0
+        old, recent = compaction.split(config, canonical[start:])
+        if not old:
+            raise EngineError("tool-boundary context checkpoint cannot preserve recent messages")
+        try:
+            summary = self._compact(
+                model, old, config, state["summary"] if state else None, limit, False)
+        except (OSError, OwnershipError, ValueError, RuntimeError) as exc:
+            raise EngineError("tool-boundary context checkpoint failed: %s" % exc) from exc
+        covers = start + len(old)
+        self._rolling = {
+            "conversation": self._conversation.id,
+            "covers": covers,
+            "digest": compaction.digest(canonical[:covers]),
+            "summary": summary,
+            "engine": self._session.id,
+        }
+        try:
+            compaction.save_state(self._conversation.directory, self._rolling)
+        except (OSError, ValueError) as exc:
+            print("moirai: could not save the tool-boundary compaction summary: %s" % exc,
+                  file=sys.stderr)
+        excerpts = self._excerpts(
+            model, config, canonical[:covers],
+            next((content for role, content in reversed(canonical) if role == "user"), ""))
+        seeded = compaction.compacted_messages(summary, list(recent) + continuation, excerpts)
+        rendered = render_segments(
+            template, seeded, self._session.thinking, self._session.effort,
+            tools=mcp_orchestration.qwen_tool_schemas(catalog))
+        if rendered is None:
+            raise EngineError("tool-boundary checkpoint cannot render the replacement prompt")
+        self._session.send(wire.encode_segments(rendered), raw=True)
+        self._note_progress("reading")
+        return self._session
 
     def _qwen_mcp_call(self, session, registry, name, arguments, tool_events):
         """Runs one MCP tool a Qwen3.8 reply called; returns the text the model is shown of the result."""

@@ -263,6 +263,11 @@ static int load_config(const char* path) {
             out->reasoning_effort = !(effort_line && effort_line->type == J_BOOL && !effort_line->boolean);
             const JVal* preserve = json_get(spec, "preserve_thinking");
             out->preserve_thinking = !(preserve && preserve->type == J_BOOL && !preserve->boolean);
+            const JVal* granite_42 = json_get(spec, "granite_42");
+            out->granite_42 = granite_42 && granite_42->type == J_BOOL && granite_42->boolean;
+            const JVal* vision = json_get(spec, "vision");
+            out->vision = vision && vision->type == J_BOOL ? vision->boolean
+                          : out->template_style && !strcmp(out->template_style, "qwen3_5");
         }
         if (!load_cmd(json_get(m, "session_create"), &out->create) ||
             !load_cmd(json_get(m, "backend"), &out->backend) ||
@@ -566,7 +571,7 @@ static void on_progress(void* ctx, const char* fields, size_t n) {
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
     if (is_control == 2) {
-        if (r->stream && !r->hold) {
+        if (r->stream) {
             Buf b = {0};
             buf_puts(&b, ": moirai-warning ");
             json_put_string(&b, s, n);
@@ -1321,6 +1326,17 @@ static void client_calls_record(Buf* out, const Reply* r) {
     buf_putc(out, ']');
 }
 
+typedef struct {
+    Buf calls;
+    Buf results[QWEN_MAX_CALLS];
+    size_t nresults;
+} ToolRound;
+
+static void tool_round_free(ToolRound* round) {
+    buf_free(&round->calls);
+    for (size_t i = 0; i < QWEN_MAX_CALLS; i++) buf_free(&round->results[i]);
+}
+
 static void qwen_forget_calls(Reply* r) {
     qwen_calls_free(r->calls, r->ncalls);
     r->ncalls = 0;
@@ -1386,7 +1402,7 @@ static int qwen_history_call(const Model* model, const QwenCall* call, const cha
  * history search and an MCP tool have limits of their own (`history_rounds` searches, `mcp_rounds` replies that
  * call an MCP tool), counted over the whole turn. */
 static int qwen_round(Conn* c, const Model* model, Reply* r, const char* managed, Reasoning reasoning, int* history_rounds,
-                      int* mcp_rounds, Buf* followup, char* err, size_t errlen) {
+                      int* mcp_rounds, Buf* followup, ToolRound* round, char* err, size_t errlen) {
     char reason[160];
     if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, QWEN_MAX_MCP_CALLS,
                           r->calls, &r->ncalls, reason, sizeof reason)) {
@@ -1456,7 +1472,10 @@ static int qwen_round(Conn* c, const Model* model, Reply* r, const char* managed
         for (size_t i = 0; i < r->ncalls; i++) {
             pieces[i] = texts[i].p ? texts[i].p : "";
             lengths[i] = texts[i].n;
+            buf_put(&round->results[i], pieces[i], lengths[i]);
         }
+        round->nresults = r->ncalls;
+        client_calls_record(&round->calls, r);
         coord_render_qwen_tool_response(model, pieces, lengths, r->ncalls, reasoning, followup);
     }
     for (size_t i = 0; i < QWEN_MAX_CALLS; i++) buf_free(&texts[i]);
@@ -1726,7 +1745,7 @@ static Capabilities model_capabilities(const Model* model) {
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
             !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"),
         !strcmp(style, "qwen3_5"),
-        !strcmp(style, "qwen3_5"),
+        model->vision,
     };
     return caps;
 }
@@ -2162,14 +2181,21 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     int history_rounds = 0, mcp_rounds = 0;
     while (r.qwen && !r.client && has_tool_call) {
         Buf followup = {0};
-        rc = qwen_round(c, model, &r, managed, reasoning, &history_rounds, &mcp_rounds, &followup, err, sizeof err);
+        ToolRound round = {0};
+        rc = qwen_round(c, model, &r, managed, reasoning, &history_rounds, &mcp_rounds,
+                        &followup, &round, err, sizeof err);
         if (rc != 0) {
             buf_free(&followup);
+            tool_round_free(&round);
             break;
         }
         qwen_forget_calls(&r);
-        rc = coord_tool_followup(&coord, &followup, on_piece, &r, &end, err, sizeof err);
+        rc = coord_tool_followup(
+            &coord, model, &followup, &round.calls, round.results, round.nresults,
+            client_tools, n_client_tools, reasoning, allow_compaction,
+            on_piece, &r, &end, err, sizeof err);
         buf_free(&followup);
+        tool_round_free(&round);
         if (rc != 0) break;
         has_tool_call = qwen_called(&r, end, &rc, err, sizeof err);
     }
@@ -2276,8 +2302,10 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         r.tool_text.n = 0;
         /* Words before a call are not part of the answer that follows its result. */
         if (!r.stream) r.text.n = 0;
-        rc = coord_tool_followup(&coord, &followup, on_piece, &r, &end,
-                                 err, sizeof err);
+        rc = coord_tool_followup(
+            &coord, model, &followup, NULL, NULL, 0,
+            client_tools, n_client_tools, reasoning, allow_compaction,
+            on_piece, &r, &end, err, sizeof err);
         buf_free(&followup);
         if (rc != 0) break;
         has_tool_call = parse_tool_call(&r);
@@ -2325,7 +2353,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     int checkpointed = 0;
     if (managed && rc == 0) coord_publish_context_usage(&coord, model);
-    if (managed && rc == 0 && !((r.client || granite_call) && has_tool_call)) {
+    if (managed && rc == 0) {
         coord_set_progress(&coord, on_progress, &r);
         int checkpoint = coord_post_turn_compact(
             &coord, model, allow_compaction, client_tools, n_client_tools,

@@ -150,7 +150,15 @@ int compaction_chunk_chars(const Compaction* c, unsigned limit) {
 size_t compaction_split(const Compaction* c, const ChatMessage* messages, size_t n) {
     size_t keep = n < (size_t)c->recent_messages ? n : (size_t)c->recent_messages, old = n - keep;
     /* A reply cannot start the kept messages: its question goes with it. */
-    while (old < n && messages[old].role_n == 9 && !memcmp(messages[old].role, "assistant", 9)) old++;
+    while (old < n &&
+           messages[old].role_n == 9 && !memcmp(messages[old].role, "assistant", 9) &&
+           !(n - old == 2 && messages[old + 1].role_n == 10 &&
+             !memcmp(messages[old + 1].role, "tool_calls", 10)))
+        old++;
+    if (old > 0 && old < n && messages[old].role_n == 10 &&
+        !memcmp(messages[old].role, "tool_calls", 10) &&
+        messages[old - 1].role_n == 9 && !memcmp(messages[old - 1].role, "assistant", 9))
+        old--;
     return old;
 }
 
@@ -259,6 +267,7 @@ int compaction_is_summary(const ChatMessage* message, const char** text, size_t*
 
 static int style_supports_compaction(const char* style) {
     return style && (!strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") ||
+                     !strcmp(style, "chatml_empty_system") ||
                      !strcmp(style, "granite_h") || !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"));
 }
 

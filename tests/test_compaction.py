@@ -10,7 +10,7 @@ try:
 except ImportError:  # optional: see requirements-test.txt
     raise unittest.SkipTest("the tokenizers package is not installed")
 
-from moirai import compaction
+from moirai import compaction, wire
 from moirai.coordinator import Coordinator, EngineError, _session_usage
 from moirai.ownership import OwnershipError
 
@@ -83,9 +83,41 @@ class CompactionTests(unittest.TestCase):
         config = dict(self.config, post_turn_fraction=0.5)
         self.assertFalse(compaction.post_turn_needed(config, 499, 2000))
         self.assertTrue(compaction.post_turn_needed(config, 500, 2000))
+        extended = dict(config, context_tokens=524288)
+        self.assertFalse(compaction.post_turn_needed(extended, 262143, 278528))
+        self.assertTrue(compaction.post_turn_needed(extended, 262144, 278528))
         automatic = {key: value for key, value in config.items() if key != "context_tokens"}
         self.assertFalse(compaction.post_turn_needed(automatic, 999, 2000))
         self.assertTrue(compaction.post_turn_needed(automatic, 1000, 2000))
+
+    def test_tool_continuation_projects_encoded_wire_tokens(self):
+        tokenizer = mock.Mock()
+        tokenizer.encode.side_effect = lambda text, add_special_tokens=False: mock.Mock(
+            ids=list(range({"hello": 3, "x": 2}[text])))
+        framed = wire.encode_segments([
+            ("text", "hello"), ("control", "<think>"), ("text", "x"),
+        ])
+        with mock.patch.object(compaction, "tokenizer_instance", return_value=tokenizer):
+            self.assertEqual(compaction.wire_tokens(self.config, framed), 6)
+
+    def test_split_keeps_a_pending_tool_call_with_its_assistant_reply(self):
+        messages = [
+            ("user", "first"), ("assistant", "done"),
+            ("user", "second"), ("assistant", "Checking."),
+            ("tool_calls", '[{"name":"read_file","arguments":{}}]'),
+        ]
+        old, recent = compaction.split(
+            dict(self.config, recent_messages=2), messages)
+        self.assertEqual(old, messages[:3])
+        self.assertEqual(recent, messages[3:])
+        longer = [
+            ("assistant", "orphaned reply"), ("user", "second"),
+            ("assistant", "Checking."), ("tool_calls", "call"),
+        ]
+        old, recent = compaction.split(
+            dict(self.config, recent_messages=4), longer)
+        self.assertEqual(old, longer[:1])
+        self.assertEqual(recent, longer[1:])
 
     def test_session_usage_reads_absolute_offsets_and_context_limit(self):
         session = "00000000000000AA"

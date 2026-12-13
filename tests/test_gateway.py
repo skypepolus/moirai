@@ -291,6 +291,7 @@ class WireTests(unittest.TestCase):
             "granite-4.0-h-small": "MOIRAE_CHAT_TEMPLATE_GRANITE_H",
             "granite-4.2-8b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
             "granite-4.2-30b": "MOIRAE_CHAT_TEMPLATE_GRANITE",
+            "granite-4.2-30b-512k": "MOIRAE_CHAT_TEMPLATE_GRANITE",
             "rwkv7-1.5b-20260805": "MOIRAE_CHAT_TEMPLATE_RWKV7",
             "devstral-2-123b-instruct-2512": "MOIRAE_CHAT_TEMPLATE_DEVSTRAL",
             "qwen3.8-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",

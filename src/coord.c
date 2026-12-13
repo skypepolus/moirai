@@ -1016,9 +1016,8 @@ static void put_qwen3_5_tools_tail(Buf* p) {
                 "<function=...></function> block must be nested within ");
     CTL(p, "<tool_call>");
     CTL(p, "</tool_call>");
-    buf_puts(p, " XML tags\n- Required parameters MUST be specified\n- Use only parameters listed in the function "
-                "schema\n- Follow each parameter's declared type; write non-string values as JSON without "
-                "surrounding quotes\n- You may provide optional reasoning for your function call in natural "
+    buf_puts(p, " XML tags\n- Required parameters MUST be specified\n"
+                "- You may provide optional reasoning for your function call in natural "
                 "language BEFORE the function call, but NOT after\n- If there is no "
                 "function call available, answer the question like normal with your current knowledge and do not "
                 "tell the user about function calls\n</IMPORTANT>");
@@ -1062,6 +1061,47 @@ static void put_qwen3_5_calls(Buf* p, const ChatMessage* encoded, int has_conten
     json_free(calls);
 }
 
+static size_t put_granite42_calls(Buf* p, const ChatMessage* encoded) {
+    JVal* calls = json_parse(encoded->content, encoded->content_n);
+    if (!calls || calls->type != J_ARR) {
+        json_free(calls);
+        return 0;
+    }
+    for (size_t i = 0; i < calls->count; i++) {
+        const JVal* name = json_get(calls->items[i], "name");
+        const JVal* arguments = json_get(calls->items[i], "arguments");
+        CTL(p, "<tool_call>");
+        buf_puts(p, "\n<function=");
+        if (name && name->type == J_STR) wire_put_text(p, name->str, name->len);
+        buf_puts(p, ">\n");
+        for (size_t k = 0; arguments && arguments->type == J_OBJ && k < arguments->count; k++) {
+            const JVal* value = arguments->items[k];
+            buf_puts(p, "<parameter=");
+            wire_put_text(p, arguments->keys[k], strlen(arguments->keys[k]));
+            buf_puts(p, ">\n");
+            if (value->type == J_STR) {
+                wire_put_text(p, value->str, value->len);
+            } else if (value->type == J_BOOL) {
+                buf_puts(p, value->boolean ? "True" : "False");
+            } else if (value->type == J_NULL) {
+                buf_puts(p, "None");
+            } else {
+                Buf json = {0};
+                json_put_value_spaced(&json, value);
+                wire_put_text(p, json.p, json.n);
+                buf_free(&json);
+            }
+            buf_puts(p, "\n</parameter>\n");
+        }
+        buf_puts(p, "</function>\n");
+        CTL(p, "</tool_call>");
+        buf_putc(p, '\n');
+    }
+    size_t count = calls->count;
+    json_free(calls);
+    return count;
+}
+
 /* _render_qwen3_5 of moirai/chat_templates.py. */
 static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, const Reasoning* reasoning,
                            ClientTool* tools, size_t ntools, Buf* p) {
@@ -1103,7 +1143,8 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
         }
         CTL(p, "<|im_end|>");
         buf_putc(p, '\n');
-    } else if (system_n || *instructions || (!model->reasoning_effort && n && is_system_role(&messages[0]))) {
+    } else if (system_n || *instructions ||
+               (!model->reasoning_effort && n && is_system_role(&messages[0]))) {
         CTL(p, "<|im_start|>");
         buf_puts(p, "system\n");
         buf_puts(p, instructions);
@@ -1196,16 +1237,151 @@ static void render_qwen3_5(const Model* model, ChatMessage* messages, size_t n, 
     }
 }
 
+/* The tool and reasoning branches of Granite 4.2's pinned chat_template.jinja. */
+static void render_granite42(const Model* model, ChatMessage* messages, size_t n,
+                             const Reasoning* reasoning, ClientTool* tools, size_t ntools, Buf* p) {
+    size_t last_query = 0;
+    int have_query = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (role_is(&messages[i], "user")) {
+            last_query = i;
+            have_query = 1;
+        }
+    }
+    CTL(p, "<|im_start|>");
+    buf_puts(p, "system\n");
+    if (n && is_system_role(&messages[0]))
+        put_content(p, &messages[0]);
+    if (ntools) {
+        if (n && is_system_role(&messages[0]) && messages[0].content_n)
+            buf_puts(p, "\n\n");
+        buf_puts(p, QWEN3_5_TOOLS_HEAD);
+        for (size_t i = 0; i < ntools; i++) {
+            JVal* schema = json_parse(tools[i].schema_json, tools[i].schema_n);
+            const JVal* listed = json_get(schema, "function");
+            Buf value = {0};
+            json_put_value_spaced(&value, listed ? listed : schema);
+            buf_putc(p, '\n');
+            wire_put_text(p, value.p, value.n);
+            buf_free(&value);
+            json_free(schema);
+        }
+        put_qwen3_5_tools_tail(p);
+    }
+    CTL(p, "<|im_end|>");
+    buf_putc(p, '\n');
+
+    for (size_t i = 0; i < n; i++) {
+        const ChatMessage* message = &messages[i];
+        if (is_system_role(message) && i == 0) continue;
+        if (role_is(message, "tool_calls")) continue;
+        if (role_is(message, "user")) {
+            CTL(p, "<|im_start|>");
+            buf_puts(p, "user\n");
+            put_content(p, message);
+            if (have_query && i == last_query && reasoning_effort(reasoning) == 2)
+                buf_puts(p, "\n\n{reasoning effort: low}");
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
+        } else if (role_is(message, "tool")) {
+            if (i == 0 || !role_is(&messages[i - 1], "tool")) {
+                CTL(p, "<|im_start|>");
+                buf_puts(p, "user\n");
+            }
+            CTL(p, "<tool_response>");
+            buf_putc(p, '\n');
+            put_content(p, message);
+            buf_putc(p, '\n');
+            CTL(p, "</tool_response>");
+            buf_putc(p, '\n');
+            if (i + 1 == n || !role_is(&messages[i + 1], "tool")) {
+                CTL(p, "<|im_end|>");
+                buf_putc(p, '\n');
+            }
+        } else if (role_is(message, "assistant")) {
+            static const char marker[] = "</think>", opener[] = "<think>";
+            const char* content = message->content;
+            size_t length = message->content_n;
+            trim_span(&content, &length);
+            size_t cut = 0;
+            int found = 0;
+            for (size_t k = 0; k + sizeof marker - 1 <= length; k++) {
+                if (!memcmp(content + k, marker, sizeof marker - 1)) {
+                    cut = k;
+                    found = 1;
+                }
+            }
+            const char* thought = "", *answer = content;
+            size_t thought_n = 0, answer_n = length;
+            if (found) {
+                thought = content;
+                thought_n = cut;
+                answer = content + cut + sizeof marker - 1;
+                answer_n = length - cut - (sizeof marker - 1);
+                trim_span(&thought, &thought_n);
+                if (thought_n >= sizeof opener - 1 &&
+                    !memcmp(thought, opener, sizeof opener - 1)) {
+                    thought += sizeof opener - 1;
+                    thought_n -= sizeof opener - 1;
+                    trim_span(&thought, &thought_n);
+                }
+                trim_span(&answer, &answer_n);
+            } else {
+                trim_span(&answer, &answer_n);
+            }
+            CTL(p, "<|im_start|>");
+            buf_puts(p, "assistant\n");
+            if (found && thought_n && (!have_query || i >= last_query)) {
+                CTL(p, "<think>");
+                buf_putc(p, '\n');
+                wire_put_text(p, thought, thought_n);
+                buf_putc(p, '\n');
+                CTL(p, "</think>");
+                buf_putc(p, '\n');
+            } else {
+                CTL(p, "<think>");
+                CTL(p, "</think>");
+            }
+            wire_put_text(p, answer, answer_n);
+            const ChatMessage* encoded = i + 1 < n && role_is(&messages[i + 1], "tool_calls")
+                                             ? &messages[i + 1] : NULL;
+            if (encoded) {
+                buf_putc(p, '\n');
+                put_granite42_calls(p, encoded);
+            }
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
+        } else {
+            CTL(p, "<|im_start|>");
+            if (is_system_role(message)) buf_puts(p, "system\n");
+            else {
+                buf_put(p, message->role, message->role_n);
+                buf_putc(p, '\n');
+            }
+            put_content(p, message);
+            CTL(p, "<|im_end|>");
+            buf_putc(p, '\n');
+        }
+    }
+    CTL(p, "<|im_start|>");
+    buf_puts(p, "assistant\n");
+    CTL(p, "<think>");
+    if (reasoning_thinking(model, reasoning)) buf_putc(p, '\n');
+    else CTL(p, "</think>");
+}
+
 /* continuation_segments of moirai/chat_templates.py: a new user turn for a live session, whose history
  * ends with the earlier reply as the model wrote it, so that turn is closed first. */
 static void render_qwen3_5_turn(const Model* model, const char* text, size_t length, const Reasoning* reasoning,
                                 Buf* p) {
-    trim_span(&text, &length);
+    if (!model->granite_42) trim_span(&text, &length);
     CTL(p, "<|im_end|>");
     buf_putc(p, '\n');
     CTL(p, "<|im_start|>");
     buf_puts(p, "user\n");
     wire_put_user_text(p, text, length);
+    if (model->granite_42 && reasoning_effort(reasoning) == 2)
+        buf_puts(p, "\n\n{reasoning effort: low}");
     CTL(p, "<|im_end|>");
     buf_putc(p, '\n');
     CTL(p, "<|im_start|>");
@@ -1213,6 +1389,8 @@ static void render_qwen3_5_turn(const Model* model, const char* text, size_t len
     CTL(p, "<think>");
     if (reasoning_thinking(model, reasoning)) {
         buf_putc(p, '\n');
+    } else if (model->granite_42) {
+        CTL(p, "</think>");
     } else {
         buf_puts(p, "\n\n");
         CTL(p, "</think>");
@@ -1231,13 +1409,14 @@ void coord_render_qwen_tool_response(const Model* model, const char* const* text
     for (size_t i = 0; i < n; i++) {
         const char* text = texts[i];
         size_t length = lengths[i];
-        trim_span(&text, &length);
+        if (!model->granite_42) trim_span(&text, &length);
         buf_putc(&p, '\n');
         CTL(&p, "<tool_response>");
         buf_putc(&p, '\n');
         wire_put_text(&p, text, length);
         buf_putc(&p, '\n');
         CTL(&p, "</tool_response>");
+        if (model->granite_42) buf_putc(&p, '\n');
     }
     CTL(&p, "<|im_end|>");
     buf_putc(&p, '\n');
@@ -1246,6 +1425,8 @@ void coord_render_qwen_tool_response(const Model* model, const char* const* text
     CTL(&p, "<think>");
     if (reasoning_thinking(model, &reasoning)) {
         buf_putc(&p, '\n');
+    } else if (model->granite_42) {
+        CTL(&p, "</think>");
     } else {
         buf_puts(&p, "\n\n");
         CTL(&p, "</think>");
@@ -1280,6 +1461,7 @@ static int render_text_style(const Model* model, ChatMessage* messages, size_t n
     }
     if (!strcmp(style, "chatml_empty_system")) {
         size_t first = 0;
+        int thinking = reasoning_thinking(model, reasoning);
         CTL(p, "<|im_start|>");
         buf_puts(p, "system\n");
         if (n && is_system_role(&messages[0])) {
@@ -1304,9 +1486,12 @@ static int render_text_style(const Model* model, ChatMessage* messages, size_t n
         }
         CTL(p, "<|im_start|>");
         buf_puts(p, "assistant\n");
-        if (model->thinking) {
+        if (thinking) {
             CTL(p, "<think>");
             buf_putc(p, '\n');
+        } else {
+            CTL(p, "<think>");
+            CTL(p, "</think>");
         }
         return 1;
     }
@@ -1416,7 +1601,10 @@ static int render_text_style(const Model* model, ChatMessage* messages, size_t n
         return 1;
     }
     if (!strcmp(style, "qwen3_5")) {
-        render_qwen3_5(model, messages, n, reasoning, tools, ntools, p);
+        if (model->granite_42)
+            render_granite42(model, messages, n, reasoning, tools, ntools, p);
+        else
+            render_qwen3_5(model, messages, n, reasoning, tools, ntools, p);
         return 1;
     }
     if (!strcmp(style, "devstral")) {
@@ -2110,6 +2298,9 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
                    const Buf* prior, unsigned limit, int live, Buf* summary, char* retired, size_t retired_n,
                    char* err, size_t errlen) {
     char original[sizeof c->cur->id] = "";
+    char call_id[sizeof c->cur->call_id] = "";
+    int awaiting_results = c->cur ? c->cur->awaiting_results : 0;
+    if (c->cur) snprintf(call_id, sizeof call_id, "%s", c->cur->call_id);
     Buf asked = {0};
     int have = 0;
     c->compacting.active = 1;
@@ -2139,6 +2330,10 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
         note_progress(c, "starting", -1);
         c->cur = session_open(c, model, err, errlen);
         if (!c->cur) rc = -1;
+        else {
+            c->cur->awaiting_results = awaiting_results;
+            snprintf(c->cur->call_id, sizeof c->cur->call_id, "%s", call_id);
+        }
     }
     if (rc == 0) {
         /* The replaced session is no longer needed once the turn succeeds; the caller removes it then. */
@@ -2647,7 +2842,7 @@ int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
         return 0;
     pthread_mutex_lock(&c->lock);
     int result = 0;
-    if (!c->cur || c->cur->awaiting_results) goto done;
+    if (!c->cur) goto done;
 
     uint64_t used = 0;
     unsigned limit = 0;
@@ -2685,7 +2880,8 @@ int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
     Buf prior = {0}, fresh = {0};
     if (covers) buf_put(&prior, c->rolling.summary, c->rolling.summary_n);
     char retired[64] = "";
-    int status = compact(c, model, 1, raw, nold, &prior, limit, 1, &fresh,
+    int status = compact(c, model, 1, raw, nold, &prior, limit,
+                         !c->cur->awaiting_results, &fresh,
                          retired, sizeof retired, err, errlen);
     if (status != 0) {
         result = -1;
@@ -2724,16 +2920,138 @@ done:
     return result;
 }
 
-int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
-                        int* end, char* err, size_t errlen) {
+int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
+                        const Buf* calls, const Buf* results, size_t nresults,
+                        ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,
+                        CoordEmit emit, void* ctx, int* end, char* err, size_t errlen) {
     pthread_mutex_lock(&c->lock);
     if (!c->cur) {
         pthread_mutex_unlock(&c->lock);
         snprintf(err, errlen, "no active model session for tool follow-up");
         return -1;
     }
+
+    ChatMessage* canonical = NULL;
+    ChatMessage* seeded = NULL;
+    size_t canonical_n = 0, seeded_n = 0;
+    Buf prior = {0}, fresh = {0}, summary_message = {0}, full_prompt = {0};
+    char retired[64] = "", digest[65] = "", *saved_summary = NULL;
+    size_t covers = 0;
+    int checkpointed = 0, rc = -1;
+
+    if (allow_compaction && c->managed && model->compaction &&
+        model->compaction->post_turn_fraction > 0 && calls && nresults) {
+        uint64_t used = 0;
+        unsigned limit = 0;
+        long incoming = compaction_wire_tokens(model->compaction, prompt->p, prompt->n);
+        if (session_usage(c, c->cur->id, &used, &limit) == 0 &&
+            (compaction_post_turn_needed(model->compaction, used, limit) ||
+             (incoming >= 0 &&
+              compaction_post_turn_needed(
+                  model->compaction, used + (uint64_t)incoming, limit)))) {
+            canonical = managed_messages(c, NULL, 0, &canonical_n);
+            if (!canonical || !canonical_n) {
+                snprintf(err, errlen, "tool-boundary context checkpoint has no completed conversation");
+                goto done;
+            }
+            if (!(c->rolling.summary && !strcmp(c->rolling.conversation, c->managed_id)))
+                rolling_load(c);
+            if (c->rolling.summary && c->rolling.covers < canonical_n &&
+                !strcmp(c->rolling.conversation, c->managed_id)) {
+                char expected[65];
+                compaction_digest(canonical, c->rolling.covers, expected);
+                if (!strcmp(expected, c->rolling.digest)) {
+                    covers = c->rolling.covers;
+                    buf_put(&prior, c->rolling.summary, c->rolling.summary_n);
+                }
+            }
+            ChatMessage* raw = canonical + covers;
+            size_t raw_n = canonical_n - covers;
+            size_t nold = compaction_split(model->compaction, raw, raw_n);
+            if (!nold) {
+                snprintf(err, errlen,
+                         "tool-boundary context checkpoint cannot preserve recent messages");
+                goto done;
+            }
+            if (compact(c, model, 1, raw, nold, &prior, limit, 0, &fresh,
+                        retired, sizeof retired, err, errlen) != 0) {
+                goto done;
+            }
+            checkpointed = 1;
+            covers += nold;
+            compaction_digest(canonical, covers, digest);
+            saved_summary = str_dup_n(fresh.p ? fresh.p : "", fresh.n);
+            if (!saved_summary) {
+                snprintf(err, errlen, "out of memory saving tool-boundary context checkpoint");
+                goto restore;
+            }
+            compaction_summary_message(&fresh, &summary_message);
+            seeded_n = 2 + raw_n - nold + nresults;
+            seeded = calloc(seeded_n, sizeof *seeded);
+            if (!seeded) {
+                snprintf(err, errlen, "out of memory seeding tool-boundary continuation");
+                goto restore;
+            }
+            static char system_role[] = "system";
+            static char calls_role[] = "tool_calls";
+            static char tool_role[] = "tool";
+            seeded[0] = (ChatMessage){system_role, summary_message.p,
+                                     sizeof system_role - 1, summary_message.n};
+            memcpy(seeded + 1, raw + nold, (raw_n - nold) * sizeof *seeded);
+            size_t next = 1 + raw_n - nold;
+            seeded[next++] = (ChatMessage){calls_role, calls->p, sizeof calls_role - 1, calls->n};
+            for (size_t i = 0; i < nresults; i++) {
+                seeded[next++] = (ChatMessage){tool_role, results[i].p,
+                                              sizeof tool_role - 1, results[i].n};
+            }
+            int wire_raw = render_prompt(
+                model, seeded, seeded_n, tools, ntools, &reasoning, 1, 0, "", &full_prompt);
+            c->cur->effort = reasoning_effort(&reasoning);
+            free(c->cur->tools_key);
+            c->cur->tools_key = client_tools_key(model, 1, tools, ntools);
+            TextCollector collector = {emit, ctx, {0}, 0, c};
+            note_progress(c, "reading", -1);
+            rc = session_send(c, c->cur, &full_prompt, wire_raw, err, errlen);
+            if (rc == 0)
+                rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
+            else if (prompt_too_long(err))
+                rc = COORD_CONTEXT_EXCEEDED;
+            if (rc == 0 && *end == 0x18) {
+                snprintf(err, errlen, "the backend failed during the compacted tool continuation");
+                rc = -1;
+            }
+            if (rc == 0 && *end != 0x18) {
+                if (canonical_n && canonical[canonical_n - 1].role_n == 9 &&
+                    !memcmp(canonical[canonical_n - 1].role, "assistant", 9))
+                    remember(c->cur, canonical, canonical_n - 1,
+                             collector.text.p ? collector.text.p : "");
+                else
+                    remember(c->cur, canonical, canonical_n,
+                             collector.text.p ? collector.text.p : "");
+                write_managed_conversation(c, c->cur->messages, c->cur->nmessages);
+                free(c->rolling.summary);
+                c->rolling.summary = saved_summary;
+                saved_summary = NULL;
+                c->rolling.summary_n = fresh.n;
+                c->rolling.covers = covers;
+                memcpy(c->rolling.digest, digest, sizeof digest);
+                snprintf(c->rolling.conversation, sizeof c->rolling.conversation, "%s", c->managed_id);
+                snprintf(c->rolling.engine, sizeof c->rolling.engine, "%s", c->cur->id);
+                rolling_save(c);
+                emit(ctx, 2, COMPACTION_WARNING_MESSAGE,
+                     sizeof COMPACTION_WARNING_MESSAGE - 1);
+                if (retired[0] && !engine_keep_requested())
+                    engine_session_remove(c->root, retired);
+                retired[0] = '\0';
+            }
+            buf_free(&collector.text);
+            if (rc != 0) goto restore;
+            goto done;
+        }
+    }
+
     TextCollector collector = {emit, ctx, {0}, 0, NULL};
-    int rc = session_send(c, c->cur, prompt, 1, err, errlen);
+    rc = session_send(c, c->cur, prompt, 1, err, errlen);
     if (rc == 0)
         rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
     else if (prompt_too_long(err))
@@ -2748,6 +3066,32 @@ int coord_tool_followup(Coord* c, const Buf* prompt, CoordEmit emit, void* ctx,
         write_managed_conversation(c, s->messages, s->nmessages);
     }
     buf_free(&collector.text);
+    goto done;
+
+restore:
+    if (checkpointed && retired[0]) {
+        session_discard(c, c->cur);
+        c->cur = NULL;
+        char ignored[256];
+        c->cur = session_resume(c, model, retired, ignored, sizeof ignored);
+        if (c->cur) seed_session_messages(c);
+    }
+    note_progress(c, "failed", -1);
+    c->compacting.active = 0;
+done:
+    if (canonical) {
+        for (size_t i = 0; i < canonical_n; i++) {
+            free(canonical[i].role);
+            free(canonical[i].content);
+        }
+        free(canonical);
+    }
+    free(seeded);
+    free(saved_summary);
+    buf_free(&prior);
+    buf_free(&fresh);
+    buf_free(&summary_message);
+    buf_free(&full_prompt);
     pthread_mutex_unlock(&c->lock);
     return rc;
 }

@@ -81,8 +81,6 @@ QWEN3_5_TOOLS_TAIL = (
     "multiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
     "- Function calls MUST follow the specified format: an inner <function=...></function> block must be "
     "nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n"
-    "- Use only parameters listed in the function schema\n"
-    "- Follow each parameter's declared type; write non-string values as JSON without surrounding quotes\n"
     "- You may provide optional reasoning for your function call in natural language BEFORE the function "
     "call, but NOT after\n- If there is no function call available, answer the question like normal with "
     "your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
@@ -163,6 +161,87 @@ def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, p
             if index + 1 == len(messages) or messages[index + 1][0] != "tool":
                 parts.append(end + "\n")
     parts.append(start + "assistant\n" + open_think + ("\n" if thinking else "\n\n" + close_think + "\n\n"))
+    return "".join(parts)
+
+
+def _granite42_calls(encoded):
+    """Granite 4.2's Qwen-shaped calls, with its Jinja argument stringification."""
+    if not encoded:
+        return ""
+    blocks = []
+    for call in json.loads(encoded):
+        parameters = ""
+        for key, value in call["arguments"].items():
+            if isinstance(value, str):
+                shown = value
+            elif isinstance(value, (dict, list)):
+                shown = json.dumps(value, ensure_ascii=False)
+            else:
+                shown = str(value)
+            parameters += "<parameter=%s>\n%s\n</parameter>\n" % (key, shown)
+        blocks.append("%s\n<function=%s>\n%s</function>\n%s\n" % (
+            _control("<tool_call>"), call["name"], parameters, _control("</tool_call>")))
+    return "".join(blocks)
+
+
+def _granite42_render(messages, thinking=True, effort="xhigh", tools=None):
+    """The pinned Granite 4.2 tool/reasoning template from its shipped chat_template.jinja."""
+    start, end = _control("<|im_start|>"), _control("<|im_end|>")
+    messages = _roles(messages)
+    system = messages[0][1] if messages and messages[0][0] == "system" else ""
+    rest = messages[1:] if system or (messages and messages[0][0] == "system") else messages
+    last_user = max((i for i, (role, _) in enumerate(rest) if role == "user"), default=-1)
+    if tools:
+        listed = [tool.get("function", tool) for tool in tools]
+        listing = "".join("\n" + json.dumps(tool, ensure_ascii=False) for tool in listed)
+        opening = (start + "system\n" + system + ("\n\n" if system else "")
+                   + QWEN3_5_TOOLS_HEAD + listing
+                   + QWEN3_5_TOOLS_TAIL.replace("<tool_call>", _control("<tool_call>"))
+                   .replace("</tool_call>", _control("</tool_call>"))
+                   + end + "\n")
+    else:
+        opening = start + "system\n" + system + end + "\n"
+    parts = [opening]
+    for index, (role, content) in enumerate(rest):
+        if role == "tool_calls":
+            continue
+        if role == "user":
+            if effort == "low" and index == last_user:
+                content += "\n\n{reasoning effort: low}"
+            parts.append("%suser\n%s%s\n" % (start, content, end))
+            continue
+        if role == "tool":
+            if index == 0 or rest[index - 1][0] != "tool":
+                parts.append(start + "user\n")
+            parts.append("%s\n%s\n%s\n" % (
+                _control("<tool_response>"), content, _control("</tool_response>")))
+            if index + 1 == len(rest) or rest[index + 1][0] != "tool":
+                parts.append(end + "\n")
+            continue
+        if role != "assistant":
+            parts.append("%s%s\n%s%s\n" % (start, role, content, end))
+            continue
+        reasoning, marker, answer = content.rpartition("</think>")
+        if marker:
+            reasoning = reasoning.strip()
+            if reasoning.startswith("<think>"):
+                reasoning = reasoning[len("<think>"):].strip()
+            answer = answer.strip()
+            if reasoning and index >= last_user:
+                shown = "%s\n%s\n%s\n%s" % (
+                    _control("<think>"), reasoning, _control("</think>"), answer)
+            else:
+                shown = _control("<think>") + _control("</think>") + answer
+        else:
+            shown = _control("<think>") + _control("</think>") + content.strip()
+        encoded = rest[index + 1][1] if (index + 1 < len(rest)
+                                         and rest[index + 1][0] == "tool_calls") else None
+        parts.append(start + "assistant\n" + shown)
+        if encoded:
+            parts.append("\n" + _granite42_calls(encoded))
+        parts.append(end + "\n")
+    parts.append(start + "assistant\n" + _control("<think>") +
+                 ("\n" if thinking else _control("</think>")))
     return "".join(parts)
 
 
@@ -275,16 +354,18 @@ def _render_marked(model, messages, thinking=None, effort=None, tools=None):
         return "".join(parts)
 
     if style == "chatml_empty_system":
-        thinking = spec.get("thinking")
+        generation_thinking = bool(spec.get("thinking", False)) if thinking is None else thinking
         system, rest = _split_system(messages)
         start, end = _control("<|im_start|>"), _control("<|im_end|>")
         parts = ["%ssystem\n%s%s\n" % (start, system or "", end)]
         for role, content in rest:
-            if role == "assistant" and thinking:
+            if role == "assistant" and spec.get("thinking", False):
                 # Earlier replies carry no reasoning; the template marks that.
                 content = _control("<think>") + _control("</think>") + content
             parts.append("%s%s\n%s%s\n" % (start, role, content, end))
-        parts.append(start + "assistant\n" + (_control("<think>") + "\n" if thinking else ""))
+        parts.append(start + "assistant\n" + (
+            _control("<think>") + "\n" if generation_thinking
+            else _control("<think>") + _control("</think>")))
         return "".join(parts)
 
     if style == "deepseek":
@@ -385,9 +466,14 @@ def _render_marked(model, messages, thinking=None, effort=None, tools=None):
         return "".join(parts)
 
     if style == "qwen3_5":
+        if spec.get("granite_42"):
+            return _granite42_render(
+                messages, thinking=bool(spec.get("thinking", True)) if thinking is None else thinking,
+                effort=effort or "xhigh", tools=tools)
         return _render_qwen3_5(messages, thinking=bool(spec.get("thinking", True)) if thinking is None else thinking,
                                effort=effort or "xhigh", effort_line=spec.get("reasoning_effort", True),
-                               preserve_thinking=spec.get("preserve_thinking", True), tools=tools)
+                               preserve_thinking=spec.get("preserve_thinking", True),
+                               tools=tools)
 
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,
@@ -462,7 +548,7 @@ def render_segments(model, messages, thinking=None, effort=None, tools=None):
     return _segments(rendered, [("control", "<|endoftext|>")] if spec["style"] == "rwkv" else ())
 
 
-def continuation_segments(model, text, thinking=None):
+def continuation_segments(model, text, thinking=None, effort=None):
     """A new user turn for a live session of a template whose frontend cannot continue it, or None.
 
     The session's history ends with the reply as the model wrote it, without the end-of-turn token the
@@ -474,6 +560,11 @@ def continuation_segments(model, text, thinking=None):
         return None
     thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
+    if spec.get("granite_42"):
+        content = _plain(text, True) + ("\n\n{reasoning effort: low}" if effort == "low" else "")
+        return _segments("%s\n%suser\n%s%s\n%sassistant\n%s%s" % (
+            end, start, content, end, start, _control("<think>"),
+            "\n" if thinking else _control("</think>")))
     return _segments("%s\n%suser\n%s%s\n%sassistant\n%s%s" % (
         end, start, _plain(text, True).strip(), end, start, _control("<think>"),
         "\n" if thinking else "\n\n" + _control("</think>") + "\n\n"))
@@ -490,6 +581,12 @@ def tool_response_segments(model, texts, thinking=None):
         return None
     thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
+    if spec.get("granite_42"):
+        results = "".join("\n%s\n%s\n%s\n" % (
+            _control("<tool_response>"), _plain(text), _control("</tool_response>")) for text in texts)
+        return _segments("%s\n%suser%s%s\n%sassistant\n%s%s" % (
+            end, start, results, end, start, _control("<think>"),
+            "\n" if thinking else _control("</think>")))
     results = "".join("\n%s\n%s\n%s" % (_control("<tool_response>"), _plain(text).strip(),
                                           _control("</tool_response>")) for text in texts)
     return _segments("%s\n%suser%s%s\n%sassistant\n%s%s" % (
@@ -504,7 +601,8 @@ CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
 # Styles that render every message from its role and text alone, with no hidden state of the
 # model (reasoning it left out, a state checkpoint). A conversation in one of them can be replayed
 # into another model of one, which is what a model switch needs.
-COMPACTION_STYLES = ("chatml", "chatml_no_system", "granite_h", "devstral", "qwen3_5")
+COMPACTION_STYLES = ("chatml", "chatml_no_system", "chatml_empty_system", "granite_h",
+                     "devstral", "qwen3_5")
 # Mamba-Codestral and RWKV-7 keep a fixed-size state that already covers their whole history, so they
 # never compact a live session; but a conversation can still be moved into or out of them (replayed, or
 # seeded from a summary and the messages that match the question: the `transfer` option).
@@ -521,5 +619,5 @@ def capabilities(template):
         "history_memory": template == "granite-4.0-h-small" or style == "qwen3_5",
         "compaction": style in COMPACTION_STYLES,
         "reasoning_control": style == "qwen3_5",
-        "vision": style == "qwen3_5",
+        "vision": bool(CATALOG.get(template, {}).get("vision", style == "qwen3_5")),
     }
