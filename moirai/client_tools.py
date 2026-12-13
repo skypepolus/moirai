@@ -28,7 +28,7 @@ MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_BYTES = 32 * 1024
 MAX_EDIT_BYTES = 2 * 1024 * 1024
 DEFAULT_TIMEOUT = 60
-MAX_TIMEOUT = 600
+MAX_TIMEOUT = 1800
 SKIPPED_DIRECTORIES = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
                        ".pytest_cache", "build", "dist"}
 
@@ -232,7 +232,7 @@ class Workspace:
             raise ToolError("command must be a non-empty string")
         if suspend is not None and not isinstance(suspend, bool):
             raise ToolError("suspend must be true or false")    # what it asks for is the client's to do, before this
-        seconds = min(_bound(timeout, DEFAULT_TIMEOUT, "timeout"), MAX_TIMEOUT)
+        seconds = command_timeout(timeout)
         process = subprocess.Popen(command, shell=True, cwd=self.root, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -298,6 +298,13 @@ def _bound(value, default, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ToolError("%s must be a positive integer" % name)
     return value
+
+
+def command_timeout(value):
+    seconds = _bound(value, DEFAULT_TIMEOUT, "timeout")
+    if seconds > MAX_TIMEOUT:
+        raise ToolError("timeout must be an integer from 1 to %d" % MAX_TIMEOUT)
+    return seconds
 
 
 def _clipped(text, limit=MAX_OUTPUT_BYTES):

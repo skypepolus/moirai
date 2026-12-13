@@ -131,6 +131,20 @@ class CChatTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("positive integer", bad.stderr)
 
+    def test_tool_round_default_is_256_in_both_clients(self):
+        from moirai.chat import Chat, MAX_ROUNDS
+        self.assertEqual(MAX_ROUNDS, 256)
+        self.assertEqual(Chat(object()).tool_rounds, 256)
+        python = subprocess.run(
+            [__import__("sys").executable, "-m", "moirai.chat", "--help"],
+            capture_output=True, text=True, cwd=ROOT, timeout=30)
+        c = subprocess.run(
+            [str(ROOT / "build" / "moirai-chat"), "--help"],
+            capture_output=True, text=True, cwd=ROOT, timeout=30)
+        self.assertIn("default: 256", " ".join(python.stdout.split()))
+        self.assertEqual(c.returncode, 0, c.stderr)
+        self.assertIn("default: 256", " ".join(c.stderr.split()))
+
     def test_tool_round_limit_stops_at_the_overridden_value(self):
         call = ("<function=read_file>\n<parameter=path>\nnote.txt\n"
                 "</parameter>\n</function>")
@@ -306,6 +320,32 @@ class CChatTests(unittest.TestCase):
                         scenario(fixture, Path(workspace))
                 finally:
                     fixture.close()
+
+    def test_run_command_timeout_limit_is_thirty_minutes_in_both_clients(self):
+        for timeout, expected in ((1800, "exit code 0"), (1801, "1 to 1800")):
+            call = ("<function=run_command>\n<parameter=command>"
+                    "true\n</parameter>\n<parameter=timeout>\n%s\n"
+                    "</parameter>\n</function>" % timeout)
+            fixture = GatewayFixture("c", {
+                "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call])
+            })
+            try:
+                with tempfile.TemporaryDirectory() as workspace:
+                    clients = {
+                        "python": [__import__("sys").executable, "-m", "moirai.chat"],
+                        "c": [str(ROOT / "build" / "moirai-chat")],
+                    }
+                    for name, command in clients.items():
+                        with self.subTest(client=name, timeout=timeout):
+                            done = subprocess.run(
+                                command + ["--socket", fixture.socket, "--model", "qwen",
+                                           "--workspace", workspace, "--yes"],
+                                input="run it\n/quit\n", capture_output=True,
+                                text=True, cwd=ROOT, timeout=60)
+                            self.assertEqual(done.returncode, 0, done.stderr)
+                            self.assertIn(expected, done.stdout)
+            finally:
+                fixture.close()
 
     def test_edit_refuses_a_final_symlink_outside_workspace(self):
         call = ("<function=edit_file>\n<parameter=path>\nlinked.txt\n</parameter>\n"

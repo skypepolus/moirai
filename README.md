@@ -326,7 +326,7 @@ Each message is sent as the one new user message of a managed conversation, so t
 compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
 model's reasoning in gray, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
 happen. `--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
-is 40. Before an approved `run_command` executes and immediately after it exits (or times out), the client prints and
+is 256. Before an approved `run_command` executes and immediately after it exits (or times out), the client prints and
 flushes `[run_command] start` / `[run_command] end`. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
 and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
 events. The socket's permissions are its access control; neither client has HTTP mode.
@@ -344,7 +344,7 @@ own tools on another machine.
 | `read_file` | a file, whole or by line range (a long one in parts) | no |
 | `search` | a regular expression in the text files, or the files that match a glob (`.git`, `node_modules`, ... skipped) | no |
 | `edit_file` | replaces one exact piece of text (it must occur once), or creates a file | yes, with the diff |
-| `run_command` | a shell command in `DIR`, with a timeout (60 s, at most 600) and capped output; `suspend: true` asks for the model to be stopped meanwhile (below) | yes |
+| `run_command` | a shell command in `DIR`, with a timeout (60 s, at most 1,800) and capped output; `suspend: true` asks for the model to be stopped meanwhile (below) | yes |
 | `memory_status` | the free memory of the machine **the model runs on** (the gateway's), as a percentage and a level | no |
 
 Files must lie inside `DIR`; the C client uses descriptor-relative checks and does not follow symlink path components.
@@ -354,7 +354,7 @@ of the session in terminal approval mode. `--yes` approves terminal-mode request
 without a terminal, terminal-mode edits and commands are refused. At the prompt for a command you can also answer `s` to approve it and have
 the gateway stop the model while it runs (see below), whether or not the model asked, and whatever the memory and the
 command's length: it is your choice. (`--yes` and "always" do not ask.) `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
-loop stops after 40 rounds for one message; `/tools` shows the workspace and what is allowed.
+loop stops after 256 rounds for one message; `/tools` shows the workspace and what is allowed.
 
 **Approvals from the dashboard.** `--approvals gateway` (or `both`) sends the question whether an edit or a command may
 run to the gateway, where the dashboard (Tools tab of the window, `v` in the terminal, or

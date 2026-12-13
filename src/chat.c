@@ -35,8 +35,8 @@ extern char **environ;
 #define MAX_OUTPUT_BYTES (32u << 10)
 #define MAX_EDIT_BYTES (2u << 20)
 #define DEFAULT_TIMEOUT 60
-#define MAX_TIMEOUT 600
-#define DEFAULT_TOOL_ROUNDS 40
+#define MAX_TIMEOUT 1800
+#define DEFAULT_TOOL_ROUNDS 256
 
 typedef struct {
     char socket_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
@@ -84,7 +84,7 @@ static void usage(const char* program) {
             "usage: %s [--home ABSOLUTE_PATH | --socket PATH] [--model ID] [--resume ID | --last] [--list]\n"
             "          [--keep] [--effort low|medium|xhigh] [--no-think]\n"
             "          [--hide-reasoning] [--no-events]\n"
-            "          [--tool-rounds N]\n"
+            "          [--tool-rounds N (default: 256)]\n"
             "          [--workspace DIR] [--read-only] [--yes]\n"
             "          [--approvals terminal|gateway|both] [--suspend auto|ask|never]\n", program);
 }
@@ -245,7 +245,7 @@ static const char* tool_schema(const char* name) {
     if (!strcmp(name, "edit_file"))
         return "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact text in a workspace file, or create one with empty old_text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}";
     if (!strcmp(name, "run_command"))
-        return "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a shell command in the workspace and return its exit code and bounded output.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"},\"suspend\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}}";
+        return "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a shell command in the workspace and return its exit code and bounded output.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"description\":\"seconds to wait (default 60, at most 1800)\"},\"suspend\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}}";
     if (!strcmp(name, "memory_status"))
         return "{\"type\":\"function\",\"function\":{\"name\":\"memory_status\",\"description\":\"The free memory and pressure level on the gateway machine.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     return NULL;
@@ -658,7 +658,7 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
     const JVal* timeout_value = json_get(arguments, "timeout");
     if (timeout_value &&
         bounded_integer(timeout_value, DEFAULT_TIMEOUT, MAX_TIMEOUT, &timeout)) {
-        buf_puts(error, "timeout must be an integer from 1 to 600");
+        buf_printf(error, "timeout must be an integer from 1 to %d", MAX_TIMEOUT);
         return NULL;
     }
     int descriptors[2];
@@ -1016,6 +1016,12 @@ static char* call_tool(Chat* chat, const ToolCall* call) {
             if (!known) buf_printf(&error, "unknown argument %s", arguments->keys[i]);
         }
         if (error.n) goto done;
+        int timeout = DEFAULT_TIMEOUT;
+        if (bounded_integer(json_get(arguments, "timeout"),
+                            DEFAULT_TIMEOUT, MAX_TIMEOUT, &timeout)) {
+            buf_printf(&error, "timeout must be an integer from 1 to %d", MAX_TIMEOUT);
+            goto done;
+        }
         char* summary = approval_summary(call->name, arguments);
         int decision = chat->approvals == 1 || chat->approvals == 2 ?
                        gateway_approval(chat, call->name, summary, NULL,

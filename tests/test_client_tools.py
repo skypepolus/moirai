@@ -88,6 +88,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.call("run_command", {"command": "pwd; echo err >&2; exit 3"}),
                          "exit code 3\n%s\nerr\n" % self.root)
         self.assertIn("timed out after 1 s", self.workspace.call("run_command", {"command": "sleep 30", "timeout": 1}))
+        self.assertIn("exit code 0", self.workspace.call(
+            "run_command", {"command": "true", "timeout": 1800}))
+        self.assertIn("1 to 1800", self.workspace.call(
+            "run_command", {"command": "true", "timeout": 1801}))
+        definition = next(tool["function"] for tool in self.workspace.tools()
+                          if tool["function"]["name"] == "run_command")
+        self.assertIn("at most 1800", definition["parameters"]["properties"]["timeout"]["description"])
 
     def test_a_command_with_a_lot_of_output_is_clipped(self):
         result = self.workspace.call("run_command", {"command": "head -c 200000 /dev/zero | tr '\\0' x"})

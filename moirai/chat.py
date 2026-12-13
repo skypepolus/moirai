@@ -31,7 +31,7 @@ from .native_client import GatewayError, NativeClient
 from .native_wire import default_socket
 
 MAX_FILE_BYTES = 256 * 1024
-MAX_ROUNDS = 40    # calls of the model's tools in answer to one message
+MAX_ROUNDS = 256    # calls of the model's tools in answer to one message
 THINK_END = "</think>"
 HELP = """Commands:
   /list [N]         the newest conversations
@@ -323,6 +323,12 @@ class Chat:
         if arguments is None:
             self.say("  [%s: the arguments are not a JSON object]" % name, style="warn")
             return "error: the arguments are not a JSON object"
+        if name == "run_command":
+            try:
+                client_tools.command_timeout(arguments.get("timeout"))
+            except client_tools.ToolError as error:
+                self.say("  [run_command: %s]" % error, style="warn")
+                return "error: %s" % error
         summary, detail = self.workspace.describe(name, arguments)
         self.say("  [%s]" % _printable(summary if self.workspace.needs_approval(name)
                                        else "%s %s" % (name, _printable(json.dumps(arguments))[:200])), style="tool")
