@@ -116,6 +116,30 @@ static int argument_kind(const JVal* value) {
     }
 }
 
+static int boolean_word(const char* text, size_t n, int* value) {
+    while (n && isspace((unsigned char)*text)) {
+        text++;
+        n--;
+    }
+    while (n && isspace((unsigned char)text[n - 1])) n--;
+    if (n == 4 && (text[0] == 't' || text[0] == 'T') &&
+        (text[1] == 'r' || text[1] == 'R') &&
+        (text[2] == 'u' || text[2] == 'U') &&
+        (text[3] == 'e' || text[3] == 'E')) {
+        *value = 1;
+        return 1;
+    }
+    if (n == 5 && (text[0] == 'f' || text[0] == 'F') &&
+        (text[1] == 'a' || text[1] == 'A') &&
+        (text[2] == 'l' || text[2] == 'L') &&
+        (text[3] == 's' || text[3] == 'S') &&
+        (text[4] == 'e' || text[4] == 'E')) {
+        *value = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* Appends the parameter's value to `out` as JSON; 0 when it does not fit the schema. */
 static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema) {
     int kinds = 0, names = 0, only_string = 0;
@@ -141,6 +165,11 @@ static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema
         json_put_string(out, text, n);
         return 1;
     }
+    int boolean = 0;
+    if ((kinds & K_BOOL) && boolean_word(text, n, &boolean)) {
+        buf_puts(out, boolean ? "true" : "false");
+        return 1;
+    }
     const char* start = text;
     size_t length = n;
     trim(&start, &length);
@@ -152,8 +181,12 @@ static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema
             json_put_value_spaced(out, value);
             fits = 1;
         } else if (value->type == J_STR && !(kinds & K_STRING)) {
+            if ((kinds & K_BOOL) && boolean_word(value->str, value->len, &boolean)) {
+                buf_puts(out, boolean ? "true" : "false");
+                fits = 1;
+            }
             JVal* unquoted = json_parse(value->str, value->len);
-            if (unquoted && !has_duplicate_keys(unquoted) && (argument_kind(unquoted) & kinds)) {
+            if (!fits && unquoted && !has_duplicate_keys(unquoted) && (argument_kind(unquoted) & kinds)) {
                 json_put_value_spaced(out, unquoted);
                 fits = 1;
             }

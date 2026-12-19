@@ -56,6 +56,16 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(self.parse(events), [("local/sum", {
             "values": [1, 2], "n": 3, "flag": True})])
 
+    def test_boolean_parameter_words_are_case_insensitive(self):
+        for spelling, expected in (("true", True), ("True", True), ("TRUE", True),
+                                   ("false", False), ("False", False), ("FALSE", False),
+                                   ('"False"', False)):
+            with self.subTest(spelling=spelling):
+                events = call("local/sum", parameter("flag", spelling))
+                self.assertEqual(self.parse(events), [("local/sum", {"flag": expected})])
+        with self.assertRaises(ValueError):
+            self.parse(call("local/sum", parameter("flag", "yes")))
+
     def test_several_calls_keep_their_order_and_text_before_the_first_is_ignored(self):
         events = [("text", "I will look."), *call("local/echo", parameter("text", "a")),
                   *call("local/none"), ("text", "\n")]
@@ -230,10 +240,14 @@ class RoundTripTests(unittest.TestCase):
                 self.assertEqual(outcome["calls"], "")
 
     def test_parameters_take_the_types_of_their_schema(self):
-        call = ("<function=local/typed>\n<parameter=count>\n3\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n"
-                "<parameter=items>\n[\"a\", \"b\"]\n</parameter>\n<parameter=note>\n7\n</parameter>\n</function>")
-        outcome = self.run_model([call])
-        self.assertEqual(outcome["calls"], "int True ['a', 'b'] '7'\n")
+        for spelling in ("true", "True", "TRUE"):
+            with self.subTest(spelling=spelling):
+                call = ("<function=local/typed>\n<parameter=count>\n3\n</parameter>\n"
+                        "<parameter=flag>\n%s\n</parameter>\n" % spelling +
+                        "<parameter=items>\n[\"a\", \"b\"]\n</parameter>\n"
+                        "<parameter=note>\n7\n</parameter>\n</function>")
+                outcome = self.run_model([call])
+                self.assertEqual(outcome["calls"], "int True ['a', 'b'] '7'\n")
 
     def test_a_streamed_answer_is_the_one_that_is_not(self):
         calls = ["<function=local/echo>\n<parameter=text>\nhello\n</parameter>\n</function>"]
@@ -605,6 +619,26 @@ class ClientToolTests(unittest.TestCase):
                     expected = "a tool call parameter 'days' does not fit its schema"
                 self.assertEqual(reply["body"]["error"]["message"], "invalid client tool request: " + expected)
 
+    def test_run_command_boolean_accepts_model_case_variants(self):
+        tools = [{"type": "function", "function": {
+            "name": "run_command", "description": "Run a command",
+            "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"},
+                "suspend": {"type": "boolean"}}, "required": ["command"]}}}]
+        call = ("<function=run_command>\n<parameter=command>\necho Hello World\n</parameter>\n"
+                "<parameter=suspend>\nFalse\n</parameter>\n</function>")
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([call])})
+                try:
+                    reply = fixture.run({"model": "qwen", "tools": tools, "moirai_session_id": "new",
+                                         "messages": [{"role": "user", "content": "say hello"}]})
+                    self.assertEqual(reply["status"], 200, reply)
+                    arguments = reply["body"]["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+                    self.assertEqual(json.loads(arguments), {"command": "echo Hello World", "suspend": False})
+                finally:
+                    fixture.close()
+
     def managed(self, session=None, tools=None):
         """A managed request: the user's message to a new conversation, or (with `session`) the results of the calls."""
         def step(replies):
@@ -649,28 +683,63 @@ class ClientToolTests(unittest.TestCase):
         self.assertEqual(outcome["last_frames"].count(b"# Tools"), 1)
         self.assertIn(b"get_time", outcome["last_frames"])
 
-    def test_a_released_conversation_that_ends_in_calls_goes_on_from_its_record(self):
+    def test_tool_schema_fingerprints_match_between_gateways(self):
+        tools = [{"type": "function", "function": {
+            "name": "inspect", "description": "Café\tread\nit",
+            "parameters": {"type": "object", "properties": {
+                "threshold": {"type": "number", "default": 1.25},
+                "label": {"type": "string", "default": "\b"}}}}}]
+        fingerprints = []
+        for implementation in self.MANAGED:
+            fixture = GatewayFixture(implementation)
+            try:
+                reply = fixture.run({"model": "qwen", "tools": tools, "moirai_session_id": "new",
+                                     "messages": [{"role": "user", "content": "hello"}]})
+                self.assertEqual(reply["status"], 200, reply)
+                session = reply["body"]["moirai_session_id"]
+                fixture.release(session)
+                record = json.loads((fixture.root / "ownership" / session /
+                                     "conversation.json").read_text())
+                fingerprints.append(record["links"][-1]["tools_key"])
+            finally:
+                fixture.close()
+        self.assertRegex(fingerprints[0], r"^[0-9a-f]{64}$")
+        self.assertEqual(fingerprints[1], fingerprints[0])
+
+    def test_a_released_conversation_that_ends_in_calls_resumes_its_engine_session(self):
         results = []
+        tool_keys = []
         for implementation in self.MANAGED:
             fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL])})
             try:
                 first = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": "new",
                                      "messages": [{"role": "user", "content": "weather?"}]})
                 session = first["body"]["moirai_session_id"]
+                record_path = fixture.root / "ownership" / session / "conversation.json"
+                link = json.loads(record_path.read_text())["links"][-1]
+                engine = link["id"]
+                tool_keys.append(link["tools_key"])
+                self.assertRegex(link["tools_key"], r"^[0-9a-f]{64}$")
                 fixture.release(session)
                 call = first["body"]["choices"][0]["message"]["tool_calls"][0]
                 second = fixture.run({"model": "qwen", "tools": self.TOOLS, "moirai_session_id": session,
                                       "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}]})
                 self.assertEqual(second["status"], 200, second)
+                resumed_link = json.loads(record_path.read_text())["links"][-1]
+                self.assertEqual(resumed_link["id"], engine)
+                self.assertEqual(resumed_link["tools_key"], tool_keys[-1])
+                state = fixture.state()
+                self.assertEqual(len(state), 1)
+                self.assertEqual(bytes.fromhex(state[0]["input_frames"]).count(b"# Tools"), 1)
                 results.append(second["body"]["choices"][0]["message"]["content"])
             finally:
                 fixture.close()
         for answer in results:
-            # Rendered whole into a new engine session: the question, the call in the model's format, the result.
-            self.assertIn("weather?", answer)
-            self.assertIn("<function=get_weather>", answer)
+            self.assertNotIn("weather?", answer)
+            self.assertNotIn("<function=get_weather>", answer)
             self.assertIn("<tool_response>\nSunny", answer)
         self.assertEqual(results[-1], results[0])
+        self.assertEqual(tool_keys[-1], tool_keys[0])
 
     def idle_fixture(self, implementation, pressure):
         return GatewayFixture(implementation, {

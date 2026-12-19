@@ -75,7 +75,8 @@ SCHEMAS = {
                         "and starts it again afterwards, which frees the model's memory for the command. Only for a "
                         "command that runs for minutes (a full build, a big test suite, a benchmark) and only when "
                         "memory_status shows that memory is low: restarting the model takes a while, so never for a "
-                        "short command. The client may decline; the result says so."}},
+                        "short command. Use JSON true or false, or omit this parameter. The client may decline; "
+                        "the result says so."}},
             "required": ["command"]}},
     "memory_status": {
         "description": "The free memory of the machine the model itself runs on (not the one the commands run on), "

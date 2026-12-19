@@ -271,11 +271,24 @@ def _qwen_argument(text, schema):
     kinds = [kinds] if isinstance(kinds, str) else [kind for kind in kinds or () if isinstance(kind, str)]
     if not kinds or kinds == ["string"]:
         return text
+
+    def boolean_word(value):
+        if "boolean" not in kinds or not isinstance(value, str):
+            return None
+        word = value.strip().casefold()
+        return True if word == "true" else False if word == "false" else None
+
+    boolean = boolean_word(text)
+    if boolean is not None:
+        return boolean
     try:
         value = _strict_json(text.strip())
         if any(kind in kinds for kind in _json_kinds(value)):
             return value
         if isinstance(value, str) and "string" not in kinds:
+            boolean = boolean_word(value)
+            if boolean is not None:
+                return boolean
             unquoted = _strict_json(value.strip())
             if any(kind in kinds for kind in _json_kinds(unquoted)):
                 return unquoted
