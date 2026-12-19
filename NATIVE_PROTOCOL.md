@@ -229,8 +229,10 @@ one terminal frame, `end` or `error`.
 | `end` | `finish`, `conversation`?, `messages`? | terminal |
 | `error` | `error` | terminal, section 5 |
 
-`finish` is `stop` (the model ended its reply), `length` (the context ended it: today `ETB`) or `tool_calls` (the reply
-ends in the calls above, which the client runs; its next turn is their results). A reply that ends with the engine's `CAN`
+`finish` is `stop` (the model ended its reply), `length` (the engine cut it short: at its generation ceiling, 8,192
+tokens unless its `MOIRAE_QWEN_MAX_GEN_TOKENS` says otherwise, or at a full context or history; today `ETB`) or
+`tool_calls` (the reply ends in the calls above, which the client runs; its next turn is their results). A reply that
+ends with the engine's `CAN`
 is an `error` with `engine_failed`, not an `end`. For a managed turn `end` also gives `conversation` and `messages`, the
 number of canonical messages the conversation holds now, which is what `expect_messages` of the next turn compares with.
 (The gateway counts its canonical form, in which an assistant message that called tools is two records; a client cannot

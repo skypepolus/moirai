@@ -309,6 +309,7 @@ moirai-chat --home /tmp/my-test-home --list                          # use /tmp/
 moirai-chat --list                                                   # the newest conversations
 moirai-chat --last                                                   # go on with the newest
 moirai-chat --resume 09B4                                            # or one, by a prefix of its ID
+moirai-chat --resume 09B4 --no-workspace                             # do not restore the one it remembers
 ```
 
 The installed C client supports model listing/selection, list/resume/last/history, streamed turns, reasoning, titles,
@@ -326,11 +327,24 @@ Each message is sent as the one new user message of a managed conversation, so t
 compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
 model's reasoning in gray, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
 happen. `--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
-is 256. Before an approved `run_command` executes and immediately after it exits (or times out), the client prints and
-flushes `[run_command] start` / `[run_command] end`. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
+is 256. Before an approved `run_command` executes, the client prints and flushes `[run_command] start`; the call and
+its result are then shown; and immediately after it exits (or times out) the client prints and flushes
+`[run_command] end`, so the result always sits between the two boundaries. A command that is refused or fails before
+it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
 and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
 events. The socket's permissions are its access control; neither client has HTTP mode.
 `tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.
+
+**A reply that stops in the middle.** An engine ends a reply at its generation ceiling: 8,192 generated tokens, unless
+`MOIRAE_QWEN_MAX_GEN_TOKENS` says otherwise in the backend's environment, which it inherits from the gateway (and the
+gateway from what started it; `moirai-chat`'s own environment is not read for it). A Qwen3.8 reply's reasoning counts
+toward the ceiling. The gateway reports such a reply with `finish: length`, but neither client shows that yet: the
+text stops and the prompt returns. A conversation started without `--effort` has Qwen3.8's `xhigh`, and its reasoning
+about a coding task can take the whole ceiling (seen live: three replies of 8,192 tokens that were reasoning from
+beginning to end, with no answer and no tool call). The next message does not continue the reply that was cut: it
+opens a new one, which reasons again. Until the clients say so and a reply can be continued, start the chat with
+`--effort low` (or `--no-think`), raise the ceiling where the gateway is started, or tell the model to stop planning
+and act.
 
 **Tools for coding (Qwen, Granite-H and RWKV-7 models).** `--workspace DIR` gives the model five tools that run on the client's machine, in
 `DIR`, and not on the gateway (the gateway receives only the tool results the
@@ -355,6 +369,23 @@ without a terminal, terminal-mode edits and commands are refused. At the prompt 
 the gateway stop the model while it runs (see below), whether or not the model asked, and whatever the memory and the
 command's length: it is your choice. (`--yes` and "always" do not ask.) `--read-only` offers only `read_file`, `search` and `memory_status`. The model's tool
 loop stops after 256 rounds for one message; `/tools` shows the workspace and what is allowed.
+
+The client remembers a workspace after it learns the conversation ID. The preference is local to the client, in
+`$MOIRAI_PATH/chat/workspaces/<conversation-id>.json` (`--home PATH` uses `PATH/.moirai`; otherwise
+`$MOIRAI_PATH`, else `~/.moirai`), not in the conversation or a prompt. It holds the resolved directory and whether
+the tools are read-only in a mode-0600 file below a mode-0700 directory. `--resume`, `--last` and `/resume ID` restore
+the workspace and change the client's own current directory to it; relative `/file` paths in the Python client and
+every client tool then resolve there. A missing or invalid saved directory is reported, the resume goes on without
+tools, and the preference remains available for `--no-workspace` to clear. A `--workspace DIR` on the resume command
+overrides and replaces the saved preference; `--no-workspace` deletes it for that conversation. `--read-only` restores
+a remembered workspace but restricts its tools and remembers the restriction. This changes the directory of the
+`moirai-chat` process, not the shell that launched it; when the client exits, the parent shell is unchanged.
+
+For managed conversations the engine-session link also holds a SHA-256 of the exact client tool schemas, in a form
+that is identical in the C and Python gateways. A restore with the same tools, including the same read-only choice,
+starts Qwen or the other checkpoint-capable hybrid engine against the old engine-session directory, so it does not
+render the tool list or history again. Changing the tools gives a new session and a replay; moving the workspace path
+does not, because a directory is not a tool schema.
 
 **Approvals from the dashboard.** `--approvals gateway` (or `both`) sends the question whether an edit or a command may
 run to the gateway, where the dashboard (Tools tab of the window, `v` in the terminal, or
@@ -767,9 +798,10 @@ the tools on their own machine while the gateway keeps the conversation. The req
 `tools`, and either one new user message or the `tool` results of all the calls of the last reply (nothing else); the
 reply holds the calls as above, with `moirai_session_id`. The record holds the turn as `user`, `assistant` (the words),
 `tool_calls` (JSON `[{"name","arguments"}]`), one `tool` per result and the `assistant` answer, which the model's template
-renders again on a replay, a switch of model or a resume. The engine session is reused while the tools stay the same;
-other tools, or a first request after the conversation was released, render the whole record into a new session. The
-client's tools win over the server's own MCP tools and history search in that conversation.
+renders again on a replay or a switch of model. The engine-session link records a canonical hash of the tool schemas.
+The engine session is therefore reused after release while the same tools come back; other tools render the whole
+record into a new session. The client's tools win over the server's own MCP tools and history search in that
+conversation.
 
 Granite-H and RWKV-7 have no template of their own for tools: the first turn of a conversation lists them in a tools
 turn (as for the stateless requests above), and they make one call per reply. A managed conversation keeps the same
@@ -1357,6 +1389,9 @@ a longer conversation needs `transfer`.
   messages are accepted only for Granite-H and Qwen client-owned tool continuation; the
   Python gateway rejects unsupported message content instead of silently
   dropping it.
+- A reply is as long as the engine lets it be. The native `turn` has no token limit and the proxy does not apply an
+  OpenAI request's `max_tokens` or `max_completion_tokens`; the engine's own ceiling (8,192 generated tokens by
+  default, reasoning included) ends a reply with `finish: length` (see "A reply that stops in the middle").
 - Non-ChatML catalog renderers currently send literal template markers as text, not protocol control tokens; their live compatibility is not established.
 - Continue CLI 1.5.47 has completed live, read-only workspace-tool round trips
   with Granite-H and Qwen3.8-27B Q4_K_M; the RWKV-7 FP16 `Read` fixture passed
