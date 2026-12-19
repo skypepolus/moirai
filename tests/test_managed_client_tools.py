@@ -77,17 +77,20 @@ class ManagedClientToolTests(unittest.TestCase):
             self.assertIn("one new user message", refused["body"]["error"]["message"])
         self.each(scenario)
 
-    def test_a_released_conversation_is_written_again_into_a_new_engine_session(self):
+    def test_a_released_conversation_resumes_its_engine_session(self):
         def scenario(fixture, model):
             session, call = self.first(fixture, model)
+            record_path = fixture.root / "ownership" / session / "conversation.json"
+            engine = json.loads(record_path.read_text())["links"][-1]["id"]
             fixture.release(session)
             answer = self.results(fixture, model, session, call)
             self.assertEqual(answer["status"], 200, answer)
             text = answer["body"]["choices"][0]["message"]["content"]
-            self.assertIn("read it", text)    # the question, the call and the result, as the model reads them
-            self.assertIn("README.md" if model == "rwkv" else "read_file", text)
             self.assertIn("# The README", text)
             self.assertEqual(self.roles(fixture, session), ["user", "assistant", "tool_calls", "tool", "assistant"])
+            self.assertEqual(json.loads(record_path.read_text())["links"][-1]["id"], engine)
+            [frames] = self.frames(fixture)
+            self.assertEqual(frames.count(INTRO), 1)
         self.each(scenario)
 
     def test_other_tools_start_the_conversation_over_in_a_new_session(self):
@@ -128,7 +131,7 @@ class ManagedClientToolTests(unittest.TestCase):
 
 
     def test_both_gateways_send_the_engine_the_same(self):
-        """The live turns, and the conversation written again after a release, byte for byte."""
+        """The live turns, and the continuation after a release, byte for byte."""
         if set(IMPLEMENTATIONS) != {"python", "c"}:
             self.skipTest("needs both gateways")
         for model in MODELS:
@@ -138,7 +141,7 @@ class ManagedClientToolTests(unittest.TestCase):
                     fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_CLIENT_TOOL": "1"})
                     try:
                         session, call = self.first(fixture, model)
-                        if release:    # a new engine session reads the record
+                        if release:
                             fixture.release(session)
                         answer = self.results(fixture, model, session, call)
                         text = answer["body"]["choices"][0]["message"]["content"].replace(call["id"], "<call>")
@@ -200,10 +203,13 @@ class ManagedClientToolTests(unittest.TestCase):
                                                               "MOIRAI_DEFAULT_SYSTEM_FILE": str(prompt)})
                     try:
                         session, call = self.first(fixture, model)
-                        fixture.release(session)    # written again, whole
+                        [initial] = self.frames(fixture)
+                        text = initial.decode("utf-8", "replace")
+                        self.assertLess(text.index("Answer in French."),
+                                        text.index("You may call only the listed tools"))
+                        fixture.release(session)
                         answer = self.results(fixture, model, session, call)
-                        text = answer["body"]["choices"][0]["message"]["content"]
-                        self.assertLess(text.index("Answer in French."), text.index("You may call only the listed tools"))
+                        self.assertEqual(answer["status"], 200, answer)
                         outcomes.append([frame.replace(call["id"].encode(), b"<call>") for frame in self.frames(fixture)])
                     finally:
                         fixture.close()

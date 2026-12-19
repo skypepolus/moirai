@@ -669,7 +669,8 @@ static void identity_json(const Model* model, Buf* out) {
 }
 
 static int persist_engine_link(const Model* model, const char* engine_id,
-                               int turns, int active, int seeded) {
+                               int turns, int active, int seeded,
+                               const char* tools_key) {
     char path[1024], temp[1024];
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              coord.ownership_root, coord.managed_id);
@@ -716,6 +717,9 @@ static int persist_engine_link(const Model* model, const char* engine_id,
     } else {
         buf_puts(&updated, "null,\"digest\":null");
     }
+    buf_puts(&updated, ",\"tools_key\":");
+    if (tools_key) json_put_str(&updated, tools_key);
+    else buf_puts(&updated, "null");
     buf_puts(&updated, "}]}");
     snprintf(temp, sizeof temp, "%s.tmp", path);
     FILE* target = fopen(temp, "w");
@@ -774,13 +778,15 @@ static int release_conversation(const char* session_id) {
         if (active_name && !strcmp(coord.models[i].name, active_name)) active_model = &coord.models[i];
     if (coord.engine_id[0] && active_model) {
         int seeded = coord_engine_seeded(&coord);
-        persist_engine_link(active_model, coord.engine_id, seeded ? 1 : 0, 0, seeded);
+        char* tools_key = coord_current_tools_key(&coord);
+        persist_engine_link(active_model, coord.engine_id, seeded ? 1 : 0, 0, seeded, tools_key);
+        free(tools_key);
     }
     return coord_release(&coord, session_id);
 }
 
 static int matching_engine(const Model* model, const char* conversation_id,
-                           char* engine_id, size_t id_len) {
+                           const char* tools_key, char* engine_id, size_t id_len) {
     char path[1024];
     snprintf(path, sizeof path, "%s/%s/conversation.json",
              coord.ownership_root, conversation_id);
@@ -828,6 +834,7 @@ static int matching_engine(const Model* model, const char* conversation_id,
         const JVal* identity = json_get(link, "identity");
         const char* link_id = json_str(json_get(link, "id"));
         const char* link_digest = json_str(json_get(link, "digest"));
+        const char* link_tools = json_str(json_get(link, "tools_key"));
         const JVal* revision = json_get(link, "revision");
         Buf actual_identity = {0};
         json_put_canonical(&actual_identity, identity);
@@ -838,17 +845,22 @@ static int matching_engine(const Model* model, const char* conversation_id,
             !memcmp(actual_identity.p, expected_identity.p,
                     expected_identity.n) &&
             strnlen(link_digest, 65) == 64 &&
-            !memcmp(link_digest, digest, 64)) {
+            !memcmp(link_digest, digest, 64) &&
+            ((!tools_key && !link_tools) ||
+             (tools_key && link_tools && !strcmp(tools_key, link_tools)))) {
             snprintf(engine_id, id_len, "%s", link_id);
             found = 1;
         }
         if (!found && getenv("MOIRAI_DEBUG_RESUME"))
-            fprintf(stderr, "moirai: resume %s: link %s revision %s%.0f (record has %zu) identity %s digest %s\n",
+            fprintf(stderr, "moirai: resume %s: link %s revision %s%.0f (record has %zu) "
+                            "identity %s digest %s tools %s\n",
                     conversation_id, link_id ? link_id : "?", revision && revision->type == J_NUM ? "" : "n/a ",
                     revision && revision->type == J_NUM ? revision->num : 0.0, messages->count,
                     actual_identity.n == expected_identity.n &&
                             !memcmp(actual_identity.p, expected_identity.p, expected_identity.n) ? "same" : "differs",
-                    link_digest && !memcmp(link_digest, digest, 64) ? "same" : "differs");
+                    link_digest && !memcmp(link_digest, digest, 64) ? "same" : "differs",
+                    ((!tools_key && !link_tools) ||
+                     (tools_key && link_tools && !strcmp(tools_key, link_tools))) ? "same" : "differs");
         buf_free(&actual_identity);
         if (found) break;
     }
@@ -2115,16 +2127,18 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             }
             managed = managed_sid;
             char matching[64] = "";
+            char* resume_tools = coord_client_tools_key(model, 1, client_tools, n_client_tools);
             if (strcmp(requested, "new") &&
-                matching_engine(model, managed, matching, sizeof matching)) {
+                matching_engine(model, managed, resume_tools, matching, sizeof matching)) {
                 char resume_error[256] = "";
-                if (coord_resume(&coord, model, matching, resume_error, sizeof resume_error) != 0) {
+                if (coord_resume(&coord, model, matching, resume_tools, resume_error, sizeof resume_error) != 0) {
                     /* An engine session that will not start again (a crash left its sockets) costs a replay of the
                      * conversation into a new one, not the turn. */
                     fprintf(stderr, "moirai: cannot resume engine session %s of conversation %s (%s); "
                             "the conversation is rendered into a new one\n", matching, managed, resume_error);
                 }
             }
+            free(resume_tools);
         } else {
             respond_error(c, 400, "Bad Request",
                           "managed sessions require a model and one new user message (or, with the client's tools, "
@@ -2276,7 +2290,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             buf_free(&shown_result);
         }
         if (suspended &&
-            coord_resume(&coord, model, suspended_id, err, sizeof err) != 0) {
+            coord_resume(&coord, model, suspended_id, NULL, err, sizeof err) != 0) {
             rc = -1;
             buf_free(&helper_result);
             break;
@@ -2380,10 +2394,12 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     if (managed && rc == 0) {
         const char* engine_id = coord_current_engine(&coord);
         int seeded = coord_engine_seeded(&coord);
-        if (engine_id && persist_engine_link(model, engine_id, seeded ? 1 : 0, 1, seeded) != 0) {
+        char* tools_key = coord_current_tools_key(&coord);
+        if (engine_id && persist_engine_link(model, engine_id, seeded ? 1 : 0, 1, seeded, tools_key) != 0) {
             rc = -1;
             snprintf(err, sizeof err, "failed to persist engine ownership link");
         }
+        free(tools_key);
         coord_note_engine(&coord);
         if ((r.client || granite_call) && has_tool_call && rc == 0)
             coord_watch_results(&coord, model, memory_under_pressure);

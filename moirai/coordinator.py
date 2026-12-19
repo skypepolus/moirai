@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import select
@@ -23,6 +25,34 @@ from .processes import ProcessRegistry, global_snapshot
 from . import resources
 
 SHUTTING_DOWN = "coordinator is shutting down"
+
+
+def _canonical_json(value):
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, str):
+        escaped = []
+        escapes = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+        for char in value:
+            escaped.append(escapes.get(char, "\\u%04x" % ord(char) if ord(char) < 0x20 else char))
+        return '"' + "".join(escaped) + '"'
+    if isinstance(value, int):
+        return "%.0f" % float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("out of range float values are not JSON")
+        text = "%.15g" % value
+        return text + ".0" if not any(marker in text for marker in ".eE") else text
+    if isinstance(value, list):
+        return "[" + ",".join(_canonical_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            _canonical_json(key) + ":" + _canonical_json(value[key]) for key in sorted(value)) + "}"
+    raise TypeError("not a JSON value: %s" % type(value).__name__)
 
 
 class EngineError(RuntimeError):
@@ -1103,7 +1133,7 @@ class Coordinator:
             self._note_progress("failed")
             self._compaction = {}
             try:
-                self._start_link(model)
+                self._start_link(model, session.tools_key)
             except Exception:
                 self._drop()
             raise
@@ -1174,7 +1204,8 @@ class Coordinator:
                         conversation.finish(canonical, "".join(assistant), controls, segments,
                                             reason, session.id, tool_events,
                                             calls=json.dumps(called, ensure_ascii=False, separators=(",", ":"),
-                                                             allow_nan=False) if called and qwen_calls else None)
+                                                             allow_nan=False) if called and qwen_calls else None,
+                                            tools_key=session.tools_key)
                         if memory is not None and client_tools is None:
                             try:
                                 from .history_memory import update_index
@@ -1850,7 +1881,7 @@ class Coordinator:
         return session, True
 
     def _resume_after_memory_pressure(self, suspended_session):
-        self._start_link(suspended_session.model)
+        self._start_link(suspended_session.model, suspended_session.tools_key)
         if self._session is None or self._session.id != suspended_session.id:
             raise EngineError("suspended model did not resume the same engine session")
         self._session.healthy = True
@@ -1915,7 +1946,12 @@ class Coordinator:
         if client_tools is None or not (self._style(model) == "qwen3_5"
                                         or (managed and self._style(model) in ("granite_h", "rwkv"))):
             return None
-        return json.dumps([tool["function"] for tool in client_tools], sort_keys=True)
+        functions = [{"name": tool["function"]["name"],
+                      "description": tool["function"].get("description", ""),
+                      "parameters": tool["function"].get("parameters", {})}
+                     for tool in client_tools]
+        canonical = _canonical_json(functions)
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
     def _select_session(self, model, messages, session_id, effort=None, tools_key=None):
         session = self._session
@@ -1949,18 +1985,14 @@ class Coordinator:
         if session is not None and session.suspended:
             self._resume_suspended(session, model, tools_key)
         elif session is None:
-            self._open_conversation(model, session_id)
-            if tools_key is not None and self._session.turns > 0:
-                # What a resumed engine session's first prompt listed is not known: render the record afresh.
-                self._conversation.forget_revisions()
-                self._switch_model(model)
+            self._open_conversation(model, session_id, tools_key)
         elif session.model != model:
-            self._switch_model(model)
+            self._switch_model(model, tools_key)
         elif session.turns > 0 and session.tools_key != tools_key:
             # The model's first turn lists the client's tools: other tools mean the conversation is started over in
             # a new engine session (the whole record is rendered into it).
             self._conversation.forget_revisions()
-            self._switch_model(model)
+            self._switch_model(model, tools_key)
         return self._session, self._session.turns > 0
 
     def _resume_suspended(self, suspended, model, tools_key):
@@ -1968,7 +2000,7 @@ class Coordinator:
         and the same tools (its state is kept); otherwise the record is rendered afresh."""
         self._session = None
         try:
-            self._start_link(model)
+            self._start_link(model, tools_key)
         except BaseException:
             self._drop()
             raise
@@ -1978,9 +2010,9 @@ class Coordinator:
             session.last_call_id = suspended.last_call_id
         if session.turns > 0 and session.tools_key != tools_key:
             self._conversation.forget_revisions()
-            self._switch_model(model)
+            self._switch_model(model, tools_key)
 
-    def _open_conversation(self, model, session_id):
+    def _open_conversation(self, model, session_id, tools_key=None):
         cfg = self.models[model]
         path = os.path.join(os.path.expanduser(self.ownership_root), session_id.upper(),
                             "conversation.json")
@@ -1999,16 +2031,16 @@ class Coordinator:
         else:
             self._conversation = Conversation(self.ownership_root, session_id)
             try:
-                self._start_link(model)
+                self._start_link(model, tools_key)
             except BaseException:
                 self._drop()
                 raise
         self._session.managed = True
 
-    def _start_link(self, model):
+    def _start_link(self, model, tools_key=None):
         conversation = self._conversation
         cfg = self.models[model]
-        link = conversation.matching_link(model, cfg, self.session_root)
+        link = conversation.matching_link(model, cfg, self.session_root, tools_key)
         if link is None:
             self._validate_replay(cfg.get("chat_template", model), conversation)
         if conversation.data["status"] != "active":
@@ -2018,12 +2050,13 @@ class Coordinator:
                           ownership_root=self.ownership_root, conversation_id=conversation.id)
         self._session = session
         session.managed = True
+        session.tools_key = link.get("tools_key") if link else None
         if link is None:
             conversation.add_link(session, self.session_root, None)
 
-    def _switch_model(self, model):
+    def _switch_model(self, model, tools_key=None):
         cfg = self.models[model]
-        if self._conversation.matching_link(model, cfg, self.session_root) is None:
+        if self._conversation.matching_link(model, cfg, self.session_root, tools_key) is None:
             self._validate_replay(cfg.get("chat_template", model), self._conversation)
         session, self._session = self._session, None
         try:
@@ -2035,7 +2068,7 @@ class Coordinator:
             self._drop()
             raise OwnershipError("session did not shut down cleanly")
         try:
-            self._start_link(model)
+            self._start_link(model, tools_key)
         except BaseException:
             self._drop()
             raise

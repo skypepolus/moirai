@@ -129,6 +129,9 @@ void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 typedef int (*CoordReplyValidate)(void* ctx, int end, char* err, size_t errlen);
 
+char* coord_client_tools_key(const Model* model, int managed,
+                             const ClientTool* tools, size_t ntools);
+
 /* A request's choices for a model with a switchable reasoning mode (capabilities "reasoning_control").
  * `thinking` is 0 or 1, `effort` an index into REASONING_EFFORTS; -1 leaves the template's own. */
 typedef struct {
@@ -184,10 +187,12 @@ int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
 int coord_suspend(Coord* c, char* id, size_t id_len,
                   char* err, size_t errlen);
 int coord_resume(Coord* c, const Model* model, const char* id,
+                 const char* tools_key,
                  char* err, size_t errlen);
 void coord_note_engine(Coord* c);
 /* Whether the current engine session has consumed the canonical revision in its link. */
 int coord_engine_seeded(Coord* c);
+char* coord_current_tools_key(Coord* c);
 /* Publishes the active managed session's actual token usage. Returns 1 when an event was sent. */
 int coord_publish_context_usage(Coord* c, const Model* model);
 

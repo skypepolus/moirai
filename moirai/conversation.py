@@ -127,6 +127,9 @@ class Conversation:
                     and ((link.get("revision") is None and link.get("digest") is None)
                          or (isinstance(link.get("digest"), str)
                              and re.fullmatch(r"[0-9a-f]{64}", link["digest"])))
+                    and (link.get("tools_key") is None
+                         or (isinstance(link.get("tools_key"), str)
+                             and re.fullmatch(r"[0-9a-f]{64}", link["tools_key"])))
                     for link in links)
         if not valid:
             return False
@@ -150,13 +153,14 @@ class Conversation:
             if os.path.exists(path):
                 os.unlink(path)
 
-    def matching_link(self, model, cfg, session_root):
+    def matching_link(self, model, cfg, session_root, tools_key=None):
         identity = _identity(model, cfg, session_root)
         revision = len(self.data["messages"])
         digest = self._digest()
         return next((link for link in reversed(self.data["links"])
                      if link["identity"] == identity and link["revision"] == revision
-                     and link["digest"] == digest), None)
+                     and link["digest"] == digest
+                     and link.get("tools_key") == tools_key), None)
 
     def made_for_other_model(self, session_id, model, cfg, session_root):
         """Whether the summary of engine session `session_id` was not made by `model` with this configuration.
@@ -177,7 +181,8 @@ class Conversation:
         self.data["links"].append({"id": session.id,
                                    "identity": _identity(session.model, session.cfg, session_root),
                                    "revision": revision,
-                                   "digest": self._digest() if revision is not None else None})
+                                   "digest": self._digest() if revision is not None else None,
+                                   "tools_key": getattr(session, "tools_key", None)})
         self.save()
 
     def forget_revisions(self):
@@ -220,7 +225,7 @@ class Conversation:
         self.save()
 
     def finish(self, messages, assistant, controls, segments, reason, session_id,
-               tool_events=None, calls=None):
+               tool_events=None, calls=None, tools_key=None):
         """Records the turn: `messages`, then the reply. `calls` (the JSON of the calls a Qwen3.8 reply made to the
         client's tools) is recorded after the reply as a "tool_calls" message, as a request's history has it."""
         previous = self.data["messages"]
@@ -241,6 +246,7 @@ class Conversation:
             if link["id"] == session_id:
                 link["revision"] = len(self.data["messages"])
                 link["digest"] = self._digest()
+                link["tools_key"] = tools_key
                 break
         else:
             raise OwnershipError("active engine session is not linked to the conversation")

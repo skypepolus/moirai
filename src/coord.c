@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <CommonCrypto/CommonDigest.h>
 #include "coord.h"
 #include "settings.h"
 #include "engine_gc.h"
@@ -42,7 +43,8 @@ struct Session {
     char call_id[64]; /* the ID of the call the model made last (Granite-H and RWKV-7 read it in the result) */
 };
 
-static Session* session_resume(Coord* c, const Model* model, const char* id, char* err, size_t errlen);
+static Session* session_resume(Coord* c, const Model* model, const char* id,
+                               const char* tools_key, char* err, size_t errlen);
 static void seed_session_messages(Coord* c);
 static volatile sig_atomic_t stopping;
 
@@ -633,14 +635,36 @@ static int client_tools_structured(const Model* model, int managed, const Client
     return managed && (!strcmp(model->template_style, "granite_h") || !strcmp(model->template_style, "rwkv"));
 }
 
-static char* client_tools_key(const Model* model, int managed, const ClientTool* tools, size_t ntools) {
+char* coord_client_tools_key(const Model* model, int managed,
+                             const ClientTool* tools, size_t ntools) {
     if (!client_tools_structured(model, managed, tools, ntools)) return NULL;
-    Buf key = {0};
+    Buf canonical = {0};
+    buf_putc(&canonical, '[');
     for (size_t i = 0; i < ntools; i++) {
-        buf_put(&key, tools[i].schema_json, tools[i].schema_n);
-        buf_putc(&key, '\n');
+        JVal* schema = json_parse(tools[i].schema_json, tools[i].schema_n);
+        const JVal* function = json_get(schema, "function");
+        if (!function) {
+            json_free(schema);
+            buf_free(&canonical);
+            return NULL;
+        }
+        if (i) buf_putc(&canonical, ',');
+        json_put_canonical(&canonical, function);
+        json_free(schema);
     }
-    return key.p;
+    buf_putc(&canonical, ']');
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(canonical.p ? canonical.p : "", (CC_LONG)canonical.n, digest);
+    buf_free(&canonical);
+    char* key = malloc(CC_SHA256_DIGEST_LENGTH * 2 + 1);
+    if (!key) return NULL;
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        key[i * 2] = hex[digest[i] >> 4];
+        key[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    key[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return key;
 }
 
 static int same_tools_key(const char* a, const char* b) {
@@ -2299,6 +2323,12 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
                    char* err, size_t errlen) {
     char original[sizeof c->cur->id] = "";
     char call_id[sizeof c->cur->call_id] = "";
+    char* original_tools = c->cur && c->cur->tools_key ? strdup(c->cur->tools_key) : NULL;
+    if (c->cur && c->cur->tools_key && !original_tools) {
+        snprintf(err, errlen, "out of memory preserving the live session's client tools");
+        return -1;
+    }
+    int original_effort = c->cur ? c->cur->effort : 0;
     int awaiting_results = c->cur ? c->cur->awaiting_results : 0;
     if (c->cur) snprintf(call_id, sizeof call_id, "%s", c->cur->call_id);
     Buf asked = {0};
@@ -2344,9 +2374,11 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
     }
     if (rc != 0 && original[0]) {
         char ignored[256];
-        c->cur = session_resume(c, model, original, ignored, sizeof ignored);
+        c->cur = session_resume(c, model, original, original_tools, ignored, sizeof ignored);
         seed_session_messages(c);
+        if (c->cur) c->cur->effort = original_effort;
     }
+    free(original_tools);
     return rc;
 }
 
@@ -2509,11 +2541,9 @@ static void resume_suspended(Coord* c, const Model* model) {
     if (!c->suspended.engine[0]) return;
     if (!c->cur && c->managed && c->suspended.model == model) {
         char err[256];
-        c->cur = session_resume(c, model, c->suspended.engine, err, sizeof err);
+        c->cur = session_resume(c, model, c->suspended.engine, c->suspended.tools_key, err, sizeof err);
         if (c->cur) {
             seed_session_messages(c);
-            c->cur->tools_key = c->suspended.tools_key;
-            c->suspended.tools_key = NULL;
             c->cur->effort = c->suspended.effort;
             snprintf(c->cur->call_id, sizeof c->cur->call_id, "%s", c->suspended.call_id);
         }
@@ -2572,7 +2602,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
             return 4;
         }
     }
-    char* tools_key = client_tools_key(model, c->managed, tools, ntools);
+    char* tools_key = coord_client_tools_key(model, c->managed, tools, ntools);
     /* Granite-H and RWKV-7 keep a managed conversation's calls and results as messages (Qwen3.8 always does). */
     int structured_history = c->managed && client_tools_structured(model, 1, tools, ntools) &&
                              strcmp(model->template_style, "qwen3_5");
@@ -3008,7 +3038,7 @@ int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
                 model, seeded, seeded_n, tools, ntools, &reasoning, 1, 0, "", &full_prompt);
             c->cur->effort = reasoning_effort(&reasoning);
             free(c->cur->tools_key);
-            c->cur->tools_key = client_tools_key(model, 1, tools, ntools);
+            c->cur->tools_key = coord_client_tools_key(model, 1, tools, ntools);
             TextCollector collector = {emit, ctx, {0}, 0, c};
             note_progress(c, "reading", -1);
             rc = session_send(c, c->cur, &full_prompt, wire_raw, err, errlen);
@@ -3073,7 +3103,9 @@ restore:
         session_discard(c, c->cur);
         c->cur = NULL;
         char ignored[256];
-        c->cur = session_resume(c, model, retired, ignored, sizeof ignored);
+        char* tools_key = coord_client_tools_key(model, 1, tools, ntools);
+        c->cur = session_resume(c, model, retired, tools_key, ignored, sizeof ignored);
+        free(tools_key);
         if (c->cur) seed_session_messages(c);
     }
     note_progress(c, "failed", -1);
@@ -3124,6 +3156,15 @@ int coord_engine_seeded(Coord* c) {
     return seeded;
 }
 
+char* coord_current_tools_key(Coord* c) {
+    char* tools_key = NULL;
+    pthread_mutex_lock(&c->lock);
+    if (c->cur && c->cur->tools_key)
+        tools_key = strdup(c->cur->tools_key);
+    pthread_mutex_unlock(&c->lock);
+    return tools_key;
+}
+
 int coord_publish_context_usage(Coord* c, const Model* model) {
     pthread_mutex_lock(&c->lock);
     uint64_t used = 0;
@@ -3146,13 +3187,23 @@ int coord_publish_context_usage(Coord* c, const Model* model) {
 }
 
 static Session* session_resume(Coord* c, const Model* model, const char* id,
-                               char* err, size_t errlen) {
+                               const char* tools_key, char* err, size_t errlen) {
     static const char* const output_args[] = {"--stream", "--no-color", NULL};
     Session* session = calloc(1, sizeof *session);
+    if (!session) {
+        snprintf(err, errlen, "out of memory resuming the model session");
+        return NULL;
+    }
     session->model = model;
     session->seeded = 1;
     session->out_fd = -1;
     snprintf(session->id, sizeof session->id, "%s", id);
+    session->tools_key = tools_key ? strdup(tools_key) : NULL;
+    if (tools_key && !session->tools_key) {
+        free(session);
+        snprintf(err, errlen, "out of memory restoring client tools");
+        return NULL;
+    }
     if (!session_dir_exists(c, session->id, err, errlen)) {
         session_close(session);
         return NULL;
@@ -3212,6 +3263,7 @@ static void seed_session_messages(Coord* c) {
 }
 
 int coord_resume(Coord* c, const Model* model, const char* id,
+                 const char* tools_key,
                  char* err, size_t errlen) {
     pthread_mutex_lock(&c->lock);
     if (c->cur) {
@@ -3223,7 +3275,7 @@ int coord_resume(Coord* c, const Model* model, const char* id,
         pthread_mutex_unlock(&c->lock);
         return -1;
     }
-    c->cur = session_resume(c, model, id, err, errlen);
+    c->cur = session_resume(c, model, id, tools_key, err, errlen);
     seed_session_messages(c);
     pthread_mutex_unlock(&c->lock);
     return c->cur ? 0 : -1;
