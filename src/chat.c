@@ -50,7 +50,13 @@ typedef struct {
     int tool_rounds;
     char* effort;
     char workspace[PATH_MAX];
+    char state_root[PATH_MAX];
+    char start_directory[PATH_MAX];
+    int session_active;
     int read_only;
+    int read_only_override;
+    int workspace_override;
+    int workspace_disabled;
     int approve_all;
     int approvals; /* 0 terminal, 1 gateway, 2 both */
     int suspend; /* 0 auto, 1 ask, 2 never */
@@ -70,7 +76,7 @@ static const char HELP[] =
     "Commands:\n"
     "  /list [N]         the newest conversations\n"
     "  /new              release this conversation and start another\n"
-    "  /resume ID        go on with a conversation (a prefix will do)\n"
+    "  /resume ID        go on with a conversation; restore its remembered workspace\n"
     "  /history [N]      the last N messages (default 10)\n"
     "  /model [ID]       show models, or switch the conversation\n"
     "  /title TEXT       set its title (empty text clears it)\n"
@@ -85,7 +91,7 @@ static void usage(const char* program) {
             "          [--keep] [--effort low|medium|xhigh] [--no-think]\n"
             "          [--hide-reasoning] [--no-events]\n"
             "          [--tool-rounds N (default: 256)]\n"
-            "          [--workspace DIR] [--read-only] [--yes]\n"
+            "          [--workspace DIR | --no-workspace] [--read-only] [--yes]\n"
             "          [--approvals terminal|gateway|both] [--suspend auto|ask|never]\n", program);
 }
 
@@ -233,6 +239,245 @@ static char* default_socket_path(const char* explicit_home) {
     return value;
 }
 
+static int client_state_root(const char* explicit_home, char out[PATH_MAX]) {
+    const char* root = getenv("MOIRAI_PATH");
+    if (explicit_home && *explicit_home) {
+        if (snprintf(out, PATH_MAX, "%s/.moirai", explicit_home) >= PATH_MAX) return -1;
+    } else if (root && *root) {
+        if (root[0] != '/') {
+            fprintf(stderr, "moirai-chat: MOIRAI_PATH must be absolute, not %s\n", root);
+            return -1;
+        }
+        if (snprintf(out, PATH_MAX, "%s", root) >= PATH_MAX) return -1;
+    } else {
+        const char* home = getenv("HOME");
+        if (!home || !*home || snprintf(out, PATH_MAX, "%s/.moirai", home) >= PATH_MAX) return -1;
+    }
+    char resolved[PATH_MAX];
+    if (realpath(out, resolved) && snprintf(out, PATH_MAX, "%s", resolved) >= PATH_MAX) return -1;
+    return 0;
+}
+
+static int make_private_tree(const char* path) {
+    char partial[PATH_MAX];
+    size_t n = strlen(path);
+    if (!n || n >= sizeof partial) return -1;
+    memcpy(partial, path, n + 1);
+    for (size_t i = 1; i <= n; i++) {
+        if (partial[i] != '/' && partial[i] != '\0') continue;
+        char saved = partial[i];
+        partial[i] = '\0';
+        if (mkdir(partial, 0700) != 0 && errno != EEXIST) return -1;
+        partial[i] = saved;
+    }
+    struct stat metadata;
+    if (lstat(path, &metadata) || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != geteuid() || S_ISLNK(metadata.st_mode)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (chmod(path, 0700)) return -1;
+    return 0;
+}
+
+static int check_private_directory(const char* path) {
+    struct stat metadata;
+    if (lstat(path, &metadata)) return -1;
+    if (!S_ISDIR(metadata.st_mode) || S_ISLNK(metadata.st_mode) ||
+        metadata.st_uid != geteuid() || (metadata.st_mode & 077)) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+static int workspace_state_path(const Chat* chat, const char* session,
+                                char out[PATH_MAX], char directory[PATH_MAX]) {
+    if (!chat->state_root[0] || strlen(session) != SESSION_ID_LEN) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (snprintf(directory, PATH_MAX, "%s/chat/workspaces", chat->state_root) >= PATH_MAX ||
+        snprintf(out, PATH_MAX, "%s/%s.json", directory, session) >= PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+static int remember_workspace(const Chat* chat) {
+    if (!chat->session[0]) return 0;
+    char path[PATH_MAX], directory[PATH_MAX], temporary[PATH_MAX + 32];
+    if (workspace_state_path(chat, chat->session, path, directory)) return -1;
+    char client_directory[PATH_MAX];
+    if (snprintf(client_directory, sizeof client_directory, "%s/chat", chat->state_root)
+            >= (int)sizeof client_directory) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (chat->workspace_disabled) {
+        if (check_private_directory(chat->state_root) ||
+            check_private_directory(client_directory) ||
+            check_private_directory(directory)) {
+            return errno == ENOENT ? 0 : -1;
+        }
+        return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+    }
+    if (!chat->workspace[0]) return 0;
+    if (make_private_tree(chat->state_root) ||
+        make_private_tree(client_directory) ||
+        make_private_tree(directory)) return -1;
+    int written = snprintf(temporary, sizeof temporary, "%s/.%s.%ld.tmp",
+                           directory, chat->session, (long)getpid());
+    if (written < 0 || (size_t)written >= sizeof temporary) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    Buf body = {0};
+    buf_puts(&body, "{\"version\":1,\"workspace\":");
+    json_put_str(&body, chat->workspace);
+    buf_puts(&body, ",\"read_only\":");
+    buf_puts(&body, chat->read_only ? "true" : "false");
+    buf_putc(&body, '}');
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int error = 0;
+    if (fd < 0) error = errno;
+    else if (write_all(fd, body.p ? body.p : "", body.n) ||
+             fchmod(fd, 0600) || fsync(fd)) error = errno;
+    if (fd >= 0 && close(fd)) error = error ? error : errno;
+    if (!error && rename(temporary, path)) error = errno;
+    if (error) {
+        unlink(temporary);
+        buf_free(&body);
+        errno = error;
+        return -1;
+    }
+    fd = open(directory, O_RDONLY);
+    if (fd >= 0) {
+        (void)fsync(fd);
+        close(fd);
+    }
+    buf_free(&body);
+    return 0;
+}
+
+static int clear_workspace(Chat* chat) {
+    chat->workspace[0] = '\0';
+    chat->read_only = 0;
+    if (chdir(chat->start_directory)) {
+        fprintf(stderr, "moirai-chat: cannot return to %s: %s\n",
+                chat->start_directory, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+#define WORKSPACE_STATE_MAX (16u << 10)
+
+static char* read_workspace_state(const char* path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat metadata;
+    if (fstat(fd, &metadata) || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != geteuid() || (metadata.st_mode & 077) ||
+        metadata.st_size < 1 || metadata.st_size > (off_t)WORKSPACE_STATE_MAX) {
+        close(fd);
+        errno = EINVAL;
+        return NULL;
+    }
+    size_t size = (size_t)metadata.st_size;
+    char* text = malloc(size + 1);
+    if (!text) {
+        close(fd);
+        return NULL;
+    }
+    size_t at = 0;
+    while (at < size) {
+        ssize_t got = read(fd, text + at, size - at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) {
+            int error = got ? errno : EINVAL;
+            close(fd);
+            free(text);
+            errno = error;
+            return NULL;
+        }
+        at += (size_t)got;
+    }
+    close(fd);
+    text[size] = '\0';
+    return text;
+}
+
+static int restore_workspace(Chat* chat) {
+    if (chat->workspace_override) {
+        if (chat->workspace_disabled) clear_workspace(chat);
+        if (remember_workspace(chat)) {
+            fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n",
+                    strerror(errno));
+        }
+        return 0;
+    }
+    char path[PATH_MAX], directory[PATH_MAX];
+    if (workspace_state_path(chat, chat->session, path, directory)) return -1;
+    char client_directory[PATH_MAX];
+    if (snprintf(client_directory, sizeof client_directory, "%s/chat", chat->state_root)
+            >= (int)sizeof client_directory) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (check_private_directory(chat->state_root) ||
+        check_private_directory(client_directory) ||
+        check_private_directory(directory)) {
+        if (errno == ENOENT) {
+            clear_workspace(chat);
+            return 0;
+        }
+        fprintf(stderr, "moirai-chat: saved workspace could not be restored: %s\n", strerror(errno));
+        clear_workspace(chat);
+        return 0;
+    }
+    char* text = read_workspace_state(path);
+    if (!text && errno == ENOENT) {
+        clear_workspace(chat);
+        return 0;
+    }
+    if (!text) {
+        fprintf(stderr, "moirai-chat: saved workspace could not be restored: %s\n", strerror(errno));
+        clear_workspace(chat);
+        return 0;
+    }
+    JVal* record = json_parse(text, strlen(text));
+    const JVal* version = json_get(record, "version");
+    const JVal* workspace = json_get(record, "workspace");
+    const JVal* read_only = json_get(record, "read_only");
+    char resolved[PATH_MAX];
+    struct stat metadata;
+    const int valid = record && record->type == J_OBJ && version && version->type == J_NUM &&
+                      version->num == 1 && workspace && workspace->type == J_STR &&
+                      workspace->str[0] == '/' && read_only && read_only->type == J_BOOL &&
+                      realpath(workspace->str, resolved) && !stat(resolved, &metadata) &&
+                      S_ISDIR(metadata.st_mode);
+    if (!valid || chdir(resolved)) {
+        fprintf(stderr, "moirai-chat: saved workspace %s could not be restored: %s\n",
+                workspace && workspace->type == J_STR ? workspace->str : "?",
+                valid ? strerror(errno) : "the state is invalid or the directory is missing");
+        clear_workspace(chat);
+        json_free(record);
+        free(text);
+        return 0;
+    }
+    snprintf(chat->workspace, sizeof chat->workspace, "%s", resolved);
+    chat->read_only = read_only->boolean || chat->read_only_override;
+    printf("restored workspace %s%s\n", chat->workspace, chat->read_only ? " (read-only)" : "");
+    if (chat->read_only_override && remember_workspace(chat)) {
+        fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n", strerror(errno));
+    }
+    json_free(record);
+    free(text);
+    return 0;
+}
+
 static JVal* list_models(Chat* chat) {
     return unary(chat, "models", NULL);
 }
@@ -245,7 +490,7 @@ static const char* tool_schema(const char* name) {
     if (!strcmp(name, "edit_file"))
         return "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact text in a workspace file, or create one with empty old_text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}";
     if (!strcmp(name, "run_command"))
-        return "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a shell command in the workspace and return its exit code and bounded output.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"description\":\"seconds to wait (default 60, at most 1800)\"},\"suspend\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}}";
+        return "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a shell command in the workspace and return its exit code and bounded output.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"description\":\"seconds to wait (default 60, at most 1800)\"},\"suspend\":{\"type\":\"boolean\",\"description\":\"Ask to stop the model while this long command runs. Use JSON true or false; otherwise omit it.\"}},\"required\":[\"command\"]}}}";
     if (!strcmp(name, "memory_status"))
         return "{\"type\":\"function\",\"function\":{\"name\":\"memory_status\",\"description\":\"The free memory and pressure level on the gateway machine.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
     return NULL;
@@ -651,7 +896,7 @@ static void kill_process_group(pid_t pid) {
     if (killpg(pid, SIGKILL) && errno != ESRCH) kill(pid, SIGKILL);
 }
 
-static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
+static char* run_command_tool(Chat* chat, const JVal* arguments, const char* arguments_text, Buf* error) {
     const char* command = tool_string(arguments, "command", error);
     if (!command) return NULL;
     int timeout = DEFAULT_TIMEOUT;
@@ -735,8 +980,6 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
                 buf_put(&output, rest, (size_t)got);
     }
     close(descriptors[0]);
-    fputs("  [run_command] end\n", stdout);
-    fflush(stdout);
     char* clipped = clipped_output(&output);
     Buf result = {0};
     if (timed_out) buf_printf(&result, "timed out after %d s\n", timeout);
@@ -747,6 +990,11 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
     buf_free(&output);
     char* text = str_dup_n(result.p, result.n);
     buf_free(&result);
+    /* The result goes between the two markers: start, result, end. */
+    printf("\n  [run_command %s]\n    %s\n", arguments_text, text);
+    fflush(stdout);
+    fputs("  [run_command] end\n", stdout);
+    fflush(stdout);
     return text;
 }
 
@@ -1054,11 +1302,11 @@ static char* call_tool(Chat* chat, const ToolCall* call) {
             if (suspended) {
                 puts("  [stopped the model while the command runs]");
                 json_free(suspended);
-                result = run_command_tool(chat, arguments, &error);
+                result = run_command_tool(chat, arguments, call->arguments.p, &error);
             } else {
                 buf_puts(&error, "could not suspend the model");
             }
-        } else if (decision) result = run_command_tool(chat, arguments, &error);
+        } else if (decision) result = run_command_tool(chat, arguments, call->arguments.p, &error);
         else buf_puts(&error, "not approved");
     } else {
         buf_printf(&error, "there is no tool %s", call->name);
@@ -1072,6 +1320,11 @@ done:
                 error.n ? error.n : strlen("the tool failed"));
         result = str_dup_n(failure.p, failure.n);
         buf_free(&failure);
+        if (!strcmp(call->name, "run_command")) {
+            /* It never ran, so no markers: show the call and its error only. */
+            printf("\n  [run_command %s]\n    %s\n", call->arguments.p, result);
+            fflush(stdout);
+        }
     }
     buf_free(&error);
     return result;
@@ -1087,9 +1340,11 @@ static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t
     for (size_t i = 0; i < n_calls; i++) {
         if (i) buf_putc(request, ',');
         char* result = call_tool(chat, &calls[i]);
-        printf("\n  [%s ", calls[i].name);
-        fputs(calls[i].arguments.p, stdout);
-        printf("]\n    %s\n", result);
+        if (strcmp(calls[i].name, "run_command")) {    /* run_command shows itself, so its result sits between its markers */
+            printf("\n  [%s ", calls[i].name);
+            fputs(calls[i].arguments.p, stdout);
+            printf("]\n    %s\n", result);
+        }
         buf_puts(request, "{\"call\":");
         json_put_str(request, calls[i].id);
         buf_puts(request, ",\"content\":");
@@ -1232,6 +1487,10 @@ static int show_history(Chat* chat, int count) {
 
 static int release(Chat* chat, int force) {
     if (!chat->session[0] || (!force && chat->keep)) return 0;
+    if (!chat->session_active) {
+        if (force) chat->session[0] = 0;
+        return 0;
+    }
     Buf extra = {0};
     buf_puts(&extra, "\"id\":");
     json_put_str(&extra, chat->session);
@@ -1240,6 +1499,7 @@ static int release(Chat* chat, int force) {
     if (!reply) return -1;
     json_free(reply);
     chat->session[0] = 0;
+    chat->session_active = 0;
     return 0;
 }
 
@@ -1323,8 +1583,12 @@ static int send_turn(Chat* chat, const char* text) {
             const JVal* event = json_get(frame, "event");
             if (streq(event, "started")) {
                 const JVal* id = json_get(frame, "conversation");
-                if (id && id->type == J_STR)
+                if (id && id->type == J_STR) {
                     snprintf(chat->session, sizeof chat->session, "%.*s", (int)id->len, id->str);
+                    chat->session_active = 1;
+                    if (remember_workspace(chat))
+                        fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n", strerror(errno));
+                }
             } else if (streq(event, "reasoning")) {
                 if (!reasoning && !chat->hide_reasoning && chat->color) fputs("\033[90m", stdout);
                 reasoning = 1;
@@ -1417,7 +1681,9 @@ static int send_turn(Chat* chat, const char* text) {
 static int command(Chat* chat, char* line) {
     if (!strncmp(line, "/resume ", 8)) {
         if (chat->session[0] && release(chat, 1)) return -1;
-        return resolve_session(chat, line + 8) ? -1 : show_history(chat, 10);
+        if (resolve_session(chat, line + 8)) return -1;
+        if (restore_workspace(chat)) return -1;
+        return show_history(chat, 10);
     }
     if (!strcmp(line, "/list") || !strncmp(line, "/list ", 6)) {
         return print_conversations(chat, !strcmp(line, "/list") ? 50 : atoi(line + 6));
@@ -1474,6 +1740,10 @@ static int command(Chat* chat, char* line) {
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     Chat chat = {.tool_rounds = DEFAULT_TOOL_ROUNDS};
+    if (!getcwd(chat.start_directory, sizeof chat.start_directory)) {
+        fprintf(stderr, "moirai-chat: cannot read the current directory: %s\n", strerror(errno));
+        return 1;
+    }
     int list = 0, last = 0, explicit_resume = 0;
     char explicit_home[PATH_MAX] = "";
     int explicit_socket = 0;
@@ -1514,6 +1784,7 @@ int main(int argc, char** argv) {
             chat.tool_rounds = (int)rounds;
         }
         else if (!strcmp(argv[i], "--workspace") && i + 1 < argc) {
+            if (chat.workspace_disabled) return 2;
             if (!realpath(argv[++i], chat.workspace)) {
                 fprintf(stderr, "moirai-chat: %s is not a directory\n", argv[i]);
                 return 2;
@@ -1523,8 +1794,21 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "moirai-chat: %s is not a directory\n", argv[i]);
                 return 2;
             }
+            chat.workspace_override = 1;
+            if (chdir(chat.workspace)) {
+                fprintf(stderr, "moirai-chat: cannot use %s: %s\n",
+                        chat.workspace, strerror(errno));
+                return 2;
+            }
             chat.interactive = isatty(STDIN_FILENO);
-        } else if (!strcmp(argv[i], "--read-only")) chat.read_only = 1;
+        } else if (!strcmp(argv[i], "--no-workspace")) {
+            if (chat.workspace_override) return 2;
+            chat.workspace_override = 1;
+            chat.workspace_disabled = 1;
+        } else if (!strcmp(argv[i], "--read-only")) {
+            chat.read_only = 1;
+            chat.read_only_override = 1;
+        }
         else if (!strcmp(argv[i], "--yes")) chat.approve_all = 1;
         else if (!strcmp(argv[i], "--approvals") && i + 1 < argc) {
             const char* value = argv[++i];
@@ -1555,6 +1839,10 @@ int main(int argc, char** argv) {
         usage(argv[0]);
         return 2;
     }
+    if (client_state_root(explicit_home, chat.state_root)) {
+        fprintf(stderr, "moirai-chat: cannot locate the private client state directory\n");
+        return 2;
+    }
     if (!explicit_socket) {
         const char* environment_socket = explicit_home[0] ? NULL : getenv("MOIRAI_SOCKET");
         char* path = default_socket_path(explicit_home);
@@ -1576,8 +1864,10 @@ int main(int argc, char** argv) {
         const JVal* id = json_get(conversations->items[0], "id");
         snprintf(chat.session, sizeof chat.session, "%s", id->str);
         json_free(reply);
+        if (restore_workspace(&chat)) return 1;
     } else if (resume) {
         if (resolve_session(&chat, resume)) return 1;
+        if (restore_workspace(&chat)) return 1;
     }
     if (choose_model(&chat)) return 1;
     printf("gateway socket %s, model %s. /help lists the commands.\n",

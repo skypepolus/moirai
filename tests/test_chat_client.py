@@ -29,10 +29,14 @@ def where(fixture):
 
 def run_chat(fixture, lines, *args, env=None):
     """The command line client, fed `lines` on standard input: (exit code, standard output, standard error)."""
+    environment = dict(os.environ)
+    if hasattr(fixture, "root"):
+        environment["MOIRAI_PATH"] = str(fixture.root / "chat-client")
+    environment.update(env or {})
     done = subprocess.run(
         [sys.executable, "-m", "moirai.chat", *where(fixture), "--model", "fake", *args],
         input="".join(line + "\n" for line in lines), capture_output=True, text=True, cwd=ROOT, timeout=60,
-        env=dict(os.environ, **(env or {})))
+        env=environment)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -81,6 +85,75 @@ class ClientTests(unittest.TestCase):
             code, out, _ = run_chat(fixture, ["/quit"], "--last")
             self.assertIn("conversation %s" % item["id"], out)
         self.each(scenario)
+
+    def test_resume_restores_workspace_and_the_relative_current_directory(self):
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = open_fixture(implementation)
+                try:
+                    with tempfile.TemporaryDirectory() as directory:
+                        state = Path(directory) / "client"
+                        workspace = Path(directory) / "workspace"
+                        workspace.mkdir()
+                        (workspace / "note.txt").write_text("from the remembered workspace")
+                        environment = {"MOIRAI_PATH": str(state)}
+                        code, out, err = run_chat(
+                            fixture, ["first", "/quit"], "--model", "qwen",
+                            "--workspace", str(workspace), "--read-only", env=environment)
+                        self.assertEqual((code, err), (0, ""))
+                        [conversation] = conversations(fixture)
+                        preference = state / "chat" / "workspaces" / (conversation["id"] + ".json")
+                        record = json.loads(preference.read_text())
+                        self.assertEqual(record, {
+                            "version": 1, "workspace": str(workspace.resolve()), "read_only": True})
+                        self.assertEqual(preference.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(preference.parent.stat().st_mode & 0o777, 0o700)
+                        code, out, err = run_chat(
+                            fixture, ["/resume %s" % conversation["id"][:6].lower(),
+                                      "/file note.txt", "/tools", "second", "/quit"],
+                            "--model", "qwen", env=environment)
+                        self.assertEqual((code, err), (0, ""))
+                        canonical = workspace.resolve()
+                        self.assertIn("restored workspace %s" % canonical, out)
+                        self.assertIn("workspace %s" % canonical, out)
+                        self.assertNotIn("edit_file", out)
+                        self.assertIn("[File: note.txt]\nfrom the remembered workspace", out)
+                        [engine] = [path for path in (fixture.root / "sessions").iterdir()
+                                    if (path / "input_frames").exists()]
+                        self.assertEqual((engine / "input_frames").read_bytes().count(b"# Tools"), 1)
+                finally:
+                    fixture.close()
+
+    def test_resume_reports_a_missing_workspace_and_no_workspace_can_clear_it(self):
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = open_fixture(implementation)
+                try:
+                    with tempfile.TemporaryDirectory() as directory:
+                        state = Path(directory) / "client"
+                        workspace = Path(directory) / "workspace"
+                        workspace.mkdir()
+                        environment = {"MOIRAI_PATH": str(state)}
+                        run_chat(fixture, ["first", "/quit"], "--model", "qwen",
+                                 "--workspace", str(workspace), env=environment)
+                        [conversation] = conversations(fixture)
+                        preference = state / "chat" / "workspaces" / (conversation["id"] + ".json")
+                        canonical = workspace.resolve()
+                        workspace.rmdir()
+                        code, out, err = run_chat(
+                            fixture, ["/tools", "/quit"], "--model", "qwen",
+                            "--resume", conversation["id"], env=environment)
+                        self.assertEqual((code, err), (0, ""))
+                        self.assertIn("saved workspace %s could not be restored" % canonical, out)
+                        self.assertIn("no tools", out)
+                        code, out, err = run_chat(
+                            fixture, ["/tools", "/quit"], "--model", "qwen",
+                            "--resume", conversation["id"], "--no-workspace", env=environment)
+                        self.assertEqual((code, err), (0, ""))
+                        self.assertIn("no tools", out)
+                        self.assertFalse(preference.exists())
+                finally:
+                    fixture.close()
 
     def test_list_and_the_commands(self):
         def scenario(fixture):
@@ -479,6 +552,11 @@ class UnitTests(unittest.TestCase):
         })
         self.assertEqual(result, "exit code 0\n")
         self.assertTrue(any("[run_command] end" in text for text in out.snapshots))
+        text = out.getvalue()
+        self.assertLess(text.index("[run_command] start"), text.index("exit code 0"),
+                        "the result must be shown after the start boundary")
+        self.assertLess(text.index("exit code 0"), text.index("[run_command] end"),
+                        "the result must be shown before the end boundary")
 
     def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
         text = "I think so.\n</think>\n\nThe answer."

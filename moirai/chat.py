@@ -21,7 +21,9 @@ import argparse
 import json
 import os
 import select
+import stat
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,11 +34,12 @@ from .native_wire import default_socket
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_ROUNDS = 256    # calls of the model's tools in answer to one message
+MAX_WORKSPACE_STATE_BYTES = 16 * 1024
 THINK_END = "</think>"
 HELP = """Commands:
   /list [N]         the newest conversations
   /new              leave this conversation and start another
-  /resume ID        go on with a conversation (a prefix of its ID will do)
+  /resume ID        go on with a conversation and restore its remembered workspace
   /history [N]      the last N messages of this conversation (default 10)
   /model [ID]       show the models, or switch this conversation to ID
   /title TEXT       set the conversation's title (empty TEXT clears it)
@@ -115,7 +118,7 @@ class Reasoning:
 
 
 class Chat:
-    def __init__(self, client, out=None, interactive=False, color=False):
+    def __init__(self, client, out=None, interactive=False, color=False, state_root=None):
         self.client = client
         self.out = out or sys.stdout
         self.interactive = interactive
@@ -132,6 +135,11 @@ class Chat:
         self._compaction_said = None    # (phase, part, when) of the last line about a compaction
         self.attachments = []
         self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
+        self.state_root = Path(state_root).resolve() if state_root else None
+        self.start_directory = Path.cwd()
+        self.workspace_override = False
+        self.workspace_disabled = False
+        self.read_only_override = False
         self.approval = "ask"    # "ask" the user before an edit or a command, or "yes": approve them all
         self.approved = set()    # the tools the user approved for the rest of the session
         self.approvals = "terminal"    # who answers the question whether a command or edit may run: terminal, gateway, both
@@ -222,6 +230,138 @@ class Chat:
             self.say("%s> %s" % (who, _printable(message["content"])))
         return found
 
+    def _workspace_file(self, session_id):
+        if self.state_root is None:
+            return None
+        return self.state_root / "chat" / "workspaces" / ("%s.json" % session_id.upper())
+
+    @staticmethod
+    def _check_private_directory(path):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise OSError("%s is not a directory" % path)
+        if info.st_uid != os.getuid():
+            raise OSError("%s is not owned by this user" % path)
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise OSError("%s is not private" % path)
+
+    @classmethod
+    def _private_directory(cls, path):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path, 0o700)
+        cls._check_private_directory(path)
+
+    def _remember_workspace(self, session_id):
+        path = self._workspace_file(session_id)
+        if path is None:
+            return
+        if self.workspace_disabled:
+            try:
+                self._check_private_directory(self.state_root)
+                self._check_private_directory(self.state_root / "chat")
+                self._check_private_directory(path.parent)
+                path.unlink()
+            except FileNotFoundError:
+                return
+            return
+        if self.workspace is None:
+            return
+        self._private_directory(self.state_root)
+        self._private_directory(self.state_root / "chat")
+        self._private_directory(path.parent)
+        descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                descriptor = -1
+                json.dump({"version": 1, "workspace": str(self.workspace.root),
+                           "read_only": self.workspace.read_only},
+                          handle, ensure_ascii=True, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            os.chmod(path, 0o600)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+    def _use_workspace(self, path, read_only):
+        self.workspace = client_tools.Workspace(path, read_only=read_only)
+        os.chdir(self.workspace.root)
+
+    def _clear_workspace(self):
+        self.workspace = None
+        try:
+            os.chdir(self.start_directory)
+        except OSError as error:
+            self.say("could not return to %s: %s" % (self.start_directory, error), style="warn")
+
+    def _restore_workspace(self, session_id):
+        if self.workspace_override:
+            if self.workspace is None:
+                self._clear_workspace()
+                self.workspace_disabled = True
+            try:
+                self._remember_workspace(session_id)
+            except OSError as error:
+                self.say("workspace preference was not saved: %s" % error, style="warn")
+            return
+        path = self._workspace_file(session_id)
+        if path is None:
+            return
+        try:
+            self._check_private_directory(self.state_root)
+            self._check_private_directory(self.state_root / "chat")
+            self._check_private_directory(path.parent)
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(descriptor)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) & 0o077
+                        or not 1 <= info.st_size <= MAX_WORKSPACE_STATE_BYTES):
+                    raise OSError("the state file is not a private regular file")
+                with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                    descriptor = -1
+                    record = json.load(handle)
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+        except FileNotFoundError:
+            self._clear_workspace()
+            return
+        except (OSError, ValueError, TypeError) as error:
+            self._clear_workspace()
+            self.say("saved workspace could not be restored: %s" % error, style="warn")
+            return
+        try:
+            if (not isinstance(record, dict) or record.get("version") != 1
+                    or not isinstance(record.get("workspace"), str)
+                    or not os.path.isabs(record["workspace"])
+                    or type(record.get("read_only")) is not bool):
+                raise ValueError("the state file is invalid")
+            self._use_workspace(record["workspace"], record["read_only"] or self.read_only_override)
+        except (OSError, ValueError, client_tools.ToolError) as error:
+            self._clear_workspace()
+            self.say("saved workspace %s could not be restored: %s" % (
+                record.get("workspace", "?") if isinstance(record, dict) else "?", error), style="warn")
+            return
+        if self.read_only_override:
+            try:
+                self._remember_workspace(session_id)
+            except OSError as error:
+                self.say("workspace preference was not saved: %s" % error, style="warn")
+        self.say("restored workspace %s%s" % (
+            self.workspace.root, " (read-only)" if self.workspace.read_only else ""), style="dim")
+
     def resume(self, prefix):
         matches = [item for item in self.client.conversations(500) if item["id"].startswith(prefix.upper())]
         if len(matches) != 1:
@@ -229,6 +369,7 @@ class Chat:
         self.leave()
         found = self.client.conversation(matches[0]["id"])
         self.session = found["id"]
+        self._restore_workspace(found["id"])
         if found["model"] in [m["id"] for m in self.models]:
             self.model = found["model"]
         self.say("conversation %s%s, %d message(s), model %s" % (
@@ -298,6 +439,10 @@ class Chat:
                     if value != self.session:
                         self.session = value
                         self.follow(value)
+                    try:
+                        self._remember_workspace(value)
+                    except OSError as error:
+                        self.say("workspace preference was not saved: %s" % error, style="warn")
                 elif kind == "text":
                     for part, words in reasoning.feed(value):
                         shown = self._write(part, words, last) or shown
@@ -343,19 +488,24 @@ class Chat:
         try:
             if name == "run_command":
                 self.say("  [run_command] start", style="tool")
-            try:
-                result = self.workspace.call(name, arguments)
-            finally:
-                if name == "run_command":
+                try:
+                    result = self.workspace.call(name, arguments)
+                    if note:
+                        result += "\n[%s]" % note
+                    self._show_tool_result(result)    # the result goes between the two markers
+                finally:
                     self.say("  [run_command] end", style="tool")
+            else:
+                result = self.workspace.call(name, arguments)
+                self._show_tool_result(result)
         except KeyboardInterrupt:
             return "error: interrupted by the user"
-        if note:
-            result += "\n[%s]" % note
+        return result
+
+    def _show_tool_result(self, result):
         lines = result.splitlines()
         shown = "\n".join("    " + _printable(line)[:160] for line in lines[:12])
         self.say(shown + ("\n    ... %d more line(s)" % (len(lines) - 12) if len(lines) > 12 else ""), style="dim")
-        return result
 
     def memory_text(self):
         try:
@@ -675,6 +825,19 @@ def choose_client(args):
     return NativeClient(os.path.expanduser(path))
 
 
+def client_state_root(args):
+    """The Moirai tree used by this client for private, local preferences."""
+    if args.home is not None:
+        home = os.path.expanduser(args.home)
+        if not os.path.isabs(home):
+            raise GatewayError("--home must be an absolute path")
+        return Path(home) / ".moirai"
+    root = os.environ.get("MOIRAI_PATH")
+    if root and not os.path.isabs(root):
+        raise GatewayError("MOIRAI_PATH must be an absolute path, not %r" % root)
+    return Path(os.path.expanduser(root or "~/.moirai"))
+
+
 def positive_int(value):
     try:
         number = int(value)
@@ -704,8 +867,12 @@ def main(argv=None):
     parser.add_argument("--tool-rounds", "--max-tool-rounds", dest="tool_rounds", type=positive_int,
                         default=MAX_ROUNDS, metavar="N",
                         help="maximum client-tool rounds for one message (default: %d)" % MAX_ROUNDS)
-    parser.add_argument("--workspace", metavar="DIR", help="give the model tools (read_file, search, edit_file, "
-                        "run_command) that run here, in DIR, and not on the gateway (Qwen, Granite-H and RWKV-7 models)")
+    workspace_group = parser.add_mutually_exclusive_group()
+    workspace_group.add_argument("--workspace", metavar="DIR",
+                                 help="give the model tools (read_file, search, edit_file, run_command) that run here, "
+                                      "in DIR, and not on the gateway (Qwen, Granite-H and RWKV-7 models)")
+    workspace_group.add_argument("--no-workspace", action="store_true",
+                                 help="do not restore a remembered workspace when resuming")
     parser.add_argument("--read-only", action="store_true", help="with --workspace: only the tools that read")
     parser.add_argument("--suspend", choices=("auto", "ask", "never"), default="auto",
                         help="with --workspace: when the model asks for itself to be stopped while a long command runs, "
@@ -721,10 +888,11 @@ def main(argv=None):
     interactive = sys.stdin.isatty()
     try:
         client = choose_client(args)
+        state_root = client_state_root(args)
     except GatewayError as error:
         print("moirai.chat: %s" % error, file=sys.stderr)
         return 1
-    chat = Chat(client, interactive=interactive,
+    chat = Chat(client, interactive=interactive, state_root=state_root,
                 color=sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     chat.effort, chat.thinking = args.effort, False if args.no_think else None
     chat.show_reasoning, chat.show_events = not args.hide_reasoning, not args.no_events
@@ -732,9 +900,14 @@ def main(argv=None):
     chat.approval = "yes" if args.yes else "ask"
     chat.suspend_policy = args.suspend
     chat.approvals = args.approvals
+    chat.read_only_override = args.read_only
     try:
         if args.workspace:
-            chat.workspace = client_tools.Workspace(args.workspace, read_only=args.read_only)
+            chat.workspace_override = True
+            chat._use_workspace(args.workspace, args.read_only)
+        elif args.no_workspace:
+            chat.workspace_override = True
+            chat.workspace_disabled = True
         chat.start(args.model)
         if args.list:
             chat.list(50)
@@ -748,7 +921,7 @@ def main(argv=None):
             target = newest[0]["id"]
         if target:
             chat.resume(target)
-    except (GatewayError, client_tools.ToolError) as error:
+    except (GatewayError, client_tools.ToolError, OSError, ValueError) as error:
         print("moirai.chat: %s" % error, file=sys.stderr)
         return 1
     chat.run(_lines(interactive), keep=args.keep)

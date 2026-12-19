@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed (run_command result sits between its boundaries)
+
+- Both chat clients printed the `run_command` result after the flushed
+  `[run_command] end` marker, so the output read as `start`, `end`, and only
+  then the call and its result (the C client printed the call header after the
+  markers too). The result and its call line are now shown between the two
+  boundaries, as `start`, result, `end`, in the C and Python clients alike. A
+  command that is refused or fails before it runs still shows its call and
+  error, without boundaries. `test_chat_c.py` and `test_chat_client.py` now
+  pin the ordering.
+
 ### Changed (chat overrides and context meter)
 
 - Python and C `moirai-chat` now take an explicit absolute `--home` for

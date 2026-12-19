@@ -1,5 +1,6 @@
 """The native C `moirai-chat` MVP against both gateways."""
 import os
+import json
 from pathlib import Path
 import subprocess
 import pty
@@ -11,11 +12,16 @@ import unittest
 from tests.test_parity import GatewayFixture, ROOT
 
 
-def run_chat(fixture, lines, *args):
+def run_chat(fixture, lines, *args, env=None):
+    environment = dict(os.environ)
+    if hasattr(fixture, "root"):
+        environment["MOIRAI_PATH"] = str(fixture.root / "chat-client")
+    environment.update(env or {})
     return subprocess.run(
         [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket, *args],
         input="".join(line + "\n" for line in lines),
-        capture_output=True, text=True, cwd=ROOT, timeout=60)
+        capture_output=True, text=True, cwd=ROOT, timeout=60,
+        env=environment)
 
 
 class CChatTests(unittest.TestCase):
@@ -57,6 +63,84 @@ class CChatTests(unittest.TestCase):
             listed = run_chat(fixture, [], "--list")
             self.assertEqual(listed.returncode, 0)
             self.assertIn(conversation["id"], listed.stdout)
+        self.each(scenario)
+
+    def test_resume_remembers_workspace_without_relisting_tools(self):
+        call = ("<function=run_command>\n<parameter=command>\npwd\n</parameter>\n</function>")
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([call])})
+                try:
+                    with tempfile.TemporaryDirectory() as directory:
+                        state = Path(directory) / "client"
+                        workspace = Path(directory) / "workspace"
+                        workspace.mkdir()
+                        environment = {"MOIRAI_PATH": str(state)}
+                        first = run_chat(fixture, ["first", "/quit"], "--model", "qwen",
+                                         "--workspace", str(workspace), "--yes", env=environment)
+                        self.assertEqual((first.returncode, first.stderr), (0, ""))
+                        [conversation] = fixture.native("conversation.list")["conversations"]
+                        preference = state / "chat" / "workspaces" / (conversation["id"] + ".json")
+                        self.assertTrue(preference.is_file())
+                        self.assertEqual(preference.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(preference.parent.stat().st_mode & 0o777, 0o700)
+                        second = run_chat(fixture, ["/resume %s" % conversation["id"][:6].lower(),
+                                                    "/tools", "second", "/quit"], "--model", "qwen", "--yes",
+                                          env=environment)
+                        self.assertEqual((second.returncode, second.stderr), (0, ""))
+                        canonical = workspace.resolve()
+                        self.assertIn("restored workspace %s" % canonical, second.stdout)
+                        self.assertIn("workspace %s" % canonical, second.stdout)
+                        self.assertIn("exit code 0\n%s" % canonical, second.stdout)
+                        [engine] = [path for path in (fixture.root / "sessions").iterdir()
+                                    if (path / "input_frames").exists()]
+                        self.assertEqual((engine / "input_frames").read_bytes().count(b"# Tools"), 1)
+                finally:
+                    fixture.close()
+
+    def test_resume_reports_a_missing_workspace_and_no_workspace_can_clear_it(self):
+        def scenario(fixture):
+            with tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "client"
+                workspace = Path(directory) / "workspace"
+                workspace.mkdir()
+                environment = {"MOIRAI_PATH": str(state)}
+                first = run_chat(fixture, ["first", "/quit"], "--model", "qwen",
+                                 "--workspace", str(workspace), env=environment)
+                self.assertEqual((first.returncode, first.stderr), (0, ""))
+                [conversation] = fixture.native("conversation.list")["conversations"]
+                preference = state / "chat" / "workspaces" / (conversation["id"] + ".json")
+                workspace.rmdir()
+                resumed = run_chat(fixture, ["/tools", "/quit"], "--model", "qwen",
+                                   "--resume", conversation["id"], env=environment)
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertIn("saved workspace %s could not be restored" % workspace.resolve(),
+                              resumed.stderr)
+                self.assertIn("no tools", resumed.stdout)
+                disabled = run_chat(fixture, ["/tools", "/quit"], "--model", "qwen",
+                                    "--resume", conversation["id"], "--no-workspace", env=environment)
+                self.assertEqual(disabled.returncode, 0, disabled.stderr)
+                self.assertIn("no tools", disabled.stdout)
+                self.assertFalse(preference.exists())
+        self.each(scenario)
+
+    def test_resume_remembers_read_only_tools(self):
+        def scenario(fixture):
+            with tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "client"
+                workspace = Path(directory) / "workspace"
+                workspace.mkdir()
+                environment = {"MOIRAI_PATH": str(state)}
+                first = run_chat(fixture, ["first", "/quit"], "--model", "qwen",
+                                 "--workspace", str(workspace), "--read-only", env=environment)
+                self.assertEqual((first.returncode, first.stderr), (0, ""))
+                [conversation] = fixture.native("conversation.list")["conversations"]
+                second = run_chat(fixture, ["/resume %s" % conversation["id"], "/tools", "/quit"],
+                                  "--model", "qwen", env=environment)
+                self.assertEqual((second.returncode, second.stderr), (0, ""))
+                self.assertIn(" (read-only)", second.stdout)
+                self.assertNotIn(", edit_file,", second.stdout)
         self.each(scenario)
 
     def test_keep_does_not_block_new_or_model_switch(self):
@@ -251,8 +335,11 @@ class CChatTests(unittest.TestCase):
                         output = bytes(seen) + rest
                         self.assertEqual(process.returncode, 0, error)
                         self.assertLess(output.index(b"[run_command] start"),
-                                        output.index(b"[run_command] end"))
-                        self.assertIn(b"exit code 0", output)
+                                        output.index(b"exit code 0"),
+                                        "the result must be shown after the start boundary")
+                        self.assertLess(output.index(b"exit code 0"),
+                                        output.index(b"[run_command] end"),
+                                        "the result must be shown before the end boundary")
         finally:
             fixture.close()
 
