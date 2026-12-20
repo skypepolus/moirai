@@ -896,7 +896,14 @@ static void kill_process_group(pid_t pid) {
     if (killpg(pid, SIGKILL) && errno != ESRCH) kill(pid, SIGKILL);
 }
 
-static char* run_command_tool(Chat* chat, const JVal* arguments, const char* arguments_text, Buf* error) {
+static void one_line_preview(const char* text, char* out, size_t limit) {
+    size_t i = 0;
+    for (const char* p = text; *p && i + 1 < limit; p++)
+        out[i++] = (*p == '\n' || *p == '\r' || *p == '\t') ? ' ' : *p;
+    out[i] = 0;
+}
+
+static char* run_command_tool(Chat* chat, const JVal* arguments, Buf* error) {
     const char* command = tool_string(arguments, "command", error);
     if (!command) return NULL;
     int timeout = DEFAULT_TIMEOUT;
@@ -947,7 +954,9 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, const char* arg
         return NULL;
     }
     close(descriptors[1]);
-    fputs("  [run_command] start\n", stdout);
+    char preview[192];
+    one_line_preview(command, preview, sizeof preview);
+    printf("  [run_command] start: %s\n", preview);
     fflush(stdout);
     Buf output = {0};
     int status = 0, ended = 0, timed_out = 0;
@@ -961,6 +970,8 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, const char* arg
             if (got > 0) {
                 if (output.n + (size_t)got <= MAX_OUTPUT_BYTES * 4)
                     buf_put(&output, block, (size_t)got);
+                fwrite(block, 1, (size_t)got, stdout);    /* the terminal sees it as it arrives */
+                fflush(stdout);
             }
         }
         pid_t child_status = waitpid(child, &status, WNOHANG);
@@ -975,9 +986,12 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, const char* arg
     if (!timed_out) {
         char rest[4096];
         ssize_t got;
-        while ((got = read(descriptors[0], rest, sizeof rest)) > 0)
+        while ((got = read(descriptors[0], rest, sizeof rest)) > 0) {
             if (output.n + (size_t)got <= MAX_OUTPUT_BYTES * 4)
                 buf_put(&output, rest, (size_t)got);
+            fwrite(rest, 1, (size_t)got, stdout);
+            fflush(stdout);
+        }
     }
     close(descriptors[0]);
     char* clipped = clipped_output(&output);
@@ -990,8 +1004,8 @@ static char* run_command_tool(Chat* chat, const JVal* arguments, const char* arg
     buf_free(&output);
     char* text = str_dup_n(result.p, result.n);
     buf_free(&result);
-    /* The result goes between the two markers: start, result, end. */
-    printf("\n  [run_command %s]\n    %s\n", arguments_text, text);
+    /* The output was streamed between the markers; only the status line is new. */
+    printf("  [run_command] %.*s\n", (int)strcspn(text, "\n"), text);
     fflush(stdout);
     fputs("  [run_command] end\n", stdout);
     fflush(stdout);
@@ -1302,11 +1316,11 @@ static char* call_tool(Chat* chat, const ToolCall* call) {
             if (suspended) {
                 puts("  [stopped the model while the command runs]");
                 json_free(suspended);
-                result = run_command_tool(chat, arguments, call->arguments.p, &error);
+                result = run_command_tool(chat, arguments, &error);
             } else {
                 buf_puts(&error, "could not suspend the model");
             }
-        } else if (decision) result = run_command_tool(chat, arguments, call->arguments.p, &error);
+        } else if (decision) result = run_command_tool(chat, arguments, &error);
         else buf_puts(&error, "not approved");
     } else {
         buf_printf(&error, "there is no tool %s", call->name);

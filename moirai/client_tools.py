@@ -12,6 +12,7 @@ the Python standard library.
 """
 from __future__ import annotations
 
+import codecs
 import difflib
 import fnmatch
 import json
@@ -19,6 +20,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 from pathlib import Path
 
 MAX_READ_BYTES = 48 * 1024
@@ -103,6 +105,7 @@ class Workspace:
             raise ToolError("%s is not a directory" % root)
         self.read_only = read_only
         self.memory = None    # a function that gives the gateway's memory as text (the chat client sets it)
+        self.on_output = None    # a function(chunk) the chat client sets to stream run_command output as it arrives
 
     def tools(self):
         return definitions(self.read_only)
@@ -240,15 +243,42 @@ class Workspace:
         seconds = command_timeout(timeout)
         process = subprocess.Popen(command, shell=True, cwd=self.root, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        forward, decoder = self.on_output, codecs.getincrementaldecoder("utf-8")("replace")
+        pieces, taken, limit = [], 0, MAX_OUTPUT_BYTES * 4
+
+        def read_all():
+            nonlocal taken
+            try:
+                while True:
+                    raw = process.stdout.read(4096)
+                    if not raw:
+                        break
+                    text = decoder.decode(raw)
+                    if forward:
+                        try:
+                            forward(text)
+                        except Exception:
+                            pass    # a broken stream must not kill the command
+                    if taken < limit:
+                        pieces.append(text)
+                        taken += len(text)
+            finally:
+                process.wait()
+        thread = threading.Thread(target=read_all, daemon=True)
+        thread.start()
         try:
-            output, _ = process.communicate(timeout=max(seconds, 1))
-            status = "exit code %d" % process.returncode
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as stop:
+            thread.join(max(seconds, 1))
+            if thread.is_alive():
+                _kill(process)
+                thread.join()
+                status = "timed out after %d s" % seconds
+            else:
+                status = "exit code %d" % process.returncode
+        except KeyboardInterrupt:
             _kill(process)
-            output, _ = process.communicate()
-            status = ("timed out after %d s" % seconds) if isinstance(stop, subprocess.TimeoutExpired) \
-                else "interrupted by the user"
-        return status + "\n" + _clipped(output.decode("utf-8", "replace"))
+            thread.join()
+            status = "interrupted by the user"
+        return status + "\n" + _clipped("".join(pieces))
 
     # ---- calls ----
 

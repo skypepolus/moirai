@@ -487,13 +487,20 @@ class Chat:
             note = self._suspend_for(arguments, chosen=decision == "suspend")
         try:
             if name == "run_command":
-                self.say("  [run_command] start", style="tool")
+                self.say("  [run_command] start: %s"
+                         % _printable(" ".join(str(arguments.get("command", "")).split())[:160]), style="tool")
+                streamed = []
+                self.workspace.on_output = self._stream_run_command(streamed)
                 try:
                     result = self.workspace.call(name, arguments)
                     if note:
                         result += "\n[%s]" % note
-                    self._show_tool_result(result)    # the result goes between the two markers
+                    if streamed:
+                        self.say("  [run_command] %s" % _printable((result.splitlines() or [""])[0][:160]), style="dim")
+                    else:
+                        self._show_tool_result(result)    # the result goes between the two markers
                 finally:
+                    self.workspace.on_output = None
                     self.say("  [run_command] end", style="tool")
             else:
                 result = self.workspace.call(name, arguments)
@@ -506,6 +513,15 @@ class Chat:
         lines = result.splitlines()
         shown = "\n".join("    " + _printable(line)[:160] for line in lines[:12])
         self.say(shown + ("\n    ... %d more line(s)" % (len(lines) - 12) if len(lines) > 12 else ""), style="dim")
+
+    def _stream_run_command(self, streamed):
+        # A run_command chunk, to the terminal as it arrives (remembered so it is not shown twice at the end).
+        def forward(chunk):
+            streamed.append(chunk)
+            with self.lock:
+                self.out.write(chunk)
+                self.out.flush()
+        return forward
 
     def memory_text(self):
         try:
