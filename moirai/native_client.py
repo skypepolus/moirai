@@ -1,8 +1,8 @@
 """`moirai-chat`'s client for the gateway's native protocol (NATIVE_PROTOCOL.md), on the gateway's Unix socket.
 
 It has the methods of `chat.Client` (the HTTP client) and the same results, so that the chat does not know which it uses:
-`send` yields the reply as text (a reasoning ends in `</think>`, as the HTTP stream has it), calls and a finish reason; the
-approval calls keep the one connection of an `approval.request` that the poll reads from; the events are `events.subscribe`.
+`send` yields streamed reasoning and reply text (the transition to answer text ends reasoning), calls and a finish reason;
+approval calls keep the one connection of an `approval.request` that the poll reads from; events are `events.subscribe`.
 """
 from __future__ import annotations
 
@@ -170,8 +170,8 @@ class NativeClient:
 
     def send(self, model, session, text, effort=None, thinking=None, tools=None, results=None):
         """Sends `text` as the new message of conversation `session` ("new" for a new one), or the `results` of the calls
-        the model made ([{"role": "tool", "tool_call_id", "content"}]); yields ("session", ID), ("text", words),
-        ("calls", [{"id", "name", "arguments"}]) and ("finish", reason), as `chat.Client.send` does. Raises GatewayError."""
+        the model made ([{"role": "tool", "tool_call_id", "content"}]); yields ("session", ID), ("reasoning", words),
+        ("text", words), ("calls", [{"id", "name", "arguments"}]) and ("finish", reason). Raises GatewayError."""
         entry = ({"role": "tool_results", "results": [{"call": item["tool_call_id"], "content": item["content"]}
                                                       for item in results]}
                  if results is not None else {"role": "user", "content": text})
@@ -192,7 +192,7 @@ class NativeClient:
                     yield ("session", frame["conversation"])
                 elif event == "reasoning":
                     reasoning = True
-                    yield ("text", frame["text"])
+                    yield ("reasoning", frame["text"])
                 elif event == "text":
                     if frame["text"]:
                         yield ("text", ("</think>\n\n" if reasoning else "") + frame["text"])

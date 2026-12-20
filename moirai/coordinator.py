@@ -174,6 +174,22 @@ def _session_usage(session_root, session_id):
     return (end - start if end >= start else None), (limit or None)
 
 
+def _session_history_end(session_root, session_id):
+    """The session's current end offset, or None when the engine cannot expose a rollback boundary."""
+    if not isinstance(session_id, str):
+        return None
+    path = os.path.join(os.path.expanduser(session_root), session_id, _META_FILE)
+    try:
+        with open(path, "rb") as source:
+            meta = source.read(_META_END_OFFSET + 8)
+    except OSError:
+        return None
+    if (len(meta) != _META_END_OFFSET + 8 or meta[:8] != _META_MAGIC
+            or int.from_bytes(meta[8:12], "little") != _META_VERSION):
+        return None
+    return int.from_bytes(meta[_META_END_OFFSET:_META_END_OFFSET + 8], "little")
+
+
 def _discard_engine_session(session_root, session_id):
     from .maintenance import discard_engine_session
     return discard_engine_session(session_root, session_id)
@@ -242,6 +258,7 @@ class Session:
     awaiting_results = False  # its last reply called the client's tools, whose results have not come
     last_call_id = None  # the ID of the call the model made last (Granite-H and RWKV-7 read it in the result)
     repaired = False  # this engine session also holds a prompt-only correction and cannot represent the canonical link
+    repairing = False  # this turn is the bounded correction attempt; its reasoning is not streamed twice
     _suspended_clean = None
 
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
@@ -249,6 +266,7 @@ class Session:
         ownership_root = ownership_root or paths.ownership_session_root()
         self.model = model
         self.cfg = cfg
+        self.session_root = session_root
         self.messages = []
         self.output = None
         self.backend = None
@@ -332,7 +350,7 @@ class Session:
             else:
                 time.sleep(0.1)
 
-    def send(self, message, raw=False):
+    def send(self, message, raw=False, rollback_checkpoint=False):
         if raw:
             for name in wire.image_names(message):
                 try:
@@ -340,9 +358,14 @@ class Session:
                 except images.ImageError as exc:
                     raise EngineError(str(exc)) from exc
         was_healthy, self.healthy = self.healthy, False
+        self.turn_start = (_session_history_end(self.session_root, self.id)
+                           if rollback_checkpoint else None)
+        self.turns_before = self.turns
         args = _expand(self.cfg["input_frontend"]) + ["--session-id", self.id]
         if raw:
             args.append("--raw")
+        if rollback_checkpoint:
+            args.append("--rollback-checkpoint")
         for _ in range(200):
             run = subprocess.run(args, input=message, capture_output=True)
             reply = run.stdout[:1]
@@ -352,11 +375,35 @@ class Session:
                 time.sleep(0.05)
                 continue
             detail = run.stderr.decode("utf-8", "replace").strip()
+            if rollback_checkpoint and "Usage:" in detail:
+                rollback_checkpoint = False
+                args.remove("--rollback-checkpoint")
+                self.turn_start = None
+                continue
             if any(marker in detail for marker in PROMPT_TOO_LONG):
                 self.healthy = was_healthy  # the engine took none of the prompt
                 raise ContextLengthError("prompt rejected: " + detail)
             raise EngineError("prompt rejected: " + detail)
         raise EngineError("session stayed busy")
+
+    def rollback(self):
+        """Restores the in-process pre-prompt checkpoint; false with no compatible backend checkpoint."""
+        target = getattr(self, "turn_start", None)
+        shutdown = self.cfg.get("shutdown")
+        if target is None or not shutdown:
+            return False
+        try:
+            run = subprocess.run(
+                _expand(shutdown) + ["--session-id", self.id, "--rollback-to", str(target)],
+                capture_output=True, timeout=40)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if run.returncode != 0:
+            return False
+        self.healthy = True
+        self.turn_start = None
+        self.turns = self.turns_before
+        return True
 
     def events(self, reply_timeout):
         parser = wire.ReplyParser()
@@ -712,6 +759,7 @@ class Coordinator:
                 prompt_messages = list(prompt_messages) + [("user", correction)]
                 prompt_user += "\n\n" + correction
                 session.repaired = True
+            session.repairing = _repair_reason is not None
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, prompt_user, reuse, memory, summary,
                 tool_catalog, client_tools, preface, thinking, effort, session_id is not None)
@@ -750,10 +798,24 @@ class Coordinator:
                 if terminal is not None:
                     yield terminal
             except InvalidToolOutputError as error:
-                if client_tools is None or _repair_reason is not None:
+                if client_tools is None:
                     raise
-                repair = (conversation.id if session_id is not None else None, str(error))
+                reason = str(error)
+                if _repair_reason is None:
+                    if (self._style(model) == "qwen3_5"
+                            and session.rollback()):
+                        repair = (conversation.id if session_id is not None else None, reason)
+                    else:
+                        if os.environ.get("MOIRAI_DEBUG_RESUME"):
+                            print("moirai: client-tool repair has no usable checkpoint; "
+                                  "rendering the canonical history", file=sys.stderr)
+                        self._reject_client_turn(conversation, session)
+                        repair = (conversation.id if session_id is not None else None, reason)
+                else:
+                    self._reject_client_turn(conversation, session)
+                    raise
             finally:
+                session.repairing = False
                 getattr(turn, "close", lambda: None)()
                 if compacted:
                     self._compaction = {}
@@ -1213,7 +1275,10 @@ class Coordinator:
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") in REPLAY_STYLES)
             try:
-                session.send(message, raw=raw_template)
+                session.send(
+                    message, raw=raw_template,
+                    rollback_checkpoint=client_tools is not None and
+                    self._style(session.model) == "qwen3_5")
             except ContextLengthError:
                 # The engine took none of the prompt, so the turn never happened and the chat can go on.
                 conversation.abandon()
@@ -1239,6 +1304,9 @@ class Coordinator:
             for event in events:
                 if event[0] == "_session_replaced":
                     session = event[1]
+                    continue
+                if event[0] == "_hidden":
+                    self._collect_segment(event[1], assistant, controls, segments)
                     continue
                 if event[0] == "end":
                     reason = event[1]
@@ -1269,11 +1337,7 @@ class Coordinator:
                         self._collect_segment(event, assistant, controls, segments)
                 yield event
         except InvalidToolOutputError:
-            failed_session = session.id
-            conversation.reject_reply()
-            session.healthy = False
-            self._drop()
-            _discard_engine_session(self.session_root, failed_session)
+            conversation.abandon()
             raise
         except BaseException:
             session.healthy = False
@@ -1290,6 +1354,13 @@ class Coordinator:
             if called and managed:
                 session.awaiting_results = True
                 self._watch_for_results(session)
+
+    def _reject_client_turn(self, conversation, session):
+        failed_session = session.id
+        conversation.reject_reply()
+        session.healthy = False
+        self._drop()
+        _discard_engine_session(self.session_root, failed_session)
 
     # ---- a conversation that waits for the client's tool results ----
 
@@ -1849,10 +1920,28 @@ class Coordinator:
         from . import mcp_orchestration
 
         schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
-        events, reason = self._bounded_reply_events(session, "client tool model output")
+        events, size, reason, streamed, thinking = [], 0, None, 0, True
+        for event in session.events(self.reply_timeout):
+            if event[0] == "end":
+                reason = event[1]
+                break
+            size += len(event[1].encode("utf-8"))
+            if size > 256 * 1024:
+                raise EngineError("client tool model output exceeds size limit")
+            events.append(event)
+            if thinking:
+                if session.repairing:
+                    yield ("_hidden", event)
+                else:
+                    yield event
+                streamed += 1
+                if event == ("control", "</think>"):
+                    thinking = False
+        if reason is None:
+            raise EngineError("client tool model output reply did not end")
         reply, call = self._split_qwen_call(events)
         if call is None:
-            yield from reply
+            yield from reply[streamed:]
             yield ("end", reason)
             return
         if reason != "ETX":
@@ -1867,7 +1956,7 @@ class Coordinator:
                     detail = detail[:2000] + "..."
                 print("moirai: rejected client tool frame: %s" % detail, file=sys.stderr)
             raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
-        yield from reply
+        yield from reply[streamed:]
         for name, arguments in calls:
             call_id = "call_" + __import__("uuid").uuid4().hex
             yield ("client_tool_call", {
@@ -2003,7 +2092,7 @@ class Coordinator:
             return self._select_managed_session(model, session_id, tools_key)
         if session is not None and session.managed:
             raise OwnershipError("release the active managed session first")
-        reuse = (session is not None and not session.repaired and session.model == model
+        reuse = (session is not None and session.model == model
                  and messages[:len(messages) - self._tail(messages)] == session.messages
                  and (effort or "xhigh") == (session.effort or "xhigh")
                  and tools_key == session.tools_key)
@@ -2032,7 +2121,7 @@ class Coordinator:
             self._open_conversation(model, session_id, tools_key)
         elif session.model != model:
             self._switch_model(model, tools_key)
-        elif session.repaired or (session.turns > 0 and session.tools_key != tools_key):
+        elif session.turns > 0 and session.tools_key != tools_key:
             # The model's first turn lists the client's tools: other tools mean the conversation is started over in
             # a new engine session (the whole record is rendered into it).
             self._conversation.forget_revisions()
@@ -2044,7 +2133,15 @@ class Coordinator:
         and the same tools (its state is kept); otherwise the record is rendered afresh."""
         self._session = None
         try:
-            self._start_link(model, tools_key)
+            if suspended.repaired:
+                self._session = Session(
+                    model, self.models[model], self.session_root, self.ready_timeout,
+                    session_id=suspended.id, ownership_root=self.ownership_root,
+                    conversation_id=self._conversation.id)
+                self._session.managed = True
+                self._session.repaired = True
+            else:
+                self._start_link(model, tools_key)
         except BaseException:
             self._drop()
             raise

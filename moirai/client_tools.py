@@ -246,22 +246,27 @@ class Workspace:
         forward, decoder = self.on_output, codecs.getincrementaldecoder("utf-8")("replace")
         pieces, taken, limit = [], 0, MAX_OUTPUT_BYTES * 4
 
-        def read_all():
+        def take(text):
             nonlocal taken
+            if not text:
+                return
+            if forward:
+                try:
+                    forward(text)
+                except Exception:
+                    pass    # a broken stream must not kill the command
+            if taken < limit:
+                pieces.append(text)
+                taken += len(text)
+
+        def read_all():
             try:
                 while True:
-                    raw = process.stdout.read(4096)
+                    raw = os.read(process.stdout.fileno(), 4096)
                     if not raw:
                         break
-                    text = decoder.decode(raw)
-                    if forward:
-                        try:
-                            forward(text)
-                        except Exception:
-                            pass    # a broken stream must not kill the command
-                    if taken < limit:
-                        pieces.append(text)
-                        taken += len(text)
+                    take(decoder.decode(raw))
+                take(decoder.decode(b"", final=True))
             finally:
                 process.wait()
         thread = threading.Thread(target=read_all, daemon=True)

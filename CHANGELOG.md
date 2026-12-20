@@ -118,10 +118,14 @@
   checks eight calls, a rejected ninth call, streaming error metadata and
   rollback in both gateways.
 - A malformed client-owned call now gets one format-correction attempt in a
-  fresh engine session. The corrected reply can be committed, while repeated
-  failure still returns HTTP 422; neither malformed output nor the prompt-only
-  correction enters canonical history, and a repaired engine link is not
-  resumed as if it exactly represented that history.
+  bounded engine rollback before a canonical-replay fallback. Qwen reuses an
+  in-process pre-turn checkpoint and truncates the rejected prompt/output tail,
+  while engines without that checkpoint retain the fresh-session behavior.
+  Repeated failure still returns HTTP 422; neither malformed output nor the
+  prompt-only correction enters canonical history.
+- Both chat clients now flush reasoning while it is generated, and
+  `run_command` writes stdout/stderr to the terminal as it arrives rather than
+  waiting for command exit. The final status and end marker remain separate.
 
 ### Added (the installed terminal client has a C99 runtime)
 

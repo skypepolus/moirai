@@ -131,7 +131,7 @@ def main():
                                            workspace.tools(), results):
                 if kind == "session":
                     session = value
-                elif first is None and kind in ("text", "calls", "finish"):
+                elif first is None and kind in ("reasoning", "text", "calls", "finish"):
                     first = now() - began
                 if kind == "text":
                     reply.append(value)

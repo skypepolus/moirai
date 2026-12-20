@@ -447,6 +447,9 @@ class Chat:
                     for part, words in reasoning.feed(value):
                         shown = self._write(part, words, last) or shown
                         last = part
+                elif kind == "reasoning":
+                    shown = self._write("think", value, last) or shown
+                    last = "think"
                 elif kind == "calls":
                     calls = value
             for part, words in reasoning.flush():

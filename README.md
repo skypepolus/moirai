@@ -290,8 +290,10 @@ the next chunk written, so while the model is silent its reply runs on (the gate
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
 wins, and `enable_thinking: false` disables thinking. Qwen may return at most eight client-owned calls in one reply
 (four for gateway-owned MCP calls), within a 16 KiB aggregate call-argument limit. When a client-owned call cannot be
-read, the gateway discards that engine attempt and asks for one corrected call in a fresh session; if that also fails,
-it returns `invalid_tool_output`. Neither malformed output nor the repair-only instruction is committed.
+read, the gateway keeps one in-process pre-prompt checkpoint for Qwen3.8, rolls the session back to that boundary, and
+asks for one corrected call; other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
+the corrected call also fails, the gateway returns `invalid_tool_output`. Neither malformed output nor the repair-only
+instruction is committed, and a repaired live session is not advertised as an exact resumable engine link after release.
 `tests/test_proxy.py` runs
 the proxy against a gateway, and `tests/test_parity.py` and the other gateway tests drive both gateways through it.
 
@@ -329,10 +331,11 @@ Each message is sent as the one new user message of a managed conversation, so t
 compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
 model's reasoning in gray, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
 happen. `--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
-is 256. Before an approved `run_command` executes, the client prints and flushes `[run_command] start`; the call and
-its result are then shown; and immediately after it exits (or times out) the client prints and flushes
-`[run_command] end`, so the result always sits between the two boundaries. A command that is refused or fails before
-it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
+is 256. Reasoning frames are printed and flushed as the model emits them, even while a client-owned call is still being
+validated. Before an approved `run_command` executes, the client prints and flushes `[run_command] start`; stdout and
+stderr are then written live to the terminal; and immediately after it exits (or times out) the client prints and
+flushes `[run_command] end`, with only the final status line repeated after live output. A command that is refused or
+fails before it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
 and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
 events. The socket's permissions are its access control; neither client has HTTP mode.
 `tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.
@@ -792,9 +795,10 @@ their results. When the history is what a live engine session already holds
 results of that reply's calls), only the new turn is sent, so a tool round costs the result and not the history again.
 Any other change (other tools, an edited reply) renders the history again in a new session. A server's own
 `mcp_orchestration` does not apply to a request that brings its own tools. A client-owned call that cannot be read is
-retried once after replaying the canonical prompt and adding a format-only correction. If the corrected attempt also
-fails, the response is HTTP 422 with `code: "invalid_tool_output"` (`invalid client tool request: ...`); the malformed
-attempts, correction and engine links are not committed, so a client does not retry it as a server failure.
+retried once after rolling Qwen back to the pre-turn checkpoint and adding a format-only correction. Engines without
+that checkpoint fall back to one canonical replay. If the corrected attempt also fails, the response is HTTP 422 with
+`code: "invalid_tool_output"` (`invalid client tool request: ...`); the malformed attempts and correction are not
+committed, and the repaired engine is kept live only for the current process, not as an exact released-session resume.
 
 **Client-owned tools in a managed conversation** (Qwen3.8, Granite 4.2, Granite-H and RWKV-7) let the client user, who need not be the gateway's user, run
 the tools on their own machine while the gateway keeps the conversation. The request has `moirai_session_id`, the

@@ -2,8 +2,10 @@
 import os
 import json
 from pathlib import Path
+import select
 import subprocess
 import pty
+import sys
 import tempfile
 import threading
 import time
@@ -301,7 +303,8 @@ class CChatTests(unittest.TestCase):
 
     def test_run_command_start_and_end_are_visible_while_the_command_runs(self):
         call = ("<function=run_command>\n<parameter=command>"
-                "sleep 2; printf done\n</parameter>\n</function>")
+                "printf %s STREAM_''FIRST; sleep 2; printf %s STREAM_''LAST\n"
+                "</parameter>\n</function>")
         fixture = GatewayFixture("c", {
             "FAKE_MOIRAE_QWEN_CALLS": __import__("json").dumps([call]),
         })
@@ -323,14 +326,17 @@ class CChatTests(unittest.TestCase):
                         process.stdin.write(b"run it\n/quit\n")
                         process.stdin.flush()
                         seen = bytearray()
-                        deadline = time.monotonic() + 1.5
-                        while b"[run_command] start" not in seen and time.monotonic() < deadline:
+                        deadline = time.monotonic() + 10
+                        while b"STREAM_FIRST" not in seen and time.monotonic() < deadline:
                             ready, _, _ = __import__("select").select(
                                 [process.stdout], [], [], 0.1)
                             if ready:
                                 seen.extend(os.read(process.stdout.fileno(), 65536))
                         self.assertIn(b"[run_command] start", seen)
-                        self.assertIsNone(process.poll(), "the start boundary was not visible until the command exited")
+                        self.assertIn(b"STREAM_FIRST", seen,
+                                      "command output was buffered until the command exited")
+                        self.assertNotIn(b"STREAM_LAST", seen)
+                        self.assertIsNone(process.poll(), "command output was not visible while it was running")
                         rest, error = process.communicate(timeout=30)
                         output = bytes(seen) + rest
                         self.assertEqual(process.returncode, 0, error)
@@ -342,6 +348,57 @@ class CChatTests(unittest.TestCase):
                                         "the result must be shown before the end boundary")
         finally:
             fixture.close()
+
+    def test_reasoning_is_visible_before_the_model_finishes_with_client_tools(self):
+        for implementation in ("python", "c"):
+            with self.subTest(gateway=implementation):
+                fixture = GatewayFixture(
+                    implementation, {"FAKE_MOIRAE_REASONING_STAGE": "1"})
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        clients = {
+                            "python": [sys.executable, "-m", "moirai.chat"],
+                            "c": [str(ROOT / "build" / "moirai-chat")],
+                        }
+                        for name, command in clients.items():
+                            with self.subTest(gateway=implementation, client=name):
+                                for marker in (fixture.root / "sessions").glob("*/reasoning_*"):
+                                    marker.unlink()
+                                process = subprocess.Popen(
+                                    command + ["--socket", fixture.socket, "--model", "qwen",
+                                               "--workspace", workspace],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, cwd=ROOT)
+                                try:
+                                    process.stdin.write(b"think first\n/quit\n")
+                                    process.stdin.flush()
+                                    waiting = []
+                                    deadline = time.monotonic() + 10
+                                    while not waiting and time.monotonic() < deadline:
+                                        waiting = list(
+                                            (fixture.root / "sessions").glob("*/reasoning_waiting"))
+                                        if not waiting:
+                                            time.sleep(0.02)
+                                    self.assertTrue(waiting, "the model did not pause in reasoning")
+                                    seen = bytearray()
+                                    deadline = time.monotonic() + 3
+                                    while b"Plannin" not in seen and time.monotonic() < deadline:
+                                        ready, _, _ = select.select(
+                                            [process.stdout], [], [], 0.1)
+                                        if ready:
+                                            seen.extend(os.read(process.stdout.fileno(), 65536))
+                                    self.assertIn(
+                                        b"Plannin", seen,
+                                        "reasoning was buffered until the model finished")
+                                    self.assertIsNone(process.poll())
+                                finally:
+                                    for marker in (fixture.root / "sessions").glob("*/reasoning_waiting"):
+                                        marker.with_name("reasoning_release").touch()
+                                rest, error = process.communicate(timeout=30)
+                                self.assertEqual(process.returncode, 0, error)
+                                self.assertIn(b"The live answer.", bytes(seen) + rest)
+                finally:
+                    fixture.close()
 
     def test_read_file_client_tool_round_trip(self):
         def scenario(fixture):

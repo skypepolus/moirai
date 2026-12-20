@@ -532,6 +532,9 @@ typedef struct {
     int qwen;  /* the model is Qwen3.8's: its calls are read by qwen_frame_piece */
     int client;/* ... and they are calls of the client's tools, which it runs */
     int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
+    int reasoning;
+    int reasoning_default;
+    int repairing;
     QwenFrame frame;
     QwenCall calls[QWEN_MAX_CALLS];
     size_t ncalls;
@@ -592,6 +595,13 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
         return;
     }
     if (r->qwen && qwen_frame_piece(&r->frame, is_control, s, n)) return;
+    int reasoning_piece = r->reasoning;
+    if (is_control && n == 7 && !memcmp(s, "<think>", 7)) {
+        r->reasoning = 1;
+        reasoning_piece = 1;
+    } else if (is_control && n == 8 && !memcmp(s, "</think>", 8)) {
+        reasoning_piece = 1;
+    }
     if (is_control && n == 11 && !memcmp(s, "<tool_call>", 11)) {
         r->tool_state = 1;
         r->tool_text.n = 0;
@@ -608,15 +618,16 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     }
     if (is_control && !is_think(s, n)) return;
     if (!r->stream || r->hold) {
-        if (r->stream && r->hold) {
+        if (r->stream && r->hold && (!r->repairing || !reasoning_piece)) {
             Buf d = {0};
             buf_puts(&d, "{\"content\":");
             json_put_string(&d, s, n);
             buf_putc(&d, '}');
-            sse_chunk_out(r, d.p, NULL, &r->held);
+            sse_chunk_out(r, d.p, NULL, reasoning_piece ? NULL : &r->held);
             buf_free(&d);
         }
         buf_put(&r->text, s, n);
+        if (is_control && n == 8 && !memcmp(s, "</think>", 8)) r->reasoning = 0;
         return;
     }
 
@@ -1301,6 +1312,7 @@ static void reset_reply_attempt(Reply* r) {
     r->held.n = 0;
     r->tool_text.n = 0;
     r->tool_state = 0;
+    r->reasoning = r->reasoning_default;
     qwen_calls_free(r->calls, r->ncalls);
     r->ncalls = 0;
     qwen_frame_reset(&r->frame);
@@ -1315,6 +1327,7 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     if (!r->qwen) {
         if (r->tool_state && !empty_call(r) && !parse_tool_call(r)) {
             snprintf(err, errlen, "invalid client tool request");
+            r->repairing = 1;
             reset_reply_attempt(r);
             return -1;
         }
@@ -1323,6 +1336,7 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     if (!qwen_frame_made_call(&r->frame)) return 0;
     if (end != 0x03) {
         snprintf(err, errlen, "client tool request did not complete");
+        r->repairing = 1;
         reset_reply_attempt(r);
         return -1;
     }
@@ -1337,6 +1351,7 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
                     (int)(r->frame.bodies.n < 1000 ? r->frame.bodies.n : 1000),
                     r->frame.bodies.p ? r->frame.bodies.p : "");
         snprintf(err, errlen, "invalid client tool request: %s", reason);
+        r->repairing = 1;
         reset_reply_attempt(r);
         return -1;
     }
@@ -2190,6 +2205,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.client = qwen_model && n_client_tools > 0 && client_tools[0].client_owned;
     r.qwen = r.client || (qwen_model && n_client_tools && !tools_value);
     r.hold = r.qwen || (n_client_tools > 0 && client_tools[0].client_owned);
+    r.reasoning_default = r.qwen && reasoning.thinking != 0;
+    r.reasoning = r.reasoning_default;
     new_id(r.id, sizeof r.id);
     int end = 0;
     char err[256] = "";

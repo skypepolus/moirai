@@ -38,6 +38,8 @@ struct Session {
     size_t nmessages;
     int seeded; /* the engine has consumed the canonical record represented by messages */
     int repaired; /* the engine also saw a prompt-only correction, so it must not be resumed as canonical */
+    uint64_t turn_start; /* history end before a prompt that can be rolled back */
+    int rollback_eligible;
     int effort; /* the reasoning effort (an index of REASONING_EFFORTS) the conversation's first prompt asked for */
     char* tools_key; /* the client's tools a Qwen3.8 session's first prompt listed; NULL for any other */
     int awaiting_results; /* its last reply called the client's tools, whose results have not come */
@@ -407,6 +409,22 @@ static int session_usage(const Coord* c, const char* id, uint64_t* used, unsigne
     return 0;
 }
 
+static int session_history_end(const Coord* c, const char* id, uint64_t* end) {
+    char path[1024];
+    unsigned char meta[40];
+    snprintf(path, sizeof path, "%s/%s/context.meta", c->root, id);
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t got = fread(meta, 1, sizeof meta, f);
+    fclose(f);
+    if (got != sizeof meta || memcmp(meta, "MOIRAE01", 8) ||
+        (meta[8] | (unsigned)meta[9] << 8 |
+         (unsigned)meta[10] << 16 | (unsigned)meta[11] << 24) != 4) return -1;
+    *end = 0;
+    for (unsigned i = 0; i < 8; i++) *end |= (uint64_t)meta[32 + i] << (i * 8);
+    return 0;
+}
+
 void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx) {
     c->progress = progress;
     c->progress_ctx = ctx;
@@ -536,22 +554,35 @@ static int stage_pictures(Coord* c, const Session* s, const Buf* msg, char* err,
     return 0;
 }
 
-static int session_send(Coord* c, Session* s, const Buf* msg, int raw,
+static int session_send(Coord* c, Session* s, const Buf* msg, int raw, int rollback,
                         char* err, size_t errlen) {
     int result = -1;
     const char* raw_arg[] = {"--raw", NULL};
+    const char* rollback_arg[] = {"--rollback-checkpoint", NULL};
+    const char* both_args[] = {"--raw", "--rollback-checkpoint", NULL};
+    const char* const* extra = raw ? (rollback ? both_args : raw_arg)
+                                   : (rollback ? rollback_arg : NULL);
+    s->rollback_eligible = 0;
+    if (rollback && session_history_end(c, s->id, &s->turn_start) == 0)
+        s->rollback_eligible = 1;
     if (raw && stage_pictures(c, s, msg, err, errlen) != 0) return -1;
     for (int attempt = 0; attempt < 200; attempt++) {
         Buf out = {0}, e = {0};
-        int rc = run_extra(&s->model->input, s->id, raw ? raw_arg : NULL,
+        int rc = run_extra(&s->model->input, s->id, extra,
                            msg->p, msg->n, &out, &e);
         char reply = out.n ? out.p[0] : 0;
         trim(&e);
         if (reply == 0x06) {
             result = 0;
         } else if (reply != 0x15) {
-            snprintf(err, errlen, "prompt rejected (status %d): %s", rc, e.p ? e.p : "");
-            result = -2;
+            if (rollback && e.p && strstr(e.p, "Usage:")) {
+                rollback = 0;
+                extra = raw ? raw_arg : NULL;
+                s->rollback_eligible = 0;
+            } else {
+                snprintf(err, errlen, "prompt rejected (status %d): %s", rc, e.p ? e.p : "");
+                result = -2;
+            }
         }
         buf_free(&out);
         buf_free(&e);
@@ -560,6 +591,28 @@ static int session_send(Coord* c, Session* s, const Buf* msg, int raw,
     }
     if (result == -1) snprintf(err, errlen, "session stayed busy");
     return result == 0 ? 0 : -1;
+}
+
+static int session_rollback(Coord* c, Session* s, char* err, size_t errlen) {
+    (void)c;
+    if (!s || !s->rollback_eligible || !s->model->shutdown.n) {
+        snprintf(err, errlen, "the engine has no rollback checkpoint");
+        return -1;
+    }
+    char offset[32];
+    snprintf(offset, sizeof offset, "%llu", (unsigned long long)s->turn_start);
+    const char* extra[] = {"--rollback-to", offset, NULL};
+    Buf out = {0}, error = {0};
+    int rc = run_extra(&s->model->shutdown, s->id, extra, NULL, 0, &out, &error);
+    if (rc != 0) {
+        trim(&error);
+        snprintf(err, errlen, "engine rollback failed: %s",
+                 error.p && error.n ? error.p : "unsupported or unavailable");
+    }
+    buf_free(&out);
+    buf_free(&error);
+    if (rc == 0) s->rollback_eligible = 0;
+    return rc == 0 ? 0 : -1;
 }
 
 typedef struct {
@@ -2231,7 +2284,7 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
     int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 0, 0, "", &prompt);
     SummaryReply reply = {c, {0}, 0, 0, now_ms()};
     int stop = 0, rc = -1;
-    if (session_send(c, c->cur, &prompt, raw, err, errlen) == 0 &&
+    if (session_send(c, c->cur, &prompt, raw, 0, err, errlen) == 0 &&
         session_reply(c, c->cur, collect_live_summary, &reply, &stop, err, errlen) == 0) {
         Buf text = {0};
         if (reply.called)
@@ -2284,7 +2337,7 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 1, 0, "", &prompt);
         Session* temporary = session_open(c, model, err, errlen);
         int done = -1, stop = 0;
-        if (temporary && session_send(c, temporary, &prompt, raw, err, errlen) == 0 &&
+        if (temporary && session_send(c, temporary, &prompt, raw, 0, err, errlen) == 0 &&
             session_reply(c, temporary, collect_summary, &reply, &stop, err, errlen) == 0) {
             /* ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept. */
             if (stop != 0x03 && stop != 0x17)
@@ -2540,12 +2593,13 @@ static void seed_excerpts(const Model* model, const ChatMessage* summarized, siz
  * its state (the tools it listed and its effort are what they were). Otherwise the record is rendered afresh. */
 static void resume_suspended(Coord* c, const Model* model) {
     if (!c->suspended.engine[0]) return;
-    if (!c->cur && c->managed && c->suspended.model == model && !c->suspended.repaired) {
+    if (!c->cur && c->managed && c->suspended.model == model) {
         char err[256];
         c->cur = session_resume(c, model, c->suspended.engine, c->suspended.tools_key, err, sizeof err);
         if (c->cur) {
             seed_session_messages(c);
             c->cur->effort = c->suspended.effort;
+            c->cur->repaired = c->suspended.repaired;
             snprintf(c->cur->call_id, sizeof c->cur->call_id, "%s", c->suspended.call_id);
         }
     }
@@ -2569,7 +2623,8 @@ static void client_tool_repair_text(const Model* model, const char* reason, Buf*
 static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                                   ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,
                                   CoordEmit emit, void* ctx, CoordReplyValidate validate,
-                                  const char* repair, int* end, char* err, size_t errlen) {
+                                  const char* repair, int keep_invalid, int* end,
+                                  char* err, size_t errlen) {
     int rc = -1;
     if (n == 0) {
         snprintf(err, errlen, "no user message");
@@ -2615,13 +2670,13 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
                              strcmp(model->template_style, "qwen3_5");
     /* The model's first turn lists the client's tools: other tools start the session over, a managed conversation's
      * too (the whole record is rendered into a new engine session). */
-    int reuse = c->cur && !c->cur->repaired && c->cur->model == model &&
+    int reuse = c->cur && c->cur->model == model &&
                 same_messages(c->cur, effective, effective_n - new_messages(effective, effective_n)) &&
                 same_tools_key(c->cur->tools_key, tools_key);
     /* The effort is part of the system turn that opens a conversation: another effort starts a session
      * over, except in a managed conversation, which keeps the effort of its first turn. */
     if (reuse && !c->managed && c->cur->effort != reasoning_effort(&reasoning)) reuse = 0;
-    if (!reuse && c->cur && !c->cur->repaired && c->cur->model == model && ntools && !tools_key &&
+    if (!reuse && c->cur && c->cur->model == model && ntools && !tools_key &&
         c->cur->nmessages == effective_n - 1 &&
         !strcmp(c->cur->messages[c->cur->nmessages - 1].role, "assistant") &&
         !c->cur->messages[c->cur->nmessages - 1].content[0] &&
@@ -2774,20 +2829,29 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
     }
 
     ChatMessage* repaired_messages = NULL;
-    Buf correction = {0};
+    Buf correction = {0}, repaired_user = {0};
     if (repair) {
         client_tool_repair_text(model, repair, &correction);
-        repaired_messages = calloc(prompt_n + 1, sizeof *repaired_messages);
+        repaired_messages = calloc(prompt_n + (reuse ? 0 : 1), sizeof *repaired_messages);
         if (!repaired_messages) {
             snprintf(err, errlen, "out of memory preparing client tool correction");
             compaction_failed = 1;
         } else {
             memcpy(repaired_messages, prompt_messages, prompt_n * sizeof *repaired_messages);
-            static char user_role[] = "user";
-            repaired_messages[prompt_n] = (ChatMessage){
-                user_role, correction.p, sizeof user_role - 1, correction.n};
+            if (reuse && prompt_n) {
+                ChatMessage* last = &repaired_messages[prompt_n - 1];
+                buf_put(&repaired_user, last->content, last->content_n);
+                buf_puts(&repaired_user, "\n\n");
+                buf_put(&repaired_user, correction.p, correction.n);
+                last->content = repaired_user.p;
+                last->content_n = repaired_user.n;
+            } else {
+                static char user_role[] = "user";
+                repaired_messages[prompt_n] = (ChatMessage){
+                    user_role, correction.p, sizeof user_role - 1, correction.n};
+                prompt_n++;
+            }
             prompt_messages = repaired_messages;
-            prompt_n++;
         }
     }
     Buf prompt = {0};
@@ -2814,7 +2878,11 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
             emit(ctx, 2, COMPACTION_WARNING_MESSAGE, sizeof COMPACTION_WARNING_MESSAGE - 1);    /* 2: a warning, not text */
         }
         if (s) {
-            int sent = session_send(c, s, &prompt, raw, err, errlen);
+            int sent = session_send(
+                c, s, &prompt, raw,
+                ntools && tools[0].client_owned &&
+                model->template_style && !strcmp(model->template_style, "qwen3_5"),
+                err, errlen);
             if (sent == 0 && session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
                 rc = 0;
             /* The engine took none of a prompt it refused for its size, so a session in use stays good. */
@@ -2842,7 +2910,7 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
             rolling_save(c);
         }
         if (retired[0] && !engine_keep_requested()) engine_session_remove(c->root, retired);
-    } else if (!kept) {
+    } else if (!kept && !(rc == COORD_INVALID_TOOL_OUTPUT && keep_invalid)) {
         if (c->cur && c->managed) {
             /* The engine took part of a turn the record does not have: nothing may resume it. */
             char failed[sizeof c->cur->id];
@@ -2862,6 +2930,7 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
     buf_free(&summary_message);
     buf_free(&turn);
     buf_free(&correction);
+    buf_free(&repaired_user);
     free(repaired_messages);
     free(compacted);
     if (effective != messages) {
@@ -2874,6 +2943,21 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
     return conflict ? 4 : (rc != 0 && !compaction_failed && prompt_too_long(err)) ? COORD_CONTEXT_EXCEEDED : rc;
 }
 
+static void discard_rejected_session(Coord* c) {
+    if (!c->cur) return;
+    char failed[sizeof c->cur->id];
+    memcpy(failed, c->cur->id, sizeof failed);
+    if (c->managed) {
+        session_close(c->cur);
+        c->cur = NULL;
+        forget_links(c);
+        if (!engine_keep_requested()) engine_session_remove(c->root, failed);
+    } else {
+        session_discard(c, c->cur);
+        c->cur = NULL;
+    }
+}
+
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,
                             CoordEmit emit, void* ctx, CoordReplyValidate validate, int* end, char* err,
@@ -2881,12 +2965,20 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     c->active = 1;
     ipc_generation_started();
     int rc = coord_generate_attempt(c, model, messages, n, tools, ntools, reasoning, allow_compaction,
-                                    emit, ctx, validate, NULL, end, err, errlen);
+                                    emit, ctx, validate, NULL, 1, end, err, errlen);
     if (rc == COORD_INVALID_TOOL_OUTPUT && validate && ntools && tools[0].client_owned) {
         char* reason = strdup(err);
         if (reason) {
+            if (!model->template_style || strcmp(model->template_style, "qwen3_5") ||
+                session_rollback(c, c->cur, err, errlen) != 0) {
+                if (getenv("MOIRAI_DEBUG_RESUME"))
+                    fprintf(stderr, "moirai: client-tool repair has no usable checkpoint; "
+                                    "rendering the canonical history\n");
+                discard_rejected_session(c);
+            }
+            snprintf(err, errlen, "%s", reason);
             rc = coord_generate_attempt(c, model, messages, n, tools, ntools, reasoning, allow_compaction,
-                                        emit, ctx, validate, reason, end, err, errlen);
+                                        emit, ctx, validate, reason, 0, end, err, errlen);
             free(reason);
         }
     }
@@ -3087,7 +3179,7 @@ int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
             c->cur->tools_key = coord_client_tools_key(model, 1, tools, ntools);
             TextCollector collector = {emit, ctx, {0}, 0, c};
             note_progress(c, "reading", -1);
-            rc = session_send(c, c->cur, &full_prompt, wire_raw, err, errlen);
+            rc = session_send(c, c->cur, &full_prompt, wire_raw, 0, err, errlen);
             if (rc == 0)
                 rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
             else if (prompt_too_long(err))
@@ -3127,7 +3219,7 @@ int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
     }
 
     TextCollector collector = {emit, ctx, {0}, 0, NULL};
-    rc = session_send(c, c->cur, prompt, 1, err, errlen);
+    rc = session_send(c, c->cur, prompt, 1, 0, err, errlen);
     if (rc == 0)
         rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
     else if (prompt_too_long(err))

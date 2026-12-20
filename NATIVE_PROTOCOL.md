@@ -126,7 +126,7 @@ error; after the first event it can only end the stream.
 | `queue_full` | the generation queue is full | `retry_after` (seconds) | 429 |
 | `busy` | the request waited its `queue_wait` and was not admitted, or the engine cannot be reached now | `retry_after` | 503 |
 | `engine_failed` | the engine stopped or failed while generating (`CAN`) or refused for another reason | | 502 |
-| `invalid_tool_output` | the model's client-tool request remained invalid after one format-correction attempt; the canonical turn was not committed | | 422 |
+| `invalid_tool_output` | the model's client-tool request remained invalid after one format-correction attempt; Qwen first rolls back to its pre-prompt checkpoint and otherwise the gateway canonically replays | | 422 |
 | `shutting_down` | the gateway is stopping | | 503 |
 | `timeout` | the client sent no request in time | | (none) |
 | `internal` | anything else | | 500 |

@@ -280,7 +280,9 @@ elif role == "output":
             if os.environ.get("FAKE_MOIRAE_QWEN_CALLS") and (
                     "<tool_response>" not in text or os.environ.get("FAKE_MOIRAE_QWEN_ALWAYS")) and (
                     "Summarize this whole conversation so far" not in text and
-                    "<earlier_conversation>" not in text):
+                    "<earlier_conversation>" not in text) and (
+                    not os.environ.get("FAKE_MOIRAE_QWEN_TRIGGER") or
+                    os.environ["FAKE_MOIRAE_QWEN_TRIGGER"] in text):
                 # Qwen3.8's reply that calls tools: reasoning, a few words, then each call (the JSON
                 # list of FAKE_MOIRAE_QWEN_CALLS holds the text of each) between the call markers.
                 out.write(b"\x02\x1ePlan it.\n\x1a\x1d</think>\x1a\x1e\n\nChecking.\n\n\x1a")
@@ -353,6 +355,18 @@ elif role == "output":
         time.sleep(0.02)
     out.write(b"\x04")
 elif role == "shutdown":
+    if "--rollback-to" in sys.argv:
+        if not os.environ.get("FAKE_MOIRAE_ROLLBACK"):
+            print("rollback is not supported by this fake backend", file=sys.stderr)
+            sys.exit(2)
+        target = int(sys.argv[sys.argv.index("--rollback-to") + 1])
+        meta_path = os.path.join(d, "context.meta")
+        with open(meta_path, "wb") as f:
+            f.write(metadata(end=target))
+        with open(os.path.join(d, "rollback"), "a") as f:
+            f.write(str(target) + "\n")
+        print("rolled back to", target)
+        sys.exit(0)
     open(os.path.join(d, "stop"), "w").close()
     time.sleep(float(os.environ.get("FAKE_MOIRAE_SHUTDOWN_DELAY", "0.2")))
     if os.environ.get("FAKE_MOIRAE_SHUTDOWN_FAIL"):

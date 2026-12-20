@@ -557,6 +557,9 @@ class ClientToolTests(unittest.TestCase):
                     implementation, {
                         "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
                         "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([self.CALL]),
+                        "FAKE_MOIRAE_ROLLBACK": "1",
+                        "FAKE_MOIRAE_TRACK_USAGE": "1",
+                        "FAKE_MOIRAE_TRACK_CREATES": "1",
                     })
                 try:
                     first = fixture.run({
@@ -577,7 +580,11 @@ class ClientToolTests(unittest.TestCase):
                                         for link in record["links"]))
                     corrected = bytes.fromhex(fixture.state()[0]["input_frames"])
                     self.assertIn(b"[Moirai tool-format correction]", corrected)
+                    sessions = fixture.root / "sessions"
+                    self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 1)
+                    self.assertTrue(list(sessions.glob("*/rollback")))
 
+                    before_result = len(fixture.state()[0]["input_frames"]) // 2
                     self.assertTrue(fixture.native("conversation.suspend", id=conversation)["ok"])
                     second = fixture.run({
                         "model": "qwen", "tools": self.TOOLS,
@@ -585,12 +592,48 @@ class ClientToolTests(unittest.TestCase):
                         "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}],
                     })
                     self.assertEqual(second["status"], 200, second)
-                    replayed = bytes.fromhex(fixture.state()[0]["input_frames"])
+                    replayed = bytes.fromhex(fixture.state()[0]["input_frames"])[before_result:]
                     self.assertNotIn(b"[Moirai tool-format correction]", replayed)
                     record = json.loads(path.read_text())
                     self.assertEqual([message["role"] for message in record["messages"]],
                                      ["user", "assistant", "tool_calls", "tool", "assistant"])
-                    self.assertIsNotNone(record["links"][-1]["revision"])
+                    self.assertIsNone(record["links"][-1]["revision"])
+                finally:
+                    fixture.close()
+
+    def test_checkpoint_rollback_replays_only_the_new_turn_of_a_live_conversation(self):
+        bad = "<function=get_weather>\n<parameter=city>\nParis\n</function>"
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
+                    "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([self.CALL]),
+                    "FAKE_MOIRAE_QWEN_TRIGGER": "weather after warmup",
+                    "FAKE_MOIRAE_ROLLBACK": "1",
+                    "FAKE_MOIRAE_TRACK_USAGE": "1",
+                    "FAKE_MOIRAE_TRACK_CREATES": "1",
+                })
+                try:
+                    warm = fixture.run({
+                        "model": "qwen", "moirai_session_id": "new",
+                        "tools": self.TOOLS,
+                        "messages": [{"role": "user", "content": "warmup"}],
+                    })
+                    self.assertEqual(warm["status"], 200, warm)
+                    session = warm["body"]["moirai_session_id"]
+                    before = len(fixture.state()[0]["input_frames"]) // 2
+                    repaired = fixture.run({
+                        "model": "qwen", "moirai_session_id": session,
+                        "tools": self.TOOLS,
+                        "messages": [{"role": "user", "content": "weather after warmup"}],
+                    })
+                    self.assertEqual(repaired["status"], 200, repaired)
+                    added = bytes.fromhex(fixture.state()[0]["input_frames"])[before:]
+                    self.assertNotIn(b"# Tools", added)
+                    self.assertIn(b"weather after warmup", added)
+                    self.assertIn(b"[Moirai tool-format correction]", added)
+                    sessions = fixture.root / "sessions"
+                    self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 1)
                 finally:
                     fixture.close()
 
@@ -634,6 +677,9 @@ class ClientToolTests(unittest.TestCase):
                 fixture = GatewayFixture(implementation, {
                     "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
                     "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([self.CALL]),
+                    "FAKE_MOIRAE_ROLLBACK": "1",
+                    "FAKE_MOIRAE_TRACK_USAGE": "1",
+                    "FAKE_MOIRAE_TRACK_CREATES": "1",
                 })
                 try:
                     reply = fixture.run({
@@ -655,7 +701,9 @@ class ClientToolTests(unittest.TestCase):
                 fixture = GatewayFixture(
                     implementation, {
                         "FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL] * 9),
+                        "FAKE_MOIRAE_ROLLBACK": "1",
                         "FAKE_MOIRAE_TRACK_CREATES": "1",
+                        "FAKE_MOIRAE_TRACK_USAGE": "1",
                     })
                 try:
                     reply = fixture.run({
@@ -674,7 +722,7 @@ class ClientToolTests(unittest.TestCase):
                                             for link in record["links"]))
                     self.assertEqual(fixture.state(), [])
                     sessions = fixture.root / "sessions"
-                    self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 2)
+                    self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 1)
                 finally:
                     fixture.close()
 
