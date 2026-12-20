@@ -202,6 +202,21 @@ static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema
     return 0;
 }
 
+/* Prefer the template's line-delimited close; inline close text belongs to the value. */
+static const char* parameter_end(const char* body, size_t n) {
+    const char* first = find(body, n, "</parameter>");
+    const char* at = body;
+    size_t left = n;
+    while (left >= 12) {
+        const char* end = find(at, left, "</parameter>");
+        if (!end) break;
+        if (end == body || end[-1] == '\n' || end[-1] == '\r') return end;
+        left -= (size_t)(end + 12 - at);
+        at = end + 12;
+    }
+    return first;
+}
+
 /* The arguments of one call: a JSON object. NULL with `error` set on failure. */
 static int put_parameters(Buf* out, const char* body, size_t n, const JVal* schema, const char** error) {
     const JVal* properties = schema ? json_get(schema, "properties") : NULL;
@@ -217,7 +232,7 @@ static int put_parameters(Buf* out, const char* body, size_t n, const JVal* sche
     }
     while (n && ok) {
         const char* close = memchr(body, '>', n);
-        const char* end = find(body, n, "</parameter>");
+        const char* end = parameter_end(body, n);
         if (n < 11 || memcmp(body, "<parameter=", 11) || !close || !end || end < close || close == body + 11) {
             *error = "invalid tool call parameter";
             ok = 0;

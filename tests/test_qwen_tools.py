@@ -46,6 +46,15 @@ class ParsingTests(unittest.TestCase):
         events = [OPEN, ("text", "<function=local/echo>\n<parameter=text>\n\nx\n\n</parameter></function>"), CLOSE]
         self.assertEqual(self.parse(events), [("local/echo", {"text": "\nx\n"})])
 
+    def test_string_values_can_contain_an_inline_parameter_close_marker(self):
+        value = ('python3 - <<\'PY\'\n'
+                 'call = "<parameter=text>\\\\nhello\\\\n</parameter>"\n'
+                 'print(call)\n'
+                 'PY')
+        self.assertEqual(
+            self.parse(call("local/echo", parameter("text", value))),
+            [("local/echo", {"text": value})])
+
     def test_a_string_allowed_by_the_schema_is_the_fallback_for_other_json(self):
         events = call("local/sum", parameter("either", "seven"), parameter("n", "3"))
         self.assertEqual(self.parse(events)[0][1], {"either": "seven", "n": 3})
@@ -798,6 +807,31 @@ class ClientToolTests(unittest.TestCase):
                     self.assertEqual(json.loads(arguments), {"command": "echo Hello World", "suspend": False})
                 finally:
                     fixture.close()
+
+    def test_run_command_parameters_keep_literal_parameter_close_markers(self):
+        tools = [{"type": "function", "function": {
+            "name": "run_command", "description": "Run a command",
+            "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "integer"}},
+                "required": ["command"]},
+        }}]
+        command = ('python3 - <<\'PY\'\n'
+                   'call = "<function=local/echo>\\\\n<parameter=text>\\\\nhello'
+                   '\\\\n</parameter>\\\\n</function>"\n'
+                   'print(call)\n'
+                   'PY')
+        call = ("<function=run_command>\n<parameter=command>\n" + command +
+                "\n</parameter>\n<parameter=timeout>\n120\n</parameter>\n</function>")
+
+        def step(replies):
+            return {"tools": tools, "messages": [{"role": "user", "content": "reproduce the parser error"}]}
+
+        outcome = self.conversation([call], [step])
+        reply = outcome["replies"][0]
+        self.assertEqual(reply["status"], 200, reply)
+        arguments = self.calls_of(reply)[0]["function"]["arguments"]
+        self.assertEqual(json.loads(arguments), {"command": command, "timeout": 120})
 
     def managed(self, session=None, tools=None):
         """A managed request: the user's message to a new conversation, or (with `session`) the results of the calls."""

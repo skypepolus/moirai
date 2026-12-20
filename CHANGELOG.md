@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed (literal Qwen parameter delimiters)
+
+- Client-owned Qwen3.5/3.8 tool parameters can now contain an inline
+  `</parameter>` in shell commands, source code and other string values. Both
+  gateways distinguish the line-delimited framing marker from a literal marker
+  inside a value, so commands that inspect or generate Qwen call syntax no
+  longer fail with `invalid client tool request: invalid tool call parameter`.
+
 ### Fixed (run_command result sits between its boundaries)
 
 - Both chat clients printed the `run_command` result after the flushed

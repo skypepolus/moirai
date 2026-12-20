@@ -299,12 +299,26 @@ def _qwen_argument(text, schema):
     raise ValueError("a tool call parameter does not fit its schema")
 
 
+def _qwen_parameter_end(body):
+    """Prefer the template's line-delimited close; inline close text belongs to the value."""
+    marker = "</parameter>"
+    first = body.find(marker)
+    start = 0
+    while True:
+        end = body.find(marker, start)
+        if end < 0:
+            return first
+        if end == 0 or body[end - 1] in "\r\n":
+            return end
+        start = end + len(marker)
+
+
 def _qwen_parameters(body, schema):
     arguments = {}
     properties = schema.get("properties") if isinstance(schema, dict) else None
     body = body.lstrip()
     while body:
-        close, end = body.find(">"), body.find("</parameter>")
+        close, end = body.find(">"), _qwen_parameter_end(body)
         name = body[len("<parameter="):close]
         if (not body.startswith("<parameter=") or close < 0 or end < close
                 or not name or "<" in name or any(c.isspace() for c in name)):
