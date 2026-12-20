@@ -584,7 +584,6 @@ class ClientToolTests(unittest.TestCase):
                     self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 1)
                     self.assertTrue(list(sessions.glob("*/rollback")))
 
-                    before_result = len(fixture.state()[0]["input_frames"]) // 2
                     self.assertTrue(fixture.native("conversation.suspend", id=conversation)["ok"])
                     second = fixture.run({
                         "model": "qwen", "tools": self.TOOLS,
@@ -592,12 +591,15 @@ class ClientToolTests(unittest.TestCase):
                         "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}],
                     })
                     self.assertEqual(second["status"], 200, second)
-                    replayed = bytes.fromhex(fixture.state()[0]["input_frames"])[before_result:]
+                    [replacement] = fixture.state()
+                    replayed = bytes.fromhex(replacement["input_frames"])
                     self.assertNotIn(b"[Moirai tool-format correction]", replayed)
+                    self.assertEqual(replayed.count(b"# Tools"), 1)
                     record = json.loads(path.read_text())
                     self.assertEqual([message["role"] for message in record["messages"]],
                                      ["user", "assistant", "tool_calls", "tool", "assistant"])
-                    self.assertIsNone(record["links"][-1]["revision"])
+                    self.assertIsNotNone(record["links"][-1]["revision"])
+                    self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 2)
                 finally:
                     fixture.close()
 
@@ -669,7 +671,7 @@ class ClientToolTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
-    def test_a_streamed_repair_does_not_reveal_the_rejected_reply(self):
+    def test_a_streamed_repair_keeps_reasoning_live_across_both_attempts(self):
         bad = ("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
                "<parameter=days>\n3\n</function>")
         for implementation in self.MANAGED:
@@ -690,7 +692,11 @@ class ClientToolTests(unittest.TestCase):
                     content = "".join(
                         choice["delta"].get("content", "")
                         for chunk in reply["body"] for choice in chunk.get("choices", []))
-                    self.assertEqual(content, "Plan it.\n</think>\n\nChecking.\n\n")
+                    self.assertEqual(
+                        content,
+                        "Plan it.\n</think>\n\nPlan it.\n</think>\n\nChecking.\n\n")
+                    self.assertEqual(content.count("Plan it."), 2,
+                                     "the correction's reasoning was hidden")
                     self.assertEqual(len(self.calls_of(reply)), 1)
                 finally:
                     fixture.close()

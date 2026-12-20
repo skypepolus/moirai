@@ -400,6 +400,59 @@ class CChatTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_reasoning_of_a_format_repair_stays_live_in_both_chat_clients(self):
+        bad = "<function=run_command>\n<parameter=command>\necho nope\n</function>"
+        good = ("<function=run_command>\n<parameter=command>\n"
+                "echo fixed\n</parameter>\n</function>")
+        for implementation in ("python", "c"):
+            for client_name, command in (
+                    ("python", [sys.executable, "-m", "moirai.chat"]),
+                    ("c", [str(ROOT / "build" / "moirai-chat")])):
+                with self.subTest(gateway=implementation, client=client_name):
+                    fixture = GatewayFixture(implementation, {
+                        "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
+                        "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([good]),
+                        "FAKE_MOIRAE_REPAIR_REASONING_STAGE": "1",
+                        "FAKE_MOIRAE_ROLLBACK": "1",
+                        "FAKE_MOIRAE_TRACK_USAGE": "1",
+                    })
+                    try:
+                        with tempfile.TemporaryDirectory() as workspace:
+                            process = subprocess.Popen(
+                                command + ["--socket", fixture.socket, "--model", "qwen",
+                                           "--workspace", workspace, "--yes"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, cwd=ROOT)
+                            try:
+                                process.stdin.write(b"run it\n/quit\n")
+                                process.stdin.flush()
+                                waiting = []
+                                deadline = time.monotonic() + 10
+                                while not waiting and time.monotonic() < deadline:
+                                    waiting = list(
+                                        (fixture.root / "sessions").glob("*/repair_reasoning_waiting"))
+                                    if not waiting:
+                                        time.sleep(0.02)
+                                self.assertTrue(waiting, "the repair did not pause in reasoning")
+                                seen = bytearray()
+                                deadline = time.monotonic() + 3
+                                while seen.count(b"Plan it.") < 2 and time.monotonic() < deadline:
+                                    ready, _, _ = select.select([process.stdout], [], [], 0.1)
+                                    if ready:
+                                        seen.extend(os.read(process.stdout.fileno(), 65536))
+                                self.assertGreaterEqual(
+                                    seen.count(b"Plan it."), 2,
+                                    "the correction's reasoning was not streamed")
+                                self.assertIsNone(process.poll())
+                            finally:
+                                for marker in (fixture.root / "sessions").glob("*/repair_reasoning_waiting"):
+                                    marker.with_name("repair_reasoning_release").touch()
+                            rest, error = process.communicate(timeout=30)
+                            self.assertEqual(process.returncode, 0, error)
+                            self.assertIn(b"[run_command] start", bytes(seen) + rest)
+                    finally:
+                        fixture.close()
+
     def test_read_file_client_tool_round_trip(self):
         def scenario(fixture):
             with tempfile.TemporaryDirectory() as workspace:

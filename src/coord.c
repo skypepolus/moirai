@@ -2593,13 +2593,12 @@ static void seed_excerpts(const Model* model, const ChatMessage* summarized, siz
  * its state (the tools it listed and its effort are what they were). Otherwise the record is rendered afresh. */
 static void resume_suspended(Coord* c, const Model* model) {
     if (!c->suspended.engine[0]) return;
-    if (!c->cur && c->managed && c->suspended.model == model) {
+    if (!c->cur && c->managed && c->suspended.model == model && !c->suspended.repaired) {
         char err[256];
         c->cur = session_resume(c, model, c->suspended.engine, c->suspended.tools_key, err, sizeof err);
         if (c->cur) {
             seed_session_messages(c);
             c->cur->effort = c->suspended.effort;
-            c->cur->repaired = c->suspended.repaired;
             snprintf(c->cur->call_id, sizeof c->cur->call_id, "%s", c->suspended.call_id);
         }
     }
@@ -2670,13 +2669,13 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
                              strcmp(model->template_style, "qwen3_5");
     /* The model's first turn lists the client's tools: other tools start the session over, a managed conversation's
      * too (the whole record is rendered into a new engine session). */
-    int reuse = c->cur && c->cur->model == model &&
+    int reuse = c->cur && !c->cur->repaired && c->cur->model == model &&
                 same_messages(c->cur, effective, effective_n - new_messages(effective, effective_n)) &&
                 same_tools_key(c->cur->tools_key, tools_key);
     /* The effort is part of the system turn that opens a conversation: another effort starts a session
      * over, except in a managed conversation, which keeps the effort of its first turn. */
     if (reuse && !c->managed && c->cur->effort != reasoning_effort(&reasoning)) reuse = 0;
-    if (!reuse && c->cur && c->cur->model == model && ntools && !tools_key &&
+    if (!reuse && c->cur && !c->cur->repaired && c->cur->model == model && ntools && !tools_key &&
         c->cur->nmessages == effective_n - 1 &&
         !strcmp(c->cur->messages[c->cur->nmessages - 1].role, "assistant") &&
         !c->cur->messages[c->cur->nmessages - 1].content[0] &&

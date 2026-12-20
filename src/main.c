@@ -534,7 +534,6 @@ typedef struct {
     int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
     int reasoning;
     int reasoning_default;
-    int repairing;
     QwenFrame frame;
     QwenCall calls[QWEN_MAX_CALLS];
     size_t ncalls;
@@ -618,7 +617,7 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     }
     if (is_control && !is_think(s, n)) return;
     if (!r->stream || r->hold) {
-        if (r->stream && r->hold && (!r->repairing || !reasoning_piece)) {
+        if (r->stream && r->hold) {
             Buf d = {0};
             buf_puts(&d, "{\"content\":");
             json_put_string(&d, s, n);
@@ -1327,7 +1326,6 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     if (!r->qwen) {
         if (r->tool_state && !empty_call(r) && !parse_tool_call(r)) {
             snprintf(err, errlen, "invalid client tool request");
-            r->repairing = 1;
             reset_reply_attempt(r);
             return -1;
         }
@@ -1336,7 +1334,6 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     if (!qwen_frame_made_call(&r->frame)) return 0;
     if (end != 0x03) {
         snprintf(err, errlen, "client tool request did not complete");
-        r->repairing = 1;
         reset_reply_attempt(r);
         return -1;
     }
@@ -1351,7 +1348,6 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
                     (int)(r->frame.bodies.n < 1000 ? r->frame.bodies.n : 1000),
                     r->frame.bodies.p ? r->frame.bodies.p : "");
         snprintf(err, errlen, "invalid client tool request: %s", reason);
-        r->repairing = 1;
         reset_reply_attempt(r);
         return -1;
     }

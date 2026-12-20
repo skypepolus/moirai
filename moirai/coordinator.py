@@ -258,7 +258,6 @@ class Session:
     awaiting_results = False  # its last reply called the client's tools, whose results have not come
     last_call_id = None  # the ID of the call the model made last (Granite-H and RWKV-7 read it in the result)
     repaired = False  # this engine session also holds a prompt-only correction and cannot represent the canonical link
-    repairing = False  # this turn is the bounded correction attempt; its reasoning is not streamed twice
     _suspended_clean = None
 
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
@@ -759,7 +758,6 @@ class Coordinator:
                 prompt_messages = list(prompt_messages) + [("user", correction)]
                 prompt_user += "\n\n" + correction
                 session.repaired = True
-            session.repairing = _repair_reason is not None
             message, raw_template = self._turn_prompt(
                 template, prompt_messages, prompt_user, reuse, memory, summary,
                 tool_catalog, client_tools, preface, thinking, effort, session_id is not None)
@@ -815,7 +813,6 @@ class Coordinator:
                     self._reject_client_turn(conversation, session)
                     raise
             finally:
-                session.repairing = False
                 getattr(turn, "close", lambda: None)()
                 if compacted:
                     self._compaction = {}
@@ -1304,9 +1301,6 @@ class Coordinator:
             for event in events:
                 if event[0] == "_session_replaced":
                     session = event[1]
-                    continue
-                if event[0] == "_hidden":
-                    self._collect_segment(event[1], assistant, controls, segments)
                     continue
                 if event[0] == "end":
                     reason = event[1]
@@ -1930,10 +1924,7 @@ class Coordinator:
                 raise EngineError("client tool model output exceeds size limit")
             events.append(event)
             if thinking:
-                if session.repairing:
-                    yield ("_hidden", event)
-                else:
-                    yield event
+                yield event
                 streamed += 1
                 if event == ("control", "</think>"):
                     thinking = False
@@ -2092,7 +2083,7 @@ class Coordinator:
             return self._select_managed_session(model, session_id, tools_key)
         if session is not None and session.managed:
             raise OwnershipError("release the active managed session first")
-        reuse = (session is not None and session.model == model
+        reuse = (session is not None and not session.repaired and session.model == model
                  and messages[:len(messages) - self._tail(messages)] == session.messages
                  and (effort or "xhigh") == (session.effort or "xhigh")
                  and tools_key == session.tools_key)
@@ -2121,7 +2112,7 @@ class Coordinator:
             self._open_conversation(model, session_id, tools_key)
         elif session.model != model:
             self._switch_model(model, tools_key)
-        elif session.turns > 0 and session.tools_key != tools_key:
+        elif session.repaired or (session.turns > 0 and session.tools_key != tools_key):
             # The model's first turn lists the client's tools: other tools mean the conversation is started over in
             # a new engine session (the whole record is rendered into it).
             self._conversation.forget_revisions()
@@ -2134,12 +2125,17 @@ class Coordinator:
         self._session = None
         try:
             if suspended.repaired:
-                self._session = Session(
+                self._validate_replay(
+                    self.models[model].get("chat_template", model), self._conversation)
+                replacement = Session(
                     model, self.models[model], self.session_root, self.ready_timeout,
-                    session_id=suspended.id, ownership_root=self.ownership_root,
+                    ownership_root=self.ownership_root,
                     conversation_id=self._conversation.id)
-                self._session.managed = True
-                self._session.repaired = True
+                replacement.managed = True
+                self._session = replacement
+                self._conversation.replace_link(
+                    suspended.id, replacement, self.session_root, None)
+                _discard_engine_session(self.session_root, suspended.id)
             else:
                 self._start_link(model, tools_key)
         except BaseException:

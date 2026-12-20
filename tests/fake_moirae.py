@@ -285,10 +285,16 @@ elif role == "output":
                     os.environ["FAKE_MOIRAE_QWEN_TRIGGER"] in text):
                 # Qwen3.8's reply that calls tools: reasoning, a few words, then each call (the JSON
                 # list of FAKE_MOIRAE_QWEN_CALLS holds the text of each) between the call markers.
-                out.write(b"\x02\x1ePlan it.\n\x1a\x1d</think>\x1a\x1e\n\nChecking.\n\n\x1a")
                 configured = os.environ["FAKE_MOIRAE_QWEN_CALLS"]
-                if ("[Moirai tool-format correction]" in text
-                        and os.environ.get("FAKE_MOIRAE_QWEN_REPAIR_CALLS")):
+                repairing = "[Moirai tool-format correction]" in text
+                out.write(b"\x02\x1ePlan it.\n\x1a")
+                out.flush()
+                if repairing and os.environ.get("FAKE_MOIRAE_REPAIR_REASONING_STAGE"):
+                    marker = os.path.join(d, "repair_reasoning_waiting")
+                    open(marker, "w").close()
+                    wait_for(os.path.join(d, "repair_reasoning_release"))
+                out.write(b"\x1d</think>\x1a\x1e\n\nChecking.\n\n\x1a")
+                if repairing and os.environ.get("FAKE_MOIRAE_QWEN_REPAIR_CALLS"):
                     configured = os.environ["FAKE_MOIRAE_QWEN_REPAIR_CALLS"]
                 for call in json.loads(configured):
                     out.write(b"\x1d<tool_call>\x1a\x1e" + call.encode() + b"\x1a\x1d</tool_call>\x1a\x1e\n\x1a")
