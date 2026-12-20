@@ -225,7 +225,7 @@ class Conversation:
         self.save()
 
     def finish(self, messages, assistant, controls, segments, reason, session_id,
-               tool_events=None, calls=None, tools_key=None):
+               tool_events=None, calls=None, tools_key=None, resumable=True):
         """Records the turn: `messages`, then the reply. `calls` (the JSON of the calls a Qwen3.8 reply made to the
         client's tools) is recorded after the reply as a "tool_calls" message, as a request's history has it."""
         previous = self.data["messages"]
@@ -244,8 +244,8 @@ class Conversation:
             self.data["messages"].append({"role": "tool_calls", "content": calls})
         for link in self.data["links"]:
             if link["id"] == session_id:
-                link["revision"] = len(self.data["messages"])
-                link["digest"] = self._digest()
+                link["revision"] = len(self.data["messages"]) if resumable else None
+                link["digest"] = self._digest() if resumable else None
                 link["tools_key"] = tools_key
                 break
         else:

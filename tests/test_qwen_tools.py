@@ -548,11 +548,115 @@ class ClientToolTests(unittest.TestCase):
         arguments = self.calls_of(reply)[0]["function"]["arguments"]
         self.assertEqual(json.loads(arguments), {"city": "Paris", "days": 3})
 
-    def test_a_rejected_client_reply_is_non_retryable_and_not_committed(self):
+    def test_a_malformed_client_reply_gets_one_format_correction_then_commits_only_the_valid_reply(self):
+        bad = ("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+               "<parameter=days>\n3\n</function>")
         for implementation in self.MANAGED:
             with self.subTest(implementation=implementation):
                 fixture = GatewayFixture(
-                    implementation, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL] * 9)})
+                    implementation, {
+                        "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
+                        "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([self.CALL]),
+                    })
+                try:
+                    first = fixture.run({
+                        "model": "qwen", "moirai_session_id": "new",
+                        "tools": self.TOOLS, "messages": [{"role": "user", "content": "weather?"}]})
+                    self.assertEqual(first["status"], 200, first)
+                    (call,) = self.calls_of(first)
+                    self.assertEqual(json.loads(call["function"]["arguments"]),
+                                     {"city": "Paris", "days": 3})
+                    conversation = first["body"]["moirai_session_id"]
+                    path = fixture.root / "ownership" / conversation / "conversation.json"
+                    record = json.loads(path.read_text())
+                    self.assertEqual([message["role"] for message in record["messages"]],
+                                     ["user", "assistant", "tool_calls"])
+                    self.assertNotIn("[Moirai tool-format correction]",
+                                     json.dumps(record["messages"]))
+                    self.assertTrue(all(link["revision"] is None and link["digest"] is None
+                                        for link in record["links"]))
+                    corrected = bytes.fromhex(fixture.state()[0]["input_frames"])
+                    self.assertIn(b"[Moirai tool-format correction]", corrected)
+
+                    self.assertTrue(fixture.native("conversation.suspend", id=conversation)["ok"])
+                    second = fixture.run({
+                        "model": "qwen", "tools": self.TOOLS,
+                        "moirai_session_id": conversation,
+                        "messages": [{"role": "tool", "tool_call_id": call["id"], "content": "Sunny"}],
+                    })
+                    self.assertEqual(second["status"], 200, second)
+                    replayed = bytes.fromhex(fixture.state()[0]["input_frames"])
+                    self.assertNotIn(b"[Moirai tool-format correction]", replayed)
+                    record = json.loads(path.read_text())
+                    self.assertEqual([message["role"] for message in record["messages"]],
+                                     ["user", "assistant", "tool_calls", "tool", "assistant"])
+                    self.assertIsNotNone(record["links"][-1]["revision"])
+                finally:
+                    fixture.close()
+
+    def test_a_json_style_client_reply_is_repaired_without_exposing_the_bad_payload(self):
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                           "required": ["path"]},
+        }}]
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_CLIENT_TOOL": "1",
+                    "FAKE_MOIRAE_MALFORMED_CLIENT_TOOL": "1",
+                    "FAKE_MOIRAE_CLIENT_TOOL_REPAIR": "1",
+                })
+                try:
+                    reply = fixture.run({
+                        "model": "granite", "moirai_session_id": "new", "tools": tools,
+                        "messages": [{"role": "user", "content": "inspect README"}],
+                    })
+                    self.assertEqual(reply["status"], 200, reply)
+                    (call,) = self.calls_of(reply)
+                    self.assertEqual(call["function"]["name"], "read_file")
+                    self.assertEqual(json.loads(call["function"]["arguments"]), {"path": "README.md"})
+                    self.assertNotIn("token-secret", json.dumps(reply))
+                    conversation = reply["body"]["moirai_session_id"]
+                    record = json.loads(
+                        (fixture.root / "ownership" / conversation / "conversation.json").read_text())
+                    self.assertNotIn("[Moirai tool-format correction]", json.dumps(record["messages"]))
+                    self.assertTrue(all(link["revision"] is None and link["digest"] is None
+                                        for link in record["links"]))
+                finally:
+                    fixture.close()
+
+    def test_a_streamed_repair_does_not_reveal_the_rejected_reply(self):
+        bad = ("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+               "<parameter=days>\n3\n</function>")
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
+                    "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([self.CALL]),
+                })
+                try:
+                    reply = fixture.run({
+                        "model": "qwen", "moirai_session_id": "new", "stream": True,
+                        "tools": self.TOOLS, "messages": [{"role": "user", "content": "weather?"}],
+                    })
+                    self.assertEqual(reply["status"], 200, reply)
+                    content = "".join(
+                        choice["delta"].get("content", "")
+                        for chunk in reply["body"] for choice in chunk.get("choices", []))
+                    self.assertEqual(content, "Plan it.\n</think>\n\nChecking.\n\n")
+                    self.assertEqual(len(self.calls_of(reply)), 1)
+                finally:
+                    fixture.close()
+
+    def test_a_rejected_client_reply_is_retried_once_and_not_committed(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(
+                    implementation, {
+                        "FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL] * 9),
+                        "FAKE_MOIRAE_TRACK_CREATES": "1",
+                    })
                 try:
                     reply = fixture.run({
                         "model": "qwen", "moirai_session_id": "new",
@@ -569,6 +673,8 @@ class ClientToolTests(unittest.TestCase):
                         self.assertTrue(all(link["revision"] is None and link["digest"] is None
                                             for link in record["links"]))
                     self.assertEqual(fixture.state(), [])
+                    sessions = fixture.root / "sessions"
+                    self.assertEqual(int(Path(str(sessions) + ".creates").read_text()), 2)
                 finally:
                     fixture.close()
 

@@ -67,12 +67,14 @@ def wait_for(path):
 
 
 if role == "session_create":
+    counter = root.rstrip("/") + ".creates"
     fail_at = os.environ.get("FAKE_MOIRAE_CREATE_FAIL_AT")
-    if fail_at:
-        # Fails the nth session_create (1-based), once, to test what a gateway does when a start fails.
-        counter = root.rstrip("/") + ".creates"  # beside the sessions directory, so it is not mistaken for one
+    count = 0
+    if os.environ.get("FAKE_MOIRAE_TRACK_CREATES") or fail_at:
         count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
         open(counter, "w").write(str(count))
+    if fail_at:
+        # Fails the nth session_create (1-based), once, to test what a gateway does when a start fails.
         if count == int(fail_at):
             print("simulated session_create failure", file=sys.stderr)
             sys.exit(1)
@@ -256,7 +258,9 @@ elif role == "output":
             if os.environ.get("FAKE_MOIRAE_CLIENT_TOOL"):
                 # The tool's result: a JSON message for Granite, a sentence for RWKV.
                 if '"tool_call_id":' not in text and "The tool returned this output" not in text:
-                    if os.environ.get("FAKE_MOIRAE_MALFORMED_CLIENT_TOOL"):
+                    repaired = (os.environ.get("FAKE_MOIRAE_CLIENT_TOOL_REPAIR")
+                                and "[Moirai tool-format correction]" in text)
+                    if os.environ.get("FAKE_MOIRAE_MALFORMED_CLIENT_TOOL") and not repaired:
                         out.write(b'\x02\x1d<tool_call>\x1a\x1e'
                                   b'{"name":"read_file","arguments":"token-secret"}'
                                   b'\x1a\x1d</tool_call>\x1a\x03')
@@ -280,7 +284,11 @@ elif role == "output":
                 # Qwen3.8's reply that calls tools: reasoning, a few words, then each call (the JSON
                 # list of FAKE_MOIRAE_QWEN_CALLS holds the text of each) between the call markers.
                 out.write(b"\x02\x1ePlan it.\n\x1a\x1d</think>\x1a\x1e\n\nChecking.\n\n\x1a")
-                for call in json.loads(os.environ["FAKE_MOIRAE_QWEN_CALLS"]):
+                configured = os.environ["FAKE_MOIRAE_QWEN_CALLS"]
+                if ("[Moirai tool-format correction]" in text
+                        and os.environ.get("FAKE_MOIRAE_QWEN_REPAIR_CALLS")):
+                    configured = os.environ["FAKE_MOIRAE_QWEN_REPAIR_CALLS"]
+                for call in json.loads(configured):
                     out.write(b"\x1d<tool_call>\x1a\x1e" + call.encode() + b"\x1a\x1d</tool_call>\x1a\x1e\n\x1a")
                 out.write(b"\x03")
                 out.flush()

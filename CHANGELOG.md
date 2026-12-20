@@ -117,6 +117,11 @@
   `invalid_tool_output` rather than a retryable 502. Regression coverage
   checks eight calls, a rejected ninth call, streaming error metadata and
   rollback in both gateways.
+- A malformed client-owned call now gets one format-correction attempt in a
+  fresh engine session. The corrected reply can be committed, while repeated
+  failure still returns HTTP 422; neither malformed output nor the prompt-only
+  correction enters canonical history, and a repaired engine link is not
+  resumed as if it exactly represented that history.
 
 ### Added (the installed terminal client has a C99 runtime)
 

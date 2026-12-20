@@ -25,6 +25,31 @@ from .processes import ProcessRegistry, global_snapshot
 from . import resources
 
 SHUTTING_DOWN = "coordinator is shutting down"
+CLIENT_TOOL_REPAIR_MARKER = "[Moirai tool-format correction]"
+
+
+def _client_tool_repair(reason, style):
+    prefix = (
+        CLIENT_TOOL_REPAIR_MARKER + "\n"
+        "The previous client tool call was rejected: " + str(reason) + "\n"
+        "Retry the original request now. Use the exact listed format and close every marker; "
+        "do not put text after the closing call marker.\n"
+    )
+    if style == "qwen3_5":
+        return prefix + (
+            "<tool_call>\n"
+            "<function=TOOL_NAME>\n"
+            "<parameter=ARG_NAME>\n"
+            "VALUE\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+    return prefix + (
+        "<tool_call>\n"
+        '{"name":"TOOL_NAME","arguments":{"ARG_NAME":"VALUE"}}\n'
+        "</tool_call>"
+    )
 
 
 def _canonical_json(value):
@@ -216,6 +241,7 @@ class Session:
     suspended = False  # its engine was stopped to free memory while the conversation stays open
     awaiting_results = False  # its last reply called the client's tools, whose results have not come
     last_call_id = None  # the ID of the call the model made last (Granite-H and RWKV-7 read it in the result)
+    repaired = False  # this engine session also holds a prompt-only correction and cannot represent the canonical link
     _suspended_clean = None
 
     def __init__(self, model, cfg, session_root, ready_timeout, session_id=None,
@@ -589,7 +615,7 @@ class Coordinator:
 
     def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False,
                  thinking=None, effort=None, progress=None, expect_messages=None,
-                 allow_compaction=True):
+                 allow_compaction=True, _repair_reason=None, _announce_session=True):
         """Yields ("text", s) / ("control", name) events, then ("end", reason).
 
         `thinking` (a bool) and `effort` ("xhigh", "medium" or "low") are per-request choices for a model
@@ -653,7 +679,7 @@ class Coordinator:
                 except OwnershipError:
                     self._wait_again_for_results(conversation)    # the request changed nothing
                     raise
-            if session_id is not None:
+            if session_id is not None and _announce_session:
                 yield ("session", conversation.id)
             template = self.models[model].get("chat_template", model)
             canonical_messages = self._canonical_messages(template, messages, reuse, session_id)
@@ -680,8 +706,14 @@ class Coordinator:
             if memory is not None and not reuse and client_tools is None and self._style(model) == "qwen3_5":
                 from . import history_memory
                 tool_catalog = (tool_catalog or []) + [history_memory.qwen_tool()]
+            prompt_user = messages[-1][1]
+            if _repair_reason is not None:
+                correction = _client_tool_repair(_repair_reason, CATALOG.get(template, {}).get("style"))
+                prompt_messages = list(prompt_messages) + [("user", correction)]
+                prompt_user += "\n\n" + correction
+                session.repaired = True
             message, raw_template = self._turn_prompt(
-                template, prompt_messages, messages[-1][1], reuse, memory, summary,
+                template, prompt_messages, prompt_user, reuse, memory, summary,
                 tool_catalog, client_tools, preface, thinking, effort, session_id is not None)
             if not reuse:
                 session.effort = effort
@@ -694,6 +726,7 @@ class Coordinator:
                                   session_id is not None, memory, orchestration,
                                   client_tools, compaction)
             terminal = None
+            repair = None
             try:
                 for event in turn:
                     if event[0] == "end":
@@ -716,10 +749,21 @@ class Coordinator:
                         self._publish_context_usage(model)
                 if terminal is not None:
                     yield terminal
+            except InvalidToolOutputError as error:
+                if client_tools is None or _repair_reason is not None:
+                    raise
+                repair = (conversation.id if session_id is not None else None, str(error))
             finally:
                 getattr(turn, "close", lambda: None)()
                 if compacted:
                     self._compaction = {}
+            if repair is not None:
+                repair_session, reason = repair
+                yield from self.generate(
+                    model, messages, repair_session, client_tools, _admitted=True,
+                    thinking=thinking, effort=effort, progress=progress,
+                    allow_compaction=allow_compaction, _repair_reason=reason,
+                    _announce_session=False)
 
     def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False,
                        client_tools=None):
@@ -814,7 +858,7 @@ class Coordinator:
         try:
             summary = self._compact(
                 model, old, config, state["summary"] if state else None, limit,
-                not session.awaiting_results)
+                not session.awaiting_results and not session.repaired)
         except (OSError, OwnershipError, ValueError, RuntimeError) as exc:
             print("moirai: post-turn context checkpoint failed; original session retained: %s" % exc,
                   file=sys.stderr)
@@ -1205,7 +1249,7 @@ class Coordinator:
                                             reason, session.id, tool_events,
                                             calls=json.dumps(called, ensure_ascii=False, separators=(",", ":"),
                                                              allow_nan=False) if called and qwen_calls else None,
-                                            tools_key=session.tools_key)
+                                            tools_key=session.tools_key, resumable=not session.repaired)
                         if memory is not None and client_tools is None:
                             try:
                                 from .history_memory import update_index
@@ -1959,7 +2003,7 @@ class Coordinator:
             return self._select_managed_session(model, session_id, tools_key)
         if session is not None and session.managed:
             raise OwnershipError("release the active managed session first")
-        reuse = (session is not None and session.model == model
+        reuse = (session is not None and not session.repaired and session.model == model
                  and messages[:len(messages) - self._tail(messages)] == session.messages
                  and (effort or "xhigh") == (session.effort or "xhigh")
                  and tools_key == session.tools_key)
@@ -1988,7 +2032,7 @@ class Coordinator:
             self._open_conversation(model, session_id, tools_key)
         elif session.model != model:
             self._switch_model(model, tools_key)
-        elif session.turns > 0 and session.tools_key != tools_key:
+        elif session.repaired or (session.turns > 0 and session.tools_key != tools_key):
             # The model's first turn lists the client's tools: other tools mean the conversation is started over in
             # a new engine session (the whole record is rendered into it).
             self._conversation.forget_revisions()

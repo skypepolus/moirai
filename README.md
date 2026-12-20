@@ -289,8 +289,10 @@ finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
 wins, and `enable_thinking: false` disables thinking. Qwen may return at most eight client-owned calls in one reply
-(four for gateway-owned MCP calls), within a 16 KiB aggregate call-argument limit; malformed output is reported as a
-non-retryable `invalid_tool_output` and is not committed. `tests/test_proxy.py` runs
+(four for gateway-owned MCP calls), within a 16 KiB aggregate call-argument limit. When a client-owned call cannot be
+read, the gateway discards that engine attempt and asks for one corrected call in a fresh session; if that also fails,
+it returns `invalid_tool_output`. Neither malformed output nor the repair-only instruction is committed.
+`tests/test_proxy.py` runs
 the proxy against a gateway, and `tests/test_parity.py` and the other gateway tests drive both gateways through it.
 
 ### Chat client for a running gateway
@@ -790,8 +792,9 @@ their results. When the history is what a live engine session already holds
 results of that reply's calls), only the new turn is sent, so a tool round costs the result and not the history again.
 Any other change (other tools, an edited reply) renders the history again in a new session. A server's own
 `mcp_orchestration` does not apply to a request that brings its own tools. A client-owned call that cannot be read is
-HTTP 422 with `code: "invalid_tool_output"` (`invalid client tool request: ...`); the canonical turn and engine link are
-not committed, so the response is not retried as a server failure.
+retried once after replaying the canonical prompt and adding a format-only correction. If the corrected attempt also
+fails, the response is HTTP 422 with `code: "invalid_tool_output"` (`invalid client tool request: ...`); the malformed
+attempts, correction and engine links are not committed, so a client does not retry it as a server failure.
 
 **Client-owned tools in a managed conversation** (Qwen3.8, Granite 4.2, Granite-H and RWKV-7) let the client user, who need not be the gateway's user, run
 the tools on their own machine while the gateway keeps the conversation. The request has `moirai_session_id`, the

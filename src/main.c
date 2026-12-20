@@ -526,6 +526,7 @@ typedef struct {
     size_t model_n;
     char id[48];
     Buf text; /* non-streaming accumulator */
+    Buf held; /* streamed chunks held until a client-tool reply validates */
     Buf tool_text;
     int tool_state;
     int qwen;  /* the model is Qwen3.8's: its calls are read by qwen_frame_piece */
@@ -544,7 +545,7 @@ typedef struct {
     size_t call_arguments_n;
 } Reply;
 
-static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
+static void sse_chunk_out(Reply* r, const char* delta_json, const char* finish, Buf* held) {
     Buf b = {0};
     buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
                    "\"model\":",
@@ -552,8 +553,13 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
     json_put_string(&b, r->model, r->model_n);
     buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":%s,\"finish_reason\":%s}]}\n\n", delta_json,
                finish ? finish : "null");
-    write_all(r->conn, b.p, b.n);
+    if (held) buf_put(held, b.p, b.n);
+    else write_all(r->conn, b.p, b.n);
     buf_free(&b);
+}
+
+static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
+    sse_chunk_out(r, delta_json, finish, NULL);
 }
 
 /* A compaction's progress, as an SSE comment: a client may ignore it, and it keeps the connection alive. */
@@ -602,6 +608,14 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     }
     if (is_control && !is_think(s, n)) return;
     if (!r->stream || r->hold) {
+        if (r->stream && r->hold) {
+            Buf d = {0};
+            buf_puts(&d, "{\"content\":");
+            json_put_string(&d, s, n);
+            buf_putc(&d, '}');
+            sse_chunk_out(r, d.p, NULL, &r->held);
+            buf_free(&d);
+        }
         buf_put(&r->text, s, n);
         return;
     }
@@ -1282,6 +1296,18 @@ static int qwen_called(const Reply* r, int end, int* rc, char* err, size_t errle
     return 1;
 }
 
+static void reset_reply_attempt(Reply* r) {
+    r->text.n = 0;
+    r->held.n = 0;
+    r->tool_text.n = 0;
+    r->tool_state = 0;
+    qwen_calls_free(r->calls, r->ncalls);
+    r->ncalls = 0;
+    qwen_frame_reset(&r->frame);
+    r->call_id[0] = r->call_name[0] = r->call_arguments[0] = '\0';
+    r->call_id_n = r->call_name_n = r->call_arguments_n = 0;
+}
+
 /* Reject malformed client-owned output before the coordinator commits the reply to its canonical record. */
 static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     Reply* r = ctx;
@@ -1289,6 +1315,7 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     if (!r->qwen) {
         if (r->tool_state && !empty_call(r) && !parse_tool_call(r)) {
             snprintf(err, errlen, "invalid client tool request");
+            reset_reply_attempt(r);
             return -1;
         }
         return 0;
@@ -1296,6 +1323,7 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     if (!qwen_frame_made_call(&r->frame)) return 0;
     if (end != 0x03) {
         snprintf(err, errlen, "client tool request did not complete");
+        reset_reply_attempt(r);
         return -1;
     }
     char reason[160];
@@ -1309,6 +1337,7 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
                     (int)(r->frame.bodies.n < 1000 ? r->frame.bodies.n : 1000),
                     r->frame.bodies.p ? r->frame.bodies.p : "");
         snprintf(err, errlen, "invalid client tool request: %s", reason);
+        reset_reply_attempt(r);
         return -1;
     }
     return 0;
@@ -1361,6 +1390,7 @@ static void qwen_forget_calls(Reply* r) {
     r->ncalls = 0;
     qwen_frame_reset(&r->frame);
     r->text.n = 0; /* what came before the calls is not part of the answer that follows their results */
+    r->held.n = 0;
 }
 
 /* The query of a Qwen3.8 history search (qwen_query of moirai/history_memory.py): the one argument, text that is not
@@ -2159,7 +2189,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.ntools = n_client_tools;
     r.client = qwen_model && n_client_tools > 0 && client_tools[0].client_owned;
     r.qwen = r.client || (qwen_model && n_client_tools && !tools_value);
-    r.hold = r.qwen && !r.client; /* a client gets the words before a call, as they come */
+    r.hold = r.qwen || (n_client_tools > 0 && client_tools[0].client_owned);
     new_id(r.id, sizeof r.id);
     int end = 0;
     char err[256] = "";
@@ -2168,6 +2198,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         respond_session_error(c, admitted == 2 ? 429 : 503,
                               admitted == 2 ? "Too Many Requests" : "Service Unavailable", err, managed);
         buf_free(&r.text);
+        buf_free(&r.held);
         for (size_t i = 0; i < nconv; i++) {
             free(conversation[i].role);
             free(conversation[i].content);
@@ -2361,16 +2392,12 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     }
     if (r.qwen && !r.client) {
         /* The reply was kept until it was known to make no call; now it is the answer. */
-        if (rc == 0 && r.stream && r.text.n) {
-            Buf d = {0};
-            buf_puts(&d, "{\"content\":");
-            json_put_string(&d, r.text.p, r.text.n);
-            buf_putc(&d, '}');
-            sse_chunk(&r, d.p, NULL);
-            buf_free(&d);
-            r.text.n = 0;
-        }
         has_tool_call = 0;
+    }
+    if (rc == 0 && r.stream && r.held.n) {
+        write_all(c, r.held.p, r.held.n);
+        r.held.n = 0;
+        r.text.n = 0;
     }
     int checkpointed = 0;
     if (managed && rc == 0) coord_publish_context_usage(&coord, model);
@@ -2514,6 +2541,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         buf_free(&b);
     }
     buf_free(&r.text);
+    buf_free(&r.held);
     buf_free(&r.tool_text);
     qwen_calls_free(r.calls, r.ncalls);
     qwen_frame_free(&r.frame);

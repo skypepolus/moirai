@@ -90,6 +90,7 @@ typedef struct {
         const Model* model;
         char* tools_key;
         int effort;
+        int repaired;
         char call_id[64];
     } suspended;
     unsigned long idle_epoch; /* changes whenever a watcher for such a wait is to stop */

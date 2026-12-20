@@ -37,6 +37,7 @@ struct Session {
     ChatMessage* messages;
     size_t nmessages;
     int seeded; /* the engine has consumed the canonical record represented by messages */
+    int repaired; /* the engine also saw a prompt-only correction, so it must not be resumed as canonical */
     int effort; /* the reasoning effort (an index of REASONING_EFFORTS) the conversation's first prompt asked for */
     char* tools_key; /* the client's tools a Qwen3.8 session's first prompt listed; NULL for any other */
     int awaiting_results; /* its last reply called the client's tools, whose results have not come */
@@ -2539,7 +2540,7 @@ static void seed_excerpts(const Model* model, const ChatMessage* summarized, siz
  * its state (the tools it listed and its effort are what they were). Otherwise the record is rendered afresh. */
 static void resume_suspended(Coord* c, const Model* model) {
     if (!c->suspended.engine[0]) return;
-    if (!c->cur && c->managed && c->suspended.model == model) {
+    if (!c->cur && c->managed && c->suspended.model == model && !c->suspended.repaired) {
         char err[256];
         c->cur = session_resume(c, model, c->suspended.engine, c->suspended.tools_key, err, sizeof err);
         if (c->cur) {
@@ -2551,18 +2552,30 @@ static void resume_suspended(Coord* c, const Model* model) {
     settle_suspended(c);
 }
 
-int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
-                            ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction, CoordEmit emit,
-                            void* ctx, CoordReplyValidate validate, int* end, char* err,
-                            size_t errlen) {
+static void client_tool_repair_text(const Model* model, const char* reason, Buf* out) {
+    buf_puts(out, "[Moirai tool-format correction]\n"
+                  "The previous client tool call was rejected: ");
+    buf_puts(out, reason);
+    buf_puts(out, "\nRetry the original request now. Use the exact listed format and close every marker; "
+                  "do not put text after the closing call marker.\n");
+    if (model->template_style && !strcmp(model->template_style, "qwen3_5"))
+        buf_puts(out, "<tool_call>\n<function=TOOL_NAME>\n<parameter=ARG_NAME>\nVALUE\n"
+                      "</parameter>\n</function>\n</tool_call>");
+    else
+        buf_puts(out, "<tool_call>\n{\"name\":\"TOOL_NAME\",\"arguments\":{\"ARG_NAME\":\"VALUE\"}}\n"
+                      "</tool_call>");
+}
+
+static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* messages, size_t n,
+                                  ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,
+                                  CoordEmit emit, void* ctx, CoordReplyValidate validate,
+                                  const char* repair, int* end, char* err, size_t errlen) {
     int rc = -1;
     if (n == 0) {
         snprintf(err, errlen, "no user message");
         return -1;
     }
     c->generations++;
-    c->active = 1;
-    ipc_generation_started();
     stop_idle_watch(c);
     if (c->cur) c->cur->awaiting_results = 0;
     resume_suspended(c, model);
@@ -2593,12 +2606,6 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                 c->cur->awaiting_results = 1;
                 coord_watch_results(c, model, c->under_pressure);
             }
-            pthread_mutex_unlock(&c->lock);
-            c->active = 0;
-            ipc_generation_finished();
-            pthread_mutex_lock(&c->admission);
-            pthread_cond_signal(&c->admission_cond);
-            pthread_mutex_unlock(&c->admission);
             return 4;
         }
     }
@@ -2608,13 +2615,13 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
                              strcmp(model->template_style, "qwen3_5");
     /* The model's first turn lists the client's tools: other tools start the session over, a managed conversation's
      * too (the whole record is rendered into a new engine session). */
-    int reuse = c->cur && c->cur->model == model &&
+    int reuse = c->cur && !c->cur->repaired && c->cur->model == model &&
                 same_messages(c->cur, effective, effective_n - new_messages(effective, effective_n)) &&
                 same_tools_key(c->cur->tools_key, tools_key);
     /* The effort is part of the system turn that opens a conversation: another effort starts a session
      * over, except in a managed conversation, which keeps the effort of its first turn. */
     if (reuse && !c->managed && c->cur->effort != reasoning_effort(&reasoning)) reuse = 0;
-    if (!reuse && c->cur && c->cur->model == model && ntools && !tools_key &&
+    if (!reuse && c->cur && !c->cur->repaired && c->cur->model == model && ntools && !tools_key &&
         c->cur->nmessages == effective_n - 1 &&
         !strcmp(c->cur->messages[c->cur->nmessages - 1].role, "assistant") &&
         !c->cur->messages[c->cur->nmessages - 1].content[0] &&
@@ -2766,6 +2773,23 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         }
     }
 
+    ChatMessage* repaired_messages = NULL;
+    Buf correction = {0};
+    if (repair) {
+        client_tool_repair_text(model, repair, &correction);
+        repaired_messages = calloc(prompt_n + 1, sizeof *repaired_messages);
+        if (!repaired_messages) {
+            snprintf(err, errlen, "out of memory preparing client tool correction");
+            compaction_failed = 1;
+        } else {
+            memcpy(repaired_messages, prompt_messages, prompt_n * sizeof *repaired_messages);
+            static char user_role[] = "user";
+            repaired_messages[prompt_n] = (ChatMessage){
+                user_role, correction.p, sizeof user_role - 1, correction.n};
+            prompt_messages = repaired_messages;
+            prompt_n++;
+        }
+    }
     Buf prompt = {0};
     TextCollector collector = {emit, ctx, {0}, 0, did_compact ? c : NULL};
     Session* s = NULL;
@@ -2807,6 +2831,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     if (compaction_failed) {
         /* The original session, if it could be started again, stays for the next turn. */
     } else if (rc == 0 && *end != 0x18) {
+        if (repair) s->repaired = 1;
         remember(s, effective, effective_n,
                  collector.text.p ? collector.text.p : "");
         write_managed_conversation(c, s->messages, s->nmessages);
@@ -2836,6 +2861,8 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     buf_free(&summary);
     buf_free(&summary_message);
     buf_free(&turn);
+    buf_free(&correction);
+    free(repaired_messages);
     free(compacted);
     if (effective != messages) {
         for (size_t i = 0; i < effective_n; i++) {
@@ -2844,13 +2871,32 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
         }
         free(effective);
     }
+    return conflict ? 4 : (rc != 0 && !compaction_failed && prompt_too_long(err)) ? COORD_CONTEXT_EXCEEDED : rc;
+}
+
+int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
+                            ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,
+                            CoordEmit emit, void* ctx, CoordReplyValidate validate, int* end, char* err,
+                            size_t errlen) {
+    c->active = 1;
+    ipc_generation_started();
+    int rc = coord_generate_attempt(c, model, messages, n, tools, ntools, reasoning, allow_compaction,
+                                    emit, ctx, validate, NULL, end, err, errlen);
+    if (rc == COORD_INVALID_TOOL_OUTPUT && validate && ntools && tools[0].client_owned) {
+        char* reason = strdup(err);
+        if (reason) {
+            rc = coord_generate_attempt(c, model, messages, n, tools, ntools, reasoning, allow_compaction,
+                                        emit, ctx, validate, reason, end, err, errlen);
+            free(reason);
+        }
+    }
     pthread_mutex_unlock(&c->lock);
     c->active = 0;
     ipc_generation_finished();
     pthread_mutex_lock(&c->admission);
     pthread_cond_signal(&c->admission_cond);
     pthread_mutex_unlock(&c->admission);
-    return conflict ? 4 : (rc != 0 && !compaction_failed && prompt_too_long(err)) ? COORD_CONTEXT_EXCEEDED : rc;
+    return rc;
 }
 
 int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n,
@@ -2911,7 +2957,7 @@ int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
     if (covers) buf_put(&prior, c->rolling.summary, c->rolling.summary_n);
     char retired[64] = "";
     int status = compact(c, model, 1, raw, nold, &prior, limit,
-                         !c->cur->awaiting_results, &fresh,
+                         !c->cur->awaiting_results && !c->cur->repaired, &fresh,
                          retired, sizeof retired, err, errlen);
     if (status != 0) {
         result = -1;
@@ -3151,7 +3197,7 @@ void coord_note_engine(Coord* c) {
 
 int coord_engine_seeded(Coord* c) {
     pthread_mutex_lock(&c->lock);
-    int seeded = c->cur && c->cur->seeded;
+    int seeded = c->cur && c->cur->seeded && !c->cur->repaired;
     pthread_mutex_unlock(&c->lock);
     return seeded;
 }
@@ -3288,6 +3334,7 @@ static void suspend_current(Coord* c, const char* reason) {
     snprintf(c->suspended.engine, sizeof c->suspended.engine, "%s", s->id);
     c->suspended.model = s->model;
     c->suspended.effort = s->effort;
+    c->suspended.repaired = s->repaired;
     c->suspended.tools_key = s->tools_key ? strdup(s->tools_key) : NULL;
     snprintf(c->suspended.call_id, sizeof c->suspended.call_id, "%s", s->call_id);
     session_close(s);

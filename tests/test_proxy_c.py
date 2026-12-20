@@ -77,6 +77,8 @@ class Stack:
     def chat(self, body):
         status, headers, raw = request(self.url, "/v1/chat/completions", body)
         if body.get("stream"):
+            if status != 200:
+                return status, headers, json.loads(raw)
             chunks = []
             for line in raw.decode().splitlines():
                 if line.startswith("data: ") and line != "data: [DONE]":
@@ -189,9 +191,12 @@ class CProxyTests(unittest.TestCase):
             "messages": [{"role": "user", "content": "read it"}],
             "stream": True,
         })
-        self.assertEqual(status, 200)
-        errors = [chunk["error"] for chunk in chunks if "error" in chunk]
-        self.assertEqual(errors[0]["code"], "invalid_tool_output")
+        if status == 200:
+            errors = [chunk["error"] for chunk in chunks if "error" in chunk]
+            self.assertEqual(errors[0]["code"], "invalid_tool_output")
+        else:
+            self.assertEqual(status, 422)
+            self.assertEqual(chunks["error"]["code"], "invalid_tool_output")
 
     def test_client_tool_loops_send_low_reasoning_to_the_gateway(self):
         stack = Stack(self, "c")
