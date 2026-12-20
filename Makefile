@@ -35,13 +35,19 @@ build/moirai: $(SRC) $(HDR)
 
 PYTHON ?= python3
 CLIENT_TEST_SRC = tests/test_mcp_client.c src/mcp.c src/proc.c src/schema.c src/json.c src/buf.c
+CHATFRAME_TEST_SRC = tests/test_chatframe.c src/chatframe.c
 
 build/test_mcp_client: $(CLIENT_TEST_SRC) $(HDR)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLIENT_TEST_SRC) -o $@
 
-test: build/moirai build/moirai-proxy build/moirai-chat build/moirai-timers build/moirai-clock build/test_mcp_client
+build/test_chatframe: $(CHATFRAME_TEST_SRC) src/*.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CHATFRAME_TEST_SRC) -o $@
+
+test: build/moirai build/moirai-proxy build/moirai-chat build/moirai-timers build/moirai-clock build/test_mcp_client build/test_chatframe
 	state=$$(mktemp -d) && ./build/test_mcp_client "$(PYTHON)" "$(CURDIR)/tests/fake_mcp.py" "$$state"; status=$$?; rm -rf "$$state"; exit $$status
+	./build/test_chatframe
 	python3 tests/test_gateway.py
 	python3 tests/test_terminal.py
 	python3 tests/test_ownership.py
@@ -119,9 +125,9 @@ install: install-client install-proxy
 	@mkdir -p "$(PREFIX)/bin"
 	@for f in $(INSTALLED); do install -m 755 "build/$$f" "$(PREFIX)/bin/$$f" && echo "installed $(PREFIX)/bin/$$f"; done
 
-build/moirai-chat: src/chat.c src/json.c src/buf.c src/*.h
+build/moirai-chat: src/chat.c src/chatframe.c src/json.c src/buf.c src/*.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) src/chat.c src/json.c src/buf.c -o $@
+	$(CC) $(CFLAGS) src/chat.c src/chatframe.c src/json.c src/buf.c -o $@
 
 install-client: build/moirai-chat
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
@@ -178,12 +184,17 @@ build/asan/test_mcp_client: $(CLIENT_TEST_SRC) $(HDR)
 	@mkdir -p build/asan
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) $(CLIENT_TEST_SRC) -o $@
 
+build/asan/test_chatframe: $(CHATFRAME_TEST_SRC) src/*.h
+	@mkdir -p build/asan
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) $(CHATFRAME_TEST_SRC) -o $@
+
 build/tsan/moirai: $(SRC) $(HDR)
 	@mkdir -p build/tsan
 	$(CC) $(CFLAGS) $(TSAN_FLAGS) $(SRC) -o $@ $(LDLIBS)
 
-asan: build/asan/moirai build/asan/test_mcp_client
+asan: build/asan/moirai build/asan/test_mcp_client build/asan/test_chatframe
 	state=$$(mktemp -d) && ./build/asan/test_mcp_client "$(PYTHON)" "$(CURDIR)/tests/fake_mcp.py" "$$state"; status=$$?; rm -rf "$$state"; exit $$status
+	./build/asan/test_chatframe
 	MOIRAI_BIN=build/asan/moirai $(PYTHON) tests/test_gateway.py
 	MOIRAI_BIN=build/asan/moirai $(PYTHON) -m unittest tests.test_parity tests.test_registry_parity tests.test_engine_gc tests.test_compaction_parity
 	MOIRAI_SANITIZE=asan $(PYTHON) -m unittest tests.test_reflection_mcp tests.test_wordpiece_parity tests.test_history_native

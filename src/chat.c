@@ -1,5 +1,4 @@
 #define _POSIX_C_SOURCE 200809L
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +21,7 @@
 #include <time.h>
 
 #include "buf.h"
+#include "chatframe.h"
 #include "json.h"
 
 extern char **environ;
@@ -128,20 +128,6 @@ static int write_all(int fd, const char* data, size_t n) {
     return 0;
 }
 
-static int read_exact(int fd, char* data, size_t n) {
-    while (n) {
-        ssize_t got = read(fd, data, n);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (!got) return -1;
-        data += got;
-        n -= (size_t)got;
-    }
-    return 0;
-}
-
 static int native_connect(const Chat* chat) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -163,33 +149,36 @@ static int native_connect(const Chat* chat) {
 }
 
 static int native_send(int fd, const char* request, size_t n) {
-    if (!n || n > MAX_FRAME_BYTES) return -1;
-    uint32_t length = htonl((uint32_t)n);
-    return write_all(fd, (const char*)&length, sizeof length) ||
-           write_all(fd, request, n) ? -1 : 0;
+    ChatFrame frame;
+    chatframe_init(&frame, fd, MAX_FRAME_BYTES);
+    if (chatframe_request(&frame, (const unsigned char*)request, n) != CF_DONE) return -1;
+    return chatframe_write(&frame) == CF_DONE ? 0 : -1;
 }
 
 static JVal* native_frame(int fd) {
-    uint32_t network_length;
-    if (read_exact(fd, (char*)&network_length, sizeof network_length)) return NULL;
-    uint32_t length = ntohl(network_length);
-    if (!length || length > MAX_FRAME_BYTES) return NULL;
-    char* body = malloc(length + 1);
-    if (!body || read_exact(fd, body, length)) {
-        free(body);
-        return NULL;
-    }
-    body[length] = 0;
-    JVal* frame = json_parse(body, length);
-    free(body);
-    return frame;
+    ChatFrame frame;
+    chatframe_init(&frame, fd, MAX_FRAME_BYTES);
+    if (chatframe_read(&frame) != CF_DONE) return NULL;
+    size_t length;
+    const unsigned char* body = chatframe_body(&frame, &length);
+    JVal* value = json_parse((const char*)body, length);
+    chatframe_reset(&frame);
+    return value;
 }
 
 static JVal* native_unary(const Chat* chat, const char* request) {
     int fd = native_connect(chat);
     if (fd < 0) return NULL;
+    ChatFrame frame;
+    chatframe_init(&frame, fd, MAX_FRAME_BYTES);
     JVal* reply = NULL;
-    if (!native_send(fd, request, strlen(request))) reply = native_frame(fd);
+    if (chatframe_request(&frame, (const unsigned char*)request, strlen(request)) == CF_DONE &&
+        chatframe_write(&frame) == CF_DONE &&
+        chatframe_read(&frame) == CF_DONE) {
+        size_t length;
+        reply = json_parse((const char*)chatframe_body(&frame, &length), length);
+    }
+    chatframe_reset(&frame);
     close(fd);
     return reply;
 }
