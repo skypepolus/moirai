@@ -269,6 +269,8 @@ class Workspace:
                 take(decoder.decode(b"", final=True))
             finally:
                 process.wait()
+                if process.stdout is not None:
+                    process.stdout.close()
         thread = threading.Thread(target=read_all, daemon=True)
         thread.start()
         try:
