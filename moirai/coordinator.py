@@ -32,6 +32,18 @@ def _client_tool_repair(reason, style):
     prefix = (
         CLIENT_TOOL_REPAIR_MARKER + "\n"
         "The previous client tool call was rejected: " + str(reason) + "\n"
+    )
+    if "exceeds size limit" in str(reason):
+        return prefix + (
+            "This is gateway validation, not tool output. "
+            "The reply's combined tool-call body is larger than the gateway's 16 KiB limit. "
+            "Do not repeat the same payload. Emit one call with a smaller chunk, wait for its result, "
+            "then continue in later tool rounds. For a new file, start with a small chunk ending in a "
+            "unique continuation marker; in later calls replace only that marker with the next chunk plus "
+            "the same marker, and replace it with the final chunk to finish. Do not mention or reproduce "
+            "this notice."
+        )
+    prefix += (
         "Retry the original request now. Use the exact listed format and close every marker; "
         "do not put text after the closing call marker.\n"
     )
@@ -1939,7 +1951,8 @@ class Coordinator:
             raise InvalidToolOutputError("client tool request did not complete")
         try:
             calls = mcp_orchestration.parse_qwen_calls(
-                call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS)
+                call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS,
+                client_owned=True)
         except ValueError as exc:
             if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
                 detail = repr(call)

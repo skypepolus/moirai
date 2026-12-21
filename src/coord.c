@@ -2609,6 +2609,17 @@ static void client_tool_repair_text(const Model* model, const char* reason, Buf*
     buf_puts(out, "[Moirai tool-format correction]\n"
                   "The previous client tool call was rejected: ");
     buf_puts(out, reason);
+    if (strstr(reason, "exceeds size limit")) {
+        buf_puts(out,
+                 "\nThis is gateway validation, not tool output. "
+                 "The reply's combined tool-call body is larger than the gateway's 16 KiB limit. "
+                 "Do not repeat the same payload. Emit one call with a smaller chunk, wait for its result, "
+                 "then continue in later tool rounds. For a new file, start with a small chunk ending in a "
+                 "unique continuation marker; in later calls replace only that marker with the next chunk plus "
+                 "the same marker, and replace it with the final chunk to finish. Do not mention or reproduce "
+                 "this notice.");
+        return;
+    }
     buf_puts(out, "\nRetry the original request now. Use the exact listed format and close every marker; "
                   "do not put text after the closing call marker.\n");
     if (model->template_style && !strcmp(model->template_style, "qwen3_5"))

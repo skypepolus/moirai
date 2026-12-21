@@ -101,6 +101,27 @@ class CChatTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_edit_file_advertises_split_rounds_in_the_native_client(self):
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation)
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        done = run_chat(
+                            fixture, ["hello", "/quit"], "--model", "qwen",
+                            "--workspace", workspace, "--yes")
+                        self.assertEqual((done.returncode, done.stderr), (0, ""))
+                        frames = b"".join(
+                            path.read_bytes() for path in
+                            (fixture.root / "sessions").glob("*/input_frames"))
+                        edit = frames.index(b'edit_file')
+                        advertised = frames[max(0, edit - 600):edit + 1000]
+                        self.assertIn(b"LIMIT: tool-call bodies in one reply total at most 16 KiB", advertised)
+                        self.assertIn(b"continue in later tool rounds", advertised)
+                        self.assertIn(b"never retry an unchanged oversized payload", advertised)
+                finally:
+                    fixture.close()
+
     def test_resume_reports_a_missing_workspace_and_no_workspace_can_clear_it(self):
         def scenario(fixture):
             with tempfile.TemporaryDirectory() as directory:

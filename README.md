@@ -289,8 +289,10 @@ finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
 wins, and `enable_thinking: false` disables thinking. Qwen may return at most eight client-owned calls in one reply
-(four for gateway-owned MCP calls), within a 16 KiB aggregate call-argument limit. When a client-owned call cannot be
-read, the gateway keeps one in-process pre-prompt checkpoint for Qwen3.8, rolls the session back to that boundary, and
+(four for gateway-owned MCP calls), within a 16 KiB aggregate call-body limit. The chat clients put that limit first in
+the `edit_file` description and require large edits to continue in later tool rounds instead of repeating an oversized
+payload. When a client-owned call cannot be read, the gateway keeps one in-process pre-prompt checkpoint for Qwen3.8,
+rolls the session back to that boundary, and
 asks for one corrected call; other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
 the corrected call also fails, the gateway returns `invalid_tool_output`. Neither malformed output nor the repair-only
 instruction is committed, and a repaired live session is not advertised as an exact resumable engine link after release.

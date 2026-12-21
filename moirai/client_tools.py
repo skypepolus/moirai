@@ -58,13 +58,19 @@ SCHEMAS = {
             "path": {"type": "string", "description": "the directory to search (default: the workspace)"}},
             "required": ["pattern"]}},
     "edit_file": {
-        "description": "Replace text in a file. old_text must occur exactly once in the file, whitespace included: "
-                       "read the file first and include enough lines around the change. To create a new file, give "
-                       "an empty old_text and the file's whole content as new_text.",
+        "description": "LIMIT: tool-call bodies in one reply total at most 16 KiB UTF-8. For a large change, emit "
+                       "one edit_file call with a new_text chunk well below the limit, wait for its result, and continue "
+                       "in later tool rounds; never retry an unchanged oversized payload. Replace text in a file. "
+                       "old_text must occur exactly once in the file, whitespace included: "
+                       "read the file first and include enough lines around the change. To create a large new file, "
+                       "give an empty old_text and a small first chunk ending in a unique continuation marker. In "
+                       "later rounds replace only that marker with the next chunk plus the same marker, then replace "
+                       "the marker with the final chunk. Give an empty old_text to create a small file in one call.",
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string", "description": "the file, relative to the workspace"},
             "old_text": {"type": "string", "description": "the exact text to replace (empty to create the file)"},
-            "new_text": {"type": "string", "description": "the text that takes its place"}},
+            "new_text": {"type": "string", "description": "the next chunk: keep it small enough for the per-reply "
+                                                                "16 KiB tool-call limit"}},
             "required": ["path", "old_text", "new_text"]}},
     "run_command": {
         "description": "Run a shell command in the workspace (for example the tests or a build) and return its "

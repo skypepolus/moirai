@@ -79,11 +79,30 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("not in", self.workspace.call("edit_file", {"path": "dup.txt", "old_text": "z", "new_text": "y"}))
         self.assertEqual((self.root / "dup.txt").read_text(), "x x")
 
+    def test_edit_file_advertises_the_call_limit_before_its_use(self):
+        definition = next(tool["function"] for tool in self.workspace.tools()
+                          if tool["function"]["name"] == "edit_file")
+        self.assertTrue(definition["description"].startswith(
+            "LIMIT: tool-call bodies in one reply total at most 16 KiB UTF-8."))
+        self.assertIn("continue in later tool rounds", definition["description"])
+        self.assertIn("never retry an unchanged oversized payload", definition["description"])
+
     def test_an_edit_can_create_a_file_but_not_overwrite_one(self):
         self.assertEqual(self.workspace.call("edit_file", {"path": "new/dir/f.py", "old_text": "", "new_text": "print(1)\n"}),
                          "created new/dir/f.py")
         self.assertEqual((self.root / "new" / "dir" / "f.py").read_text(), "print(1)\n")
         self.assertIn("exists", self.workspace.call("edit_file", {"path": "new/dir/f.py", "old_text": "", "new_text": "x"}))
+
+    def test_a_large_new_file_can_be_built_with_a_continuation_marker(self):
+        path = "new/chunked.py"
+        marker = "__MOIRAI_CONTINUE__"
+        self.assertEqual(self.workspace.call("edit_file", {
+            "path": path, "old_text": "", "new_text": "first\n" + marker}), "created " + path)
+        self.assertEqual(self.workspace.call("edit_file", {
+            "path": path, "old_text": marker, "new_text": "second\n" + marker}), "edited " + path)
+        self.assertEqual(self.workspace.call("edit_file", {
+            "path": path, "old_text": marker, "new_text": "third\n"}), "edited " + path)
+        self.assertEqual((self.root / path).read_text(), "first\nsecond\nthird\n")
 
     def test_the_approval_shows_the_change(self):
         summary, diff = self.workspace.describe("edit_file", {"path": "src/a.py", "old_text": "two", "new_text": "2"})

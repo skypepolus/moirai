@@ -312,7 +312,8 @@ int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t nto
         trim(&body, &body_n);
         total += body_n;
         if (total > QWEN_MAX_CALL_BYTES) {
-            reason = "MCP tool call exceeds size limit";
+            reason = ntools && tools[0].client_owned
+                ? "client tool call exceeds size limit" : "MCP tool call exceeds size limit";
             break;
         }
         if (body_n < 21 || memcmp(body, "<function=", 10) || memcmp(body + body_n - 11, "</function>", 11)) {

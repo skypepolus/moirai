@@ -612,6 +612,50 @@ class ClientToolTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_an_oversized_edit_gets_a_split_round_correction(self):
+        tools = [{"type": "function", "function": {
+            "name": "edit_file", "description": "Edit a file",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                "required": ["path", "old_text", "new_text"]},
+        }}]
+        large = ("<function=edit_file>\n<parameter=path>\nconverter.py\n</parameter>\n"
+                 "<parameter=old_text>\n\n</parameter>\n<parameter=new_text>\n" +
+                 "x" * orchestration.MAX_CALL_BYTES +
+                 "\n</parameter>\n</function>")
+        small = ("<function=edit_file>\n<parameter=path>\nconverter.py\n</parameter>\n"
+                 "<parameter=old_text>\n\n</parameter>\n<parameter=new_text>\nfirst chunk\n"
+                 "</parameter>\n</function>")
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([large]),
+                    "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([small]),
+                    "FAKE_MOIRAE_ROLLBACK": "1",
+                })
+                try:
+                    reply = fixture.run({
+                        "model": "qwen", "moirai_session_id": "new", "tools": tools,
+                        "messages": [{"role": "user", "content": "write the converter"}]})
+                    self.assertEqual(reply["status"], 200, reply)
+                    (call,) = self.calls_of(reply)
+                    self.assertEqual(json.loads(call["function"]["arguments"]), {
+                        "path": "converter.py", "old_text": "", "new_text": "first chunk"})
+                    corrected = bytes.fromhex(fixture.state()[0]["input_frames"])
+                    marker = corrected.index(b"[Moirai tool-format correction]")
+                    notice = corrected[marker:]
+                    self.assertIn(b"client tool call exceeds size limit", notice)
+                    self.assertIn(b"gateway validation, not tool output", notice)
+                    self.assertIn(b"Do not repeat the same payload", notice)
+                    self.assertIn(b"continue in later tool rounds", notice)
+                    self.assertNotIn(b"<function=TOOL_NAME>", notice)
+                    self.assertNotIn("Moirai tool-format correction", json.dumps(reply))
+                    path = (fixture.root / "ownership" /
+                            reply["body"]["moirai_session_id"] / "conversation.json")
+                    self.assertNotIn("Moirai tool-format correction", path.read_text())
+                finally:
+                    fixture.close()
+
     def test_checkpoint_rollback_replays_only_the_new_turn_of_a_live_conversation(self):
         bad = "<function=get_weather>\n<parameter=city>\nParis\n</function>"
         for implementation in self.MANAGED:
@@ -776,6 +820,9 @@ class ClientToolTests(unittest.TestCase):
             "a tool call parameter does not fit its schema":
                 "<function=get_weather>\n<parameter=days>\nmany\n</parameter>\n</function>",
             "invalid MCP tool-call framing": "get_weather(city='Paris')",
+            "client tool call exceeds size limit":
+                "<function=get_weather>\n<parameter=city>\n" +
+                "x" * orchestration.MAX_CALL_BYTES + "\n</parameter>\n</function>",
         }
         for reason, call in cases.items():
             with self.subTest(reason):

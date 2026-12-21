@@ -337,7 +337,7 @@ def _qwen_parameters(body, schema):
     return arguments
 
 
-def parse_qwen_calls(events, allowed_schemas, max_calls=MAX_QWEN_MCP_CALLS):
+def parse_qwen_calls(events, allowed_schemas, max_calls=MAX_QWEN_MCP_CALLS, client_owned=False):
     """The calls in a Qwen3.8 reply, from its first <tool_call>: a list of (name, arguments).
 
     `allowed_schemas` maps each callable tool's name to its input schema. A call is
@@ -357,7 +357,8 @@ def parse_qwen_calls(events, allowed_schemas, max_calls=MAX_QWEN_MCP_CALLS):
             body = "".join(text).strip()
             total += len(body.encode("utf-8"))
             if total > MAX_CALL_BYTES:
-                raise ValueError("MCP tool call exceeds size limit")
+                raise ValueError("client tool call exceeds size limit" if client_owned
+                                 else "MCP tool call exceeds size limit")
             if not (body.startswith("<function=") and body.endswith("</function>")):
                 raise ValueError("invalid MCP tool-call framing")
             close = body.find(">")

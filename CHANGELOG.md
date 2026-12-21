@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed (oversized client tool calls)
+
+- Qwen3.5/3.8 client-tool errors now distinguish an oversized client call from
+  malformed MCP framing. The chat tools advertise the 16 KiB aggregate call
+  limit before `edit_file`, and the one-time repair asks the model to continue
+  a large edit in smaller, later tool rounds instead of repeating the same
+  payload or showing another protocol example. Python and C keep the same
+  bounded retry and canonical-record behavior.
+
 ### Fixed (literal Qwen parameter delimiters)
 
 - Client-owned Qwen3.5/3.8 tool parameters can now contain an inline
