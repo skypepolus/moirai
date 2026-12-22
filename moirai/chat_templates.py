@@ -71,6 +71,21 @@ QWEN3_5_EFFORT = {
            "the conclusion without unnecessary elaboration.",
 }
 
+MUSE_EFFORT = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+MUSE_BASE_SYSTEM = (
+    "You are an open source large language model trained by Meta Superintelligence Labs",
+    "Knowledge cutoff: 2026-02-28.",
+)
+MUSE_RECIPIENTS = (
+    "Use the appropriate recipient for each message:\n\n"
+    '- "self": private reasoning and tool planning.\n'
+    '- "commentary": user-visible intermediate updates while the assistant will continue working, '
+    'including messages sent to the user before or between tool calls.\n'
+    '- "user": messages that end the assistant turn, such as a completed response or clarification '
+    "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+    '# Valid recipients: "self", "commentary", "user".'
+)
+
 
 # What Qwen3.8's template says about calling a function, after the list of tools.
 QWEN3_5_TOOLS_HEAD = "# Tools\n\nYou have access to the following functions:\n\n<tools>"
@@ -100,6 +115,70 @@ def _qwen_calls(encoded, has_content):
             for key, value in call["arguments"].items())
         blocks.append("%s\n<function=%s>\n%s</function>\n%s" % (open_call, call["name"], parameters, close_call))
     return ("\n\n" if has_content else "") + "\n".join(blocks)
+
+
+def _muse_escape(value):
+    return str(value).replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+
+
+def _muse_instructions(value):
+    text = _muse_escape(value)
+    return (text.replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH"))
+
+
+def _muse_reply_parts(content):
+    text = content.strip()
+    reasoning, marker, answer = text.rpartition("</think>")
+    if not marker:
+        return "", text
+    reasoning = reasoning.strip()
+    if reasoning.startswith("<think>"):
+        reasoning = reasoning[len("<think>"):].strip()
+    return reasoning, answer.strip()
+
+
+def _muse_render(messages, effort="xhigh"):
+    """Muse Glimmer 1.5's text-only Spark Open template, without deferred tool namespaces."""
+    messages = _roles(messages)
+    first_system = bool(messages and messages[0][0] == "system")
+    instructions = messages[0][1] if first_system else ""
+    rest = messages[1:] if first_system else messages
+    system_parts = list(MUSE_BASE_SYSTEM)
+    rendered_instructions = _muse_instructions(instructions) if instructions else ""
+    if instructions:
+        system_parts.append(rendered_instructions)
+    shown_instructions = rendered_instructions.lower()
+    if "reasoning strength:" not in shown_instructions:
+        system_parts.append("Reasoning strength: %d." % MUSE_EFFORT[effort])
+    system_parts.append(MUSE_RECIPIENTS)
+    start, message, eom, eot = (
+        _control("<|start|>"), _control("<|message|>"), _control("<|eom|>"), _control("<|eot|>"))
+    parts = [_control("<|begin_of_text|>"), start, "system", message,
+             "\n\n".join(system_parts), eot]
+    for role, content in rest:
+        if role == "tool_calls":
+            continue
+        text = _muse_escape(content)
+        if role in ("system", "developer"):
+            parts.extend([start, "system", message, text, eot])
+        elif role == "user":
+            parts.extend([start, "user", message, text, eot])
+        elif role == "tool":
+            parts.extend([
+                start, "tool result", message,
+                '<tool_output name="result">\n%s\n</tool_output>' % text, eot,
+            ])
+        elif role == "assistant":
+            reasoning, answer = _muse_reply_parts(text)
+            if reasoning:
+                parts.extend([start, "assistant to=self", message, reasoning, eom])
+            if answer or not reasoning:
+                parts.extend([start, "assistant to=user", message, answer, eot])
+    parts.extend([start, "assistant"])
+    return "".join(parts)
 
 
 def _render_qwen3_5(messages, thinking=True, effort="xhigh", effort_line=True, preserve_thinking=True,
@@ -475,6 +554,11 @@ def _render_marked(model, messages, thinking=None, effort=None, tools=None):
                                preserve_thinking=spec.get("preserve_thinking", True),
                                tools=tools)
 
+    if style == "muse":
+        if tools:
+            raise ValueError("Muse Glimmer client-owned tool framing is not implemented")
+        return _muse_render(messages, effort=effort or "xhigh")
+
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,
         # consecutive user or assistant messages joined by a blank line, and no generation prompt.
@@ -556,7 +640,16 @@ def continuation_segments(model, text, thinking=None, effort=None):
     for the whole conversation, from the end of the earlier reply on.
     """
     spec = CATALOG.get(model)
-    if spec is None or spec["style"] != "qwen3_5":
+    if spec is None:
+        return None
+    if spec["style"] == "muse":
+        return _segments(
+            "%s%s%s%s%s%s%s" % (
+                _control("<|eot|>"),
+                _control("<|start|>"), "user", _control("<|message|>"),
+                _muse_escape(text), _control("<|eot|>"),
+                _control("<|start|>") + "assistant"))
+    if spec["style"] != "qwen3_5":
         return None
     thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
@@ -607,7 +700,7 @@ COMPACTION_STYLES = ("chatml", "chatml_no_system", "chatml_empty_system", "grani
 # never compact a live session; but a conversation can still be moved into or out of them (replayed, or
 # seeded from a summary and the messages that match the question: the `transfer` option).
 TRANSFER_ONLY_STYLES = ("mistral", "rwkv")
-REPLAY_STYLES = COMPACTION_STYLES + TRANSFER_ONLY_STYLES
+REPLAY_STYLES = COMPACTION_STYLES + TRANSFER_ONLY_STYLES + ("muse",)
 
 
 def capabilities(template):

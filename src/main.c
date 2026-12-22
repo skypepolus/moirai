@@ -1895,7 +1895,9 @@ static long stored_messages(const char* id) {
 
 /* The styles whose conversations render from roles and text alone (REPLAY_STYLES of moirai/chat_templates.py). */
 static int replay_style(const char* style) {
-    static const char* const styles[] = {"chatml", "chatml_no_system", "granite_h", "devstral", "qwen3_5", "mistral", "rwkv"};
+    static const char* const styles[] = {
+        "chatml", "chatml_no_system", "granite_h", "devstral", "qwen3_5",
+        "mistral", "rwkv", "muse"};
     for (size_t i = 0; style && i < sizeof styles / sizeof *styles; i++)
         if (!strcmp(style, styles[i])) return 1;
     return 0;

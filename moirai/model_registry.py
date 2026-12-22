@@ -19,8 +19,9 @@ def default_prefix():
     """The install prefix: ~/.moirae (kept with its tilde, so a generated configuration is portable),
     or $MOIRAE_PATH, or .moirae under $MYTH_OF_ER_HOME."""
     return paths.moirae_path() if os.environ.get("MOIRAE_PATH") or os.environ.get("MYTH_OF_ER_HOME") else DEFAULT_PREFIX
-PRECISION_ORDER = ("q4_k_m", "q8_0", "fp16")
+PRECISION_ORDER = ("q4_k", "q4_k_m", "q8_0", "fp16")
 ALL_PRECISIONS = ("fp16", "q8_0", "q4_k_m")
+KNOWN_PRECISIONS = ("fp16", "q8_0", "q4_k", "q4_k_m")
 
 
 def _spec(template, tools_dir, tool_prefix, backend_dir, backend, weights,
@@ -69,6 +70,10 @@ MODELS = (
           compaction={"context_tokens": 524288, "reserve_tokens": 262144}),
     _spec("qwen3.5-27b", "qwen3.5-27b", "qwen3_5", "qwen3.5-27b", "qwen3_5_backend",
           "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib"),
+    _spec("muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse",
+          "muse-glimmer-1.5-30b", "muse_glimmer_backend",
+          "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
+          ("q4_k",), vocabulary="muse_vocab_aot.bin", precision_tools=True),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
           "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),
@@ -142,7 +147,8 @@ def _tool(spec, precision, bin_root, name):
     its backend (`make qwen3_5_all` in moirae); an install from before that has one set for every precision, which
     is used while the precision has none."""
     shared = os.path.join(bin_root, spec["tools_dir"], name)
-    if CATALOG.get(spec["template"], {}).get("style") != "qwen3_5":
+    if (CATALOG.get(spec["template"], {}).get("style") != "qwen3_5"
+            and not spec.get("precision_tools")):
         return shared
     own = os.path.join(bin_root, spec["backend_dir"], precision, name)
     return own if _executable(own) or not _executable(shared) else shared

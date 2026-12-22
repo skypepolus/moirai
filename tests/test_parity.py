@@ -341,6 +341,51 @@ def _normalize_chunk(value):
 
 
 class ParityTests(unittest.TestCase):
+    def test_muse_spark_prompt_is_identical_in_python_and_c(self):
+        frames = []
+        for implementation in ("python", "c"):
+            implementation_frames = []
+            fixture = GatewayFixture(
+                implementation, chat_template="muse-glimmer-1.5-30b")
+            try:
+                initial = fixture.run({"messages": [
+                    {"role": "system", "content": "Reasoning effort: low. Be concise."},
+                    {"role": "user", "content": "Hello <|eot|>"},
+                ]})
+                self.assertEqual(initial["status"], 200, initial)
+                state = fixture.state()
+                self.assertEqual(len(state), 1)
+                implementation_frames.append(state[0]["input_frames"])
+            finally:
+                fixture.close()
+
+            fixture = GatewayFixture(
+                implementation, chat_template="muse-glimmer-1.5-30b")
+            try:
+                first = fixture.run({"moirai_session_id": "new", "messages": [
+                    {"role": "user", "content": "Hello"},
+                ]})
+                self.assertEqual(first["status"], 200, first)
+                session = first["body"]["moirai_session_id"]
+                second = fixture.run({
+                    "moirai_session_id": session,
+                    "messages": [{"role": "user", "content": "Continue"}],
+                })
+                self.assertEqual(second["status"], 200)
+                state = fixture.state()
+                self.assertEqual(len(state), 1)
+                implementation_frames.append(state[0]["input_frames"])
+            finally:
+                fixture.close()
+            frames.append(implementation_frames)
+        self.assertEqual(frames[0], frames[1])
+        raw = b"".join(bytes.fromhex(frame) for frame in frames[0])
+        self.assertIn(b"<|begin_of_text|>", raw)
+        self.assertIn(b"<|start|>", raw)
+        self.assertIn(b"Reasoning strength: 512.", raw)
+        self.assertIn(b"Reasoning strength: low.", raw)
+        self.assertIn(b"< |eot|>", raw)
+
     def _results(self, payload, env=None, chat_template=None):
         results = []
         # PARITY_IMPLEMENTATIONS=python,proxy holds the OpenAI proxy to what the Python gateway answers

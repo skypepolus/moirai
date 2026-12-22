@@ -10,7 +10,7 @@
 #include "buf.h"
 #include "json.h"
 
-enum { FP16 = 1, Q8_0 = 2, Q4_K_M = 4 };
+enum { FP16 = 1, Q8_0 = 2, Q4_K_M = 4, Q4_K = 8 };
 #define ALL (FP16 | Q8_0 | Q4_K_M)
 
 typedef struct {
@@ -63,6 +63,9 @@ static const ModelSpec MODELS[] = {
      "qwen3.8-27b", 1},
     FAMILY("qwen3.5-27b", "qwen3.5-27b", "qwen3_5", "qwen3.5-27b", "qwen3_5_backend",
            "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib", ALL, 0),
+    FAMILY("muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse",
+           "muse-glimmer-1.5-30b", "muse_glimmer_backend",
+           "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib", Q4_K, 0),
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
@@ -102,7 +105,7 @@ static const ModelSpec MODELS[] = {
 
 /* Smaller precisions first, so the first installed model is a sensible default. */
 static const struct { int bit; const char* name; } ORDER[] = {
-    {Q4_K_M, "q4_k_m"}, {Q8_0, "q8_0"}, {FP16, "fp16"},
+    {Q4_K, "q4_k"}, {Q4_K_M, "q4_k_m"}, {Q8_0, "q8_0"}, {FP16, "fp16"},
 };
 
 typedef struct {
@@ -160,7 +163,8 @@ static size_t tool_path(char* out, size_t size, const char* prefix, const ModelS
 static size_t precision_tool_path(char* out, size_t size, const char* prefix, const ModelSpec* s,
                                   const char* precision, const char* name) {
     size_t shared = tool_path(out, size, prefix, s, name);
-    if (strncmp(s->template_id, "qwen3.", 6) != 0 &&
+    if (strncmp(s->template_id, "muse-", 5) != 0 &&
+        strncmp(s->template_id, "qwen3.", 6) != 0 &&
         strncmp(s->template_id, "granite-4.2-", 12) != 0) return shared;
     char own[1536];
     char bin[1024];
@@ -191,9 +195,11 @@ static size_t weights_path(char* out, size_t size, const char* prefix, const Mod
 }
 
 static size_t vocabulary_path(char* out, size_t size, const char* prefix, const ModelSpec* s) {
-    if (!s->weights_dir) return 0;
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
+    if (!strncmp(s->template_id, "muse-", 5))
+        return join(out, size, bin, s->backend_dir, "muse_vocab_aot.bin", NULL);
+    if (!s->weights_dir) return 0;
     return join(out, size, bin, s->weights_dir, "qwen_vocab_aot.bin", NULL);
 }
 
@@ -245,6 +251,7 @@ static int collect(const char* prefix, Entry** out) {
 static const char* features(const char* template_id) {
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
+    if (!strncmp(template_id, "muse-", 5)) return "chat";
     return "chat";
 }
 

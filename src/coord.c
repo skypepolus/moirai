@@ -1044,6 +1044,82 @@ static void put_trimmed(Buf* out, const ChatMessage* m) {
     wire_put_text(out, m->content + start, end - start);
 }
 
+static void put_muse_text(Buf* out, const char* text, size_t n) {
+    size_t from = 0;
+    for (size_t i = 0; i < n;) {
+        size_t literal = 0;
+        const char* replacement = NULL;
+        if (i + 2 <= n && !memcmp(text + i, "<|", 2)) {
+            literal = 2;
+            replacement = "< |";
+        } else if (i + 7 <= n && !memcmp(text + i, "<image>", 7)) {
+            literal = 7;
+            replacement = "< image>";
+        } else if (i + 7 <= n && !memcmp(text + i, "<video>", 7)) {
+            literal = 7;
+            replacement = "< video>";
+        }
+        if (!literal) {
+            i++;
+            continue;
+        }
+        if (from < i) wire_put_text(out, text + from, i - from);
+        wire_put_text(out, replacement, strlen(replacement));
+        i += literal;
+        from = i;
+    }
+    if (from < n) wire_put_text(out, text + from, n - from);
+}
+
+static void put_muse_instructions(Buf* out, const char* text, size_t n) {
+    static const struct {
+        const char* from;
+        const char* to;
+    } replacements[] = {
+        {"Reasoning effort", "Reasoning strength"},
+        {"Reasoning Effort", "Reasoning Strength"},
+        {"reasoning effort", "reasoning strength"},
+        {"REASONING EFFORT", "REASONING STRENGTH"},
+    };
+    Buf transformed = {0};
+    size_t from = 0;
+    for (size_t i = 0; i < n;) {
+        size_t matched = 0;
+        const char* replacement = NULL;
+        for (size_t r = 0; r < sizeof replacements / sizeof replacements[0]; r++) {
+            size_t length = strlen(replacements[r].from);
+            if (i + length <= n && !memcmp(text + i, replacements[r].from, length)) {
+                matched = length;
+                replacement = replacements[r].to;
+                break;
+            }
+        }
+        if (!matched) {
+            i++;
+            continue;
+        }
+        buf_put(&transformed, text + from, i - from);
+        buf_puts(&transformed, replacement);
+        i += matched;
+        from = i;
+    }
+    if (from < n) buf_put(&transformed, text + from, n - from);
+    put_muse_text(out, transformed.p, transformed.n);
+    buf_free(&transformed);
+}
+
+static int span_has_ci(const char* text, size_t n, const char* needle) {
+    size_t needle_n = strlen(needle);
+    if (needle_n > n) return 0;
+    for (size_t i = 0; i + needle_n <= n; i++) {
+        size_t j = 0;
+        while (j < needle_n &&
+               tolower((unsigned char)text[i + j]) == (unsigned char)needle[j]) j++;
+        if (j == needle_n) return 1;
+    }
+    return 0;
+}
+
 /* Text after the last "</think>", or the whole content without one. */
 static void put_after_reasoning(Buf* out, const ChatMessage* m) {
     static const char marker[] = "</think>";
@@ -1071,6 +1147,15 @@ static const char* const QWEN3_5_EFFORT_TEXT[REASONING_EFFORT_COUNT] = {
     ("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
      "the conclusion without unnecessary elaboration."),
 };
+static const int MUSE_EFFORT_STRENGTH[REASONING_EFFORT_COUNT] = {512, 32, 8};
+static const char MUSE_RECIPIENTS[] =
+    "Use the appropriate recipient for each message:\n\n"
+    "- \"self\": private reasoning and tool planning.\n"
+    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+    "including messages sent to the user before or between tool calls.\n"
+    "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+    "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+    "# Valid recipients: \"self\", \"commentary\", \"user\".";
 
 static int reasoning_thinking(const Model* model, const Reasoning* r) {
     return r && r->thinking >= 0 ? r->thinking : model->thinking;
@@ -1448,6 +1533,106 @@ static void render_granite42(const Model* model, ChatMessage* messages, size_t n
     else CTL(p, "</think>");
 }
 
+/* Muse Glimmer 1.5's text-only Spark Open rendering from its pinned chat_template.jinja. */
+static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reasoning, Buf* p) {
+    size_t first = 0;
+    CTL(p, "<|begin_of_text|>");
+    CTL(p, "<|start|>");
+    buf_puts(p, "system");
+    CTL(p, "<|message|>");
+    buf_puts(p, "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+                "Knowledge cutoff: 2026-02-28.");
+    if (n && is_system_role(&messages[0])) {
+        buf_puts(p, "\n\n");
+        put_muse_instructions(p, messages[0].content, messages[0].content_n);
+        first = 1;
+    }
+    if (!n || !is_system_role(&messages[0]) ||
+        (!span_has_ci(messages[0].content, messages[0].content_n, "reasoning strength:") &&
+         !span_has_ci(messages[0].content, messages[0].content_n, "reasoning effort:"))) {
+        buf_puts(p, "\n\nReasoning strength: ");
+        buf_printf(p, "%d", MUSE_EFFORT_STRENGTH[reasoning_effort(reasoning)]);
+        buf_putc(p, '.');
+    }
+    buf_puts(p, "\n\n");
+    put_muse_text(p, MUSE_RECIPIENTS, sizeof MUSE_RECIPIENTS - 1);
+    CTL(p, "<|eot|>");
+
+    for (size_t i = first; i < n; i++) {
+        const ChatMessage* message = &messages[i];
+        if (role_is(message, "tool_calls")) continue;
+        if (role_is(message, "assistant")) {
+            static const char marker[] = "</think>", opener[] = "<think>";
+            const char* content = message->content;
+            size_t length = message->content_n, cut = 0, thought_n = 0;
+            int found = 0;
+            for (size_t at = 0; at + sizeof marker - 1 <= length; at++) {
+                if (!memcmp(content + at, marker, sizeof marker - 1)) {
+                    cut = at;
+                    found = 1;
+                }
+            }
+            const char* answer = content;
+            size_t answer_n = length;
+            if (found) {
+                const char* thought = content;
+                thought_n = cut;
+                answer = content + cut + sizeof marker - 1;
+                answer_n = length - cut - (sizeof marker - 1);
+                trim_span(&thought, &thought_n);
+                if (thought_n >= sizeof opener - 1 &&
+                    !memcmp(thought, opener, sizeof opener - 1)) {
+                    thought += sizeof opener - 1;
+                    thought_n -= sizeof opener - 1;
+                    trim_span(&thought, &thought_n);
+                }
+                trim_span(&answer, &answer_n);
+                if (thought_n) {
+                    CTL(p, "<|start|>");
+                    buf_puts(p, "assistant to=self");
+                    CTL(p, "<|message|>");
+                    put_muse_text(p, thought, thought_n);
+                    CTL(p, "<|eom|>");
+                }
+            }
+            if (answer_n || !found) {
+                CTL(p, "<|start|>");
+                buf_puts(p, "assistant to=user");
+                CTL(p, "<|message|>");
+                put_muse_text(p, answer, answer_n);
+                CTL(p, "<|eot|>");
+            }
+            continue;
+        }
+        if (is_system_role(message)) {
+            CTL(p, "<|start|>");
+            buf_puts(p, "system");
+            CTL(p, "<|message|>");
+            put_muse_text(p, message->content, message->content_n);
+            CTL(p, "<|eot|>");
+        } else if (role_is(message, "user")) {
+            CTL(p, "<|start|>");
+            buf_puts(p, "user");
+            CTL(p, "<|message|>");
+            put_muse_text(p, message->content, message->content_n);
+            CTL(p, "<|eot|>");
+        }
+    }
+    CTL(p, "<|start|>");
+    buf_puts(p, "assistant");
+}
+
+static void render_muse_turn(const char* text, size_t length, Buf* p) {
+    CTL(p, "<|eot|>");
+    CTL(p, "<|start|>");
+    buf_puts(p, "user");
+    CTL(p, "<|message|>");
+    put_muse_text(p, text, length);
+    CTL(p, "<|eot|>");
+    CTL(p, "<|start|>");
+    buf_puts(p, "assistant");
+}
+
 /* continuation_segments of moirai/chat_templates.py: a new user turn for a live session, whose history
  * ends with the earlier reply as the model wrote it, so that turn is closed first. */
 static void render_qwen3_5_turn(const Model* model, const char* text, size_t length, const Reasoning* reasoning,
@@ -1683,6 +1868,10 @@ static int render_text_style(const Model* model, ChatMessage* messages, size_t n
             render_granite42(model, messages, n, reasoning, tools, ntools, p);
         else
             render_qwen3_5(model, messages, n, reasoning, tools, ntools, p);
+        return 1;
+    }
+    if (!strcmp(style, "muse")) {
+        render_muse(messages, n, reasoning, p);
         return 1;
     }
     if (!strcmp(style, "devstral")) {
@@ -2017,6 +2206,13 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
         if (model->template_style && !strcmp(model->template_style, "qwen3_5")) {
             Buf turn = {0};
             render_qwen3_5_turn(model, messages[n - 1].content, messages[n - 1].content_n, reasoning, &turn);
+            wire_encode_marked(out, turn.p, turn.n);
+            buf_free(&turn);
+            return 1;
+        }
+        if (model->template_style && !strcmp(model->template_style, "muse")) {
+            Buf turn = {0};
+            render_muse_turn(messages[n - 1].content, messages[n - 1].content_n, &turn);
             wire_encode_marked(out, turn.p, turn.n);
             buf_free(&turn);
             return 1;

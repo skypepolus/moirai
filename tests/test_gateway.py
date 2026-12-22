@@ -297,13 +297,14 @@ class WireTests(unittest.TestCase):
             "qwen3.8-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",
             "qwen3.8-27b-512k": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",
             "qwen3.5-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5_V35",
+            "muse-glimmer-1.5-30b": "MOIRAE_CHAT_TEMPLATE_MUSE",
         }
         self.assertEqual(set(CATALOG), set(model_macros))
 
         supported_styles = {
             "chatml", "chatml_empty_system", "chatml_no_system", "deepseek",
             "deepseek_v2", "granite_h", "falcon", "bitnet", "base", "mistral",
-            "rwkv", "devstral", "qwen3_5",
+            "rwkv", "devstral", "qwen3_5", "muse",
         }
         for model, spec in CATALOG.items():
             macro = model_macros[model]

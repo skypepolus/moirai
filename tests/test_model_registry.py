@@ -49,7 +49,7 @@ class RegistryTests(unittest.TestCase):
         ids = []
         for entry in model_registry.status("/nonexistent"):
             ids.append(entry["id"])
-            self.assertIn(entry["_precision"], model_registry.ALL_PRECISIONS)
+            self.assertIn(entry["_precision"], model_registry.KNOWN_PRECISIONS)
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_layout_matches_the_makefile_rules(self):
@@ -104,9 +104,11 @@ class RegistryTests(unittest.TestCase):
             self.skipTest("moirae build tree not available")
         checked = 0
         for spec in model_registry.MODELS:
-            qwen = model_registry.CATALOG.get(spec["template"], {}).get("style") == "qwen3_5"
-            # A Qwen3.5/3.8 precision has its own tools, built with its context limit beside its backend.
-            tool_dirs = ([build / spec["backend_dir"] / precision for precision in spec["precisions"]] if qwen
+            precision_tools = (model_registry.CATALOG.get(spec["template"], {}).get("style") == "qwen3_5"
+                               or spec.get("precision_tools"))
+            # Profiles with a precision-specific context or cache keep tools beside their backend.
+            tool_dirs = ([build / spec["backend_dir"] / precision for precision in spec["precisions"]]
+                         if precision_tools
                          else [build / spec["tools_dir"]])
             for tools_dir in tool_dirs:
                 # Only families that were actually built are checked.
@@ -117,6 +119,17 @@ class RegistryTests(unittest.TestCase):
                         self.assertTrue((tools_dir / name).is_file())
                         checked += 1
         self.assertGreater(checked, 0)
+
+    def test_muse_uses_precision_frontends_and_text_assets(self):
+        spec = spec_for("muse-glimmer-1.5-30b")
+        files, data = model_registry._paths(spec, "q4_k", "/prefix")
+        self.assertEqual(files["input_frontend"],
+                         "/prefix/bin/muse-glimmer-1.5-30b/q4_k/muse_input_frontend")
+        self.assertEqual(files["output_frontend"],
+                         "/prefix/bin/muse-glimmer-1.5-30b/q4_k/muse_output_frontend")
+        self.assertIn(
+            "/prefix/bin/muse-glimmer-1.5-30b/muse_vocab_aot.bin", data)
+        self.assertEqual(spec["precisions"], ("q4_k",))
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -156,6 +169,18 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(config["compaction"]["context_tokens"], 524288)
         self.assertEqual(config["compaction"]["reserve_tokens"], 262144)
         self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
+
+    def test_muse_is_discoverable_with_its_precision_frontends(self):
+        install(self.prefix, spec_for("muse-glimmer-1.5-30b"), "q4_k")
+        config = model_registry.discover(self.prefix)["muse-glimmer-1.5-30b-q4_k"]
+        self.assertEqual(config["chat_template"], "muse-glimmer-1.5-30b")
+        self.assertEqual(
+            config["input_frontend"],
+            "%s/bin/muse-glimmer-1.5-30b/q4_k/muse_input_frontend" % self.prefix)
+        self.assertEqual(
+            config["output_frontend"],
+            "%s/bin/muse-glimmer-1.5-30b/q4_k/muse_output_frontend" % self.prefix)
+        self.assertNotIn("compaction", config)
 
     def test_extended_qwen_reuses_the_27b_assets_and_compacts_at_half_context(self):
         install(self.prefix, spec_for("qwen3.8-27b-512k"), "q4_k_m")
@@ -242,7 +267,8 @@ class CommandLineTests(unittest.TestCase):
             install(prefix, spec_for("zamba2-7b-instruct"), "fp16")
             code, out, err = self.run_main("--list-models", "--prefix", prefix)
             self.assertEqual(code, 0)
-            self.assertIn("1 of 45 models installed", err)
+            count = sum(len(spec["precisions"]) for spec in model_registry.MODELS)
+            self.assertIn("1 of %d models installed" % count, err)
             lines = {line.split()[0]: line for line in out.splitlines()}
             self.assertIn("installed", lines["zamba2-7b-instruct-fp16"])
             self.assertIn("missing", lines["zamba2-7b-instruct-q8_0"])
