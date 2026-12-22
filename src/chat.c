@@ -1571,6 +1571,8 @@ static int send_turn(Chat* chat, const char* text) {
         buf_free(&request);
         int reasoning = 0;
         size_t n_calls = 0;
+        char progress_phase[32] = "";
+        int progress_part = 0;
         printf("model> ");
         fflush(stdout);
         while (1) {
@@ -1616,6 +1618,35 @@ static int send_turn(Chat* chat, const char* text) {
             } else if (streq(event, "warning")) {
                 const JVal* message = json_get(frame, "message");
                 printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
+            } else if (streq(event, "progress")) {
+                const char* phase = json_str(json_get(frame, "phase"));
+                const JVal* part = json_get(frame, "part");
+                const JVal* parts = json_get(frame, "parts");
+                int number = part && part->type == J_NUM ? (int)part->num : 1;
+                if (phase && (strcmp(progress_phase, phase) || progress_part != number)) {
+                    snprintf(progress_phase, sizeof progress_phase, "%s", phase);
+                    progress_part = number;
+                    if (!strcmp(phase, "summarizing")) {
+                        const JVal* mode = json_get(frame, "mode");
+                        int count = parts && parts->type == J_NUM ? (int)parts->num : 1;
+                        if (streq(mode, "runs") && count > 1)
+                            printf("\n[compacting: summarizing the older messages, part %d of %d]\n",
+                                   number, count);
+                        else
+                            printf("\n[compacting: the model is summarizing the conversation]\n");
+                    } else if (!strcmp(phase, "starting")) {
+                        printf("\n[compacting: starting a new session]\n");
+                    } else if (!strcmp(phase, "reading")) {
+                        printf("\n[compacting: the new session reads the summary]\n");
+                    } else if (!strcmp(phase, "done")) {
+                        const JVal* seconds = json_get(frame, "seconds");
+                        printf("\n[compacting: done in %.0f s]\n",
+                               seconds && seconds->type == J_NUM ? seconds->num : 0.0);
+                    } else if (!strcmp(phase, "failed")) {
+                        printf("\n[compacting: failed]\n");
+                    }
+                    fflush(stdout);
+                }
             } else if (streq(event, "tool_call")) {
                 if (n_calls >= sizeof calls / sizeof calls[0]) {
                     if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);

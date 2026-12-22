@@ -2642,6 +2642,7 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
     }
     c->generations++;
     stop_idle_watch(c);
+    int pending_results = c->managed && n && role_is(&messages[n - 1], "tool");
     if (c->cur) c->cur->awaiting_results = 0;
     resume_suspended(c, model);
     size_t effective_n;
@@ -2757,7 +2758,23 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
                 }
             }
             unsigned limit = c->cur ? session_context_limit(c, c->cur->id) : 0;
-            int needed = full ? 1 : over_budget(model, measured, measured_n, limit, err, errlen);
+            int defer = 0;
+            if (reuse && pending_results && !c->cur->repaired &&
+                model->compaction->summary_in_session &&
+                model->template_style && !strcmp(model->template_style, "qwen3_5")) {
+                uint64_t used = 0;
+                Buf incoming_prompt = {0};
+                render_prompt(model, messages, n, tools, ntools, &reasoning, 0,
+                              structured_history, c->cur->call_id, &incoming_prompt);
+                long incoming = compaction_wire_tokens(
+                    model->compaction, incoming_prompt.p ? incoming_prompt.p : "",
+                    incoming_prompt.n);
+                buf_free(&incoming_prompt);
+                if (incoming >= 0 && session_usage(c, c->cur->id, &used, &limit) == 0)
+                    defer = compaction_pending_room(model->compaction, used, limit, incoming);
+            }
+            int needed = full ? 1 : defer ? 0 :
+                         over_budget(model, measured, measured_n, limit, err, errlen);
             if (needed < 0) {
                 compaction_failed = 1;
             } else if (!needed) {
@@ -2798,7 +2815,7 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
                     snprintf(err, errlen, "conversation cannot be compacted while preserving recent messages");
                     compaction_failed = 1;
                 } else if ((status = compact(c, model, reuse, raw, nold, rolled ? &prior : NULL, limit,
-                                             reuse && !full && model->template_style &&
+                                             reuse && !full && !pending_results && model->template_style &&
                                                  !strcmp(model->template_style, "qwen3_5"),
                                              &fresh, retired,
                                              sizeof retired, err, errlen)) != 0) {
@@ -3026,6 +3043,11 @@ int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
     unsigned limit = 0;
     if (session_usage(c, c->cur->id, &used, &limit) != 0 ||
         !compaction_post_turn_needed(model->compaction, used, limit))
+        goto done;
+    if (c->cur->awaiting_results && !c->cur->repaired &&
+        model->compaction->summary_in_session &&
+        model->template_style && !strcmp(model->template_style, "qwen3_5") &&
+        compaction_pending_room(model->compaction, used, limit, 0))
         goto done;
 
     size_t total = 0;

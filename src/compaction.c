@@ -29,6 +29,7 @@
  * keeps a margin), so a piece may not use the whole of it. */
 #define CHUNK_BYTES 32768
 #define PIECE_BYTES (CHUNK_BYTES - 64)
+#define SUMMARY_OVERHEAD_TOKENS 4096
 
 static uint32_t token_buffer[4 * CHUNK_BYTES];
 static unsigned char work_buffer[ANANKE_BPE_WORK_SIZE(CHUNK_BYTES)];
@@ -136,11 +137,21 @@ int compaction_post_turn_needed(const Compaction* c, uint64_t used, unsigned lim
            (double)used >= (double)context * c->post_turn_fraction;
 }
 
+int compaction_pending_room(const Compaction* c, uint64_t used, unsigned limit, long incoming) {
+    uint64_t context = c->context_tokens ? (uint64_t)c->context_tokens : limit;
+    if (limit && context > limit) context = limit;
+    if (incoming < 0 || !context || used > context ||
+        (uint64_t)incoming >= context - used) return 0;
+    uint64_t remaining = context - used - (uint64_t)incoming;
+    uint64_t summary = (uint64_t)c->summary_max_chars + SUMMARY_OVERHEAD_TOKENS;
+    return remaining / 4 >= summary;
+}
+
 int compaction_chunk_chars(const Compaction* c, unsigned limit) {
     long size = c->summary_chunk_chars;
     long context = c->context_tokens ? c->context_tokens : (long)limit;
     if (context) {
-        long fits = context - 2L * c->summary_max_chars - 4096;
+        long fits = context - 2L * c->summary_max_chars - SUMMARY_OVERHEAD_TOKENS;
         if (fits < c->summary_max_chars) fits = c->summary_max_chars;
         if (size > fits) size = fits;
     }

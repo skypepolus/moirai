@@ -424,6 +424,157 @@ class CompactionParityTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_pending_client_tools_defer_checkpoint_until_the_result_when_room_remains_in_both(self):
+        settings = {
+            "context_tokens": 65536, "reserve_tokens": 128, "recent_messages": 2,
+            "post_turn_fraction": 0.5, "summary_in_session": True,
+            "summary_max_chars": 512, "summary_chunk_chars": 1024,
+        }
+        tools = [{"type": "function", "function": {
+            "name": "read_file",
+            "description": "Read one file",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}},
+                           "required": ["path"]},
+        }}]
+        calls = json.dumps([
+            '<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>'
+        ])
+        prior = ["old " + "a" * 7400 for _ in range(3)]
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("deferred-tools-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_QWEN_CALLS=calls,
+                    FAKE_MOIRAE_QWEN_TRIGGER="make the call",
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="65536",
+                    FAKE_MOIRAE_SHORT_REPLY="1")
+                try:
+                    session = "new"
+                    for text in prior:
+                        reply = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session, "tools": tools,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(reply["status"], 200, reply)
+                        session = reply["body"]["moirai_session_id"]
+                    call_reply = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "user", "content": "make the call " + "b" * 9500}],
+                    })
+                    self.assertEqual(call_reply["status"], 200, call_reply)
+                    self.assertEqual(
+                        call_reply["body"]["choices"][0]["finish_reason"], "tool_calls")
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertFalse(
+                        any("Summarize this whole conversation" in prompt
+                            for prompt in prompts),
+                        "a pending call with enough room is returned to the client first")
+                    self.assertFalse(
+                        any("<earlier_conversation>" in prompt for prompt in prompts),
+                        "the pending call does not trigger temporary-session summaries")
+
+                    call = call_reply["body"]["choices"][0]["message"]["tool_calls"][0]
+                    continuation = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "tool", "tool_call_id": call["id"],
+                                      "content": "README"}],
+                    })
+                    self.assertEqual(continuation["status"], 200, continuation)
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    live = [prompt for prompt in prompts
+                            if "Summarize this whole conversation" in prompt]
+                    self.assertEqual(len(live), 1,
+                                     "the completed tool round is compacted in the live session")
+                    self.assertFalse(
+                        any("<earlier_conversation>" in prompt for prompt in prompts),
+                        "safe continuation never needs temporary summary sessions")
+                    self.assertIn(
+                        WARNING, continuation["body"]["choices"][0]["message"]["content"])
+                finally:
+                    fixture.close()
+
+    def test_pending_client_tools_still_compact_before_an_unsafe_result_in_both(self):
+        settings = {
+            "context_tokens": 65536, "reserve_tokens": 128, "recent_messages": 2,
+            "post_turn_fraction": 0.5, "summary_in_session": True,
+            "summary_max_chars": 12000, "summary_chunk_chars": 12000,
+        }
+        tools = [{"type": "function", "function": {
+            "name": "read_file",
+            "description": "Read one file",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}},
+                           "required": ["path"]},
+        }}]
+        calls = json.dumps([
+            '<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>'
+        ])
+        prior = ["old " + "a" * 7400 for _ in range(3)]
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("unsafe-tools-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_QWEN_CALLS=calls,
+                    FAKE_MOIRAE_QWEN_TRIGGER="make the call",
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="65536",
+                    FAKE_MOIRAE_SHORT_REPLY="1")
+                try:
+                    session = "new"
+                    for text in prior:
+                        reply = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session, "tools": tools,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(reply["status"], 200, reply)
+                        session = reply["body"]["moirai_session_id"]
+                    call_reply = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session, "tools": tools,
+                        "messages": [{"role": "user", "content": "make the call " + "b" * 9500}],
+                    })
+                    self.assertEqual(call_reply["status"], 200, call_reply)
+                    self.assertEqual(
+                        call_reply["body"]["choices"][0]["finish_reason"], "tool_calls")
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    self.assertTrue(
+                        any("<earlier_conversation>" in prompt for prompt in prompts),
+                        "insufficient post-generation room keeps the temporary-session fallback")
+                    self.assertFalse(
+                        any("Summarize this whole conversation" in prompt
+                            for prompt in prompts),
+                        "the pending tool boundary is not mutated to summarize in place")
+                finally:
+                    fixture.close()
+
+    def test_native_chat_shows_compaction_progress(self):
+        settings = {
+            "context_tokens": 1024, "reserve_tokens": 128, "recent_messages": 2,
+            "post_turn_fraction": 0.5, "summary_in_session": True,
+        }
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("chat-progress-" + implementation)
+                fixture = self.fixture(
+                    implementation, trail, settings, template="qwen3.8-27b",
+                    FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                    FAKE_MOIRAE_SHORT_REPLY="1")
+                try:
+                    process = subprocess.run(
+                        [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                         "--model", "granite"],
+                        input=self.message("alpha") + "\n" +
+                              self.message("beta") + "\n/quit\n",
+                        capture_output=True, text=True, cwd=ROOT, timeout=60)
+                    self.assertEqual((process.returncode, process.stderr), (0, ""))
+                    self.assertIn("[compacting: the model is summarizing the conversation]",
+                                  process.stdout)
+                    self.assertIn("[compacting: starting a new session]", process.stdout)
+                    self.assertIn("[compacting: done", process.stdout)
+                finally:
+                    fixture.close()
+
     def test_granite_internal_tool_replays_at_the_boundary_before_its_continuation_in_both(self):
         settings = {"context_tokens": 6000, "reserve_tokens": 128, "recent_messages": 2,
                     "post_turn_fraction": 0.5, "summary_in_session": True}

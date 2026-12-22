@@ -54,6 +54,9 @@ int compaction_needed(const Compaction* compaction, long tokens, unsigned limit)
 /* Whether a completed engine turn has crossed the configured post-turn checkpoint. */
 int compaction_post_turn_needed(const Compaction* compaction, uint64_t used, unsigned limit);
 
+/* Whether a pending client-tool round leaves a quarter of the context for a later live summary. */
+int compaction_pending_room(const Compaction* compaction, uint64_t used, unsigned limit, long incoming);
+
 /*
  * The most characters one summary request takes of the conversation. It has to fit the engine's context with the
  * summary before it, counting a token for each character (compaction_chunk_chars in moirai/compaction.py).

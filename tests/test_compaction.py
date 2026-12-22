@@ -90,6 +90,19 @@ class CompactionTests(unittest.TestCase):
         self.assertFalse(compaction.post_turn_needed(automatic, 999, 2000))
         self.assertTrue(compaction.post_turn_needed(automatic, 1000, 2000))
 
+    def test_pending_tool_continuation_keeps_room_for_the_next_live_summary(self):
+        config = dict(self.config, context_tokens=65536, summary_max_chars=512)
+        used = 34000
+        self.assertTrue(compaction.pending_tool_room(config, used, 65536, 1000))
+        self.assertFalse(compaction.pending_tool_room(config, used, 65536, 50000))
+        active = dict(config, context_tokens=524288, summary_max_chars=12000)
+        self.assertFalse(
+            compaction.pending_tool_room(active, 262526, 278528, 0),
+            "the configured managed window is larger than Granite's active engine limit")
+        self.assertTrue(
+            compaction.pending_tool_room(active, 262526, 524288, 0),
+            "Qwen's full 512K engine has room for the tool result and later summary")
+
     def test_tool_continuation_projects_encoded_wire_tokens(self):
         tokenizer = mock.Mock()
         tokenizer.encode.side_effect = lambda text, add_special_tokens=False: mock.Mock(

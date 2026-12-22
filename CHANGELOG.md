@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed (pending-tool compaction delay)
+
+- A completed Qwen3.5/3.8 reply that is waiting for client tool results now
+  defers its half-context checkpoint when the active engine still has room for
+  the result and the maximum reply. Moirai counts the incoming tool-result
+  prompt when it arrives; if it still leaves a quarter of the context available
+  for the later summary request and output, the live session continues and is
+  summarized once after the tool round. A near-full active engine keeps the
+  conservative temporary-session fallback. The C chat client now displays the
+  compaction phase, part and completion time instead of appearing idle.
+
 ### Fixed (oversized client tool calls)
 
 - Qwen3.5/3.8 client-tool errors now distinguish an oversized client call from

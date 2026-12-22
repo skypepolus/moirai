@@ -175,6 +175,22 @@ def post_turn_needed(config, used, limit=None):
     return (fraction is not None and context is not None and used >= context * fraction)
 
 
+def pending_tool_room(config, used, limit=None, incoming=0):
+    """Whether a pending client-tool round can finish before a live-session checkpoint.
+
+    The engine caps a reply at three quarters of the remaining context. The other
+    quarter must still fit a summary request and its bounded output.
+    """
+    context = config.get("context_tokens")
+    if limit is not None:
+        context = min(context, limit) if context is not None else limit
+    if context is None or used + incoming >= context:
+        return False
+    remaining = context - used - incoming
+    summary_room = option(config, "summary_max_chars") + SUMMARY_OVERHEAD_TOKENS
+    return remaining // 4 >= summary_room
+
+
 def chunk_chars(config, limit=None):
     """The most characters one summary request takes of the conversation.
 

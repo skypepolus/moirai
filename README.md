@@ -1287,16 +1287,21 @@ The remaining options suit a model with a long context:
   one more user turn, with thinking off, that asks for a summary of the whole conversation so far, the earlier summary
   included; it is not written into the conversation record, and the session is replaced afterwards. It applies only
   while the engine session is running and not full; after an idle suspend or a restart, with another template, or when
-  the model is waiting for a client tool result, the turn is at an internal tool continuation, or the reply fails,
-  the older messages are summarized in temporary sessions as
-  before. The summary covers more than the older messages (the recent ones too, which are also kept as they were).
+  the model is at an internal tool continuation, or the reply fails, the older messages are summarized in temporary
+  sessions as before. A completed reply that is waiting for client tool results defers its checkpoint when the active
+  engine can still fit the result and leaves at least a quarter of the remaining context for a later live summary; the
+  incoming result prompt is counted when it arrives. If that check does not leave room for the summary request and its
+  bounded output, compaction happens before the result is sent. The summary covers more than the older messages (the
+  recent ones too, which are also kept as they were).
 - **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
   otherwise an error for a request that is not a managed conversation.
 - **`post_turn_fraction`** is a number greater than zero and at most one. After a
   completed native managed turn or tool call, usage at this fraction of the
   context triggers a checkpoint at the next safe boundary. It reads the actual
   history offsets from `context.meta`, not an estimate of the rendered messages;
-  an internal tool continuation also includes the projected result tokens. If a
+  an internal tool continuation also includes the projected result tokens, and a
+  client-owned tool continuation is deferred only while its exact incoming result
+  leaves enough post-generation room for the live summary. If a
   clean internal-boundary checkpoint cannot be made, Moirai stops before sending
   the continuation. A completed final turn retains its live session when that
   checkpoint fails.

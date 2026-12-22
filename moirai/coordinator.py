@@ -724,6 +724,7 @@ class Coordinator:
                     raise ConflictError(count, expect_messages)
             self._progress = progress
             self._stop_idle_watch()
+            pending_results = bool(session_id is not None and messages[-1][0] == "tool")
             if self._session is not None:
                 self._session.awaiting_results = False
             tools_key = self._tools_key(model, client_tools, session_id is not None)
@@ -745,7 +746,8 @@ class Coordinator:
             preface = ""
             prompt_messages, reuse, summary, compacted = self._maybe_compact(
                 model, template, prompt_messages, reuse, compaction or transfer,
-                keep_live=compaction is None, client_tools=client_tools)
+                keep_live=compaction is None, client_tools=client_tools,
+                pending_results=pending_results)
             if compacted:
                 session = self._session
                 self._note_progress("reading")
@@ -837,7 +839,7 @@ class Coordinator:
                     _announce_session=False)
 
     def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False,
-                       client_tools=None):
+                       client_tools=None, pending_results=False):
         """Applies the conversation's summary and, when the result outgrows the budget, refreshes it.
 
         The summary covers the first `covers` canonical messages. Later turns send it with the
@@ -849,6 +851,23 @@ class Coordinator:
             return prompt_messages, reuse, None, False
         from . import compaction
         limit = _session_context_limit(self.session_root, self._session.id) if self._session else None
+        if (pending_results and reuse and client_tools is not None
+                and self._session is not None and not self._session.repaired
+                and config.get("summary_in_session")
+                and CATALOG.get(template, {}).get("style") == "qwen3_5"):
+            used, actual_limit = _session_usage(self.session_root, self._session.id)
+            if used is not None:
+                tail = self._tail(prompt_messages)
+                response = wire.encode_segments(tool_response_segments(
+                    template, [content for _, content in prompt_messages[-tail:]],
+                    self._session.thinking))
+                try:
+                    incoming = compaction.wire_tokens(config, response)
+                except (ValueError, RuntimeError):
+                    incoming = None
+                if incoming is not None and compaction.pending_tool_room(
+                        config, used, actual_limit, incoming):
+                    return prompt_messages, True, None, False
         state = self._rolling_summary(prompt_messages)
         if (state is not None and not reuse and self._conversation.made_for_other_model(
                 state["engine"], model, self.models[model], self.session_root)
@@ -876,7 +895,7 @@ class Coordinator:
         old, recent = compaction.split(config, raw)
         if not old:
             raise EngineError("conversation cannot be compacted while preserving recent messages")
-        live = (reuse and not full and self._session is not None
+        live = (reuse and not full and not pending_results and self._session is not None
                 and CATALOG.get(template, {}).get("style") == "qwen3_5")
         summary = self._compact(model, old, config, state["summary"] if state else None, limit, live)
         covers = (state["covers"] if state else 0) + len(old)
@@ -919,6 +938,11 @@ class Coordinator:
 
         used, limit = _session_usage(self.session_root, session.id)
         if used is None or not compaction.post_turn_needed(config, used, limit):
+            return "not_needed"
+        if (session.awaiting_results and not session.repaired
+                and config.get("summary_in_session")
+                and self._style(model) == "qwen3_5"
+                and compaction.pending_tool_room(config, used, limit)):
             return "not_needed"
         messages = self._conversation.messages()
         state = self._rolling_summary(messages)
