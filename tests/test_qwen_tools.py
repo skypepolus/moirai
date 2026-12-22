@@ -1071,6 +1071,59 @@ class ClientToolTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_stop_on_tool_call_suspends_and_resumes_each_call_batch(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL] * 2),
+                    "FAKE_MOIRAE_QWEN_ALWAYS": "1",
+                    "MOIRAI_LIFECYCLE_QWEN_STOP_ON_TOOL_CALL": "1",
+                })
+                try:
+                    first = fixture.run({
+                        "model": "qwen", "tools": self.TOOLS, "moirai_session_id": "new",
+                        "messages": [{"role": "user", "content": "weather?"}]})
+                    self.assertEqual(first["status"], 200, first)
+                    self.assertEqual(
+                        len(first["body"]["choices"][0]["message"]["tool_calls"]), 2)
+                    session = first["body"]["moirai_session_id"]
+                    self.assertEqual(self.readiness(fixture), "suspended")
+                    self.assertEqual(fixture.state(), [])
+                    second = fixture.run({
+                        "model": "qwen", "tools": self.TOOLS, "moirai_session_id": session,
+                        "messages": [
+                            {"role": "tool",
+                             "tool_call_id": first["body"]["choices"][0]["message"]["tool_calls"][0]["id"],
+                             "content": "Sunny"},
+                            {"role": "tool",
+                             "tool_call_id": first["body"]["choices"][0]["message"]["tool_calls"][1]["id"],
+                             "content": "Rainy"},
+                        ]})
+                    self.assertEqual(second["status"], 200, second)
+                    self.assertEqual(self.readiness(fixture), "suspended",
+                                     "the next call batch is stopped too")
+                    self.assertEqual(fixture.state(), [])
+                finally:
+                    fixture.close()
+
+    def test_stop_on_tool_call_streams_the_complete_batch_before_suspending(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_QWEN_CALLS": json.dumps([self.CALL] * 2),
+                    "MOIRAI_LIFECYCLE_QWEN_STOP_ON_TOOL_CALL": "1",
+                })
+                try:
+                    reply = fixture.run({
+                        "model": "qwen", "tools": self.TOOLS, "moirai_session_id": "new",
+                        "stream": True, "messages": [{"role": "user", "content": "weather?"}]})
+                    self.assertEqual(reply["status"], 200, reply)
+                    self.assertEqual(len(self.calls_of(reply)), 2)
+                    self.assertEqual(self.readiness(fixture), "suspended")
+                    self.assertEqual(fixture.state(), [])
+                finally:
+                    fixture.close()
+
     def test_the_session_status_tells_the_memory_of_the_gateways_machine(self):
         for implementation in self.MANAGED:
             with self.subTest(implementation=implementation):

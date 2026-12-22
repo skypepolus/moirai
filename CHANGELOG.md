@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added (stop after client tool calls)
+
+- Dashboard-started Qwen gateways can now stop the model after every completed
+  client tool-call batch, independently of memory pressure. The complete call
+  list reaches the client before a clean checkpointed shutdown; the next result
+  request resumes the same engine session. The option is off by default and is
+  available in the Settings window, dashboard command lines and both terminal
+  dashboards. Python and C implement and test the same behavior.
+
 ### Fixed (pending-tool compaction delay)
 
 - A completed Qwen3.5/3.8 reply that is waiting for client tool results now

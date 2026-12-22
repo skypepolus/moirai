@@ -3491,12 +3491,36 @@ int coord_suspend_waiting(Coord* c, const char* session_id, char* err, size_t er
 }
 
 void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void)) {
+    if (model->stop_on_tool_call) return;
     if (model->idle_seconds <= 0 || !under_pressure) return;
     c->under_pressure = under_pressure;
     c->idle_model = model;
     long period = (long)(model->idle_seconds * 1000);
     c->idle_due_ms = now_ms() + (period > 0 ? period : 1);
     __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
+}
+
+int coord_stop_after_tool_call(Coord* c, const Model* model, const char* session_id,
+                               char* err, size_t errlen) {
+    if (!model->stop_on_tool_call) return 0;
+    if (pthread_mutex_trylock(&c->lock) != 0) {
+        snprintf(err, errlen, "the gateway became busy before it could stop the model");
+        return -1;
+    }
+    int rc = 0;
+    if (!c->managed || !session_id || strcmp(c->managed_id, session_id)) {
+        rc = 0;
+    } else if (!c->cur && c->suspended.engine[0]) {
+        rc = 0;
+    } else if (!c->cur || !c->cur->awaiting_results) {
+        snprintf(err, errlen, "the conversation is not waiting for tool results");
+        rc = -1;
+    } else {
+        stop_idle_watch(c);
+        suspend_current(c, "client tool call; automatic stop is enabled");
+    }
+    pthread_mutex_unlock(&c->lock);
+    return rc;
 }
 
 void coord_idle_tick(Coord* c) {

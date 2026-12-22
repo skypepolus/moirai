@@ -1383,7 +1383,9 @@ class Coordinator:
                     called, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
             if called and managed:
                 session.awaiting_results = True
-                self._watch_for_results(session)
+                warning = self._watch_for_results(session)
+                if warning:
+                    yield ("warning", warning)
 
     def _reject_client_turn(self, conversation, session):
         failed_session = session.id
@@ -1415,13 +1417,21 @@ class Coordinator:
             self._watch_for_results(session)
 
     def _watch_for_results(self, session):
-        """With `client_tool_idle_seconds` configured, stops the engine of a conversation whose client has not sent the
-        results of its calls for that long, if the system's memory is under pressure; the next request resumes it."""
-        seconds = (self.models[session.model].get("pressure_suspend") or {}).get("client_tool_idle_seconds")
+        """Stops a waiting engine immediately when configured, otherwise watches the configured idle timeout."""
+        config = self.models[session.model].get("pressure_suspend") or {}
+        if config.get("client_tool_stop_on_call"):
+            self._stop_idle_watch()
+            if session.suspend():
+                self._publish_suspended("client tool call; automatic stop is enabled")
+                return None
+            self._drop()
+            return "the model could not be stopped after its tool call; the next request will resume it by replay"
+        seconds = config.get("client_tool_idle_seconds")
         if seconds is None:
-            return
+            return None
         stop = self._idle = threading.Event()
         threading.Thread(target=self._suspend_when_idle, args=(stop, session, seconds), daemon=True).start()
+        return None
 
     def _stop_idle_watch(self):
         stop, self._idle = self._idle, None
@@ -2026,7 +2036,8 @@ class Coordinator:
 
     def _suspend_for_memory_pressure(self, session):
         config = self.models.get(session.model, {}).get("pressure_suspend")
-        if config is None:
+        if config is None or not (
+                "min_tool_seconds" in config or "estimated_tool_seconds" in config):
             return session, False
         from .pressure import should_suspend
         try:

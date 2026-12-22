@@ -10,10 +10,12 @@ class PressurePolicyTests(unittest.TestCase):
         validate_config(None)
         validate_config({})
         validate_config({"client_tool_idle_seconds": 90})
+        validate_config({"client_tool_stop_on_call": True})
         for config in (
                 {"unknown": 1},
                 {"client_tool_idle_seconds": 0},
                 {"client_tool_idle_seconds": "90"},
+                {"client_tool_stop_on_call": 1},
                 {"min_tool_seconds": 0},
                 {"warn_free_percent": 0},
                 {"warn_free_percent": 10, "critical_free_percent": 10}):
@@ -47,6 +49,18 @@ class PressurePolicyTests(unittest.TestCase):
                         return_value={"level": "critical"}):
             with self.assertRaisesRegex(EngineError, "did not suspend cleanly"):
                 coordinator._suspend_for_memory_pressure(session)
+
+    def test_client_only_fields_do_not_enable_internal_tool_pressure_suspend(self):
+        coordinator = Coordinator({})
+        session = mock.Mock(model="model")
+        coordinator.models["model"] = {"pressure_suspend": {
+            "client_tool_idle_seconds": 60,
+            "client_tool_stop_on_call": True,
+        }}
+        with mock.patch("moirai.coordinator.resources.system_memory",
+                        return_value={"level": "critical", "free_percent": 1}):
+            self.assertEqual(coordinator._suspend_for_memory_pressure(session),
+                             (session, False))
 
     def test_resume_requires_the_same_engine_session(self):
         coordinator = Coordinator({})
