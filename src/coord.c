@@ -1071,6 +1071,23 @@ static void put_muse_text(Buf* out, const char* text, size_t n) {
     if (from < n) wire_put_text(out, text + from, n - from);
 }
 
+static void put_muse_user_text(Buf* out, const char* text, size_t n) {
+    size_t from = 0;
+    for (size_t i = 0; i < n;) {
+        char name[PICTURE_NAME_N + 1];
+        if (!picture_marker_at(text, n, i, name)) {
+            i++;
+            continue;
+        }
+        put_muse_text(out, text + from, i - from);
+        wire_put_user_text(
+            out, text + i, PICTURE_MARKER_N);
+        i += PICTURE_MARKER_N;
+        from = i;
+    }
+    put_muse_text(out, text + from, n - from);
+}
+
 static void put_muse_instructions(Buf* out, const char* text, size_t n) {
     static const struct {
         const char* from;
@@ -1533,7 +1550,7 @@ static void render_granite42(const Model* model, ChatMessage* messages, size_t n
     else CTL(p, "</think>");
 }
 
-/* Muse Glimmer 1.5's text-only Spark Open rendering from its pinned chat_template.jinja. */
+/* Muse Glimmer 1.5's Spark Open rendering from its pinned chat_template.jinja. */
 static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reasoning, Buf* p) {
     size_t first = 0;
     CTL(p, "<|begin_of_text|>");
@@ -1614,7 +1631,7 @@ static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reason
             CTL(p, "<|start|>");
             buf_puts(p, "user");
             CTL(p, "<|message|>");
-            put_muse_text(p, message->content, message->content_n);
+            put_muse_user_text(p, message->content, message->content_n);
             CTL(p, "<|eot|>");
         }
     }
@@ -1627,7 +1644,7 @@ static void render_muse_turn(const char* text, size_t length, Buf* p) {
     CTL(p, "<|start|>");
     buf_puts(p, "user");
     CTL(p, "<|message|>");
-    put_muse_text(p, text, length);
+    put_muse_user_text(p, text, length);
     CTL(p, "<|eot|>");
     CTL(p, "<|start|>");
     buf_puts(p, "assistant");

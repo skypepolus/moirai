@@ -129,6 +129,10 @@ class RegistryTests(unittest.TestCase):
                          "/prefix/bin/muse-glimmer-1.5-30b/q4_k/muse_output_frontend")
         self.assertIn(
             "/prefix/bin/muse-glimmer-1.5-30b/muse_vocab_aot.bin", data)
+        self.assertIn(
+            "/prefix/bin/muse-glimmer-1.5-30b/muse_glimmer_vision_aot.bin",
+            data)
+        self.assertTrue(capabilities(spec["template"])["vision"])
         self.assertEqual(spec["precisions"], ("q4_k",))
 
 
@@ -181,6 +185,16 @@ class DiscoveryTests(unittest.TestCase):
             config["output_frontend"],
             "%s/bin/muse-glimmer-1.5-30b/q4_k/muse_output_frontend" % self.prefix)
         self.assertNotIn("compaction", config)
+
+    def test_muse_requires_its_vision_aot(self):
+        spec = spec_for("muse-glimmer-1.5-30b")
+        install(self.prefix, spec, "q4_k")
+        vision = (Path(self.prefix) / "bin" / "muse-glimmer-1.5-30b" /
+                  "muse_glimmer_vision_aot.bin")
+        vision.unlink()
+        self.assertNotIn(
+            "muse-glimmer-1.5-30b-q4_k",
+            model_registry.discover(self.prefix))
 
     def test_extended_qwen_reuses_the_27b_assets_and_compacts_at_half_context(self):
         install(self.prefix, spec_for("qwen3.8-27b-512k"), "q4_k_m")

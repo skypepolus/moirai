@@ -1,5 +1,6 @@
 import unittest
 
+from moirai import images
 from moirai.chat_templates import (
     MUSE_BASE_SYSTEM,
     MUSE_RECIPIENTS,
@@ -55,6 +56,13 @@ class MuseChatTemplateTests(unittest.TestCase):
         self.assertIn(escaped, rendered)
         self.assertNotIn(text, rendered)
 
+    def test_user_picture_markers_remain_image_segments(self):
+        name = "a" * 32
+        marker = images.OPEN + name + images.CLOSE
+        segments = render_segments(MODEL, [("user", "before " + marker)])
+        self.assertIn(("image", name), segments)
+        self.assertIn(("text", "before "), segments)
+
     def test_system_reasoning_strength_replaces_the_default(self):
         rendered = render(MODEL, [
             ("system", "Reasoning Strength: 32. Be concise."),
@@ -78,14 +86,14 @@ class MuseChatTemplateTests(unittest.TestCase):
             ("control", "<|start|>"), ("text", "assistant"),
         ])
 
-    def test_capabilities_are_text_frontend_only(self):
+    def test_capabilities_include_image_input(self):
         self.assertEqual(capabilities(MODEL), {
             "client_tools": False,
             "mcp_orchestration": False,
             "history_memory": False,
             "compaction": False,
             "reasoning_control": False,
-            "vision": False,
+            "vision": True,
         })
 
     def test_client_tools_are_explicitly_not_claimed(self):

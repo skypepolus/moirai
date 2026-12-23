@@ -141,7 +141,7 @@ def _muse_reply_parts(content):
 
 
 def _muse_render(messages, effort="xhigh"):
-    """Muse Glimmer 1.5's text-only Spark Open template, without deferred tool namespaces."""
+    """Muse Glimmer 1.5's Spark Open template, without deferred tool namespaces."""
     messages = _roles(messages)
     first_system = bool(messages and messages[0][0] == "system")
     instructions = messages[0][1] if first_system else ""

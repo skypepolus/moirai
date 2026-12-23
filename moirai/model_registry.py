@@ -73,7 +73,8 @@ MODELS = (
     _spec("muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse",
           "muse-glimmer-1.5-30b", "muse_glimmer_backend",
           "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
-          ("q4_k",), vocabulary="muse_vocab_aot.bin", precision_tools=True),
+          ("q4_k",), vocabulary="muse_vocab_aot.bin",
+          vision="muse_glimmer_vision_aot.bin", precision_tools=True),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
           "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),
@@ -173,6 +174,8 @@ def _paths(spec, precision, prefix):
     if "vocabulary" in spec:
         data.append(os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]),
                                  spec["vocabulary"]))
+    if "vision" in spec:
+        data.append(os.path.join(bin_root, spec["backend_dir"], spec["vision"]))
     return files, data
 
 

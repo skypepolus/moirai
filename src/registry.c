@@ -238,6 +238,13 @@ static int collect(const char* prefix, Entry** out) {
             if (!regular(path)) note_missing(e, path);
             if (vocabulary_path(path, sizeof path, prefix, s) && !regular(path))
                 note_missing(e, path);
+            if (!strncmp(s->template_id, "muse-", 5)) {
+                char bin[1024];
+                snprintf(bin, sizeof bin, "%s/bin", prefix);
+                join(path, sizeof path, bin, s->backend_dir,
+                     "muse_glimmer_vision_aot.bin", NULL);
+                if (!regular(path)) note_missing(e, path);
+            }
             backend_path(path, sizeof path, prefix, s, ORDER[o].name, s->kernels);
             if (!regular(path)) note_missing(e, path);
             e->installed = e->nmissing == 0;

@@ -386,6 +386,31 @@ class ParityTests(unittest.TestCase):
         self.assertIn(b"Reasoning strength: low.", raw)
         self.assertIn(b"< |eot|>", raw)
 
+    def test_muse_picture_marker_is_identical_in_python_and_c(self):
+        picture = _png(28, 28, (25, 80, 240))
+        frames = []
+        staged = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, chat_template="muse-glimmer-1.5-30b")
+            try:
+                reply = fixture.run({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    {"type": "image_url", "image_url": {
+                        "url": _data_url(picture)}},
+                ]}]})
+                self.assertEqual(reply["status"], 200, reply)
+                state, = fixture.state()
+                frames.append(state["input_frames"])
+                staged.append(state["pictures"])
+            finally:
+                fixture.close()
+        self.assertEqual(frames[0], frames[1])
+        self.assertEqual(staged[0], staged[1])
+        wire = bytes.fromhex(frames[0])
+        self.assertIn(b"\x1c" + hashlib.sha256(picture).hexdigest()[:32].encode() +
+                      b"\x1a", wire)
+
     def _results(self, payload, env=None, chat_template=None):
         results = []
         # PARITY_IMPLEMENTATIONS=python,proxy holds the OpenAI proxy to what the Python gateway answers
