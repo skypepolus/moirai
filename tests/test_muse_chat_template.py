@@ -63,6 +63,12 @@ class MuseChatTemplateTests(unittest.TestCase):
         self.assertIn(("image", name), segments)
         self.assertIn(("text", "before "), segments)
 
+    def test_user_video_markers_remain_image_segments(self):
+        name = "v" + "b" * 31
+        marker = images.OPEN + name + images.CLOSE
+        segments = render_segments(MODEL, [("user", marker)])
+        self.assertIn(("image", name), segments)
+
     def test_system_reasoning_strength_replaces_the_default(self):
         rendered = render(MODEL, [
             ("system", "Reasoning Strength: 32. Be concise."),

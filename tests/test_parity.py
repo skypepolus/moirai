@@ -411,6 +411,29 @@ class ParityTests(unittest.TestCase):
         self.assertIn(b"\x1c" + hashlib.sha256(picture).hexdigest()[:32].encode() +
                       b"\x1a", wire)
 
+    def test_muse_video_marker_is_identical_in_python_and_c(self):
+        movie = _mp4(7)
+        name = "v" + hashlib.sha256(movie).hexdigest()[:31]
+        frames = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, chat_template="muse-glimmer-1.5-30b")
+            try:
+                reply = fixture.run({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What happens in this clip?"},
+                    {"type": "video_url", "video_url": {
+                        "url": _video_url(movie)}},
+                ]}]})
+                self.assertEqual(reply["status"], 200, reply)
+                state, = fixture.state()
+                frames.append(state["input_frames"])
+            finally:
+                fixture.close()
+        self.assertEqual(frames[0], frames[1])
+        self.assertIn(
+            b"\x1c" + name.encode() + b"\x1a",
+            bytes.fromhex(frames[0]))
+
     def _results(self, payload, env=None, chat_template=None):
         results = []
         # PARITY_IMPLEMENTATIONS=python,proxy holds the OpenAI proxy to what the Python gateway answers
