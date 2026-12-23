@@ -258,7 +258,7 @@ static int collect(const char* prefix, Entry** out) {
 static const char* features(const char* template_id) {
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
-    if (!strncmp(template_id, "muse-", 5)) return "chat";
+    if (!strncmp(template_id, "muse-", 5)) return "client_tools,mcp_orchestration";
     return "chat";
 }
 

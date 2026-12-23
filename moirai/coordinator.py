@@ -57,6 +57,14 @@ def _client_tool_repair(reason, style):
             "</function>\n"
             "</tool_call>"
         )
+    if style == "muse":
+        return prefix + (
+            "<atem:function_calls>\n"
+            '<atem:invoke name="TOOL_NAME">\n'
+            '<atem:parameter name="ARG_NAME">VALUE</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls>"
+        )
     return prefix + (
         "<tool_call>\n"
         '{"name":"TOOL_NAME","arguments":{"ARG_NAME":"VALUE"}}\n'
@@ -710,7 +718,7 @@ class Coordinator:
             raise EngineError("compaction requires a managed conversation")
         if client_tools and not capabilities(
                 self.models[model].get("chat_template", model))["client_tools"]:
-            raise EngineError("client-owned tools require Granite-H or RWKV-7")
+            raise EngineError("client-owned tools require a tool-capable model")
         if not capabilities(self.models[model].get("chat_template", model))["reasoning_control"]:
             thinking = effort = None
         if not capabilities(self.models[model].get("chat_template", model))["vision"] and any(
@@ -1090,6 +1098,24 @@ class Coordinator:
             else:
                 segments = continuation_segments(template, preface + user, thinking, effort)
             return wire.encode_segments(segments), True
+        if client_tools is not None and CATALOG.get(template, {}).get("style") == "muse":
+            if not reuse:
+                return wire.encode_segments(render_segments(
+                    template, prompt_messages, thinking, effort, tools=client_tools)), True
+            tail = self._tail(prompt_messages)
+            if prompt_messages[-1][0] == "tool":
+                calls = prompt_messages[-tail - 1] if tail < len(prompt_messages) else None
+                if calls is None or calls[0] != "tool_calls":
+                    raise EngineError("Muse tool results need their preceding calls")
+                names = [call["name"] for call in json.loads(calls[1])]
+                if len(names) != tail:
+                    raise EngineError("Muse tool results do not match the preceding calls")
+                segments = tool_response_segments(
+                    template, [content for _, content in prompt_messages[-tail:]],
+                    names=names)
+            else:
+                segments = continuation_segments(template, preface + user, thinking, effort)
+            return wire.encode_segments(segments), True
         if client_tools is not None:
             from . import mcp_orchestration
             if reuse:
@@ -1111,6 +1137,11 @@ class Coordinator:
         if tools is not None and CATALOG.get(template, {}).get("style") == "qwen3_5":
             from . import mcp_orchestration
             # The model's own template lists the tools in the system turn of the whole conversation.
+            return wire.encode_segments(render_segments(
+                template, prompt_messages, thinking, effort,
+                tools=mcp_orchestration.qwen_tool_schemas(tools))), True
+        if tools is not None and CATALOG.get(template, {}).get("style") == "muse":
+            from . import mcp_orchestration
             return wire.encode_segments(render_segments(
                 template, prompt_messages, thinking, effort,
                 tools=mcp_orchestration.qwen_tool_schemas(tools))), True
@@ -1304,7 +1335,8 @@ class Coordinator:
                   client_tools=None, compaction=None):
         assistant, controls, segments, tool_events, called = [], [], [], [], []
         reason = None
-        qwen_calls = client_tools is not None and (self._style(session.model) == "qwen3_5" or managed)
+        structured_calls = client_tools is not None and (
+            self._style(session.model) in ("qwen3_5", "muse") or managed)
         try:
             conversation.begin(messages[-1][1], CATALOG.get(template, {}).get("style") in REPLAY_STYLES)
             try:
@@ -1319,8 +1351,14 @@ class Coordinator:
                 raise
             if client_tools is not None and self._style(session.model) == "qwen3_5":
                 events = self._qwen_client_events(session, client_tools, tool_events)
+            elif client_tools is not None and self._style(session.model) == "muse":
+                events = self._muse_client_events(session, client_tools, tool_events)
             elif client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events, record=not managed)
+            elif self._style(session.model) == "muse" and orchestration is not None:
+                events = self._muse_events(
+                    session, conversation, orchestration, tool_events, model=session.model,
+                    canonical=canonical, compaction=compaction, template=template)
             elif self._style(session.model) == "qwen3_5" and (memory is not None or orchestration is not None):
                 events = self._qwen_events(
                     session, conversation, memory, orchestration, tool_events,
@@ -1346,7 +1384,8 @@ class Coordinator:
                         conversation.finish(canonical, "".join(assistant), controls, segments,
                                             reason, session.id, tool_events,
                                             calls=json.dumps(called, ensure_ascii=False, separators=(",", ":"),
-                                                             allow_nan=False) if called and qwen_calls else None,
+                                                             allow_nan=False)
+                                            if called and structured_calls else None,
                                             tools_key=session.tools_key, resumable=not session.repaired)
                         if memory is not None and client_tools is None:
                             try:
@@ -1377,7 +1416,7 @@ class Coordinator:
             self._drop()
         else:
             session.messages = list(messages) + [("assistant", "".join(assistant))]
-            if called and self._style(session.model) == "qwen3_5":
+            if called and self._style(session.model) in ("qwen3_5", "muse"):
                 # The calls follow the reply as the next request's history has them (see server.chat_messages).
                 session.messages.append(("tool_calls", json.dumps(
                     called, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
@@ -1780,6 +1819,62 @@ class Coordinator:
                 yield ("warning", "conversation context compacted; canonical history remains unchanged")
                 yield ("_session_replaced", session)
 
+    def _muse_events(self, session, conversation, config, tool_events,
+                     model=None, canonical=None, compaction=None, template=None):
+        """A Muse turn with configured MCP tools, using one named ATEM call per model message."""
+        from . import mcp_orchestration
+
+        registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
+        schemas = {tool["name"]: tool.get("inputSchema") for tool in tools}
+        allowed = self._orchestration_tools or set(schemas)
+        callable_tools = {name: schemas.get(name) for name in allowed}
+        limit = config.get("max_rounds", mcp_orchestration.MAX_ROUNDS)
+        continuation = []
+        rounds = 0
+        template = template or self.models.get(session.model, {}).get("chat_template", session.model)
+        while True:
+            events, reason = self._bounded_reply_events(session, "MCP model output")
+            reply, call = self._split_qwen_call(events)
+            if call is None:
+                yield from reply
+                yield ("end", reason)
+                return
+            if reason != "ETX":
+                raise EngineError("MCP tool request did not complete")
+            try:
+                calls = mcp_orchestration.parse_muse_calls(
+                    call, callable_tools, max_calls=mcp_orchestration.MAX_MUSE_MCP_CALLS)
+            except ValueError as exc:
+                raise EngineError("invalid or failed MCP tool call: %s" % exc) from exc
+            if rounds == limit:
+                raise EngineError("MCP tool request limit exceeded")
+            rounds += 1
+            texts = [
+                self._qwen_mcp_call(session, registry, name, arguments, tool_events)
+                for name, arguments in calls
+            ]
+            assistant = "".join(
+                text for kind, text in reply
+                if kind == "text" or (kind == "control" and text in ("<think>", "</think>")))
+            continuation.extend([
+                ("assistant", assistant),
+                ("tool_calls", json.dumps([
+                    {"name": name, "arguments": arguments}
+                    for name, arguments in calls
+                ], ensure_ascii=False, separators=(",", ":"), allow_nan=False)),
+                *[("tool", text) for text in texts],
+            ])
+            response = wire.encode_segments(tool_response_segments(
+                template, texts, names=[name for name, _ in calls]))
+            replacement = self._checkpoint_tool_continuation(
+                model, session, template, canonical, continuation, tools, compaction, response)
+            if replacement is None:
+                session.send(response, raw=True)
+            else:
+                session = replacement
+                yield ("warning", "conversation context compacted; canonical history remains unchanged")
+                yield ("_session_replaced", session)
+
     def _checkpoint_tool_continuation(self, model, session, template, canonical,
                                       continuation, catalog, config, response):
         """Replay an internal Qwen tool round in a compacted replacement session when its usage crosses the
@@ -2003,6 +2098,54 @@ class Coordinator:
                     arguments, ensure_ascii=True, allow_nan=False)}})
         yield ("end", "TOOL")
 
+    def _muse_client_events(self, session, tools, tool_events):
+        """A Muse reply with client-owned tools: commentary, then one or more ATEM calls."""
+        from . import mcp_orchestration
+
+        schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
+        events, size, reason, streamed, thinking = [], 0, None, 0, True
+        for event in session.events(self.reply_timeout):
+            if event[0] == "end":
+                reason = event[1]
+                break
+            size += len(event[1].encode("utf-8"))
+            if size > 256 * 1024:
+                raise EngineError("client tool model output exceeds size limit")
+            events.append(event)
+            if thinking:
+                yield event
+                streamed += 1
+                if event == ("control", "</think>"):
+                    thinking = False
+        if reason is None:
+            raise EngineError("client tool model output reply did not end")
+        reply, call = self._split_qwen_call(events)
+        if call is None:
+            yield from reply[streamed:]
+            yield ("end", reason)
+            return
+        if reason != "ETX":
+            raise InvalidToolOutputError("client tool request did not complete")
+        try:
+            calls = mcp_orchestration.parse_muse_calls(
+                call, schemas, max_calls=mcp_orchestration.MAX_MUSE_CLIENT_CALLS,
+                client_owned=True)
+        except ValueError as exc:
+            if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
+                detail = repr(call)
+                if len(detail) > 2000:
+                    detail = detail[:2000] + "..."
+                print("moirai: rejected Muse client tool frame: %s" % detail, file=sys.stderr)
+            raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
+        yield from reply[streamed:]
+        for name, arguments in calls:
+            call_id = "call_" + __import__("uuid").uuid4().hex
+            yield ("client_tool_call", {
+                "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(
+                    arguments, ensure_ascii=True, allow_nan=False)}})
+        yield ("end", "TOOL")
+
     @staticmethod
     def _split_call(events):
         """(reply, call): the model's reply, or the call it made (None when it made no call).
@@ -2115,7 +2258,7 @@ class Coordinator:
     def _tools_key(self, model, client_tools, managed=False):
         """What a live session was given as the client's tools, for a model that lists them in its first turn
         (Qwen3.8; Granite-H and RWKV-7 in a managed conversation): a session of other tools is started over."""
-        if client_tools is None or not (self._style(model) == "qwen3_5"
+        if client_tools is None or not (self._style(model) in ("qwen3_5", "muse")
                                         or (managed and self._style(model) in ("granite_h", "rwkv"))):
             return None
         functions = [{"name": tool["function"]["name"],

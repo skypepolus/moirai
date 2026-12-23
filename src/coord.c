@@ -680,12 +680,12 @@ static size_t new_messages(const ChatMessage* messages, size_t n) {
     return count ? count : 1;
 }
 
-/* The client's tools as a Qwen3.8 session's first prompt lists them (NULL for any other request). */
 /* Whether a conversation gives the model the client's tools in its first turn and keeps the calls and their results as
- * messages: Qwen3.8's, and a managed conversation of a Granite-H or RWKV-7 model. */
+ * messages: Qwen3.8's and Muse, and a managed conversation of a Granite-H or RWKV-7 model. */
 static int client_tools_structured(const Model* model, int managed, const ClientTool* tools, size_t ntools) {
     if (!ntools || !tools[0].client_owned || !model->template_style) return 0;
-    if (!strcmp(model->template_style, "qwen3_5")) return 1;
+    if (!strcmp(model->template_style, "qwen3_5") ||
+        !strcmp(model->template_style, "muse")) return 1;
     return managed && (!strcmp(model->template_style, "granite_h") || !strcmp(model->template_style, "rwkv"));
 }
 
@@ -1174,6 +1174,192 @@ static const char MUSE_RECIPIENTS[] =
     "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
     "# Valid recipients: \"self\", \"commentary\", \"user\".";
 
+static void put_muse_header(Buf* out, const char* text, size_t n) {
+    size_t from = 0;
+    for (size_t i = 0; i < n;) {
+        const char* replacement = NULL;
+        size_t length = 0;
+        if (i + 2 <= n && !memcmp(text + i, "<|", 2)) {
+            replacement = "< |";
+            length = 2;
+        } else if (text[i] == '\r' || text[i] == '\n') {
+            replacement = " ";
+            length = 1;
+        } else if (i + 7 <= n && !memcmp(text + i, "<image>", 7)) {
+            replacement = "< image>";
+            length = 7;
+        } else if (i + 7 <= n && !memcmp(text + i, "<video>", 7)) {
+            replacement = "< video>";
+            length = 7;
+        }
+        if (!replacement) {
+            i++;
+            continue;
+        }
+        if (from < i) wire_put_text(out, text + from, i - from);
+        wire_put_text(out, replacement, strlen(replacement));
+        i += length;
+        from = i;
+    }
+    if (from < n) wire_put_text(out, text + from, n - from);
+}
+
+static void put_muse_attr(Buf* out, const char* text, size_t n) {
+    size_t from = 0;
+    for (size_t i = 0; i < n;) {
+        const char* replacement = NULL;
+        size_t matched = 1;
+        if (i + 2 <= n && !memcmp(text + i, "<|", 2)) {
+            replacement = "&lt; |";
+            matched = 2;
+        } else if (i + 7 <= n && !memcmp(text + i, "<image>", 7)) {
+            replacement = "&lt; image&gt;";
+            matched = 7;
+        } else if (i + 7 <= n && !memcmp(text + i, "<video>", 7)) {
+            replacement = "&lt; video&gt;";
+            matched = 7;
+        } else if (text[i] == '&') replacement = "&amp;";
+        else if (text[i] == '"') replacement = "&quot;";
+        else if (text[i] == '\'') replacement = "&#39;";
+        else if (text[i] == '<') replacement = "&lt;";
+        else if (text[i] == '>') replacement = "&gt;";
+        else if (text[i] == '\r' || text[i] == '\n') replacement = " ";
+        if (!replacement) {
+            i++;
+            continue;
+        }
+        put_muse_header(out, text + from, i - from);
+        wire_put_text(out, replacement, strlen(replacement));
+        i += matched;
+        from = i;
+    }
+    put_muse_header(out, text + from, n - from);
+}
+
+static void put_muse_parameters_schema(Buf* out, const JVal* parameters) {
+    if (!parameters || parameters->type != J_OBJ || !parameters->count) {
+        buf_puts(out, "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}");
+        return;
+    }
+    int additional = 0;
+    for (size_t i = 0; i < parameters->count; i++)
+        if (!strcmp(parameters->keys[i], "additionalProperties")) additional = 1;
+    if (additional) {
+        json_put_value(out, parameters);
+        return;
+    }
+    buf_putc(out, '{');
+    for (size_t i = 0; i < parameters->count; i++) {
+        if (i) buf_putc(out, ',');
+        json_put_string(out, parameters->keys[i], parameters->key_lens[i]);
+        buf_putc(out, ':');
+        json_put_value(out, parameters->items[i]);
+    }
+    buf_puts(out, ",\"additionalProperties\":false}");
+}
+
+static void put_muse_tool_defs(Buf* out, ClientTool* tools, size_t ntools) {
+    wire_put_text(out, LIT(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+        "...\n</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+        "parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n"
+        "// Tool metadata\n{\"name\":\"\",\"description\":\"\"}\n// Function schemas"));
+    for (size_t i = 0; i < ntools; i++) {
+        JVal* declared = json_parse(tools[i].schema_json, tools[i].schema_n);
+        const JVal* function = json_get(declared, "function");
+        const JVal* description = json_get(function, "description");
+        const JVal* parameters = json_get(function, "parameters");
+        Buf line = {0};
+        buf_puts(&line, "\n{\"name\":");
+        json_put_string(&line, tools[i].name, tools[i].name_n);
+        buf_puts(&line, ",\"description\":");
+        if (description && description->type == J_STR)
+            json_put_string(&line, description->str, description->len);
+        else buf_puts(&line, "\"\"");
+        buf_puts(&line, ",\"parameters\":");
+        put_muse_parameters_schema(&line, parameters);
+        buf_putc(&line, '}');
+        put_muse_text(out, line.p, line.n);
+        buf_free(&line);
+        json_free(declared);
+    }
+    wire_put_text(out, LIT(
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call "
+        "as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as "
+        "`example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to="));
+    put_muse_header(out, tools[0].name, tools[0].name_n);
+    wire_put_text(out, LIT("\n\n<atem:function_calls>\n<atem:invoke name=\""));
+    put_muse_attr(out, tools[0].name, tools[0].name_n);
+    wire_put_text(out, LIT(
+        "\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+        "across separate messages in the same assistant turn, one per message."));
+}
+
+static void put_muse_recipients(Buf* out, ClientTool* tools, size_t ntools) {
+    if (!ntools) {
+        put_muse_text(out, MUSE_RECIPIENTS, sizeof MUSE_RECIPIENTS - 1);
+        return;
+    }
+    wire_put_text(out, LIT(
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+        "including messages sent to the user before or between tool calls.\n"
+        "- \"tool\" or \"[tool name]\": the name of the tool to call.\n"
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+        "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., "));
+    put_muse_header(out, tools[0].name, tools[0].name_n);
+    wire_put_text(out, LIT(")\", \"user\"."));
+}
+
+static void put_muse_argument(Buf* out, const JVal* value) {
+    if (value->type == J_STR) {
+        put_muse_text(out, value->str, value->len);
+        return;
+    }
+    if (value->type == J_BOOL) {
+        wire_put_text(out, value->boolean ? "true" : "false", value->boolean ? 4 : 5);
+        return;
+    }
+    if (value->type == J_NULL) {
+        wire_put_text(out, "null", 4);
+        return;
+    }
+    Buf encoded = {0};
+    json_put_value(&encoded, value);
+    put_muse_text(out, encoded.p ? encoded.p : "", encoded.n);
+    buf_free(&encoded);
+}
+
+static void put_muse_atem_call(Buf* out, const JVal* call) {
+    const JVal* name = json_get(call, "name");
+    const JVal* arguments = json_get(call, "arguments");
+    if (!name || name->type != J_STR || !arguments || arguments->type != J_OBJ) return;
+    wire_put_text(out, LIT("<atem:function_calls>\n<atem:invoke name=\""));
+    put_muse_attr(out, name->str, name->len);
+    wire_put_text(out, LIT("\">\n"));
+    for (size_t i = 0; i < arguments->count; i++) {
+        wire_put_text(out, LIT("<atem:parameter name=\""));
+        put_muse_attr(out, arguments->keys[i], arguments->key_lens[i]);
+        wire_put_text(out, LIT("\">"));
+        put_muse_argument(out, arguments->items[i]);
+        wire_put_text(out, LIT("</atem:parameter>\n"));
+    }
+    wire_put_text(out, LIT("</atem:invoke>\n</atem:function_calls>"));
+}
+
 static int reasoning_thinking(const Model* model, const Reasoning* r) {
     return r && r->thinking >= 0 ? r->thinking : model->thinking;
 }
@@ -1550,8 +1736,42 @@ static void render_granite42(const Model* model, ChatMessage* messages, size_t n
     else CTL(p, "</think>");
 }
 
+static void put_muse_tool_result(Buf* p, ChatMessage* messages, size_t at) {
+    size_t prior = at, ordinal = 0;
+    while (prior > 0 && !role_is(&messages[prior - 1], "tool_calls")) {
+        if (role_is(&messages[prior - 1], "tool")) ordinal++;
+        prior--;
+    }
+    JVal* calls = prior ? json_parse(messages[prior - 1].content, messages[prior - 1].content_n) : NULL;
+    const JVal* call = calls && calls->type == J_ARR && ordinal < calls->count ? calls->items[ordinal] : NULL;
+    const JVal* name = json_get(call, "name");
+    if (!name || name->type != J_STR || !name->len) {
+        json_free(calls);
+        CTL(p, "<|start|>");
+        buf_puts(p, "tool result");
+        CTL(p, "<|message|>");
+        wire_put_text(p, LIT("<tool_output name=\"result\">\n"));
+        put_muse_text(p, messages[at].content, messages[at].content_n);
+        wire_put_text(p, LIT("\n</tool_output>"));
+        CTL(p, "<|eot|>");
+        return;
+    }
+    CTL(p, "<|start|>");
+    buf_puts(p, "tool ");
+    put_muse_header(p, name->str, name->len);
+    CTL(p, "<|message|>");
+    wire_put_text(p, LIT("<tool_output name=\""));
+    put_muse_attr(p, name->str, name->len);
+    wire_put_text(p, LIT("\">\n"));
+    put_muse_text(p, messages[at].content, messages[at].content_n);
+    wire_put_text(p, LIT("\n</tool_output>"));
+    CTL(p, "<|eot|>");
+    json_free(calls);
+}
+
 /* Muse Glimmer 1.5's Spark Open rendering from its pinned chat_template.jinja. */
-static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reasoning, Buf* p) {
+static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reasoning,
+                        ClientTool* tools, size_t ntools, Buf* p) {
     size_t first = 0;
     CTL(p, "<|begin_of_text|>");
     CTL(p, "<|start|>");
@@ -1564,6 +1784,10 @@ static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reason
         put_muse_instructions(p, messages[0].content, messages[0].content_n);
         first = 1;
     }
+    if (ntools) {
+        buf_puts(p, "\n\n");
+        put_muse_tool_defs(p, tools, ntools);
+    }
     if (!n || !is_system_role(&messages[0]) ||
         (!span_has_ci(messages[0].content, messages[0].content_n, "reasoning strength:") &&
          !span_has_ci(messages[0].content, messages[0].content_n, "reasoning effort:"))) {
@@ -1572,7 +1796,7 @@ static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reason
         buf_putc(p, '.');
     }
     buf_puts(p, "\n\n");
-    put_muse_text(p, MUSE_RECIPIENTS, sizeof MUSE_RECIPIENTS - 1);
+    put_muse_recipients(p, tools, ntools);
     CTL(p, "<|eot|>");
 
     for (size_t i = first; i < n; i++) {
@@ -1612,13 +1836,35 @@ static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reason
                     CTL(p, "<|eom|>");
                 }
             }
-            if (answer_n || !found) {
+            JVal* calls = NULL;
+            if (i + 1 < n && role_is(&messages[i + 1], "tool_calls"))
+                calls = json_parse(messages[i + 1].content, messages[i + 1].content_n);
+            int has_calls = calls && calls->type == J_ARR && calls->count;
+            if (has_calls && answer_n) {
+                CTL(p, "<|start|>");
+                buf_puts(p, "assistant to=commentary");
+                CTL(p, "<|message|>");
+                put_muse_text(p, answer, answer_n);
+                CTL(p, "<|eom|>");
+            }
+            if (has_calls) {
+                for (size_t k = 0; k < calls->count; k++) {
+                    const JVal* name = json_get(calls->items[k], "name");
+                    CTL(p, "<|start|>");
+                    buf_puts(p, "assistant to=");
+                    if (name && name->type == J_STR) put_muse_header(p, name->str, name->len);
+                    CTL(p, "<|message|>");
+                    put_muse_atem_call(p, calls->items[k]);
+                    CTL(p, k + 1 == calls->count ? "<|eot|>" : "<|eom|>");
+                }
+            } else if (answer_n || !found) {
                 CTL(p, "<|start|>");
                 buf_puts(p, "assistant to=user");
                 CTL(p, "<|message|>");
                 put_muse_text(p, answer, answer_n);
                 CTL(p, "<|eot|>");
             }
+            json_free(calls);
             continue;
         }
         if (is_system_role(message)) {
@@ -1633,6 +1879,8 @@ static void render_muse(ChatMessage* messages, size_t n, const Reasoning* reason
             CTL(p, "<|message|>");
             put_muse_user_text(p, message->content, message->content_n);
             CTL(p, "<|eot|>");
+        } else if (role_is(message, "tool")) {
+            put_muse_tool_result(p, messages, i);
         }
     }
     CTL(p, "<|start|>");
@@ -1646,6 +1894,16 @@ static void render_muse_turn(const char* text, size_t length, Buf* p) {
     CTL(p, "<|message|>");
     put_muse_user_text(p, text, length);
     CTL(p, "<|eot|>");
+    CTL(p, "<|start|>");
+    buf_puts(p, "assistant");
+}
+
+static void render_muse_tool_results(ChatMessage* messages, size_t n, Buf* p) {
+    size_t first = n;
+    while (first && role_is(&messages[first - 1], "tool")) first--;
+    CTL(p, "<|eot|>");
+    for (size_t i = first; i < n; i++)
+        put_muse_tool_result(p, messages, i);
     CTL(p, "<|start|>");
     buf_puts(p, "assistant");
 }
@@ -1712,6 +1970,28 @@ void coord_render_qwen_tool_response(const Model* model, const char* const* text
         CTL(&p, "</think>");
         buf_puts(&p, "\n\n");
     }
+    wire_encode_marked(out, p.p, p.n);
+    buf_free(&p);
+}
+
+void coord_render_muse_tool_response(const char* const* names, const size_t* name_lengths,
+                                     const char* const* texts, const size_t* lengths, size_t n, Buf* out) {
+    Buf p = {0};
+    CTL(&p, "<|eot|>");
+    for (size_t i = 0; i < n; i++) {
+        CTL(&p, "<|start|>");
+        buf_puts(&p, "tool ");
+        put_muse_header(&p, names[i], name_lengths[i]);
+        CTL(&p, "<|message|>");
+        wire_put_text(&p, LIT("<tool_output name=\""));
+        put_muse_attr(&p, names[i], name_lengths[i]);
+        wire_put_text(&p, LIT("\">\n"));
+        put_muse_text(&p, texts[i], lengths[i]);
+        wire_put_text(&p, LIT("\n</tool_output>"));
+        CTL(&p, "<|eot|>");
+    }
+    CTL(&p, "<|start|>");
+    buf_puts(&p, "assistant");
     wire_encode_marked(out, p.p, p.n);
     buf_free(&p);
 }
@@ -1888,7 +2168,7 @@ static int render_text_style(const Model* model, ChatMessage* messages, size_t n
         return 1;
     }
     if (!strcmp(style, "muse")) {
-        render_muse(messages, n, reasoning, p);
+        render_muse(messages, n, reasoning, tools, ntools, p);
         return 1;
     }
     if (!strcmp(style, "devstral")) {
@@ -2138,20 +2418,31 @@ static void rwkv_client_result(const ChatMessage* m, Buf* out) {
     json_free(value);
 }
 
-/* `structured`: a managed conversation of a Granite-H or RWKV-7 model with the client's tools (see
+/* `structured`: a managed tool conversation whose calls/results are canonical messages (see
  * client_tools_structured); `call_id` is the ID of the call whose result a live session is given. */
 static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
                          ClientTool* tools, size_t ntools, const Reasoning* reasoning, int rebuild,
                          int structured, const char* call_id, Buf* out) {
     int rwkv = model->template_style && !strcmp(model->template_style, "rwkv");
+    int muse = model->template_style && !strcmp(model->template_style, "muse");
     if (structured && n) {
         if (rebuild) {
-            if (rwkv) render_rwkv_tools(messages, n, tools, ntools, 1, out);
+            if (muse) {
+                Buf p = {0};
+                render_muse(messages, n, reasoning, tools, ntools, &p);
+                wire_encode_marked(out, p.p, p.n);
+                buf_free(&p);
+            } else if (rwkv) render_rwkv_tools(messages, n, tools, ntools, 1, out);
             else render_granite_client(messages, n, tools, ntools, out);
             return 1;
         }
         if (role_is(&messages[n - 1], "tool")) {
-            if (rwkv) {
+            if (muse) {
+                Buf p = {0};
+                render_muse_tool_results(messages, n, &p);
+                wire_encode_marked(out, p.p, p.n);
+                buf_free(&p);
+            } else if (rwkv) {
                 render_rwkv_tool_result(messages[n - 1].content, messages[n - 1].content_n, out);
             } else {
                 Buf p = {0};
@@ -2229,7 +2520,10 @@ static int render_prompt(const Model* model, ChatMessage* messages, size_t n,
         }
         if (model->template_style && !strcmp(model->template_style, "muse")) {
             Buf turn = {0};
-            render_muse_turn(messages[n - 1].content, messages[n - 1].content_n, &turn);
+            if (role_is(&messages[n - 1], "tool"))
+                render_muse_tool_results(messages, n, &turn);
+            else
+                render_muse_turn(messages[n - 1].content, messages[n - 1].content_n, &turn);
             wire_encode_marked(out, turn.p, turn.n);
             buf_free(&turn);
             return 1;
@@ -2838,6 +3132,10 @@ static void client_tool_repair_text(const Model* model, const char* reason, Buf*
     if (model->template_style && !strcmp(model->template_style, "qwen3_5"))
         buf_puts(out, "<tool_call>\n<function=TOOL_NAME>\n<parameter=ARG_NAME>\nVALUE\n"
                       "</parameter>\n</function>\n</tool_call>");
+    else if (model->template_style && !strcmp(model->template_style, "muse"))
+        buf_puts(out, "<atem:function_calls>\n<atem:invoke name=\"TOOL_NAME\">\n"
+                      "<atem:parameter name=\"ARG_NAME\">VALUE</atem:parameter>\n"
+                      "</atem:invoke>\n</atem:function_calls>");
     else
         buf_puts(out, "<tool_call>\n{\"name\":\"TOOL_NAME\",\"arguments\":{\"ARG_NAME\":\"VALUE\"}}\n"
                       "</tool_call>");
@@ -2889,7 +3187,7 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
         }
     }
     char* tools_key = coord_client_tools_key(model, c->managed, tools, ntools);
-    /* Granite-H and RWKV-7 keep a managed conversation's calls and results as messages (Qwen3.8 always does). */
+    /* Granite-H and RWKV-7 keep a managed conversation's calls and results as messages (Qwen3.8 and Muse do). */
     int structured_history = c->managed && client_tools_structured(model, 1, tools, ntools) &&
                              strcmp(model->template_style, "qwen3_5");
     /* The model's first turn lists the client's tools: other tools start the session over, a managed conversation's

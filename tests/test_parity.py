@@ -133,6 +133,12 @@ class GatewayFixture:
                 config["models"]["granite"]["chat_template"] = compaction_template
         for template in templates:
             config["models"]["t-" + template] = dict(model, chat_template=template)
+            if mcp:
+                from moirai.chat_templates import capabilities
+                if capabilities(template)["mcp_orchestration"]:
+                    config["models"]["t-" + template]["mcp_orchestration"] = {
+                        "tools": ["local/" + tool for tool in mcp_tools], "max_rounds": 2,
+                    }
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
         if implementation == "python":
@@ -434,6 +440,194 @@ class ParityTests(unittest.TestCase):
             b"\x1c" + name.encode() + b"\x1a",
             bytes.fromhex(frames[0]))
 
+    def test_muse_client_tools_round_trip_in_python_and_c(self):
+        tool = {"type": "function", "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }}
+        call = (
+            '<atem:function_calls>\n<atem:invoke name="read_file">\n'
+            '<atem:parameter name="path">README.md</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        prompts = []
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(
+                    implementation,
+                    {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([call])},
+                    chat_template="muse-glimmer-1.5-30b")
+                try:
+                    first = fixture.run({
+                        "moirai_session_id": "new",
+                        "messages": [{"role": "user", "content": "Read it"}],
+                        "tools": [tool],
+                    })
+                    self.assertEqual(first["status"], 200, first)
+                    choice = first["body"]["choices"][0]
+                    self.assertEqual(choice["finish_reason"], "tool_calls")
+                    [request] = choice["message"]["tool_calls"]
+                    self.assertEqual(request["function"]["name"], "read_file")
+                    self.assertEqual(json.loads(request["function"]["arguments"]),
+                                     {"path": "README.md"})
+                    session = first["body"]["moirai_session_id"]
+                    second = fixture.run({
+                        "moirai_session_id": session,
+                        "messages": [{"role": "tool", "tool_call_id": request["id"],
+                                      "content": "hello"}],
+                        "tools": [tool],
+                    })
+                    self.assertEqual(second["status"], 200, second)
+                    self.assertEqual(
+                        second["body"]["choices"][0]["message"]["content"],
+                        "Muse remembered answer")
+                    state, = fixture.state()
+                    frames = bytes.fromhex(state["input_frames"])
+                    self.assertIn(b"<atem:function_calls>", frames)
+                    self.assertIn(b"<tool_output name=\"read_file\">", frames)
+                    prompts.append(state["input_frames"])
+                finally:
+                    fixture.close()
+        self.assertEqual(prompts[0], prompts[1])
+
+    def test_muse_malformed_client_tools_are_refused_in_python_and_c(self):
+        call = (
+            '<atem:function_calls>\n<atem:invoke name="read_file">\n'
+            '<atem:parameter name="path">README.md</atem:parameter>\n'
+            '</atem:invoke>')
+        python, c = self._results(
+            {
+                "messages": [{"role": "user", "content": "Read it"}],
+                "tools": [{"type": "function", "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {
+                        "path": {"type": "string"}},
+                    },
+                }}],
+            },
+            {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([call])},
+            chat_template="muse-glimmer-1.5-30b")
+        self.assertEqual(c, python)
+        self.assertEqual(c["status"], 422)
+        self.assertEqual(c["body"]["error"]["code"], "invalid_tool_output")
+
+    def test_muse_empty_schema_rejects_parameters_in_python_and_c(self):
+        call = (
+            '<atem:function_calls>\n<atem:invoke name="clock">\n'
+            '<atem:parameter name="zone">UTC</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        python, c = self._results(
+            {
+                "messages": [{"role": "user", "content": "Time?"}],
+                "tools": [{"type": "function", "function": {
+                    "name": "clock", "parameters": {"type": "object", "properties": {}},
+                }}],
+            },
+            {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([call])},
+            chat_template="muse-glimmer-1.5-30b")
+        self.assertEqual(c, python)
+        self.assertEqual(c["status"], 422)
+        self.assertIn("unsupported", c["body"]["error"]["message"])
+
+    def test_muse_client_tool_streaming_matches(self):
+        tool = {"type": "function", "function": {
+            "name": "read_file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+        }}
+        call = (
+            '<atem:function_calls>\n<atem:invoke name="read_file">\n'
+            '<atem:parameter name="path">README.md</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation,
+                {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([call])},
+                chat_template="muse-glimmer-1.5-30b")
+            try:
+                reply = fixture.run({
+                    "messages": [{"role": "user", "content": "Read it"}],
+                    "tools": [tool],
+                    "stream": True,
+                })
+                for chunk in reply["body"]:
+                    for emitted in chunk.get("choices", [{}])[0].get("delta", {}).get(
+                            "tool_calls", []):
+                        emitted["id"] = "<call>"
+                results.append(reply)
+            finally:
+                fixture.close()
+        self.assertEqual(results[1], results[0])
+        finishes = [
+            chunk["choices"][0]["finish_reason"] for chunk in results[0]["body"]
+            if chunk.get("choices") and chunk["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(finishes, ["tool_calls"])
+
+    def test_muse_configured_mcp_round_trip_matches(self):
+        first = (
+            '<atem:function_calls>\n<atem:invoke name="local/echo">\n'
+            '<atem:parameter name="text">hello</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        second = first.replace(">hello<", ">world<")
+        results = []
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation,
+                {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([first, second])},
+                templates=("muse-glimmer-1.5-30b",), mcp=True)
+            try:
+                reply = fixture.run({
+                    "model": "t-muse-glimmer-1.5-30b",
+                    "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "Use echo"}],
+                })
+                self.assertEqual(reply["status"], 200, reply)
+                results.append({
+                    "reply": reply["body"]["choices"][0]["message"]["content"],
+                    "calls": (fixture.root / "mcp-state" / "calls").read_text(),
+                    "frames": fixture.state()[0]["input_frames"],
+                })
+            finally:
+                fixture.close()
+        self.assertEqual(results[1], results[0])
+        self.assertEqual(results[0]["reply"], "Muse remembered answer")
+        self.assertEqual(results[0]["calls"], "hello\nworld\n")
+        frames = bytes.fromhex(results[0]["frames"])
+        self.assertIn(b"local/echo", frames)
+        self.assertIn(b"<tool_output name=\"local/echo\">", frames)
+        self.assertIn(b"echo: hello", frames)
+        self.assertIn(b"echo: world", frames)
+
+    def test_muse_configured_mcp_round_limit_matches(self):
+        call = (
+            '<atem:function_calls>\n<atem:invoke name="local/echo">\n'
+            '<atem:parameter name="text">hello</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        for implementation in ("python", "c"):
+            fixture = GatewayFixture(
+                implementation, {
+                    "FAKE_MOIRAE_MUSE_CALLS": json.dumps([call]),
+                    "FAKE_MOIRAE_MUSE_ALWAYS": "1",
+                }, templates=("muse-glimmer-1.5-30b",), mcp=True)
+            try:
+                reply = fixture.run({
+                    "model": "t-muse-glimmer-1.5-30b",
+                    "moirai_session_id": "new",
+                    "messages": [{"role": "user", "content": "Use echo"}],
+                })
+                self.assertEqual(reply["status"], 502)
+                self.assertIn("limit exceeded", reply["body"]["error"]["message"])
+                self.assertEqual(
+                    (fixture.root / "mcp-state" / "calls").read_text(),
+                    "hello\nhello\n")
+            finally:
+                fixture.close()
+
     def _results(self, payload, env=None, chat_template=None):
         results = []
         # PARITY_IMPLEMENTATIONS=python,proxy holds the OpenAI proxy to what the Python gateway answers
@@ -581,6 +775,8 @@ class ParityTests(unittest.TestCase):
                 self.assertEqual(c, python)
         self.assertTrue(listed["c"]["t-granite-4.0-h-small"]["client_tools"])
         self.assertTrue(listed["c"]["t-rwkv7-1.5b-20260805"]["client_tools"])
+        self.assertTrue(listed["c"]["t-muse-glimmer-1.5-30b"]["client_tools"])
+        self.assertTrue(listed["c"]["t-muse-glimmer-1.5-30b"]["mcp_orchestration"])
         self.assertTrue(listed["c"]["t-rwkv7-1.5b-20260805"]["mcp_orchestration"])
         self.assertFalse(listed["c"]["t-qwen2.5-32b"]["client_tools"])
         self.assertTrue(listed["c"]["t-qwen3.8-27b"]["reasoning_control"])

@@ -122,6 +122,56 @@ class CChatTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_workspace_tools_are_omitted_for_unsupported_models(self):
+        template = "qwen2.5-32b"
+        model = "t-" + template
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, templates=(template,))
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        done = run_chat(
+                            fixture, ["/tools", "hello", "/quit"], "--model", model,
+                            "--workspace", workspace)
+                        self.assertEqual((done.returncode, done.stderr), (0, ""))
+                        self.assertIn("does not support client-owned tools", done.stdout)
+                        self.assertIn("workspace tools are unavailable", done.stdout)
+                        self.assertIn("hello", done.stdout)
+                        frames = b"".join(
+                            path.read_bytes() for path in
+                            (fixture.root / "sessions").glob("*/input_frames"))
+                        self.assertNotIn(b"# Tools", frames)
+                finally:
+                    fixture.close()
+
+    def test_muse_workspace_tool_round_trip(self):
+        template = "muse-glimmer-1.5-30b"
+        call = (
+            '<atem:function_calls>\n<atem:invoke name="read_file">\n'
+            '<atem:parameter name="path">note.txt</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(
+                    implementation, {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([call])},
+                    templates=(template,))
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        Path(workspace, "note.txt").write_text("Muse tool output\n")
+                        done = run_chat(
+                            fixture, ["read it", "/quit"], "--model", "t-" + template,
+                            "--workspace", workspace)
+                        self.assertEqual((done.returncode, done.stderr), (0, ""))
+                        self.assertIn("Muse remembered answer", done.stdout)
+                        self.assertIn("Muse tool output", done.stdout)
+                        frames = b"".join(
+                            path.read_bytes() for path in
+                            (fixture.root / "sessions").glob("*/input_frames"))
+                        self.assertIn(b"<atem:function_calls>", frames)
+                        self.assertIn(b"<tool_output name=\"read_file\">", frames)
+                finally:
+                    fixture.close()
+
     def test_resume_reports_a_missing_workspace_and_no_workspace_can_clear_it(self):
         def scenario(fixture):
             with tempfile.TemporaryDirectory() as directory:

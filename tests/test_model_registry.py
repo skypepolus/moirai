@@ -300,6 +300,10 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(capabilities("qwen2.5-32b"), {
             "client_tools": False, "mcp_orchestration": False,
             "history_memory": False, "compaction": True, "reasoning_control": False, "vision": False})
+        self.assertEqual(capabilities("muse-glimmer-1.5-30b"), {
+            "client_tools": True, "mcp_orchestration": True,
+            "history_memory": False, "compaction": False,
+            "reasoning_control": False, "vision": True})
         self.assertEqual(capabilities("qwen3.8-27b"), {
             "client_tools": True, "mcp_orchestration": True,
             "history_memory": True, "compaction": True, "reasoning_control": True, "vision": True})
@@ -324,7 +328,8 @@ class CapabilityTests(unittest.TestCase):
                          if capabilities(template)["client_tools"])
         self.assertEqual(enabled, [
             "granite-4.0-h-small", "granite-4.2-30b", "granite-4.2-30b-512k",
-            "granite-4.2-8b", "qwen3.5-27b", "qwen3.8-27b", "qwen3.8-27b-512k",
+            "granite-4.2-8b", "muse-glimmer-1.5-30b", "qwen3.5-27b",
+            "qwen3.8-27b", "qwen3.8-27b-512k",
             "rwkv7-1.5b-20260805"])
 
 

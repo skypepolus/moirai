@@ -33,6 +33,7 @@
 #include "native.h"
 #include "suite_path.h"
 #include "history.h"
+#include "muse_tools.h"
 #include "qwen_tools.h"
 #include "registry.h"
 #include "json.h"
@@ -282,8 +283,8 @@ static int load_config(const char* path) {
         if (orchestration) {
             if (!out->template_style ||
                 (strcmp(out->template_style, "granite_h") && strcmp(out->template_style, "rwkv") &&
-                 strcmp(out->template_style, "qwen3_5"))) {
-                fprintf(stderr, "moirai: model %s: mcp_orchestration requires the granite_h, qwen3_5 or rwkv "
+                 strcmp(out->template_style, "qwen3_5") && strcmp(out->template_style, "muse"))) {
+                fprintf(stderr, "moirai: model %s: mcp_orchestration requires the granite_h, muse, qwen3_5 or rwkv "
                                 "template\n", out->name);
                 return -1;
             }
@@ -534,6 +535,7 @@ typedef struct {
     Buf tool_text;
     int tool_state;
     int qwen;  /* the model is Qwen3.8's: its calls are read by qwen_frame_piece */
+    int muse;  /* Muse's ATEM calls use the same tool-message collector */
     int client;/* ... and they are calls of the client's tools, which it runs */
     int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
     int reasoning;
@@ -597,7 +599,7 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
         }
         return;
     }
-    if (r->qwen && qwen_frame_piece(&r->frame, is_control, s, n)) return;
+    if ((r->qwen || r->muse) && qwen_frame_piece(&r->frame, is_control, s, n)) return;
     int reasoning_piece = r->reasoning;
     if (is_control && n == 7 && !memcmp(s, "<think>", 7)) {
         r->reasoning = 1;
@@ -626,7 +628,7 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
             buf_puts(&d, "{\"content\":");
             json_put_string(&d, s, n);
             buf_putc(&d, '}');
-            sse_chunk_out(r, d.p, NULL, reasoning_piece ? NULL : &r->held);
+            sse_chunk_out(r, d.p, NULL, reasoning_piece && r->client ? NULL : &r->held);
             buf_free(&d);
         }
         buf_put(&r->text, s, n);
@@ -1337,7 +1339,7 @@ static void reset_reply_attempt(Reply* r) {
 static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
     Reply* r = ctx;
     if (!r->ntools || !r->tools[0].client_owned) return 0;
-    if (!r->qwen) {
+    if (!r->qwen && !r->muse) {
         if (r->tool_state && !empty_call(r) && !parse_tool_call(r)) {
             snprintf(err, errlen, "invalid client tool request");
             reset_reply_attempt(r);
@@ -1352,8 +1354,12 @@ static int validate_client_reply(void* ctx, int end, char* err, size_t errlen) {
         return -1;
     }
     char reason[160];
-    if (!qwen_parse_calls(&r->frame, r->tools, r->ntools, QWEN_MAX_CLIENT_CALLS,
-                          r->calls, &r->ncalls, reason, sizeof reason)) {
+    int parsed = r->muse
+        ? muse_parse_calls(&r->frame, r->tools, r->ntools, MUSE_MAX_CLIENT_CALLS,
+                           r->calls, &r->ncalls, reason, sizeof reason)
+        : qwen_parse_calls(&r->frame, r->tools, r->ntools, QWEN_MAX_CLIENT_CALLS,
+                           r->calls, &r->ncalls, reason, sizeof reason);
+    if (!parsed) {
         if (getenv("MOIRAI_DEBUG_TOOL_CALLS"))
             fprintf(stderr, "moirai: rejected client tool frame "
                     "(opened=%d closed=%zu inside=%d framing=%d stray=%d, body=%zu): %.*s\n",
@@ -1551,6 +1557,68 @@ static int qwen_round(Conn* c, const Model* model, Reply* r, const char* managed
         round->nresults = r->ncalls;
         client_calls_record(&round->calls, r);
         coord_render_qwen_tool_response(model, pieces, lengths, r->ncalls, reasoning, followup);
+    }
+    for (size_t i = 0; i < QWEN_MAX_CALLS; i++) buf_free(&texts[i]);
+    return rc;
+}
+
+static int muse_round(Conn* c, const Model* model, Reply* r, const char* managed, int* rounds,
+                      Buf* followup, ToolRound* round, char* err, size_t errlen) {
+    char reason[160];
+    if (!muse_parse_calls(&r->frame, r->tools, r->ntools, MUSE_MAX_MCP_CALLS,
+                          r->calls, &r->ncalls, reason, sizeof reason)) {
+        snprintf(err, errlen, "invalid or failed MCP tool call: %s", reason);
+        return -1;
+    }
+    if (*rounds >= model->mcp.max_rounds) {
+        snprintf(err, errlen, "MCP tool request limit exceeded");
+        return -1;
+    }
+    (*rounds)++;
+    const char* conversation = managed ? managed : "";
+    Buf texts[QWEN_MAX_CALLS] = {{0}};
+    int rc = 0;
+    for (size_t i = 0; i < r->ncalls && rc == 0; i++) {
+        const QwenCall* call = &r->calls[i];
+        unsigned long number = events_next_call();
+        struct timespec started;
+        clock_gettime(CLOCK_MONOTONIC, &started);
+        Buf helper = {0}, shown = {0};
+        int ok;
+        publish_tool_call(model, conversation, number, call->name, call->arguments, call->arguments_n);
+        if (execute_mcp_tool(call->name, call->arguments, managed, model, c->wake, &helper, err,
+                             errlen) != 0) {
+            publish_tool_result(model, conversation, number, call->name, 0, &started, err, strlen(err));
+            rc = -1;
+        } else if (!qwen_result_text(helper.p ? helper.p : "", helper.n, &texts[i], 256 * 1024)) {
+            snprintf(err, errlen, "invalid or failed MCP tool call: MCP tool result exceeds size limit");
+            publish_tool_result(model, conversation, number, call->name, 0, &started,
+                                LIT("MCP tool result exceeds size limit"));
+            rc = -1;
+        } else {
+            tool_result_text(&helper, &shown, &ok);
+            publish_tool_result(model, conversation, number, call->name, ok, &started,
+                                shown.p ? shown.p : "", shown.n);
+        }
+        buf_free(&helper);
+        buf_free(&shown);
+    }
+    if (rc == 0) {
+        const char* names[QWEN_MAX_CALLS];
+        size_t name_lengths[QWEN_MAX_CALLS];
+        const char* pieces[QWEN_MAX_CALLS];
+        size_t lengths[QWEN_MAX_CALLS];
+        for (size_t i = 0; i < r->ncalls; i++) {
+            names[i] = r->calls[i].name;
+            name_lengths[i] = r->calls[i].name_n;
+            pieces[i] = texts[i].p ? texts[i].p : "";
+            lengths[i] = texts[i].n;
+            buf_put(&round->results[i], pieces[i], lengths[i]);
+        }
+        round->nresults = r->ncalls;
+        client_calls_record(&round->calls, r);
+        coord_render_muse_tool_response(
+            names, name_lengths, pieces, lengths, r->ncalls, followup);
     }
     for (size_t i = 0; i < QWEN_MAX_CALLS; i++) buf_free(&texts[i]);
     return rc;
@@ -1813,8 +1881,9 @@ static Capabilities model_capabilities(const Model* model) {
     int granite_h = !strcmp(template, "granite-4.0-h-small");
     int rwkv = !strcmp(template, "rwkv7-1.5b-20260805");
     Capabilities caps = {
-        granite_h || rwkv || !strcmp(style, "qwen3_5"),
-        !strcmp(style, "granite_h") || !strcmp(style, "rwkv") || !strcmp(style, "qwen3_5"),
+        granite_h || rwkv || !strcmp(style, "qwen3_5") || !strcmp(style, "muse"),
+        !strcmp(style, "granite_h") || !strcmp(style, "rwkv") || !strcmp(style, "qwen3_5") ||
+            !strcmp(style, "muse"),
         granite_h || !strcmp(style, "qwen3_5"),
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
             !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"),
@@ -1998,7 +2067,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         Buf message = {0};
         buf_puts(&message, "client-owned tools are not supported by model ");
         buf_put(&message, model->name, model->name_n);
-        buf_put(&message, "", 1);
+        buf_puts(&message, "; omit tools or choose a tool-capable model");
         respond_error(c, 400, "Bad Request", message.p);
         buf_free(&message);
         for (size_t i = 0; i < nconv; i++) {
@@ -2010,13 +2079,14 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         return;
     }
     int qwen_model = model->template_style && !strcmp(model->template_style, "qwen3_5");
+    int muse_model = model->template_style && !strcmp(model->template_style, "muse");
     /* A managed conversation of Granite-H or RWKV-7 that is given the client's tools keeps their calls and results as
      * messages, as Qwen3.8's does. */
     int granite_tools = model->template_style &&
                         (!strcmp(model->template_style, "granite_h") || !strcmp(model->template_style, "rwkv")) &&
                         tools_value && tools_value->type == J_ARR && tools_value->count &&
                         json_get(req, "moirai_session_id");
-    if (qwen_model || granite_tools) {
+    if (qwen_model || muse_model || granite_tools) {
         const char* structured_why = "invalid message";
         ChatMessage* structured = calloc(2 * messages->count, sizeof *structured);
         size_t produced = 0;
@@ -2125,8 +2195,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         int valid_sid = requested_n == SESSION_ID_LEN;
         for (size_t i = 0; i < requested_n && valid_sid; i++)
             valid_sid = isxdigit((unsigned char)requested[i]);
-        /* One new user message; or, with the client's tools of a Qwen3.8 model, the results of the calls it made. */
-        int results = (qwen_model || granite_tools) && tools_value && tools_value->type == J_ARR && tools_value->count &&
+        /* One new user message; or the results of the client's calls a structured model made. */
+        int results = (qwen_model || muse_model || granite_tools) &&
+                      tools_value && tools_value->type == J_ARR && tools_value->count &&
                       nconv > 0 && strcmp(requested, "new");
         for (size_t i = 0; results && i < nconv; i++) results = !strcmp(conversation[i].role, "tool");
         /* A native turn may start a new conversation from a history: the messages before the new user message. */
@@ -2214,9 +2285,11 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.model_n = model->name_n;
     r.tools = client_tools;
     r.ntools = n_client_tools;
-    r.client = qwen_model && n_client_tools > 0 && client_tools[0].client_owned;
-    r.qwen = r.client || (qwen_model && n_client_tools && !tools_value);
-    r.hold = r.qwen || (n_client_tools > 0 && client_tools[0].client_owned);
+    r.client = (qwen_model || muse_model) &&
+               n_client_tools > 0 && client_tools[0].client_owned;
+    r.qwen = (r.client && qwen_model) || (qwen_model && n_client_tools && !tools_value);
+    r.muse = muse_model && n_client_tools > 0 && (r.client || !tools_value);
+    r.hold = r.qwen || r.muse || (n_client_tools > 0 && client_tools[0].client_owned);
     r.reasoning_default = r.qwen && reasoning.thinking != 0;
     r.reasoning = r.reasoning_default;
     new_id(r.id, sizeof r.id);
@@ -2256,7 +2329,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         client_tools, n_client_tools, reasoning, allow_compaction, on_piece, &r, validate_client_reply, &end, err,
         sizeof err);
     coord_set_progress(&coord, NULL, NULL);
-    int has_tool_call = rc == 0 && (r.qwen ? qwen_called(&r, end, &rc, err, sizeof err) : parse_tool_call(&r));
+    int has_tool_call = rc == 0 &&
+        ((r.qwen || r.muse) ? qwen_called(&r, end, &rc, err, sizeof err) : parse_tool_call(&r));
     int mcp_loop = model->mcp.nselected && !tools_value;
     int history_loop = model->history_json != NULL && !tools_value;
     int history_rounds = 0, mcp_rounds = 0;
@@ -2280,7 +2354,27 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         if (rc != 0) break;
         has_tool_call = qwen_called(&r, end, &rc, err, sizeof err);
     }
-    while (!r.qwen && has_tool_call && (mcp_loop || history_loop)) {
+    while (r.muse && !r.client && has_tool_call) {
+        Buf followup = {0};
+        ToolRound round = {0};
+        rc = muse_round(c, model, &r, managed, &mcp_rounds,
+                        &followup, &round, err, sizeof err);
+        if (rc != 0) {
+            buf_free(&followup);
+            tool_round_free(&round);
+            break;
+        }
+        qwen_forget_calls(&r);
+        rc = coord_tool_followup(
+            &coord, model, &followup, &round.calls, round.results, round.nresults,
+            client_tools, n_client_tools, reasoning, allow_compaction,
+            on_piece, &r, &end, err, sizeof err);
+        buf_free(&followup);
+        tool_round_free(&round);
+        if (rc != 0) break;
+        has_tool_call = qwen_called(&r, end, &rc, err, sizeof err);
+    }
+    while (!r.qwen && !r.muse && has_tool_call && (mcp_loop || history_loop)) {
         /* A history search or an MCP tool, by name; each has its own limit. */
         int is_history = history_loop && !strcmp(r.call_name, HISTORY_TOOL);
         if (is_history ? history_rounds >= HISTORY_ROUNDS : !mcp_loop || mcp_rounds >= model->mcp.max_rounds)
@@ -2419,7 +2513,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
         json_free(arguments);
         granite_call = 1;
     }
-    if (r.qwen && !r.client) {
+    if ((r.qwen || r.muse) && !r.client) {
         /* The reply was kept until it was known to make no call; now it is the answer. */
         has_tool_call = 0;
     }

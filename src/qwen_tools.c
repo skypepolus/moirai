@@ -141,7 +141,7 @@ static int boolean_word(const char* text, size_t n, int* value) {
 }
 
 /* Appends the parameter's value to `out` as JSON; 0 when it does not fit the schema. */
-static int put_argument(Buf* out, const char* text, size_t n, const JVal* schema) {
+int tool_put_argument(Buf* out, const char* text, size_t n, const JVal* schema) {
     int kinds = 0, names = 0, only_string = 0;
     const JVal* type = schema ? json_get(schema, "type") : NULL;
     static const struct { const char* name; int bit; } known[] = {
@@ -267,7 +267,7 @@ static int put_parameters(Buf* out, const char* body, size_t n, const JVal* sche
         if (written++) buf_puts(out, ", ");
         json_put_string(out, name, name_n);
         buf_puts(out, ": ");
-        if (!put_argument(out, value, value_n, entry)) {
+        if (!tool_put_argument(out, value, value_n, entry)) {
             static char detail[192];
             snprintf(detail, sizeof detail,
                      "a tool call parameter '%.*s' does not fit its schema",

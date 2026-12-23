@@ -121,6 +121,105 @@ def _muse_escape(value):
     return str(value).replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
 
 
+def _muse_header(value):
+    return _muse_escape(value).replace("\r", " ").replace("\n", " ")
+
+
+def _muse_attr(value):
+    return (_muse_header(value).replace("&", "&amp;").replace('"', "&quot;")
+            .replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _muse_function(tool):
+    return tool.get("function", tool) if isinstance(tool, dict) else {}
+
+
+def _muse_parameters(function):
+    parameters = function.get("parameters") or {}
+    if not parameters:
+        return {"type": "object", "properties": {}, "additionalProperties": False}
+    copied = dict(parameters)
+    if "additionalProperties" not in copied:
+        copied["additionalProperties"] = False
+    return copied
+
+
+def _muse_tool_defs(tools):
+    functions = [_muse_function(tool) for tool in tools]
+    schemas = []
+    for function in functions:
+        schemas.append({
+            "name": function["name"],
+            "description": function.get("description") or "",
+            "parameters": _muse_parameters(function),
+        })
+    example = functions[0]["name"]
+    lines = "".join(
+        "\n" + _muse_escape(json.dumps(
+            schema, ensure_ascii=False, separators=(",", ":")))
+        for schema in schemas)
+    return (
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n'
+        '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n'
+        '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n'
+        '...\n</atem:invoke>\n</atem:function_calls>\n\n'
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+        "parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n"
+        '// Tool metadata\n{"name":"","description":""}\n// Function schemas' + lines + "\n\n"
+        "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as "
+        "its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather "
+        "than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=%s\n\n" % example +
+        '<atem:function_calls>\n<atem:invoke name="%s">\n'
+        '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n'
+        '</atem:invoke>\n</atem:function_calls>\n\n'
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+        "across separate messages in the same assistant turn, one per message." % example
+    )
+
+
+def _muse_recipients(tools):
+    if not tools:
+        return MUSE_RECIPIENTS
+    example = _muse_function(tools[0]).get("name", "")
+    return (
+        "Use the appropriate recipient for each message:\n\n"
+        '- "self": private reasoning and tool planning.\n'
+        '- "commentary": user-visible intermediate updates while the assistant will continue working, '
+        'including messages sent to the user before or between tool calls.\n'
+        '- "tool" or "[tool name]": the name of the tool to call.\n'
+        '- "user": messages that end the assistant turn, such as a completed response or clarification question '
+        "that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        '# Valid recipients: "self", "commentary", "[func_name] (e.g., %s)", "user".'
+        % _muse_header(example)
+    )
+
+
+def _muse_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (dict, list)):
+        return _muse_escape(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    return _muse_escape(value)
+
+
+def _muse_call(call):
+    parameters = "".join(
+        '<atem:parameter name="%s">%s</atem:parameter>\n'
+        % (_muse_attr(key), _muse_value(value))
+        for key, value in call["arguments"].items())
+    name = _muse_attr(call["name"])
+    return ('<atem:function_calls>\n<atem:invoke name="%s">\n%s'
+            '</atem:invoke>\n</atem:function_calls>' % (name, parameters))
+
+
 def _muse_instructions(value):
     text = _muse_escape(value)
     return (text.replace("Reasoning effort", "Reasoning strength")
@@ -140,8 +239,8 @@ def _muse_reply_parts(content):
     return reasoning, answer.strip()
 
 
-def _muse_render(messages, effort="xhigh"):
-    """Muse Glimmer 1.5's Spark Open template, without deferred tool namespaces."""
+def _muse_render(messages, effort="xhigh", tools=None):
+    """Muse Glimmer 1.5's Spark Open template."""
     messages = _roles(messages)
     first_system = bool(messages and messages[0][0] == "system")
     instructions = messages[0][1] if first_system else ""
@@ -150,15 +249,18 @@ def _muse_render(messages, effort="xhigh"):
     rendered_instructions = _muse_instructions(instructions) if instructions else ""
     if instructions:
         system_parts.append(rendered_instructions)
+    if tools:
+        system_parts.append(_muse_tool_defs(tools).strip())
     shown_instructions = rendered_instructions.lower()
     if "reasoning strength:" not in shown_instructions:
         system_parts.append("Reasoning strength: %d." % MUSE_EFFORT[effort])
-    system_parts.append(MUSE_RECIPIENTS)
+    system_parts.append(_muse_recipients(tools))
     start, message, eom, eot = (
         _control("<|start|>"), _control("<|message|>"), _control("<|eom|>"), _control("<|eot|>"))
     parts = [_control("<|begin_of_text|>"), start, "system", message,
              "\n\n".join(system_parts), eot]
-    for role, content in rest:
+    pending_calls = []
+    for index, (role, content) in enumerate(rest):
         if role == "tool_calls":
             continue
         text = _muse_escape(content)
@@ -167,15 +269,32 @@ def _muse_render(messages, effort="xhigh"):
         elif role == "user":
             parts.extend([start, "user", message, text, eot])
         elif role == "tool":
+            if not pending_calls:
+                raise ValueError("Muse tool result has no preceding tool call")
+            name = pending_calls.pop(0)
+            escaped_name = _muse_header(name)
             parts.extend([
-                start, "tool result", message,
-                '<tool_output name="result">\n%s\n</tool_output>' % text, eot,
+                start, "tool ", escaped_name, message,
+                '<tool_output name="%s">\n%s\n</tool_output>'
+                % (_muse_attr(name), text), eot,
             ])
         elif role == "assistant":
             reasoning, answer = _muse_reply_parts(text)
             if reasoning:
                 parts.extend([start, "assistant to=self", message, reasoning, eom])
-            if answer or not reasoning:
+            calls = []
+            if index + 1 < len(rest) and rest[index + 1][0] == "tool_calls":
+                calls = json.loads(rest[index + 1][1])
+                pending_calls.extend(call["name"] for call in calls)
+            if calls:
+                if answer:
+                    parts.extend([start, "assistant to=commentary", message, answer, eom])
+                for position, call in enumerate(calls):
+                    parts.extend([
+                        start, "assistant to=", _muse_header(call["name"]), message,
+                        _muse_call(call), eot if position == len(calls) - 1 else eom,
+                    ])
+            elif answer or not reasoning:
                 parts.extend([start, "assistant to=user", message, answer, eot])
     parts.extend([start, "assistant"])
     return "".join(parts)
@@ -555,9 +674,7 @@ def _render_marked(model, messages, thinking=None, effort=None, tools=None):
                                tools=tools)
 
     if style == "muse":
-        if tools:
-            raise ValueError("Muse Glimmer client-owned tool framing is not implemented")
-        return _muse_render(messages, effort=effort or "xhigh")
+        return _muse_render(messages, effort=effort or "xhigh", tools=tools)
 
     if style == "devstral":
         # Devstral 2: the template's default system prompt unless the conversation opens with one,
@@ -590,12 +707,12 @@ def _render_marked(model, messages, thinking=None, effort=None, tools=None):
     return None
 
 
-def render(model, messages, thinking=None, effort=None):
+def render(model, messages, thinking=None, effort=None, tools=None):
     """The prompt as one string, special tokens written out as text.
 
     `thinking` and `effort` (see QWEN3_5_EFFORT) override the template's defaults where it has them.
     """
-    rendered = _render_marked(model, messages, thinking, effort)
+    rendered = _render_marked(model, messages, thinking, effort, tools)
     return None if rendered is None else _plain(rendered, True)
 
 
@@ -663,14 +780,26 @@ def continuation_segments(model, text, thinking=None, effort=None):
         "\n" if thinking else "\n\n" + _control("</think>") + "\n\n"))
 
 
-def tool_response_segments(model, texts, thinking=None):
-    """The turn that gives a Qwen3.8 model the results of its tool calls, one text per call, in a live session.
+def tool_response_segments(model, texts, thinking=None, names=None):
+    """The turn that gives a Qwen3.8 or Muse model the results of its tool calls in a live session.
 
     The session's history ends with the reply that made the calls, as the model wrote it, so this closes
-    that turn first. The results share one user turn, as the template renders them.
+    that turn first.
     """
     spec = CATALOG.get(model)
-    if spec is None or spec["style"] != "qwen3_5":
+    if spec is None:
+        return None
+    if spec["style"] == "muse":
+        if names is None or len(names) != len(texts):
+            raise ValueError("Muse tool results need one matching tool name each")
+        rendered = _control("<|eot|>")
+        for name, text in zip(names, texts):
+            rendered += (
+                _control("<|start|>") + "tool " + _muse_header(name) + _control("<|message|>") +
+                '<tool_output name="%s">\n%s\n</tool_output>' % (
+                    _muse_attr(name), _muse_escape(text)) + _control("<|eot|>"))
+        return _segments(rendered + _control("<|start|>") + "assistant")
+    if spec["style"] != "qwen3_5":
         return None
     thinking = bool(spec.get("thinking", True)) if thinking is None else thinking
     start, end = _control("<|im_start|>"), _control("<|im_end|>")
@@ -689,7 +818,11 @@ def tool_response_segments(model, texts, thinking=None):
 
 # Templates whose tool-call syntax Moirai can both prompt for and parse (the "qwen3_5" style too: see
 # capabilities()).
-CLIENT_TOOL_TEMPLATES = ("granite-4.0-h-small", "rwkv7-1.5b-20260805")
+CLIENT_TOOL_TEMPLATES = (
+    "granite-4.0-h-small",
+    "rwkv7-1.5b-20260805",
+    "muse-glimmer-1.5-30b",
+)
 
 # Styles that render every message from its role and text alone, with no hidden state of the
 # model (reasoning it left out, a state checkpoint). A conversation in one of them can be replayed
@@ -708,7 +841,7 @@ def capabilities(template):
     style = CATALOG.get(template, {}).get("style")
     return {
         "client_tools": template in CLIENT_TOOL_TEMPLATES or style == "qwen3_5",
-        "mcp_orchestration": style in ("granite_h", "rwkv", "qwen3_5"),
+        "mcp_orchestration": style in ("granite_h", "rwkv", "qwen3_5", "muse"),
         "history_memory": template == "granite-4.0-h-small" or style == "qwen3_5",
         "compaction": style in COMPACTION_STYLES,
         "reasoning_control": style == "qwen3_5",

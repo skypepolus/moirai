@@ -172,6 +172,8 @@ void render_rwkv_tool_result(const char* output, size_t n, Buf* out);
  * session whose last reply made them. */
 void coord_render_qwen_tool_response(const Model* model, const char* const* texts, const size_t* lengths, size_t n,
                                      Reasoning reasoning, Buf* out);
+void coord_render_muse_tool_response(const char* const* names, const size_t* name_lengths,
+                                     const char* const* texts, const size_t* lengths, size_t n, Buf* out);
 int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages, size_t n,
                             ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction, CoordEmit emit,
                             void* ctx, CoordReplyValidate validate, int* end, char* err,

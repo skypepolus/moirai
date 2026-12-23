@@ -291,7 +291,8 @@ class Turn:
                 wrapped.append(openai_message(entry))
             else:
                 raise ValueError("input is a user message or tool_results")
-            structured = style == "qwen3_5" or (bool(tools) and managed and style in ("granite_h", "rwkv"))
+            structured = style in ("qwen3_5", "muse") or (
+                bool(tools) and managed and style in ("granite_h", "rwkv"))
             self.messages = chat_messages(wrapped, structured=structured)
             thinking = effort = None
             if features["reasoning_control"]:
@@ -302,7 +303,7 @@ class Turn:
         except ValueError as error:
             raise NativeError("invalid_request", str(error)) from None
         if results and (conversation == "new" or (existing and (
-                not tools or style not in ("qwen3_5", "granite_h", "rwkv")))):
+                not tools or style not in ("qwen3_5", "granite_h", "rwkv", "muse")))):
             # An unmanaged turn may continue a transcript with them, as a plain request does; a managed one only
             # answers the calls its conversation's last reply made.
             raise NativeError("invalid_request",
@@ -311,7 +312,8 @@ class Turn:
                               "managed sessions require a model and one new user message "
                               "(or, with the client's tools, the results of the calls the model made)", param="input")
         if tools and not features["client_tools"]:
-            raise NativeError("invalid_request", "client-owned tools are not supported by model " + self.model,
+            raise NativeError("invalid_request", "client-owned tools are not supported by model " + self.model +
+                              "; omit tools or choose a tool-capable model",
                               param="tools")
         if not features["vision"] and any(images.names(content) for _, content in self.messages):
             raise NativeError("invalid_request", "model %s does not take pictures or videos" % self.model)

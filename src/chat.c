@@ -48,6 +48,8 @@ typedef struct {
     int no_events;
     int color;
     int tool_rounds;
+    int client_tools_known;
+    int client_tools_supported;
     char* effort;
     char workspace[PATH_MAX];
     char state_root[PATH_MAX];
@@ -469,6 +471,18 @@ static int restore_workspace(Chat* chat) {
 
 static JVal* list_models(Chat* chat) {
     return unary(chat, "models", NULL);
+}
+
+static void set_model_capabilities(Chat* chat, const JVal* model) {
+    const JVal* capabilities = model ? json_get(model, "capabilities") : NULL;
+    const JVal* client_tools = json_get(capabilities, "client_tools");
+    chat->client_tools_known = 1;
+    chat->client_tools_supported =
+        client_tools && client_tools->type == J_BOOL && client_tools->boolean;
+}
+
+static int client_tools_on(const Chat* chat) {
+    return chat->workspace[0] && chat->client_tools_known && chat->client_tools_supported;
 }
 
 static const char* tool_schema(const char* name) {
@@ -1356,7 +1370,7 @@ static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t
         free(result);
     }
     buf_puts(request, "]}");
-    if (chat->workspace[0]) {
+    if (client_tools_on(chat)) {
         buf_puts(request, ",\"tools\":");
         native_tool_definitions(request, chat);
     }
@@ -1364,20 +1378,36 @@ static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t
 }
 
 static int choose_model(Chat* chat) {
-    if (chat->model) return 0;
+    if (chat->model && chat->client_tools_known) return 0;
     JVal* reply = list_models(chat);
     if (!reply) return -1;
-    const JVal* model = json_get(reply, "default");
-    if (!model || model->type != J_STR || !model->len) {
-        const JVal* models = json_get(reply, "models");
-        if (models && models->count) model = json_get(models->items[0], "id");
+    const JVal* models = json_get(reply, "models");
+    if (!chat->model) {
+        const JVal* model = json_get(reply, "default");
+        if ((!model || model->type != J_STR || !model->len) &&
+                models && models->type == J_ARR && models->count)
+            model = json_get(models->items[0], "id");
+        if (!model || model->type != J_STR) {
+            fprintf(stderr, "moirai-chat: the gateway serves no model\n");
+            json_free(reply);
+            return -1;
+        }
+        chat->model = str_dup_n(model->str, model->len);
     }
-    if (!model || model->type != J_STR) {
-        fprintf(stderr, "moirai-chat: the gateway serves no model\n");
+    const JVal* selected = NULL;
+    for (size_t i = 0; models && models->type == J_ARR && i < models->count; i++) {
+        const JVal* id = json_get(models->items[i], "id");
+        if (id && id->type == J_STR && !strcmp(id->str, chat->model)) {
+            selected = models->items[i];
+            break;
+        }
+    }
+    if (!selected) {
+        fprintf(stderr, "moirai-chat: the gateway has no model %s\n", chat->model);
         json_free(reply);
         return -1;
     }
-    chat->model = str_dup_n(model->str, model->len);
+    set_model_capabilities(chat, selected);
     json_free(reply);
     return 0;
 }
@@ -1483,6 +1513,7 @@ static int show_history(Chat* chat, int count) {
     if (model && model->type == J_STR && (!chat->model || strcmp(chat->model, model->str))) {
         free(chat->model);
         chat->model = str_dup_n(model->str, model->len);
+        chat->client_tools_known = 0;
     }
     json_free(reply);
     return 0;
@@ -1551,7 +1582,7 @@ static int send_turn(Chat* chat, const char* text) {
             if (chat->no_thinking) buf_puts(&request, ",\"thinking\":false");
             buf_puts(&request, ",\"input\":");
             buf_put(&request, input.p, input.n);
-            if (chat->workspace[0]) {
+            if (client_tools_on(chat)) {
                 buf_puts(&request, ",\"tools\":");
                 native_tool_definitions(&request, chat);
             }
@@ -1681,8 +1712,11 @@ static int send_turn(Chat* chat, const char* text) {
                     buf_free(&input);
                     return 0;
                 }
-                if (!chat->workspace[0]) {
-                    fprintf(stderr, "moirai-chat: no workspace is configured for client tools\n");
+                if (!client_tools_on(chat)) {
+                    fprintf(stderr, "moirai-chat: %s\n",
+                            chat->workspace[0]
+                                ? "client tools are not available for this model"
+                                : "no workspace is configured for client tools");
                     for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
                     buf_free(&input);
                     return -1;
@@ -1737,14 +1771,20 @@ static int command(Chat* chat, char* line) {
         int found = 0;
         for (size_t i = 0; models && i < models->count; i++) {
             const JVal* id = json_get(models->items[i], "id");
-            if (id && id->type == J_STR && !strcmp(id->str, model)) found = 1;
+            if (id && id->type == J_STR && !strcmp(id->str, model)) {
+                found = 1;
+                free(chat->model);
+                chat->model = str_dup_n(id->str, id->len);
+                set_model_capabilities(chat, models->items[i]);
+                break;
+            }
         }
         if (!found) {
             printf("! the gateway has no model %s\n", model);
         } else {
-            free(chat->model);
-            chat->model = str_dup_n(model, strlen(model));
             printf("model %s\n", chat->model);
+            if (chat->workspace[0] && !chat->client_tools_supported)
+                printf("workspace tools are unavailable for this model; requests will omit them\n");
         }
         json_free(reply);
         return 0;
@@ -1762,6 +1802,10 @@ static int command(Chat* chat, char* line) {
     }
     if (!strcmp(line, "/tools")) {
         if (!chat->workspace[0]) puts("no tools: start with --workspace DIR");
+        else if (!chat->client_tools_known && choose_model(chat)) return -1;
+        else if (!chat->client_tools_supported)
+            printf("workspace %s; no tools: model %s does not support client-owned tools\n",
+                   chat->workspace, chat->model);
         else printf("workspace %s; tools: read_file, search%s\\n", chat->workspace,
                     chat->read_only ? "" : ", edit_file, run_command");
         return 0;
@@ -1908,8 +1952,10 @@ int main(int argc, char** argv) {
            chat.socket_path, chat.model);
     if (chat.session[0]) {
         printf("conversation %s\n", chat.session);
-        show_history(&chat, 10);
+        if (show_history(&chat, 10) || choose_model(&chat)) return 1;
     }
+    if (chat.workspace[0] && !chat.client_tools_supported)
+        puts("workspace tools are unavailable for this model; requests will omit them.");
     char* line = NULL;
     size_t cap = 0;
     int result = 0;

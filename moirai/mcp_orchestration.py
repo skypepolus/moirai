@@ -19,7 +19,7 @@ def validate_config(config, template, mcp_servers):
         raise ValueError("mcp_orchestration must contain supported fields")
     if not capabilities(template)["mcp_orchestration"]:
         raise ValueError(
-            "mcp_orchestration requires the granite_h, qwen3_5 or rwkv template"
+            "mcp_orchestration requires the granite_h, muse, qwen3_5 or rwkv template"
         )
     registry = MCPRegistry({"mcp_servers": mcp_servers})
     servers = config.get("servers")
@@ -211,6 +211,14 @@ def response(result, style="granite_h"):
         return [("text", "\n\nUser: The tool returned this output:\n" + output +
                  "\n\nNow answer my original request in plain text. "
                  "Do not call a tool.\n\nAssistant: <think></think")]
+    if style == "muse":
+        from .chat_templates import tool_response_segments
+        name = result.get("tool") if isinstance(result, dict) else None
+        if not isinstance(name, str) or not name:
+            raise ValueError("Muse tool result has no name")
+        content = result.get("result") if isinstance(result, dict) else result
+        text = qwen_result_text(content)
+        return tool_response_segments("muse-glimmer-1.5-30b", [text], names=[name])
     return [
         ("control", "<|start_of_role|>"), ("text", "user"),
         ("control", "<|end_of_role|>"), ("text", "\n"),
@@ -249,6 +257,8 @@ def qwen_tool_schemas(tools):
 
 MAX_QWEN_MCP_CALLS = 4
 MAX_QWEN_CLIENT_CALLS = 8
+MAX_MUSE_MCP_CALLS = 4
+MAX_MUSE_CLIENT_CALLS = 8
 
 
 def _json_kinds(value):
@@ -374,6 +384,134 @@ def parse_qwen_calls(events, allowed_schemas, max_calls=MAX_QWEN_MCP_CALLS, clie
             raise ValueError("invalid MCP tool-call framing")
     if inside or not calls:
         raise ValueError("invalid MCP tool-call framing")
+    return calls
+
+
+def _muse_attribute(text):
+    decoded = []
+    index = 0
+    entities = {
+        "&quot;": '"', "&#39;": "'", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+    }
+    while index < len(text):
+        if text[index] != "&":
+            decoded.append(text[index])
+            index += 1
+            continue
+        match = next((key for key in entities if text.startswith(key, index)), None)
+        if match is None:
+            raise ValueError("invalid Muse tool attribute")
+        decoded.append(entities[match])
+        index += len(match)
+    return "".join(decoded)
+
+
+def _muse_parameter_end(body):
+    marker = "</atem:parameter>"
+    first = body.find(marker)
+    start = 0
+    while True:
+        end = body.find(marker, start)
+        if end < 0:
+            return first
+        after = end + len(marker)
+        if (after == len(body) or body[after:after + 1].isspace()
+                or body.startswith("</atem:invoke>", after)):
+            return end
+        start = after
+
+
+def _validate_muse_arguments(arguments, schema):
+    if not isinstance(schema, dict):
+        schema = {}
+    properties = schema.get("properties")
+    properties = properties if isinstance(properties, dict) else {}
+    required = schema.get("required")
+    if isinstance(required, list):
+        missing = [name for name in required if isinstance(name, str) and name not in arguments]
+        if missing:
+            raise ValueError("a required tool call parameter is missing: %s" % missing[0])
+    if schema.get("additionalProperties") is False or (
+            "additionalProperties" not in schema and isinstance(properties, dict)):
+        unknown = next((name for name in arguments if name not in properties), None)
+        if unknown is not None:
+            raise ValueError("unsupported tool call parameter")
+
+
+def _muse_parameters(body, schema):
+    arguments = {}
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    body = body.lstrip()
+    prefix = '<atem:parameter name="'
+    while body and not body.startswith("</atem:invoke>"):
+        if not body.startswith(prefix):
+            raise ValueError("invalid Muse tool call parameter")
+        close = body.find('">', len(prefix))
+        end = _muse_parameter_end(body)
+        if close < 0 or end < close:
+            raise ValueError("invalid Muse tool call parameter")
+        try:
+            name = _muse_attribute(body[len(prefix):close])
+        except ValueError:
+            raise
+        if not name or name in arguments:
+            raise ValueError("invalid or duplicate Muse tool call parameter")
+        value = body[close + 2:end]
+        value = value[1:] if value.startswith("\n") else value
+        value = value[:-1] if value.endswith("\n") else value
+        entry = properties.get(name) if isinstance(properties, dict) else None
+        try:
+            arguments[name] = _qwen_argument(value, entry)
+        except ValueError:
+            raise ValueError("a tool call parameter '%s' does not fit its schema" % name) from None
+        body = body[end + len("</atem:parameter>"):].lstrip()
+    _validate_muse_arguments(arguments, schema)
+    return arguments, body
+
+
+def parse_muse_calls(events, allowed_schemas, max_calls=MAX_MUSE_MCP_CALLS, client_owned=False):
+    """The ATEM calls in a Muse reply, one invocation per ``tool_call`` event pair."""
+    opening, closing = ("control", "<tool_call>"), ("control", "</tool_call>")
+    calls, text, inside = [], [], False
+    total = 0
+    if opening not in events:
+        raise ValueError("invalid Muse tool-call framing")
+    wrapper_start = "<atem:function_calls>"
+    wrapper_end = "</atem:function_calls>"
+    invoke_start = '<atem:invoke name="'
+    for event in events[events.index(opening):]:
+        if event == opening and not inside:
+            inside, text = True, []
+        elif event == closing and inside:
+            inside = False
+            body = "".join(text).strip()
+            total += len(body.encode("utf-8"))
+            if total > MAX_CALL_BYTES:
+                raise ValueError("client tool call exceeds size limit" if client_owned
+                                 else "MCP tool call exceeds size limit")
+            if not (body.startswith(wrapper_start) and body.endswith(wrapper_end)):
+                raise ValueError("invalid Muse tool-call framing")
+            inner = body[len(wrapper_start):-len(wrapper_end)].strip()
+            if not inner.startswith(invoke_start):
+                raise ValueError("invalid Muse tool-call framing")
+            close = inner.find('">', len(invoke_start))
+            if close < 0:
+                raise ValueError("invalid Muse tool-call framing")
+            name = _muse_attribute(inner[len(invoke_start):close])
+            if name not in allowed_schemas:
+                raise ValueError("unsupported tool name")
+            arguments, rest = _muse_parameters(inner[close + 2:], allowed_schemas[name])
+            if rest != "</atem:invoke>":
+                raise ValueError("Muse permits one tool invocation per message")
+            calls.append((name, arguments))
+            if len(calls) > max_calls:
+                raise ValueError("too many tool calls in one reply")
+        elif event[0] == "text" and (inside or not event[1].strip()):
+            text.append(event[1])
+        else:
+            raise ValueError("invalid Muse tool-call framing")
+    if inside or not calls:
+        raise ValueError("invalid Muse tool-call framing")
     return calls
 
 

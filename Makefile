@@ -6,7 +6,7 @@ LDLIBS = -lpthread
 SQLITE_SRC = third_party/sqlite/sqlite3.c
 SQLITE_HDR = third_party/sqlite/sqlite3.h
 C_BUILD_CC = $(if $(findstring Darwin,$(shell uname -s)),xcrun --sdk macosx clang,$(CC))
-SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c src/wakeups.c src/qwen_tools.c src/conversations.c src/approvals.c src/native.c src/ipc.c src/supervisor.c $(TOKENIZER_SRC) $(SQLITE_SRC)
+SRC = src/main.c src/coord.c src/wire.c src/json.c src/buf.c src/mcp.c src/schema.c src/registry.c src/wordpiece.c src/history.c src/proc.c src/engine_gc.c src/compaction.c src/retrieval.c src/images.c src/settings.c src/events.c src/wakeups.c src/qwen_tools.c src/muse_tools.c src/conversations.c src/approvals.c src/native.c src/ipc.c src/supervisor.c $(TOKENIZER_SRC) $(SQLITE_SRC)
 HDR = $(wildcard src/*.h) $(ANANKE)/include/moirae_wire.h $(SQLITE_HDR)
 TOKENIZER_SRC = $(ANANKE)/src/ananke_bpe.c
 

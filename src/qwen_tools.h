@@ -5,6 +5,7 @@
 
 #include "buf.h"
 #include "coord.h"
+#include "json.h"
 
 /*
  * The calls of a Qwen3.8 reply, as python's mcp_orchestration.parse_qwen_calls and Coordinator._split_qwen_call read
@@ -51,6 +52,9 @@ int qwen_frame_made_call(const QwenFrame* frame);
 int qwen_parse_calls(const QwenFrame* frame, const ClientTool* tools, size_t ntools, size_t max_calls,
                      QwenCall calls[QWEN_MAX_CALLS], size_t* ncalls, char* error, size_t error_n);
 void qwen_calls_free(QwenCall* calls, size_t ncalls);
+
+/* Converts one textual tool argument to a schema-typed JSON value. */
+int tool_put_argument(Buf* out, const char* text, size_t n, const JVal* schema);
 
 /* What the model is shown of a tool's result (python's qwen_result_text): `result` is the helper's {"result": ...}
  * answer. Returns 0 when the text is over `limit` bytes. */
