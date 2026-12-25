@@ -1,6 +1,11 @@
 """The native C `moirai-chat` MVP against both gateways."""
+import http.client
+import http.cookiejar
 import os
 import json
+import re
+import urllib.error
+import urllib.request
 from pathlib import Path
 import select
 import subprocess
@@ -808,6 +813,158 @@ class CChatTests(unittest.TestCase):
             done = run_chat(type("F", (), {"socket": os.path.join(directory, "s")})(), [], "--list")
             self.assertEqual(done.returncode, 1)
             self.assertIn("cannot reach the gateway", done.stderr)
+
+
+def free_port():
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class WebTests(unittest.TestCase):
+    """The C chat's read-only web UI (/web): OTP gate, shared conversation."""
+
+    def start_chat(self, fixture, port):
+        env = dict(os.environ)
+        env["MOIRAI_PATH"] = str(fixture.root / "chat-client")
+        proc = subprocess.Popen(
+            [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+             "--model", "fake"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, cwd=ROOT, env=env)
+        lines = []
+
+        def reader():
+            for line in proc.stdout:
+                lines.append(line.rstrip())
+
+        threading.Thread(target=reader, daemon=True).start()
+
+        def wait_for(pattern, timeout=20):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                for line in lines:
+                    match = re.search(pattern, line)
+                    if match:
+                        return match
+                time.sleep(0.05)
+            raise AssertionError(f"timed out waiting for {pattern!r}; got {lines}")
+
+        return proc, wait_for
+
+    def stop_chat(self, proc, wait_for):
+        try:
+            if proc.poll() is None:
+                proc.stdin.write("/quit\n")
+                proc.stdin.flush()
+                proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def test_web_default_port_and_bad_arguments(self):
+        fixture = GatewayFixture("c", {})
+        try:
+            port, other = free_port(), free_port()
+            done = run_chat(fixture, [
+                "/web", "/web off", f"/web {port}", f"/web {other}", "/web abc",
+                "/web 99999", "/web 0", "/web off", "/web off", "/quit"],
+                "--model", "fake")
+            self.assertEqual(done.returncode, 0)
+            self.assertIn("web UI: http://127.0.0.1:28888/", done.stdout)
+            self.assertIn("web UI: http://127.0.0.1:%d/" % port, done.stdout)
+            self.assertRegex(done.stdout, r"OTP: \d{6} \(expires in 10 minutes, single use\)")
+            self.assertIn("! web UI is already running", done.stdout)
+            self.assertEqual(done.stdout.count("! /web takes a port number (1-65535) or off"), 3)
+            self.assertIn("web UI stopped", done.stdout)
+            self.assertIn("! web UI is not running", done.stdout)
+        finally:
+            fixture.close()
+
+    def test_web_otp_is_single_use_and_state_shows_the_session(self):
+        fixture = GatewayFixture("c", {})
+        try:
+            port = free_port()
+            proc, wait_for = self.start_chat(fixture, port)
+            try:
+                wait_for(r"gateway socket")
+                proc.stdin.write(f"/web {port}\n")
+                proc.stdin.flush()
+                otp = wait_for(r"OTP: (\d{6})").group(1)
+                base = f"http://127.0.0.1:{port}"
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(base + "/api/state", timeout=5)
+                self.assertEqual(raised.exception.code, 401)
+                cookies = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(
+                    urllib.request.HTTPCookieProcessor(cookies))
+                opener.open(urllib.request.Request(
+                    base + "/auth", data=b"otp=000000", method="POST"), timeout=5)
+                self.assertEqual(len(cookies), 0)
+                page = opener.open(urllib.request.Request(
+                    base + "/auth", data=f"otp={otp}".encode(), method="POST"),
+                    timeout=5).read().decode()
+                self.assertIn('id="log"', page)
+                self.assertEqual(len(cookies), 1)
+                state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+                self.assertEqual((state["model"], state["busy"], state["web_port"]),
+                                 ("fake", False, port))
+                # The consumed OTP must not log in a second time.
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    opener.open(urllib.request.Request(
+                        base + "/auth", data=f"otp={otp}".encode(), method="POST"),
+                        timeout=5)
+                self.assertEqual(raised.exception.code, 403)
+                proc.stdin.write("/web off\n")
+                proc.stdin.flush()
+                wait_for(r"web UI stopped")
+                with self.assertRaises(OSError):
+                    urllib.request.urlopen(base + "/", timeout=3)
+            finally:
+                self.stop_chat(proc, wait_for)
+        finally:
+            fixture.close()
+
+    def test_web_mirrors_the_shared_conversation(self):
+        fixture = GatewayFixture("c", {})
+        try:
+            port = free_port()
+            proc, wait_for = self.start_chat(fixture, port)
+            try:
+                wait_for(r"gateway socket")
+                proc.stdin.write(f"/web {port}\n")
+                proc.stdin.flush()
+                otp = wait_for(r"OTP: (\d{6})").group(1)
+                base = f"http://127.0.0.1:{port}"
+                cookies = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(
+                    urllib.request.HTTPCookieProcessor(cookies))
+                opener.open(urllib.request.Request(
+                    base + "/auth", data=f"otp={otp}".encode(), method="POST"), timeout=5)
+                proc.stdin.write("hello web\n")
+                proc.stdin.flush()
+                wait_for(r"echo: hello web")
+                time.sleep(0.5)
+                history = json.loads(opener.open(base + "/api/history", timeout=5).read())
+                self.assertEqual(len(history["messages"]), 2)
+                self.assertEqual(history["messages"][0]["content"], "hello web")
+                transcript = json.loads(
+                    opener.open(base + "/api/transcript", timeout=5).read())
+                self.assertIn("echo: hello web",
+                              "".join(event["text"] for event in transcript))
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                connection.request("GET", "/api/events", headers={
+                    "Cookie": "; ".join(f"{c.name}={c.value}" for c in cookies)})
+                response = connection.getresponse()
+                self.assertEqual((response.status, response.getheader("Content-Type")),
+                                 (200, "text/event-stream"))
+                self.assertIn("hello web", response.read1(4096).decode(errors="replace"))
+                connection.close()
+            finally:
+                self.stop_chat(proc, wait_for)
+        finally:
+            fixture.close()
 
 
 class InstalledCChatTests(unittest.TestCase):
