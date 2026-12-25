@@ -1025,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                     emit(self._chunk(cid, model, {"tool_calls": [reply.call(frame)]}))
                 elif event == "progress":
                     emit(b": moirai-progress " + json.dumps({k: v for k, v in frame.items()
-                                                              if k not in ("event", "kind")}).encode(), comment=True)
+                                                              if k != "event"}).encode(), comment=True)
                 elif event == "end":
                     if tracking:
                         tracking.done(reply.message(), frame)

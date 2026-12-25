@@ -16,6 +16,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 from moirai.proxy import Gateway, native_turn
 from tests.test_parity import SCENARIOS, GatewayFixture, ROOT, _data_url, _png
@@ -108,6 +109,31 @@ class ProxyTests(unittest.TestCase):
         developer = stack.via.run({"messages": [{"role": "developer", "content": "Be brief."},
                                                {"role": "user", "content": "hi"}]})
         self.assertEqual(developer["status"], 200, "the developer role is a system message to the gateway")
+
+    def test_replay_progress_keeps_its_kind_in_stream_comments(self):
+        for gateway in ("python", "c"):
+            for program in ("python", "c"):
+                with self.subTest(
+                        gateway=gateway, program=program), mock.patch.dict(
+                        os.environ, {
+                            "TEST_PROXY_GATEWAY": gateway,
+                            "TEST_PROXY_PROGRAM": program,
+                        }):
+                    stack = Stack(
+                        self, {"FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
+                    status, _, raw = http_call(
+                        stack.url, "/v1/chat/completions",
+                        {"model": "fake", "stream": True,
+                         "messages": [{"role": "user", "content": "hello"}]})
+                    self.assertEqual(status, 200)
+                    comments = [
+                        json.loads(match)
+                        for match in re.findall(
+                            rb": moirai-progress ([^\r\n]+)", raw)]
+                    self.assertIn(
+                        {"kind": "replay", "phase": "replaying",
+                         "current": 2048, "total": 8192},
+                        comments)
 
     def test_pictures_reach_the_gateway_as_the_gateway_would_read_them(self):
         stack = Stack(self)

@@ -434,8 +434,10 @@ class Session:
             if not data:
                 raise EngineError("output frontend stopped before the reply ended")
             for event in parser.feed(data):
-                if event[0] in ("text", "control"):
+                if event[0] in ("text", "control", "progress"):
                     yield event
+                elif event[0] == "protocol_error":
+                    raise EngineError(event[1])
                 elif event[0] == "end":
                     if event[1] != "CAN":
                         self.healthy = True
@@ -800,7 +802,7 @@ class Coordinator:
                     if event[0] == "end":
                         terminal = event
                         continue
-                    if self._compaction:
+                    if self._compaction and event[0] != "progress":
                         self._note_progress("done")
                         self._compaction = {}
                     yield event
@@ -1208,6 +1210,20 @@ class Coordinator:
             except OSError:
                 pass    # the client went away; the generation is drained as any is
 
+    def _note_replay_progress(self, current, total):
+        if self._progress is None:
+            return
+        fields = {
+            "kind": "replay",
+            "phase": "replaying",
+            "current": current,
+            "total": total,
+        }
+        try:
+            self._progress(fields)
+        except OSError:
+            pass
+
     def _begin_part(self, mode, part, parts):
         self._compaction.update(mode=mode, part=part, parts=parts)
         self._note_progress("summarizing", tokens=0)
@@ -1224,6 +1240,8 @@ class Coordinator:
         for event in session.events(self.reply_timeout):
             if event[0] == "end":
                 reason = event[1]
+            elif event[0] == "progress":
+                self._note_replay_progress(event[1], event[2])
             elif event[0] == "text":
                 text.append(event[1])
                 pieces += 1
@@ -1413,6 +1431,9 @@ class Coordinator:
                 elif event[0] == "warning":
                     yield event
                     continue
+                elif event[0] == "progress":
+                    yield event
+                    continue
                 else:
                     if event[0] == "client_tool_call":
                         name = event[1]["function"]["name"]
@@ -1550,6 +1571,9 @@ class Coordinator:
                 if event[0] == "end":
                     reason = event[1]
                     break
+                if event[0] == "progress":
+                    self._note_replay_progress(event[1], event[2])
+                    continue
                 size += len(event[1].encode("utf-8"))
                 if size > 256 * 1024:
                     raise EngineError("history memory model output exceeds the size limit")
@@ -2077,6 +2101,9 @@ class Coordinator:
             if event[0] == "end":
                 reason = event[1]
                 break
+            if event[0] == "progress":
+                yield event
+                continue
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:
                 raise EngineError("client tool model output exceeds size limit")
@@ -2125,6 +2152,9 @@ class Coordinator:
             if event[0] == "end":
                 reason = event[1]
                 break
+            if event[0] == "progress":
+                yield event
+                continue
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:
                 raise EngineError("client tool model output exceeds size limit")
@@ -2186,6 +2216,9 @@ class Coordinator:
             if event[0] == "end":
                 reason = event[1]
                 break
+            if event[0] == "progress":
+                self._note_replay_progress(event[1], event[2])
+                continue
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:
                 raise EngineError(description + " exceeds size limit")

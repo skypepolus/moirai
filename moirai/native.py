@@ -655,7 +655,9 @@ class NativeServer:
                 generation = coordinator.generate(
                     turn.model, turn.messages, turn.session_id, turn.tools, _admitted=True, thinking=turn.thinking,
                     effort=turn.effort, expect_messages=turn.expect, allow_compaction=turn.compaction,
-                    progress=lambda fields: send(dict(fields, event="progress", kind="compaction")))
+                    progress=lambda fields: send(dict(
+                        fields, event="progress",
+                        kind=fields.get("kind", "compaction"))))
                 try:
                     conversation = None
                     if turn.session_id is not None:
@@ -741,6 +743,10 @@ class NativeServer:
                 calls += 1
             elif kind == "warning":
                 send({"event": "warning", "message": event[1]})
+            elif kind == "progress":
+                send({"event": "progress", "kind": "replay",
+                      "phase": "replaying",
+                      "current": event[1], "total": event[2]})
             elif kind == "end":
                 pieces(split.flush())
                 reasoning_chunk()

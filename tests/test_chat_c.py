@@ -50,6 +50,22 @@ class CChatTests(unittest.TestCase):
                              ("My chat", 4, False))
         self.each(scenario)
 
+    def test_chat_shows_engine_replay_progress(self):
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
+                try:
+                    done = run_chat(
+                        fixture, ["hello", "/quit"], "--model", "fake")
+                    self.assertEqual((done.returncode, done.stderr), (0, ""))
+                    self.assertIn(
+                        "replaying 2048/8192 tokens (25.0%)", done.stdout)
+                    self.assertIn(
+                        "replaying 8192/8192 tokens (100.0%)", done.stdout)
+                finally:
+                    fixture.close()
+
     def test_list_last_resume_prefix_and_new(self):
         def scenario(fixture):
             first = run_chat(fixture, ["first question", "/quit"], "--model", "fake")

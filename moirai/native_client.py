@@ -202,6 +202,8 @@ class NativeClient:
                         reasoning = False
                 elif event == "warning":
                     yield ("text", "\n[Memory warning: %s]\n" % frame["message"])
+                elif event == "progress":
+                    yield ("progress", frame)
                 elif event == "tool_call":
                     calls.append({"id": frame["id"], "name": frame["name"],
                                   "arguments": json.dumps(frame["arguments"], ensure_ascii=True)})

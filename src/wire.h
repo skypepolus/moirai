@@ -35,6 +35,7 @@ typedef enum {
     WIRE_BEGIN,    /* STX */
     WIRE_TEXT,     /* data: UTF-8 */
     WIRE_CONTROL,  /* data: control token name */
+    WIRE_PROGRESS, /* data: current/total token counts */
     WIRE_END,      /* data[0]: 0x03 ETX, 0x17 ETB or 0x18 CAN */
     WIRE_EOT
 } WireEvent;

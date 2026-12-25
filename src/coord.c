@@ -625,6 +625,7 @@ static void on_reply_event(void* ctx, WireEvent ev, const char* d, size_t n) {
     ReplyCtx* r = ctx;
     if (ev == WIRE_TEXT) r->emit(r->ctx, 0, d, n);
     else if (ev == WIRE_CONTROL) r->emit(r->ctx, 1, d, n);
+    else if (ev == WIRE_PROGRESS) r->emit(r->ctx, 3, d, n);
     else if (ev == WIRE_END) r->end = (unsigned char)d[0];
 }
 

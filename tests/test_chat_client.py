@@ -86,6 +86,22 @@ class ClientTests(unittest.TestCase):
             self.assertIn("conversation %s" % item["id"], out)
         self.each(scenario)
 
+    def test_chat_shows_engine_replay_progress(self):
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = open_fixture(
+                    implementation, {"FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
+                try:
+                    code, out, err = run_chat(
+                        fixture, ["hello", "/quit"])
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn(
+                        "replaying 2,048/8,192 tokens (25.0%)", out)
+                    self.assertIn(
+                        "replaying 8,192/8,192 tokens (100.0%)", out)
+                finally:
+                    fixture.close()
+
     def test_resume_restores_workspace_and_the_relative_current_directory(self):
         for implementation in IMPLEMENTATIONS:
             with self.subTest(implementation=implementation):

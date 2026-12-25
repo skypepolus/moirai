@@ -221,6 +221,7 @@ one terminal frame, `end` or `error`.
 | Event | Fields | |
 | --- | --- | --- |
 | `started` | `conversation`, `model` | first, for a managed turn only (today's `X-Moirai-Session-Id`). The proxy records the ID here |
+| `progress` | `kind: "replay"`, `phase: "replaying"`, `current`, `total` | Muse is replaying a conversation prefix after its last checkpoint; both counts are tokens, and progress keeps the inactivity timer alive |
 | `progress` | `kind: "compaction"`, `phase`, `mode`, `part`, `parts`, `tokens`?, `seconds` | the fields of today's `compaction_progress` (`summarizing`, `starting`, `reading`, `done`, `failed`); today an SSE comment |
 | `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
 | `reasoning` | `text` | the model's thinking, for a model that has a thinking mode, **new**: today the stream carries `<think>` and `</think>` as text and the client splits at `</think>`. The gateway knows whether the prompt it rendered ended inside an open `<think>` and tracks the boundary, so no client needs to |

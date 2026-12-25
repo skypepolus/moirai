@@ -107,6 +107,19 @@ class NativeTests(unittest.TestCase):
         self.assertGreater(kinds(frames).count("text"), 1, "the reply arrives as the engine writes it")
         self.assertEqual(exchange(fixture, op("conversation.list"))[0]["conversations"][0]["messages"], 2)
 
+    def test_replay_progress_reaches_both_native_gateways(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(model="fake", input=USER("replay me")))
+            self.assertEqual(
+                [frame for frame in frames if frame.get("event") == "progress"],
+                [
+                    {"event": "progress", "kind": "replay", "phase": "replaying",
+                     "current": 2048, "total": 8192},
+                    {"event": "progress", "kind": "replay", "phase": "replaying",
+                     "current": 8192, "total": 8192},
+                ])
+        self.each(scenario, {"FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
+
     def test_a_busy_gateway_refuses_and_a_client_that_goes_away_does_not_stop_the_reply(self):
         def scenario(fixture):
             sessions = fixture.root / "sessions"

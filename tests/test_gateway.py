@@ -359,6 +359,12 @@ class WireTests(unittest.TestCase):
         self.assertEqual(events, [("ready",), ("begin",), ("text", "hé"), ("text", "!"),
                                   ("control", "think"), ("text", "x"), ("end", "ETB")])
 
+    def test_parser_handles_replay_progress_outside_a_reply(self):
+        parser = wire.ReplyParser()
+        events = list(parser.feed(b"\x0e24576/")) + list(
+            parser.feed(b"131144\x1a\x01"))
+        self.assertEqual(events, [("progress", 24576, 131144), ("ready",)])
+
     def test_invalid_explicit_template_is_rejected(self):
         for invalid in ("not-a-template", None, 123):
             with self.subTest(template=invalid):

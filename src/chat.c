@@ -1673,6 +1673,22 @@ static int send_turn(Chat* chat, const char* text) {
                 const JVal* message = json_get(frame, "message");
                 printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
             } else if (streq(event, "progress")) {
+                const char* progress_kind = json_str(json_get(frame, "kind"));
+                if (progress_kind && !strcmp(progress_kind, "replay")) {
+                    const JVal* current = json_get(frame, "current");
+                    const JVal* total = json_get(frame, "total");
+                    if (current && current->type == J_NUM &&
+                        total && total->type == J_NUM && total->num > 0 &&
+                        current->num >= 0 && current->num <= total->num) {
+                        printf(
+                            "\n[replaying %.0f/%.0f tokens (%.1f%%)]\n",
+                            current->num, total->num,
+                            current->num * 100.0 / total->num);
+                        fflush(stdout);
+                    }
+                    json_free(frame);
+                    continue;
+                }
                 const char* phase = json_str(json_get(frame, "phase"));
                 const JVal* part = json_get(frame, "part");
                 const JVal* parts = json_get(frame, "parts");

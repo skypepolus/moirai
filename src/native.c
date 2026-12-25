@@ -630,11 +630,33 @@ static void split_flush(Turn* t) {
 
 static void emit_progress(Turn* t, const char* members_object) {
     ensure_started(t);
+    size_t length = strlen(members_object);
+    if (length < 2 ||
+        members_object[0] != '{' ||
+        members_object[length - 1] != '}') {
+        fprintf(stderr, "moirai: invalid progress fields\n");
+        return;
+    }
+    JVal* parsed = json_parse(members_object, length);
+    int has_kind = parsed &&
+        parsed->type == J_OBJ &&
+        json_get(parsed, "kind") != NULL;
+    if (!parsed || parsed->type != J_OBJ) {
+        fprintf(stderr, "moirai: invalid progress fields\n");
+        json_free(parsed);
+        return;
+    }
     Buf b = {0};
-    buf_puts(&b, "{\"event\":\"progress\",\"kind\":\"compaction\",");
-    buf_puts_dynamic(&b, members_object + 1); /* the fields' object, after its opening brace */
+    buf_puts(&b, "{\"event\":\"progress\"");
+    if (length > 2) {
+        buf_putc(&b, ',');
+        buf_put(&b, members_object + 1, length - 2);
+    }
+    if (!has_kind) buf_puts(&b, ",\"kind\":\"compaction\"");
+    buf_putc(&b, '}');
     send_buf(t->peer, &b);
     buf_free(&b);
+    json_free(parsed);
 }
 
 static void emit_error(Turn* t, const char* code, const char* message) {

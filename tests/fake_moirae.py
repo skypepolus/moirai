@@ -199,6 +199,11 @@ elif role == "output":
         if os.path.exists(p):
             text = open(p).read()
             os.remove(p)
+            if os.environ.get("FAKE_MOIRAE_REPLAY_PROGRESS"):
+                out.write(b"\x0e2048/8192\x1a")
+                out.flush()
+                out.write(b"\x0e8192/8192\x1a")
+                out.flush()
             if os.environ.get("FAKE_MOIRAE_STREAM_FOREVER"):
                 out.write(b"\x02")
                 out.flush()

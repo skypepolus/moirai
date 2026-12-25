@@ -140,7 +140,9 @@ static void push_byte(WireParser* p, unsigned char b, Buf* out) {
 static void finish_segment(WireParser* p, WireHandler h, void* ctx) {
     int kind = p->segment;
     p->segment = 0;
-    if (kind == WIRE_GS) {
+    if (kind == MOIRAE_WIRE_PROGRESS) {
+        h(ctx, WIRE_PROGRESS, p->seg.p ? p->seg.p : "", p->seg.n);
+    } else if (kind == WIRE_GS) {
         /* A held incomplete character ends before a control token; see wire.py. */
         if (p->npend) {
             h(ctx, WIRE_TEXT, "\xEF\xBF\xBD", 3);
@@ -175,6 +177,9 @@ void wire_feed(WireParser* p, const unsigned char* data, size_t n, WireHandler h
                 h(ctx, WIRE_READY, "", 0);
             } else if (b == EOT) {
                 h(ctx, WIRE_EOT, "", 0);
+            } else if (b == MOIRAE_WIRE_PROGRESS) {
+                p->segment = b;
+                p->seg.n = 0;
             }
         } else if (b == MOIRAE_WIRE_RS || b == WIRE_GS || b == MOIRAE_WIRE_US) {
             p->segment = b;

@@ -584,6 +584,31 @@ static void on_progress(void* ctx, const char* fields, size_t n) {
 
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
+    if (is_control == 3) {
+        char payload[96];
+        unsigned long long current = 0, total = 0;
+        int used = 0;
+        if (n >= sizeof payload) goto invalid_progress;
+        memcpy(payload, s, n);
+        payload[n] = 0;
+        if (sscanf(payload, "%llu/%llu%n", &current, &total, &used) != 2 ||
+            used != (int)n || total == 0 || current > total) {
+invalid_progress:
+            fprintf(stderr, "moirai: invalid engine replay progress\n");
+            return;
+        }
+        if (r->stream) {
+            Buf b = {0};
+            buf_printf(
+                &b, ": moirai-progress "
+                "{\"kind\":\"replay\",\"phase\":\"replaying\","
+                "\"current\":%llu,\"total\":%llu}\n\n",
+                current, total);
+            write_all(r->conn, b.p, b.n);
+            buf_free(&b);
+        }
+        return;
+    }
     if (is_control == 2) {
         if (r->stream) {
             Buf b = {0};

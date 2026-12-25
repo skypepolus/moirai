@@ -57,6 +57,17 @@ HELP = """Commands:
 """
 
 
+def replay_line(event):
+    """One line about replaying a persisted conversation prefix."""
+    if event.get("kind") != "replay":
+        return ""
+    current, total = event.get("current"), event.get("total")
+    if not isinstance(current, int) or not isinstance(total, int) or total <= 0 or not 0 <= current <= total:
+        return ""
+    return "replaying {:,}/{:,} tokens ({:.1f}%)".format(
+        current, total, current * 100.0 / total)
+
+
 def _printable(text):
     return "".join(ch if (ord(ch) >= 32 and not 127 <= ord(ch) <= 159) or ch in "\n\t" else "\\x%02x" % ord(ch)
                    for ch in text)
@@ -451,6 +462,10 @@ class Chat:
                 elif kind == "reasoning":
                     shown = self._write("think", value, last) or shown
                     last = "think"
+                elif kind == "progress":
+                    line = replay_line(value)
+                    if line:
+                        self.say("  [%s]" % line, style="dim")
                 elif kind == "calls":
                     calls = value
             for part, words in reasoning.flush():

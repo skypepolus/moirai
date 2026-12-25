@@ -1457,6 +1457,24 @@ static void stream_raw(int fd, const char* json) {
     buf_free(&out);
 }
 
+static void stream_progress(int fd, const JVal* frame) {
+    if (!frame || frame->type != J_OBJ) return;
+    Buf out = {0};
+    int first = 1;
+    buf_puts(&out, ": moirai-progress {");
+    for (size_t i = 0; i < frame->count; i++) {
+        if (strcmp(frame->keys[i], "event") == 0) continue;
+        if (!first) buf_putc(&out, ',');
+        first = 0;
+        json_put_string(&out, frame->keys[i], frame->key_lens[i]);
+        buf_putc(&out, ':');
+        json_put_value(&out, frame->items[i]);
+    }
+    buf_puts(&out, "}\n\n");
+    write_all(fd, out.p, out.n);
+    buf_free(&out);
+}
+
 static void response_unknown_command(int fd, const char* origin, Proxy* proxy) {
     static const char body[] =
         "{\"error\":{\"message\":\"unknown command; slash-prefixed prompts are only commands in moirai-chat\","
@@ -1740,6 +1758,8 @@ try_attempt:
                 }
                 buf_free(&warning);
             }
+        } else if (streq(event, "progress")) {
+            if (stream) stream_progress(fd, frame);
         } else if (streq(event, "tool_call")) {
             if (!calls.p) buf_puts(&calls, "[");
             else buf_putc(&calls, ',');

@@ -7,6 +7,7 @@ import re
 SOH, STX, ETX, EOT = 0x01, 0x02, 0x03, 0x04
 ACK, NAK, ETB, CAN = 0x06, 0x15, 0x17, 0x18
 SUB, FS, GS, RS, US = 0x1A, 0x1C, 0x1D, 0x1E, 0x1F
+PROGRESS = 0x0E
 
 
 def _is_text_byte(c: int) -> bool:
@@ -73,7 +74,7 @@ class ReplyParser:
     """Turns the output frontend's byte stream into events.
 
     Events are tuples: ("ready",), ("begin",), ("text", str), ("control", name),
-    ("end", "ETX" | "ETB" | "CAN") and ("eot",).
+    ("progress", current, total), ("end", "ETX" | "ETB" | "CAN") and ("eot",).
     """
 
     _ENDS = {ETX: "ETX", ETB: "ETB", CAN: "CAN"}
@@ -100,6 +101,9 @@ class ReplyParser:
                     yield ("ready",)
                 elif b == EOT:
                     yield ("eot",)
+                elif b == PROGRESS:
+                    self._segment = b
+                    self._buf.clear()
                 continue
             if b in (RS, GS, US):
                 self._segment = b
@@ -115,6 +119,16 @@ class ReplyParser:
     def _finish_segment(self):
         kind, data = self._segment, bytes(self._buf)
         self._segment = None
+        if kind == PROGRESS:
+            try:
+                current, total = (int(value) for value in data.split(b"/"))
+                if data.count(b"/") != 1 or current < 0 or total <= 0 or current > total:
+                    raise ValueError
+            except (TypeError, ValueError):
+                yield ("protocol_error", "invalid replay progress")
+            else:
+                yield ("progress", current, total)
+            return
         if kind == RS:
             text = self._decoder.decode(data)
         elif kind == US:
