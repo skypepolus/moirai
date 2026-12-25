@@ -40,7 +40,7 @@ def _discover(prefix):
     print(json.dumps({
         "default_model": next(iter(models)),
         "session_root": prefix.rstrip("/") + "/session",
-        "ready_timeout": 900, "reply_timeout": 600,
+        "ready_timeout": 900, "reply_timeout": 1800,
         "models": models,
     }, indent=2, ensure_ascii=False))
     return 0
@@ -95,7 +95,7 @@ def main(argv=None):
     socket_path = native_protocol.default_path() if socket_path == "default" else os.path.expanduser(socket_path)
     coordinator = Coordinator(
         config["models"], config.get("session_root"),
-        config.get("ready_timeout", 900), config.get("reply_timeout", 600),
+        config.get("ready_timeout", 900), config.get("reply_timeout", 1800),
         config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30), config.get("wakeups"))

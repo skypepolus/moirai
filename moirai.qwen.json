@@ -4,7 +4,7 @@
   "default_model": "qwen2.5-32b-q4",
   "session_root": "~/.moirae/session",
   "ready_timeout": 900,
-  "reply_timeout": 600,
+  "reply_timeout": 1800,
   "models": {
     "qwen2.5-32b-q4": {
       "chat_template": "qwen2.5-32b",

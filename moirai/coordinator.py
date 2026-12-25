@@ -508,7 +508,7 @@ class Coordinator:
     """
 
     def __init__(self, models, session_root=None, ready_timeout=900,
-                 reply_timeout=600, ownership_root=None, mcp_servers=None,
+                 reply_timeout=1800, ownership_root=None, mcp_servers=None,
                  queue_limit=2, queue_wait=30, wakeups=None):
         for model, config in models.items():
             if "chat_template" in config:

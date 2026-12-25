@@ -413,7 +413,7 @@ int registry_discover(const char* prefix) {
     Buf json = {0};
     json_put_string(&json, default_model, default_model_n);
     printf("%s,\n  \"session_root\": \"%.*s/session\",\n  \"ready_timeout\": 900,\n"
-           "  \"reply_timeout\": 600,\n%s",
+           "  \"reply_timeout\": 1800,\n%s",
            json.p, (int)length, prefix, out.p);
     buf_free(&json);
     buf_free(&out);

@@ -403,7 +403,7 @@ static int load_config(const char* path) {
     const JVal* t = json_get(root, "ready_timeout");
     coord.ready_ms = (t && t->type == J_NUM ? (int)t->num : 900) * 1000;
     t = json_get(root, "reply_timeout");
-    coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 600) * 1000;
+    coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 1800) * 1000;
     v = json_str(json_get(root, "ownership_root"));
     coord.ownership_root = v ? expand(v) : default_session_root("MOIRAI_PATH", "~/.moirai");
     if (!coord.ownership_root) return -1;

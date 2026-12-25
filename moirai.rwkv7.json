@@ -4,7 +4,7 @@
   "default_model": "rwkv7-1.5b-fp16",
   "session_root": "~/.moirae/session",
   "ready_timeout": 900,
-  "reply_timeout": 600,
+  "reply_timeout": 1800,
   "models": {
     "rwkv7-1.5b-fp16": {
       "chat_template": "rwkv7-1.5b-20260805",

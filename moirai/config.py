@@ -41,7 +41,7 @@ def validate(config):
         config["wakeups"] = validate_wakeups(config["wakeups"], models, config.get("mcp_servers", {}))
     Coordinator(
         models, config.get("session_root"),
-        config.get("ready_timeout", 900), config.get("reply_timeout", 600),
+        config.get("ready_timeout", 900), config.get("reply_timeout", 1800),
         config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30))

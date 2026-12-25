@@ -234,6 +234,9 @@ protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_P
 user is closed). The socket is the only way in: there are no HTTP endpoints, no `--host`/`--port`, and no bearer token or
 CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), held to the same recorded exchanges
 (`tests/native/`, `tests/test_native_recorded.py`); the proxy below is its network adapter and works against either gateway.
+The default `reply_timeout` is 1,800 seconds of silence from the output frontend; each emitted reply or control chunk
+resets the deadline. Override the positive value in the gateway JSON for a different silent-prefill allowance, then
+restart the gateway.
 
 ### OpenAI proxy
 
