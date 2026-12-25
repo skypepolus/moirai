@@ -125,9 +125,9 @@ install: install-client install-proxy
 	@mkdir -p "$(PREFIX)/bin"
 	@for f in $(INSTALLED); do install -m 755 "build/$$f" "$(PREFIX)/bin/$$f" && echo "installed $(PREFIX)/bin/$$f"; done
 
-build/moirai-chat: src/chat.c src/chatframe.c src/json.c src/buf.c src/*.h
+build/moirai-chat: src/chat.c src/chatframe.c src/json.c src/buf.c src/web.c src/*.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) src/chat.c src/chatframe.c src/json.c src/buf.c -o $@
+	$(CC) $(CFLAGS) src/chat.c src/chatframe.c src/json.c src/buf.c src/web.c -o $@
 
 install-client: build/moirai-chat
 	@case "$(PREFIX)" in /*) ;; *) echo "the install prefix $(PREFIX) is not an absolute path"; exit 1;; esac
