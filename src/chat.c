@@ -23,6 +23,7 @@
 #include "buf.h"
 #include "chatframe.h"
 #include "json.h"
+#include "web.h"
 
 extern char **environ;
 
@@ -66,6 +67,8 @@ typedef struct {
     int approved_edits;
     int approved_commands;
     char deferred_input[4096];
+    WebServer web; /* read-only web UI on 127.0.0.1; see /web */
+    int turn_active; /* nonzero while a turn state machine is in flight */
 } Chat;
 
 typedef struct {
@@ -85,6 +88,8 @@ static const char HELP[] =
     "  /title TEXT       set its title (empty text clears it)\n"
     "  /help             this text\n"
     "  /tools            show the workspace and available client tools\n"
+    "  /web [PORT]       start the read-only web UI on 127.0.0.1:PORT (default 28888),\n"
+    "                    printing its URL and a one-time OTP; /web off stops it\n"
     "  /quit             release the conversation and leave\n"
     "  //TEXT            send a message beginning with /\n";
 
@@ -1578,210 +1583,389 @@ static int compact(Chat* chat) {
     return 0;
 }
 
-static int send_turn(Chat* chat, const char* text) {
+/* A turn, driven without blocking: the gateway connection stays O_NONBLOCK
+ * and every phase is advanced one chatframe step at a time from the main
+ * poll() loop, so the web server is serviced between frames. The synchronous
+ * tool round (approvals, run_command) still runs to completion inside
+ * handle_frame(); it is terminal-only in this phase. */
+typedef enum { TURN_WRITE = 0, TURN_READ } TurnPhase;
+
+typedef struct {
+    int fd; /* gateway connection for the current round, -1 when none */
+    ChatFrame frame;
+    TurnPhase phase;
+    Buf request; /* owned payload for the current round; borrowed by frame until written */
+    int first_round;
+    int round;
+    int reasoning;
+    char progress_phase[32];
+    int progress_part;
+    ToolCall calls[32];
+    size_t n_calls;
+} TurnState;
+
+static void turn_free(TurnState* t) {
+    if (t->fd >= 0) close(t->fd);
+    chatframe_reset(&t->frame);
+    buf_free(&t->request);
+    for (size_t i = 0; i < t->n_calls; i++) buf_free(&t->calls[i].arguments);
+    memset(t, 0, sizeof *t);
+    t->fd = -1;
+}
+
+static int turn_connect(Chat* chat, TurnState* t, Buf* request) {
+    t->request = *request;
+    t->fd = native_connect(chat);
+    if (t->fd < 0) {
+        fprintf(stderr, "moirai-chat: cannot reach the gateway at %s: %s\n",
+                chat->socket_path, strerror(errno));
+        t->fd = -1; /* request stays owned by t; turn_free releases it */
+        return -1;
+    }
+    int flags = fcntl(t->fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(t->fd, F_SETFL, flags | O_NONBLOCK)) {
+        int error = errno;
+        close(t->fd);
+        t->fd = -1;
+        fprintf(stderr, "moirai-chat: cannot reach the gateway at %s: %s\n",
+                chat->socket_path, strerror(error));
+        return -1;
+    }
+    chatframe_init(&t->frame, t->fd, MAX_FRAME_BYTES);
+    if (chatframe_request(&t->frame, (const unsigned char*)t->request.p,
+                          t->request.n) != CF_DONE) {
+        int error = errno;
+        close(t->fd);
+        t->fd = -1;
+        fprintf(stderr, "moirai-chat: cannot reach the gateway at %s: %s\n",
+                chat->socket_path, strerror(error));
+        return -1;
+    }
+    t->phase = TURN_WRITE;
+    return 0;
+}
+
+static int turn_begin(Chat* chat, const char* text, TurnState* t) {
+    memset(t, 0, sizeof *t);
+    t->fd = -1;
     if (choose_model(chat)) return -1;
     Buf input = {0};
     buf_puts(&input, "{\"role\":\"user\",\"content\":");
     json_put_str(&input, text);
     buf_putc(&input, '}');
-    int first_round = 1;
-    ToolCall calls[32];
-    for (int round = 0; round <= chat->tool_rounds; round++) {
-        int closing = round == chat->tool_rounds;
-        if (closing)
-            printf("(stopped after %d rounds of tool calls; say go on to continue)\n",
-                   chat->tool_rounds);
-        Buf request = {0};
-        if (first_round) {
-            buf_puts(&request, "{\"v\":1,\"op\":\"turn\",\"model\":");
-            json_put_str(&request, chat->model);
-            buf_puts(&request, ",\"conversation\":");
-            json_put_string(&request, chat->session[0] ? chat->session : "new",
-                             strlen(chat->session[0] ? chat->session : "new"));
-            if (chat->effort) {
-                buf_puts(&request, ",\"effort\":");
-                json_put_str(&request, chat->effort);
-            }
-            if (chat->no_thinking) buf_puts(&request, ",\"thinking\":false");
-            buf_puts(&request, ",\"input\":");
-            buf_put(&request, input.p, input.n);
-            if (client_tools_on(chat)) {
-                buf_puts(&request, ",\"tools\":");
-                native_tool_definitions(&request, chat);
-            }
-            buf_putc(&request, '}');
-        } else {
-            buf_put(&request, input.p, input.n);
+    Buf request = {0};
+    if (t->round == chat->tool_rounds)
+        printf("(stopped after %d rounds of tool calls; say go on to continue)\n",
+               chat->tool_rounds);
+    buf_puts(&request, "{\"v\":1,\"op\":\"turn\",\"model\":");
+    json_put_str(&request, chat->model);
+    buf_puts(&request, ",\"conversation\":");
+    json_put_string(&request, chat->session[0] ? chat->session : "new",
+                    strlen(chat->session[0] ? chat->session : "new"));
+    if (chat->effort) {
+        buf_puts(&request, ",\"effort\":");
+        json_put_str(&request, chat->effort);
+    }
+    if (chat->no_thinking) buf_puts(&request, ",\"thinking\":false");
+    buf_puts(&request, ",\"input\":");
+    buf_put(&request, input.p, input.n);
+    if (client_tools_on(chat)) {
+        buf_puts(&request, ",\"tools\":");
+        native_tool_definitions(&request, chat);
+    }
+    buf_putc(&request, '}');
+    buf_free(&input);
+    t->first_round = 1;
+    printf("model> ");
+    fflush(stdout);
+    return turn_connect(chat, t, &request);
+}
+
+static int turn_next_round(Chat* chat, TurnState* t, Buf next) {
+    for (size_t i = 0; i < t->n_calls; i++) buf_free(&t->calls[i].arguments);
+    t->n_calls = 0;
+    t->round++;
+    t->first_round = 0;
+    if (t->round == chat->tool_rounds)
+        printf("(stopped after %d rounds of tool calls; say go on to continue)\n",
+               chat->tool_rounds);
+    printf("model> ");
+    fflush(stdout);
+    return turn_connect(chat, t, &next);
+}
+
+/* Handles one complete gateway frame. Returns 1 when the turn is done,
+ * -1 when it ended in error, 0 to keep reading frames. */
+static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
+    const JVal* event = json_get(frame, "event");
+    if (streq(event, "started")) {
+        const JVal* id = json_get(frame, "conversation");
+        if (id && id->type == J_STR) {
+            snprintf(chat->session, sizeof chat->session, "%.*s", (int)id->len, id->str);
+            chat->session_active = 1;
+            if (remember_workspace(chat))
+                fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n", strerror(errno));
         }
-        int fd = native_connect(chat);
-        if (fd < 0 || native_send(fd, request.p, request.n)) {
-            fprintf(stderr, "moirai-chat: cannot reach the gateway at %s: %s\n",
-                    chat->socket_path, strerror(errno));
-            if (fd >= 0) close(fd);
-            buf_free(&request);
-            buf_free(&input);
-            return -1;
+    } else if (streq(event, "reasoning")) {
+        if (!t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[90m", stdout);
+        t->reasoning = 1;
+        const JVal* piece = json_get(frame, "text");
+        if (!chat->hide_reasoning && piece && piece->type == J_STR) {
+            fwrite(piece->str, 1, piece->len, stdout);
+            fflush(stdout);
+            web_emit(&chat->web, "reasoning", piece->str);
         }
-        buf_free(&request);
-        int reasoning = 0;
-        size_t n_calls = 0;
-        char progress_phase[32] = "";
-        int progress_part = 0;
-        printf("model> ");
-        fflush(stdout);
-        while (1) {
-            JVal* frame = native_frame(fd);
-            if (!frame) {
-                if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
-                close(fd);
-                fprintf(stderr, "\nmoirai-chat: the gateway closed the connection\n");
-                for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
-                buf_free(&input);
-                return -1;
+    } else if (streq(event, "text")) {
+        const JVal* piece = json_get(frame, "text");
+        if (piece && piece->type == J_STR) {
+            if (t->reasoning) {
+                if (!chat->hide_reasoning) {
+                    if (chat->color) fputs("\033[0m", stdout);
+                    fputs("</think>\n\n", stdout);
+                }
+                t->reasoning = 0;
             }
-            const JVal* event = json_get(frame, "event");
-            if (streq(event, "started")) {
-                const JVal* id = json_get(frame, "conversation");
-                if (id && id->type == J_STR) {
-                    snprintf(chat->session, sizeof chat->session, "%.*s", (int)id->len, id->str);
-                    chat->session_active = 1;
-                    if (remember_workspace(chat))
-                        fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n", strerror(errno));
-                }
-            } else if (streq(event, "reasoning")) {
-                if (!reasoning && !chat->hide_reasoning && chat->color) fputs("\033[90m", stdout);
-                reasoning = 1;
-                const JVal* piece = json_get(frame, "text");
-                if (!chat->hide_reasoning && piece && piece->type == J_STR) {
-                    fwrite(piece->str, 1, piece->len, stdout);
-                    fflush(stdout);
-                }
-            } else if (streq(event, "text")) {
-                const JVal* piece = json_get(frame, "text");
-                if (piece && piece->type == J_STR) {
-                    if (reasoning) {
-                        if (!chat->hide_reasoning) {
-                            if (chat->color) fputs("\033[0m", stdout);
-                            fputs("</think>\n\n", stdout);
-                        }
-                        reasoning = 0;
-                    }
-                    fwrite(piece->str, 1, piece->len, stdout);
-                    fflush(stdout);
-                }
-            } else if (streq(event, "warning")) {
-                const JVal* message = json_get(frame, "message");
-                printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
-            } else if (streq(event, "progress")) {
-                const char* progress_kind = json_str(json_get(frame, "kind"));
-                if (progress_kind && !strcmp(progress_kind, "replay")) {
-                    const JVal* current = json_get(frame, "current");
-                    const JVal* total = json_get(frame, "total");
-                    if (current && current->type == J_NUM &&
-                        total && total->type == J_NUM && total->num > 0 &&
-                        current->num >= 0 && current->num <= total->num) {
-                        printf(
-                            "\n[replaying %.0f/%.0f tokens (%.1f%%)]\n",
-                            current->num, total->num,
-                            current->num * 100.0 / total->num);
-                        fflush(stdout);
-                    }
-                    json_free(frame);
-                    continue;
-                }
-                const char* phase = json_str(json_get(frame, "phase"));
-                const JVal* part = json_get(frame, "part");
-                const JVal* parts = json_get(frame, "parts");
-                int number = part && part->type == J_NUM ? (int)part->num : 1;
-                if (phase && (strcmp(progress_phase, phase) || progress_part != number)) {
-                    snprintf(progress_phase, sizeof progress_phase, "%s", phase);
-                    progress_part = number;
-                    if (!strcmp(phase, "summarizing")) {
-                        const JVal* mode = json_get(frame, "mode");
-                        int count = parts && parts->type == J_NUM ? (int)parts->num : 1;
-                        if (streq(mode, "runs") && count > 1)
-                            printf("\n[compacting: summarizing the older messages, part %d of %d]\n",
-                                   number, count);
-                        else
-                            printf("\n[compacting: the model is summarizing the conversation]\n");
-                    } else if (!strcmp(phase, "starting")) {
-                        printf("\n[compacting: starting a new session]\n");
-                    } else if (!strcmp(phase, "reading")) {
-                        printf("\n[compacting: the new session reads the summary]\n");
-                    } else if (!strcmp(phase, "done")) {
-                        const JVal* seconds = json_get(frame, "seconds");
-                        printf("\n[compacting: done in %.0f s]\n",
-                               seconds && seconds->type == J_NUM ? seconds->num : 0.0);
-                    } else if (!strcmp(phase, "failed")) {
-                        printf("\n[compacting: failed]\n");
-                    }
-                    fflush(stdout);
-                }
-            } else if (streq(event, "tool_call")) {
-                if (n_calls >= sizeof calls / sizeof calls[0]) {
-                    if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
-                    json_free(frame);
-                    close(fd);
-                    fprintf(stderr, "moirai-chat: too many tool calls\n");
-                    buf_free(&input);
-                    return -1;
-                }
-                ToolCall* call = &calls[n_calls++];
-                memset(call, 0, sizeof *call);
-                const JVal* id = json_get(frame, "id");
-                const JVal* name = json_get(frame, "name");
-                const JVal* arguments = json_get(frame, "arguments");
-                if (id && id->type == J_STR)
-                    snprintf(call->id, sizeof call->id, "%s", id->str);
-                if (name && name->type == J_STR)
-                    snprintf(call->name, sizeof call->name, "%s", name->str);
-                json_put_value(&call->arguments, arguments);
-            } else if (streq(event, "end")) {
-                if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
-                reasoning = 0;
-                json_free(frame);
-                close(fd);
-                putchar('\n');
-                if (!n_calls) {
-                    buf_free(&input);
-                    return 0;
-                }
-                if (closing) {
-                    for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
-                    buf_free(&input);
-                    return 0;
-                }
-                if (!client_tools_on(chat)) {
-                    fprintf(stderr, "moirai-chat: %s\n",
-                            chat->workspace[0]
-                                ? "client tools are not available for this model"
-                                : "no workspace is configured for client tools");
-                    for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
-                    buf_free(&input);
-                    return -1;
-                }
-                Buf next = {0};
-                tool_request(chat, &next, calls, n_calls,
-                             round + 1 == chat->tool_rounds);
-                for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
-                buf_free(&input);
-                input = next;
-                break;
-            } else if (streq(event, "error")) {
-                if (reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
-                gateway_error(frame);
-                json_free(frame);
-                close(fd);
-                putchar('\n');
-                for (size_t i = 0; i < n_calls; i++) buf_free(&calls[i].arguments);
-                buf_free(&input);
-                return -1;
+            fwrite(piece->str, 1, piece->len, stdout);
+            fflush(stdout);
+            web_emit(&chat->web, "text", piece->str);
+        }
+    } else if (streq(event, "warning")) {
+        const JVal* message = json_get(frame, "message");
+        printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
+    } else if (streq(event, "progress")) {
+        const char* progress_kind = json_str(json_get(frame, "kind"));
+        if (progress_kind && !strcmp(progress_kind, "replay")) {
+            const JVal* current = json_get(frame, "current");
+            const JVal* total = json_get(frame, "total");
+            if (current && current->type == J_NUM &&
+                total && total->type == J_NUM && total->num > 0 &&
+                current->num >= 0 && current->num <= total->num) {
+                printf(
+                    "\n[replaying %.0f/%.0f tokens (%.1f%%)]\n",
+                    current->num, total->num,
+                    current->num * 100.0 / total->num);
+                fflush(stdout);
             }
             json_free(frame);
+            return 0;
         }
-        first_round = 0;
+        const char* phase = json_str(json_get(frame, "phase"));
+        const JVal* part = json_get(frame, "part");
+        const JVal* parts = json_get(frame, "parts");
+        int number = part && part->type == J_NUM ? (int)part->num : 1;
+        if (phase && (strcmp(t->progress_phase, phase) || t->progress_part != number)) {
+            snprintf(t->progress_phase, sizeof t->progress_phase, "%s", phase);
+            t->progress_part = number;
+            if (!strcmp(phase, "summarizing")) {
+                const JVal* mode = json_get(frame, "mode");
+                int count = parts && parts->type == J_NUM ? (int)parts->num : 1;
+                if (streq(mode, "runs") && count > 1)
+                    printf("\n[compacting: summarizing the older messages, part %d of %d]\n",
+                           number, count);
+                else
+                    printf("\n[compacting: the model is summarizing the conversation]\n");
+            } else if (!strcmp(phase, "starting")) {
+                printf("\n[compacting: starting a new session]\n");
+            } else if (!strcmp(phase, "reading")) {
+                printf("\n[compacting: the new session reads the summary]\n");
+            } else if (!strcmp(phase, "done")) {
+                const JVal* seconds = json_get(frame, "seconds");
+                printf("\n[compacting: done in %.0f s]\n",
+                       seconds && seconds->type == J_NUM ? seconds->num : 0.0);
+            } else if (!strcmp(phase, "failed")) {
+                printf("\n[compacting: failed]\n");
+            }
+            fflush(stdout);
+        }
+    } else if (streq(event, "tool_call")) {
+        if (t->n_calls >= sizeof t->calls / sizeof t->calls[0]) {
+            if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+            json_free(frame);
+            if (t->fd >= 0) close(t->fd);
+            t->fd = -1;
+            fprintf(stderr, "moirai-chat: too many tool calls\n");
+            return -1;
+        }
+        ToolCall* call = &t->calls[t->n_calls++];
+        memset(call, 0, sizeof *call);
+        const JVal* id = json_get(frame, "id");
+        const JVal* name = json_get(frame, "name");
+        const JVal* arguments = json_get(frame, "arguments");
+        if (id && id->type == J_STR)
+            snprintf(call->id, sizeof call->id, "%s", id->str);
+        if (name && name->type == J_STR)
+            snprintf(call->name, sizeof call->name, "%s", name->str);
+        json_put_value(&call->arguments, arguments);
+    } else if (streq(event, "end")) {
+        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        t->reasoning = 0;
+        json_free(frame);
+        if (t->fd >= 0) close(t->fd);
+        t->fd = -1;
+        putchar('\n');
+        if (!t->n_calls) return 1;
+        if (t->round == chat->tool_rounds) return 1;
+        if (!client_tools_on(chat)) {
+            fprintf(stderr, "moirai-chat: %s\n",
+                    chat->workspace[0]
+                        ? "client tools are not available for this model"
+                        : "no workspace is configured for client tools");
+            return -1;
+        }
+        Buf next = {0};
+        tool_request(chat, &next, t->calls, t->n_calls,
+                     t->round + 1 == chat->tool_rounds);
+        return turn_next_round(chat, t, next) ? -1 : 0;
+    } else if (streq(event, "error")) {
+        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        gateway_error(frame);
+        json_free(frame);
+        if (t->fd >= 0) close(t->fd);
+        t->fd = -1;
+        putchar('\n');
+        return -1;
     }
-    buf_free(&input);
+    json_free(frame);
+    return 0;
+}
+
+/* Advances the turn one step. Returns 1 when done, -1 on error, 0 when the
+ * gateway fd needs polling before the next step. */
+static int turn_step(Chat* chat, TurnState* t) {
+    if (t->phase == TURN_WRITE) {
+        cf_status status = chatframe_write_step(&t->frame);
+        if (status == CF_DONE) {
+            t->phase = TURN_READ;
+            return 0;
+        }
+        if (status == CF_AGAIN) return 0;
+        fprintf(stderr, "moirai-chat: cannot reach the gateway at %s: %s\n",
+                chat->socket_path, strerror(errno));
+        return -1;
+    }
+    cf_status status = chatframe_read_step(&t->frame);
+    if (status == CF_AGAIN) return 0;
+    if (status == CF_FAILED) {
+        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        fprintf(stderr, "\nmoirai-chat: the gateway closed the connection\n");
+        return -1;
+    }
+    size_t length;
+    const unsigned char* body = chatframe_body(&t->frame, &length);
+    JVal* frame = body ? json_parse((const char*)body, length) : NULL;
+    chatframe_reset(&t->frame);
+    if (!frame) {
+        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        fprintf(stderr, "\nmoirai-chat: the gateway closed the connection\n");
+        return -1;
+    }
+    return handle_frame(chat, t, frame);
+}
+
+/* Drives a started turn to completion, servicing the web server between
+ * steps. Returns 0 on success, 1 on error. */
+static int turn_drive(Chat* chat, TurnState* t) {
+    for (;;) {
+        int step = turn_step(chat, t);
+        if (step > 0) return 0;
+        if (step < 0) return 1;
+        struct pollfd fds[2 + WEB_MAX_CLIENTS];
+        fds[0].fd = t->fd;
+        fds[0].events = t->phase == TURN_WRITE ? POLLOUT : POLLIN;
+        fds[0].revents = 0;
+        size_t web_count = web_collect(&chat->web, fds + 1, WEB_MAX_CLIENTS + 1);
+        int ready = poll(fds, 1 + web_count, web_running(&chat->web) ? 1000 : -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        web_handle(&chat->web, fds, 1, web_count);
+        if (t->fd < 0) return 1; /* unreachable: steps that close the fd return first */
+    }
+}
+
+/* Web UI callbacks: state comes from the local Chat only; history is a
+ * unary gateway call, made only while no turn is in flight (web.c checks
+ * the busy callback first). */
+static void web_state_callback(void* ctx, Buf* out) {
+    Chat* chat = ctx;
+    buf_puts(out, "{\"model\":");
+    json_put_str(out, chat->model ? chat->model : "");
+    buf_puts(out, ",\"session\":");
+    json_put_str(out, chat->session);
+    buf_puts(out, ",\"workspace\":");
+    json_put_str(out, chat->workspace);
+    buf_puts(out, ",\"read_only\":");
+    buf_puts(out, chat->read_only ? "true" : "false");
+    buf_puts(out, ",\"busy\":");
+    buf_puts(out, chat->turn_active ? "true" : "false");
+    buf_printf(out, ",\"web_port\":%d}", web_running(&chat->web) ? chat->web.port : 0);
+}
+
+static int web_history_callback(void* ctx, Buf* out) {
+    Chat* chat = ctx;
+    if (!chat->session[0]) {
+        buf_puts(out, "{\"error\":\"no conversation yet\"}");
+        return 404;
+    }
+    Buf extra = {0};
+    buf_puts(&extra, "\"id\":");
+    json_put_str(&extra, chat->session);
+    JVal* reply = unary(chat, "conversation.get", extra.p);
+    buf_free(&extra);
+    if (!reply) return 502;
+    buf_puts(out, "{\"session\":");
+    json_put_str(out, chat->session);
+    buf_puts(out, ",\"messages\":");
+    json_put_value(out, json_get(reply, "messages"));
+    buf_putc(out, '}');
+    json_free(reply);
+    return 200;
+}
+
+static int web_busy_callback(void* ctx) {
+    return ((Chat*)ctx)->turn_active;
+}
+
+static int web_command(Chat* chat, char* line) {
+    char* argument = line + 4;
+    while (*argument == ' ') argument++;
+    if (!*argument) argument = "28888"; /* default port */
+    if (!strcmp(argument, "off")) {
+        if (!web_running(&chat->web)) {
+            printf("! web UI is not running\n");
+            return 0;
+        }
+        web_stop(&chat->web);
+        puts("web UI stopped");
+        return 0;
+    }
+    int port = 0;
+    for (const char* p = argument; *p; p++) {
+        if (!isdigit((unsigned char)*p) || port > 65535) {
+            printf("! /web takes a port number (1-65535) or off\n");
+            return 0;
+        }
+        port = port * 10 + (*p - '0');
+    }
+    if (port < 1 || port > 65535) {
+        printf("! /web takes a port number (1-65535) or off\n");
+        return 0;
+    }
+    if (web_running(&chat->web)) {
+        printf("! web UI is already running at http://127.0.0.1:%d/ (run /web off first)\n",
+               chat->web.port);
+        return 0;
+    }
+    if (web_start(&chat->web, port, chat, web_state_callback,
+                  web_history_callback, web_busy_callback)) {
+        fprintf(stderr, "moirai-chat: cannot start web UI on 127.0.0.1:%d: %s\n",
+                port, strerror(errno));
+        return -1;
+    }
+    printf("web UI: http://127.0.0.1:%d/\n", port);
+    printf("OTP: %s (expires in %d minutes, single use)\n",
+           chat->web.otp, WEB_OTP_TTL_SECONDS / 60);
     return 0;
 }
 
@@ -1851,6 +2035,8 @@ static int command(Chat* chat, char* line) {
                     chat->read_only ? "" : ", edit_file, run_command");
         return 0;
     }
+    if (!strncmp(line, "/web", 4) && (line[4] == '\0' || line[4] == ' '))
+        return web_command(chat, line);
     if (!strcmp(line, "/quit")) return 1;
     printf("! unknown command %s (/help lists them)\n", line);
     return 0;
@@ -1858,7 +2044,9 @@ static int command(Chat* chat, char* line) {
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
+    setvbuf(stdout, NULL, _IONBF, 0); /* the poll loop must show prompts and /web's URL/OTP at once */
     Chat chat = {.tool_rounds = DEFAULT_TOOL_ROUNDS};
+    web_init(&chat.web);
     if (!getcwd(chat.start_directory, sizeof chat.start_directory)) {
         fprintf(stderr, "moirai-chat: cannot read the current directory: %s\n", strerror(errno));
         return 1;
@@ -1997,37 +2185,81 @@ int main(int argc, char** argv) {
     }
     if (chat.workspace[0] && !chat.client_tools_supported)
         puts("workspace tools are unavailable for this model; requests will omit them.");
-    char* line = NULL;
-    size_t cap = 0;
+    /* Poll loop: stdin lines and the web server share one thread. A turn
+     * is driven by turn_drive(), which polls the gateway fd itself and
+     * services the web server between frames; typed input during a turn
+     * stays buffered by the tty until the turn ends, as before. */
+    Buf pending = {0}; /* partial stdin line, split on '\n' */
     int result = 0;
-    while (!feof(stdin)) {
-        if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+    int prompt_shown = 0;
+    int eof = 0;
+    for (;;) {
+        for (;;) {
+            if (!pending.p) break;
+            char* nl = memchr(pending.p, '\n', pending.n);
+            if (!nl) break;
+            size_t n = (size_t)(nl - pending.p);
+            if (n && pending.p[n - 1] == '\r') n--;
+            char* text = str_dup_n(pending.p, n);
+            size_t consumed = (size_t)(nl + 1 - pending.p);
+            memmove(pending.p, nl + 1, pending.n - consumed);
+            pending.n -= consumed;
+            pending.p[pending.n] = '\0';
+            prompt_shown = 0;
+            if (!*text) {
+                free(text);
+                continue;
+            }
+            if (text[0] == '/' && strncmp(text, "//", 2)) {
+                int action = command(&chat, text);
+                free(text);
+                if (action > 0) goto done;
+                if (action < 0) result = 1;
+            } else {
+                const char* message = strncmp(text, "//", 2) == 0 ? text + 1 : text;
+                TurnState turn;
+                chat.turn_active = 1;
+                if (turn_begin(&chat, message, &turn)) result = 1;
+                else if (turn_drive(&chat, &turn)) result = 1;
+                chat.turn_active = 0;
+                turn_free(&turn);
+                free(text);
+            }
+        }
+        if (eof) break;
+        if (chat.deferred_input[0]) {
+            buf_put(&pending, chat.deferred_input, strlen(chat.deferred_input));
+            buf_putc(&pending, '\n');
+            chat.deferred_input[0] = 0;
+            continue;
+        }
+        if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && !prompt_shown) {
             fputs("you> ", stdout);
             fflush(stdout);
+            prompt_shown = 1;
         }
-        ssize_t n;
-        if (chat.deferred_input[0]) {
-            free(line);
-            line = strdup(chat.deferred_input);
-            cap = line ? strlen(line) + 1 : 0;
-            chat.deferred_input[0] = 0;
-            n = line ? (ssize_t)strlen(line) : -1;
-        } else {
-            n = getline(&line, &cap, stdin);
+        struct pollfd fds[2 + WEB_MAX_CLIENTS];
+        fds[0].fd = STDIN_FILENO;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        size_t web_count = web_collect(&chat.web, fds + 1, WEB_MAX_CLIENTS + 1);
+        int ready = poll(fds, 1 + web_count, web_running(&chat.web) ? 1000 : -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
         }
-        if (n < 0) break;
-        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        if (!n) continue;
-        if (line[0] == '/' && strncmp(line, "//", 2)) {
-            int action = command(&chat, line);
-            if (action > 0) break;
-            if (action < 0) result = 1;
-        } else {
-            const char* text = strncmp(line, "//", 2) == 0 ? line + 1 : line;
-            if (send_turn(&chat, text)) result = 1;
+        if (ready > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char block[4096];
+            ssize_t got = read(STDIN_FILENO, block, sizeof block);
+            if (got > 0) buf_put(&pending, block, (size_t)got);
+            else if (got == 0) eof = 1;
+            else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) eof = 1;
         }
+        web_handle(&chat.web, fds, 1, web_count);
     }
-    free(line);
+done:
+    buf_free(&pending);
+    web_stop(&chat.web);
     if (release(&chat, 0)) result = 1;
     free(chat.model);
     free(chat.effort);
