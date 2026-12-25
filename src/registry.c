@@ -29,7 +29,7 @@ typedef struct {
     int external; /* RWKV: weights and tokenizer live outside bin/ */
     const char* weights_dir;
     const char* asset_model;
-    int compaction;
+    unsigned compaction_context;
 } ModelSpec;
 
 /* Programs named <prefix>_session_create, <prefix>_input_frontend, ... */
@@ -60,12 +60,13 @@ static const ModelSpec MODELS[] = {
      "qwen3_5_input_frontend", "qwen3_5_output_frontend", "qwen3_5_shutdown",
      "qwen3.8-27b-512k", "qwen3_5_backend", "qwen3_5_weights_aot.bin",
      "qwen3_5_kernels.metallib", Q4_K_M, 0, 0, "qwen3.8-27b",
-     "qwen3.8-27b", 1},
+     "qwen3.8-27b", 524288},
     FAMILY("qwen3.5-27b", "qwen3.5-27b", "qwen3_5", "qwen3.5-27b", "qwen3_5_backend",
            "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib", ALL, 0),
-    FAMILY("muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse",
-           "muse-glimmer-1.5-30b", "muse_glimmer_backend",
-           "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib", Q4_K, 0),
+    {"muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse_session_create",
+     "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
+     "muse-glimmer-1.5-30b", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
+     "muse_glimmer_kernels.metallib", Q4_K, 0, 0, NULL, NULL, 1048576},
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
@@ -82,7 +83,7 @@ static const ModelSpec MODELS[] = {
      "granite_input_frontend", "granite_output_frontend", "granite_shutdown",
      "granite-4.2/30b-512k", "granite_backend", "qwen_weights_aot.bin",
      "granite_kernels.metallib", Q4_K_M, 0, 0, "granite-4.2/30b",
-     "granite-4.2-30b", 1},
+     "granite-4.2-30b", 524288},
     FAMILY("mamba-codestral-7b", "mamba-codestral-7b", "codestral", "mamba-codestral-7b",
            "codestral_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
            0),
@@ -258,7 +259,8 @@ static int collect(const char* prefix, Entry** out) {
 static const char* features(const char* template_id) {
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
-    if (!strncmp(template_id, "muse-", 5)) return "client_tools,mcp_orchestration";
+    if (!strncmp(template_id, "muse-", 5))
+        return "client_tools,mcp_orchestration,compaction";
     return "chat";
 }
 
@@ -369,20 +371,19 @@ int registry_discover(const char* prefix) {
                 buf_putc(&out, '}');
             }
         }
-        if (!strncmp(s->template_id, "qwen3.", 6) || s->compaction) {
+        if (!strncmp(s->template_id, "qwen3.", 6) || s->compaction_context) {
             char tokenizer[1536], vocabulary[1536];
             snprintf(tokenizer, sizeof tokenizer, "%s/models/%s/tokenizer.json", prefix,
                      s->asset_model ? s->asset_model : s->template_id);
-            if (s->weights_dir)
-                vocabulary_path(vocabulary, sizeof vocabulary, prefix, s);
-            else
+            if (!vocabulary_path(vocabulary, sizeof vocabulary, prefix, s))
                 tool_path(vocabulary, sizeof vocabulary, prefix, s, "qwen_vocab_aot.bin");
             if (regular(tokenizer) && regular(vocabulary)) {
-                if (s->compaction)
-                    buf_puts(&out, ",\n      \"compaction\": {\"context_tokens\": 524288, "
-                                   "\"reserve_tokens\": 262144, \"summary_chunk_chars\": 36000, "
+                if (s->compaction_context)
+                    buf_printf(&out, ",\n      \"compaction\": {\"context_tokens\": %u, "
+                                   "\"reserve_tokens\": %u, \"summary_chunk_chars\": 36000, "
                                    "\"managed_only\": true, \"summary_in_session\": true, "
-                                   "\"post_turn_fraction\": 0.5, ");
+                                   "\"post_turn_fraction\": 0.5, ",
+                               s->compaction_context, s->compaction_context / 2);
                 else
                     buf_puts(&out, ",\n      \"compaction\": {\"reserve_tokens\": 6000, "
                                    "\"summary_chunk_chars\": 36000, \"managed_only\": true, "

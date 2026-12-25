@@ -74,7 +74,8 @@ MODELS = (
           "muse-glimmer-1.5-30b", "muse_glimmer_backend",
           "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
           ("q4_k",), vocabulary="muse_vocab_aot.bin",
-          vision="muse_glimmer_vision_aot.bin", precision_tools=True),
+          vision="muse_glimmer_vision_aot.bin", precision_tools=True,
+          compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
           "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),
@@ -204,7 +205,7 @@ def compaction_config(spec, prefix):
     """The managed-compaction setting for a model, or None while its tokenizer/vocabulary is missing.
 
     Ordinary Qwen profiles use the engine's compiled limit. Extended Qwen and Granite
-    profiles supply their 512K canonical context and 256K prompt reserve explicitly.
+    profiles supply a 512K context and 256K reserve; Muse supplies 1M and 512K.
     Only managed conversations are compacted; other requests are left as they are.
     """
     tokenizer = os.path.join(prefix, "models", spec.get("asset_model", spec["template"]),

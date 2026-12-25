@@ -184,6 +184,10 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
 int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
                             ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
                             char* err, size_t errlen);
+/* Compacts the active managed conversation even before its automatic checkpoint.
+ * Returns 1 when compacted, 0 when there is nothing eligible to summarize, or -1 with an error. */
+int coord_force_compact(Coord* c, const char* session_id,
+                        CoordEmit emit, void* ctx, char* err, size_t errlen);
 int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
                         const Buf* calls, const Buf* results, size_t nresults,
                         ClientTool* tools, size_t ntools, Reasoning reasoning, int allow_compaction,

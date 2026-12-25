@@ -1886,7 +1886,7 @@ static Capabilities model_capabilities(const Model* model) {
             !strcmp(style, "muse"),
         granite_h || !strcmp(style, "qwen3_5"),
         !strcmp(style, "chatml") || !strcmp(style, "chatml_no_system") || !strcmp(style, "granite_h") ||
-            !strcmp(style, "devstral") || !strcmp(style, "qwen3_5"),
+            !strcmp(style, "devstral") || !strcmp(style, "qwen3_5") || !strcmp(style, "muse"),
         !strcmp(style, "qwen3_5"),
         model->vision,
     };
@@ -2899,6 +2899,7 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
     static const char release_suffix[] = "/release";
     static const char title_suffix[] = "/title";
     static const char suspend_suffix[] = "/suspend";
+    static const char compact_suffix[] = "/compact";
     const size_t prefix_n = sizeof release_prefix - 1;
     const size_t release_n = sizeof release_suffix - 1;
     const size_t title_n = sizeof title_suffix - 1;
@@ -2924,6 +2925,51 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
                 respond_json(c, 200, "OK", &b);
                 buf_free(&b);
             }
+        }
+    } else if (strcmp(method, "POST") == 0 &&
+               !strncmp(path, release_prefix, prefix_n) &&
+               plen == prefix_n + SESSION_ID_LEN + sizeof compact_suffix - 1 &&
+               !strcmp(path + plen - (sizeof compact_suffix - 1), compact_suffix)) {
+        char sid[17] = "", why[512] = "";
+        memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+        int compacted = coord_force_compact(&coord, sid, NULL, NULL, why, sizeof why);
+        if (compacted < 0) {
+            if (compacted == -2)
+                respond_error(c, 409, "Conflict", why);
+            else
+                respond_error(c, 502, "Bad Gateway", why);
+        } else {
+            const char* active_name = coord_current_model(&coord);
+            const char* engine_id = coord_current_engine(&coord);
+            const Model* active_model = NULL;
+            for (size_t i = 0; i < coord.nmodels; i++) {
+                if (active_name && !strcmp(coord.models[i].name, active_name)) {
+                    active_model = &coord.models[i];
+                    break;
+                }
+            }
+            char* tools_key = coord_current_tools_key(&coord);
+            int persisted = 0;
+            if (compacted && active_model && engine_id)
+                persisted = persist_engine_link(
+                    active_model, engine_id, 0, 1,
+                    coord_engine_seeded(&coord), tools_key);
+            free(tools_key);
+            if (persisted) {
+                respond_error(c, 500, "Internal Server Error",
+                              "failed to persist compacted engine ownership link");
+                return;
+            }
+            if (active_model) {
+                coord_publish_context_usage(&coord, active_model);
+                coord_note_engine(&coord);
+            }
+            Buf b = {0};
+            buf_puts(&b, "{\"status\":");
+            json_put_str(&b, compacted ? "compacted" : "not_needed");
+            buf_putc(&b, '}');
+            respond_json(c, 200, "OK", &b);
+            buf_free(&b);
         }
     } else if (strcmp(method, "POST") == 0 &&
                !strncmp(path, release_prefix, prefix_n) &&

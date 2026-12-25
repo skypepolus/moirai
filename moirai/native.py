@@ -357,7 +357,8 @@ class NativeServer:
             "hello": self._hello, "models": self._models, "ready": self._ready, "metrics": self._metrics,
             "session.current": self._current, "conversation.list": self._list, "conversation.get": self._get,
             "conversation.title": self._title, "conversation.release": self._release,
-            "conversation.suspend": self._suspend, "approval.list": self._approval_list,
+            "conversation.suspend": self._suspend, "conversation.compact": self._compact,
+            "approval.list": self._approval_list,
             "approval.decide": self._approval_decide,
         }
 
@@ -535,14 +536,20 @@ class NativeServer:
 
     def _conversation_call(self, action):
         try:
-            action()
+            result = action()
         except OwnershipError as error:
+            raise NativeError("conversation_busy", str(error)) from None
+        except QueueFullError as error:
+            raise NativeError("queue_full", str(error)) from None
+        except BusyError as error:
             raise NativeError("conversation_busy", str(error)) from None
         except ValueError as error:
             raise NativeError("invalid_request", str(error)) from None
+        except EngineError as error:
+            raise NativeError("engine_failed", str(error)) from None
         except OSError as error:
             raise NativeError("internal", str(error)) from None
-        return {}
+        return {} if result is None else result
 
     def _title(self, request):
         identifier, title = self._identifier(request), request.get("title")
@@ -557,6 +564,12 @@ class NativeServer:
     def _suspend(self, request):
         identifier = self._identifier(request)
         return self._conversation_call(lambda: self.coordinator.suspend(identifier))
+
+    def _compact(self, request):
+        identifier = self._identifier(request)
+        compacted = self._conversation_call(
+            lambda: self.coordinator.compact(identifier))
+        return {"status": "compacted" if compacted is True else "not_needed"}
 
     # -- approvals --
 

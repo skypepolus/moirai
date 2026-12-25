@@ -79,6 +79,7 @@ static const char HELP[] =
     "  /list [N]         the newest conversations\n"
     "  /new              release this conversation and start another\n"
     "  /resume ID        go on with a conversation; restore its remembered workspace\n"
+    "  /compact          summarize older messages and replace the active model context\n"
     "  /history [N]      the last N messages (default 10)\n"
     "  /model [ID]       show models, or switch the conversation\n"
     "  /title TEXT       set its title (empty text clears it)\n"
@@ -1555,6 +1556,28 @@ static int set_title(Chat* chat, const char* title) {
     return 0;
 }
 
+static int compact(Chat* chat) {
+    if (!chat->session[0]) {
+        fprintf(stderr, "moirai-chat: send a message first\n");
+        return -1;
+    }
+    Buf extra = {0};
+    buf_puts(&extra, "\"id\":");
+    json_put_str(&extra, chat->session);
+    puts("compacting conversation...");
+    fflush(stdout);
+    JVal* reply = unary(chat, "conversation.compact", extra.p);
+    buf_free(&extra);
+    if (!reply) return -1;
+    const JVal* status = json_get(reply, "status");
+    if (status && status->type == J_STR && !strcmp(status->str, "compacted"))
+        puts("conversation compacted");
+    else
+        puts("nothing to compact: recent messages are already retained");
+    json_free(reply);
+    return 0;
+}
+
 static int send_turn(Chat* chat, const char* text) {
     if (choose_model(chat)) return -1;
     Buf input = {0};
@@ -1791,6 +1814,8 @@ static int command(Chat* chat, char* line) {
     }
     if (!strncmp(line, "/title ", 7) || !strcmp(line, "/title"))
         return set_title(chat, line + 6 + (line[6] == ' ' ? 1 : 0));
+    if (!strcmp(line, "/compact"))
+        return compact(chat);
     if (!strcmp(line, "/new")) {
         if (release(chat, 1)) return -1;
         chat->session[0] = 0;

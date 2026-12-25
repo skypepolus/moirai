@@ -9,6 +9,7 @@ the Python gateway its Hugging Face JSON and the C gateway its AOT vocabulary, s
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -168,6 +169,55 @@ class CompactionParityTests(unittest.TestCase):
         body.get("error", {}).pop("moirai_session_id", None)
         return {"status": reply["status"], "body": body}
 
+    def test_conversation_compact_forces_a_checkpoint_without_changing_history(self):
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("forced-%s" % implementation)
+                fixture = self.fixture(implementation, trail)
+                try:
+                    session = "new"
+                    for text in ("alpha", "beta"):
+                        result = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(result["status"], 200, result)
+                        session = result["body"]["moirai_session_id"]
+                    before = json.loads(
+                        (fixture.root / "ownership" / session / "conversation.json").read_text())
+                    compacted = fixture.native("conversation.compact", id=session)
+                    self.assertEqual(compacted["status"], "compacted")
+                    after = json.loads(
+                        (fixture.root / "ownership" / session / "conversation.json").read_text())
+                    self.assertEqual(after["messages"], before["messages"])
+                    self.assertEqual(len(after["links"]), 1)
+                    self.assertNotEqual(after["links"][0]["id"], before["links"][0]["id"])
+                    self.assertIsNone(after["links"][0]["revision"])
+                    self.assertTrue(
+                        (fixture.root / "ownership" / session / "compaction.json").is_file())
+                finally:
+                    fixture.close()
+
+    def test_c_chat_compact_command_forces_compaction_on_both_gateways(self):
+        for implementation in ("python", "c"):
+            with self.subTest(gateway=implementation):
+                trail = Path(self.directory.name) / ("chat-forced-%s" % implementation)
+                fixture = self.fixture(implementation, trail)
+                try:
+                    env = dict(
+                        fixture.env, MOIRAI_PATH=str(fixture.root / "chat-client"))
+                    done = subprocess.run(
+                        [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                         "--model", "granite"],
+                        input="alpha\nbeta\n/compact\n/quit\n",
+                        capture_output=True, text=True, cwd=ROOT, timeout=120,
+                        env=dict(os.environ, **env))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("conversation compacted", done.stdout)
+                    self.assertNotIn("nothing to compact", done.stdout)
+                finally:
+                    fixture.close()
+
     def conversation(self, implementation, turns, compaction=None, template=None, **env):
         """Replies, the engine's prompts and the canonical messages of a managed conversation."""
         trail = Path(self.directory.name) / ("trail-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
@@ -269,6 +319,30 @@ class CompactionParityTests(unittest.TestCase):
         self.assertTrue(any(
             WARNING in reply["body"]["choices"][0]["message"]["content"]
             for reply in replies[1:]))
+
+    def test_muse_compacts_at_half_context_in_both_gateways(self):
+        settings = {"context_tokens": 8192, "reserve_tokens": 2048,
+                    "recent_messages": 2, "post_turn_fraction": 0.5,
+                    "summary_in_session": True}
+        results = [
+            self.conversation(
+                implementation, ["alpha " * 150, "beta " * 850, "needle again"],
+                settings, template="muse-glimmer-1.5-30b",
+                FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="8192",
+                FAKE_MOIRAE_SHORT_REPLY="1")
+            for implementation in ("python", "c")
+        ]
+        self.assertEqual(results[1], results[0])
+        replies, prompts, canonical = results[1]
+        self.assertTrue(any(
+            "Summarize this whole conversation so far" in prompt or
+            "<earlier_conversation>" in prompt
+            for prompt in prompts))
+        self.assertTrue(any(
+            WARNING in reply["body"]["choices"][0]["message"]["content"]
+            for reply in replies[1:]))
+        self.assertEqual([role for role, _ in canonical],
+                         ["user", "assistant"] * 3)
 
     def test_a_seeded_summary_keeps_its_live_session_and_repairs_a_stale_engine_in_both(self):
         settings = {"context_tokens": None, "reserve_tokens": 128, "recent_messages": 2,
@@ -1360,7 +1434,9 @@ class CompactionParityTests(unittest.TestCase):
                     status, stderr = self.check_config(implementation, {"chat_template": template,
                                                                          "compaction": valid})
                     self.assertNotEqual(status, 0)
-                    self.assertIn("compaction requires a replayable ChatML-style, granite_h, devstral or qwen3_5 template", stderr)
+                    self.assertIn(
+                        "compaction requires a replayable ChatML-style, granite_h, devstral, qwen3_5 or muse template",
+                        stderr)
 
     def test_retrieval_configuration_is_checked_the_same_way(self):
         lexical = {"mode": "lexical"}

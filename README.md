@@ -288,7 +288,9 @@ finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply
 `</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
-wins, and `enable_thinking: false` disables thinking. Qwen3.8 and Muse Glimmer may return at most eight client-owned
+wins, and `enable_thinking: false` disables thinking. Managed Muse conversations start a rolling compaction
+checkpoint at 524,288 tokens, half of Muse's 1,048,576-token context; `/compact` can force the same checkpoint earlier.
+Qwen3.8 and Muse Glimmer may return at most eight client-owned
 calls in one reply (four for gateway-owned MCP calls), within a 16 KiB aggregate call-body limit. Muse uses its native
 ATEM `<atem:function_calls>` messages and named `assistant to=TOOL` / `tool TOOL` recipients; the gateway validates
 the call's allowed name, argument types, required fields, and schema properties before returning an OpenAI
@@ -322,6 +324,7 @@ moirai-chat --resume 09B4 --no-workspace                             # do not re
 ```
 
 The installed C client supports model listing/selection, list/resume/last/history, streamed turns, reasoning, titles,
+explicit `/compact` checkpoints,
 client-owned workspace tools and terminal/gateway approvals. It currently supports `read_file`, `search`,
 `memory_status`, `edit_file` and `run_command`; event subscription and additional commands remain in the Python client. Use
 `make install-client-python` for the full reference client.
@@ -340,7 +343,8 @@ is 256. Reasoning frames are printed and flushed as the model emits them, even w
 validated. Before an approved `run_command` executes, the client prints and flushes `[run_command] start`; stdout and
 stderr are then written live to the terminal; and immediately after it exits (or times out) the client prints and
 flushes `[run_command] end`, with only the final status line repeated after live output. A command that is refused or
-fails before it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`, `/history`, `/model`, `/title`, `/tools`
+fails before it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`,
+`/compact`, `/history`, `/model`, `/title`, `/tools`
 and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
 events. The socket's permissions are its access control; neither client has HTTP mode.
 `tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.

@@ -292,9 +292,13 @@ All are unary unless said otherwise.
 - **`conversation.suspend`** `{"id"}`: stops the engine of the open conversation while its client runs the tools of the
   last reply (it must be waiting for their results; else `conversation_busy`). The next `turn` starts it again, from the
   engine's checkpoint where it has one. Suspending a suspended conversation is fine.
+- **`conversation.compact`** `{"id"}` -> `{"ok": true, "status": "compacted" | "not_needed"}`. It force-runs the
+  model's rolling-summary checkpoint without adding a user or assistant message to the canonical conversation. The
+  gateway reports `conversation_busy` or `queue_full` if another request is active, and `engine_failed` if the model
+  does not support compaction or the summary cannot be created.
 
-An unknown or invalid ID is `not_found`. `release`, `suspend` and `title` on a conversation this gateway does not have open
-are `conversation_busy`, as today's 409.
+An unknown or invalid ID is `not_found`. `release`, `suspend`, `compact` and `title` on a conversation this gateway does
+not have open are `conversation_busy`, as today's 409.
 
 ### 8.3 `events.subscribe` (streaming)
 

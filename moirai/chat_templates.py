@@ -828,12 +828,12 @@ CLIENT_TOOL_TEMPLATES = (
 # model (reasoning it left out, a state checkpoint). A conversation in one of them can be replayed
 # into another model of one, which is what a model switch needs.
 COMPACTION_STYLES = ("chatml", "chatml_no_system", "chatml_empty_system", "granite_h",
-                     "devstral", "qwen3_5")
+                     "devstral", "qwen3_5", "muse")
 # Mamba-Codestral and RWKV-7 keep a fixed-size state that already covers their whole history, so they
 # never compact a live session; but a conversation can still be moved into or out of them (replayed, or
 # seeded from a summary and the messages that match the question: the `transfer` option).
 TRANSFER_ONLY_STYLES = ("mistral", "rwkv")
-REPLAY_STYLES = COMPACTION_STYLES + TRANSFER_ONLY_STYLES + ("muse",)
+REPLAY_STYLES = COMPACTION_STYLES + TRANSFER_ONLY_STYLES
 
 
 def capabilities(template):

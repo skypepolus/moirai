@@ -86,6 +86,9 @@ class CompactionTests(unittest.TestCase):
         extended = dict(config, context_tokens=524288)
         self.assertFalse(compaction.post_turn_needed(extended, 262143, 278528))
         self.assertTrue(compaction.post_turn_needed(extended, 262144, 278528))
+        muse = dict(config, context_tokens=1048576)
+        self.assertFalse(compaction.post_turn_needed(muse, 524287, 1048576))
+        self.assertTrue(compaction.post_turn_needed(muse, 524288, 1048576))
         automatic = {key: value for key, value in config.items() if key != "context_tokens"}
         self.assertFalse(compaction.post_turn_needed(automatic, 999, 2000))
         self.assertTrue(compaction.post_turn_needed(automatic, 1000, 2000))

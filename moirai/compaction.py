@@ -48,7 +48,8 @@ def validate_config(config, template, transfer=False):
         if CATALOG.get(template, {}).get("style") not in REPLAY_STYLES:
             raise ValueError("transfer requires a replayable template")
     elif not capabilities(template)["compaction"]:
-        raise ValueError("compaction requires a replayable ChatML-style, granite_h, devstral or qwen3_5 template")
+        raise ValueError(
+            "compaction requires a replayable ChatML-style, granite_h, devstral, qwen3_5 or muse template")
     # Without context_tokens the engine's own limit, read from its session, is the context.
     context = config.get("context_tokens", 512)
     reserve = option(config, "reserve_tokens")

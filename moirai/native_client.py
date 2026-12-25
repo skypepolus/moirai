@@ -104,6 +104,9 @@ class NativeClient:
     def suspend(self, session_id):
         self._unary("conversation.suspend", id=session_id)
 
+    def compact(self, session_id):
+        return self._unary("conversation.compact", id=session_id).get("status", "compacted")
+
     def release(self, session_id):
         self._unary("conversation.release", id=session_id)
 

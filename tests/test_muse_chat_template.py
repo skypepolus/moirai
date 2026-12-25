@@ -107,7 +107,7 @@ class MuseChatTemplateTests(unittest.TestCase):
             "client_tools": True,
             "mcp_orchestration": True,
             "history_memory": False,
-            "compaction": False,
+            "compaction": True,
             "reasoning_control": False,
             "vision": True,
         })

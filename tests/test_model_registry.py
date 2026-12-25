@@ -176,6 +176,10 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_muse_is_discoverable_with_its_precision_frontends(self):
         install(self.prefix, spec_for("muse-glimmer-1.5-30b"), "q4_k")
+        tokenizer = Path(
+            self.prefix, "models", "muse-glimmer-1.5-30b", "tokenizer.json")
+        tokenizer.parent.mkdir(parents=True, exist_ok=True)
+        tokenizer.write_text("{}")
         config = model_registry.discover(self.prefix)["muse-glimmer-1.5-30b-q4_k"]
         self.assertEqual(config["chat_template"], "muse-glimmer-1.5-30b")
         self.assertEqual(
@@ -184,7 +188,9 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(
             config["output_frontend"],
             "%s/bin/muse-glimmer-1.5-30b/q4_k/muse_output_frontend" % self.prefix)
-        self.assertNotIn("compaction", config)
+        self.assertEqual(config["compaction"]["context_tokens"], 1048576)
+        self.assertEqual(config["compaction"]["reserve_tokens"], 524288)
+        self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
 
     def test_muse_requires_its_vision_aot(self):
         spec = spec_for("muse-glimmer-1.5-30b")
@@ -302,7 +308,7 @@ class CapabilityTests(unittest.TestCase):
             "history_memory": False, "compaction": True, "reasoning_control": False, "vision": False})
         self.assertEqual(capabilities("muse-glimmer-1.5-30b"), {
             "client_tools": True, "mcp_orchestration": True,
-            "history_memory": False, "compaction": False,
+            "history_memory": False, "compaction": True,
             "reasoning_control": False, "vision": True})
         self.assertEqual(capabilities("qwen3.8-27b"), {
             "client_tools": True, "mcp_orchestration": True,

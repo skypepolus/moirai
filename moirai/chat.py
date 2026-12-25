@@ -40,6 +40,7 @@ HELP = """Commands:
   /list [N]         the newest conversations
   /new              leave this conversation and start another
   /resume ID        go on with a conversation and restore its remembered workspace
+  /compact          summarize older messages and replace the active model context
   /history [N]      the last N messages of this conversation (default 10)
   /model [ID]       show the models, or switch this conversation to ID
   /title TEXT       set the conversation's title (empty TEXT clears it)
@@ -714,6 +715,15 @@ class Chat:
                 self.say("new conversation")
             elif word == "/resume":
                 self.resume(rest) if rest else self.say("/resume ID", style="warn")
+            elif word == "/compact":
+                if self.session == "new":
+                    self.say("send a message first: a conversation has to exist before it can be compacted",
+                             style="warn")
+                else:
+                    self.say("compacting conversation...")
+                    status = self.client.compact(self.session)
+                    self.say("conversation compacted" if status == "compacted"
+                             else "nothing to compact: recent messages are already retained")
             elif word == "/history":
                 if self.session == "new":
                     self.say("nothing yet")

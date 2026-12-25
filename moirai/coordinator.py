@@ -935,19 +935,20 @@ class Coordinator:
         except (OSError, ValueError) as exc:
             print("moirai: could not save the compacted session engine: %s" % exc, file=sys.stderr)
 
-    def _checkpoint_after_turn(self, model, config):
+    def _checkpoint_after_turn(self, model, config, force=False):
         """Closes a completed live session at its post-turn threshold and saves a rolling resume summary."""
-        if config is None or not config.get("post_turn_fraction"):
+        if config is None or (not force and not config.get("post_turn_fraction")):
             return "not_needed"
         session = self._session
-        if session is None or session.suspended or session.turns == 0 or self._conversation is None:
+        if session is None or self._conversation is None or (
+                not force and (session.suspended or session.turns == 0)):
             return "not_needed"
         from . import compaction
 
         used, limit = _session_usage(self.session_root, session.id)
-        if used is None or not compaction.post_turn_needed(config, used, limit):
+        if not force and (used is None or not compaction.post_turn_needed(config, used, limit)):
             return "not_needed"
-        if (session.awaiting_results and not session.repaired
+        if (not force and session.awaiting_results and not session.repaired
                 and config.get("summary_in_session")
                 and self._style(model) == "qwen3_5"
                 and compaction.pending_tool_room(config, used, limit)):
@@ -961,8 +962,10 @@ class Coordinator:
         try:
             summary = self._compact(
                 model, old, config, state["summary"] if state else None, limit,
-                not session.awaiting_results and not session.repaired)
+                not session.suspended and not session.awaiting_results and not session.repaired)
         except (OSError, OwnershipError, ValueError, RuntimeError) as exc:
+            if force:
+                raise EngineError("context compaction failed: %s" % exc) from exc
             print("moirai: post-turn context checkpoint failed; original session retained: %s" % exc,
                   file=sys.stderr)
             return "context checkpoint failed; the live conversation remains usable: %s" % exc
@@ -985,6 +988,20 @@ class Coordinator:
         self._note_progress("done")
         self._compaction = {}
         return "saved"
+
+    def compact(self, session_id):
+        """Forces a rolling summary checkpoint for one active managed conversation."""
+        with self.admission():
+            if self._session is None or self._conversation.id != session_id.upper():
+                raise OwnershipError("session is not active in this gateway")
+            model = self._session.model
+            config = self.models[model].get("compaction")
+            if config is None:
+                raise EngineError("model %s does not support conversation compaction" % model)
+            self._stop_idle_watch()
+            result = self._checkpoint_after_turn(model, config, force=True)
+            self._publish_context_usage(model)
+            return result == "saved"
 
     def _publish_context_usage(self, model):
         """Publishes the active managed session's real token usage to the live event stream."""

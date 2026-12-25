@@ -3538,24 +3538,39 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
                                     1, emit, ctx, NULL, end, err, errlen);
 }
 
-int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
-                            ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
-                            char* err, size_t errlen) {
+static int checkpoint_compaction_locked(
+    Coord* c, const Model* model, int force,
+    ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
+    char* err, size_t errlen) {
     (void)tools;
     (void)ntools;
-    if (!allow_compaction || !c->managed || !model->compaction ||
-        model->compaction->post_turn_fraction <= 0)
+    if (!c->managed || !model->compaction ||
+        (!force && model->compaction->post_turn_fraction <= 0)) {
+        if (force)
+            snprintf(err, errlen, "model %s does not support conversation compaction",
+                     model->name);
+        return force ? -1 : 0;
+    }
+    if (force && !c->cur) {
+        snprintf(err, errlen, "conversation is not active in this gateway");
+        return -1;
+    }
+    if (!c->cur)
         return 0;
-    pthread_mutex_lock(&c->lock);
     int result = 0;
-    if (!c->cur) goto done;
 
     uint64_t used = 0;
     unsigned limit = 0;
-    if (session_usage(c, c->cur->id, &used, &limit) != 0 ||
-        !compaction_post_turn_needed(model->compaction, used, limit))
+    if (session_usage(c, c->cur->id, &used, &limit) != 0) {
+        if (force && !model->compaction->context_tokens) {
+            snprintf(err, errlen, "cannot read the active model context");
+            return -1;
+        }
+        limit = 0;
+    }
+    if (!force && !compaction_post_turn_needed(model->compaction, used, limit))
         goto done;
-    if (c->cur->awaiting_results && !c->cur->repaired &&
+    if (!force && c->cur->awaiting_results && !c->cur->repaired &&
         model->compaction->summary_in_session &&
         model->template_style && !strcmp(model->template_style, "qwen3_5") &&
         compaction_pending_room(model->compaction, used, limit, 0))
@@ -3627,7 +3642,47 @@ int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
     }
     free(messages);
 done:
+    return result;
+}
+
+static void release_coord_lock(Coord* c) {
     pthread_mutex_unlock(&c->lock);
+    c->active = 0;
+    ipc_generation_finished();
+    pthread_mutex_lock(&c->admission);
+    pthread_cond_signal(&c->admission_cond);
+    pthread_mutex_unlock(&c->admission);
+}
+
+int coord_post_turn_compact(Coord* c, const Model* model, int allow_compaction,
+                            ClientTool* tools, size_t ntools, CoordEmit emit, void* ctx,
+                            char* err, size_t errlen) {
+    if (!allow_compaction)
+        return 0;
+    pthread_mutex_lock(&c->lock);
+    int result = checkpoint_compaction_locked(
+        c, model, 0, tools, ntools, emit, ctx, err, errlen);
+    pthread_mutex_unlock(&c->lock);
+    return result;
+}
+
+int coord_force_compact(
+    Coord* c, const char* session_id,
+    CoordEmit emit, void* ctx, char* err, size_t errlen) {
+    if (coord_admit(c, err, errlen))
+        return -2;
+    c->active = 1;
+    ipc_generation_started();
+    int result = -1;
+    if (!c->managed || !c->cur ||
+        !session_id || strcmp(session_id, c->managed_id)) {
+        snprintf(err, errlen, "conversation is not active in this gateway");
+        result = -2;
+    } else {
+        result = checkpoint_compaction_locked(
+            c, c->cur->model, 1, NULL, 0, emit, ctx, err, errlen);
+    }
+    release_coord_lock(c);
     return result;
 }
 

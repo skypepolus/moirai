@@ -199,6 +199,21 @@ class RegistryParityTests(unittest.TestCase):
         self.assertEqual(model["compaction"]["reserve_tokens"], 262144)
         self.assertEqual(model["compaction"]["post_turn_fraction"], 0.5)
 
+    def test_muse_compaction_matches_at_half_of_its_1m_context(self):
+        populate(self.prefix, {"muse-glimmer-1.5-30b-q4_k"})
+        tokenizer = os.path.join(
+            self.prefix, "models", "muse-glimmer-1.5-30b", "tokenizer.json")
+        os.makedirs(os.path.dirname(tokenizer), exist_ok=True)
+        open(tokenizer, "w").close()
+        py, c = python_output("--discover", "--prefix", self.prefix), \
+            c_output("--discover", "--prefix", self.prefix)
+        self.assertEqual(json.loads(c[1]), json.loads(py[1]))
+        compaction = json.loads(py[1])["models"][
+            "muse-glimmer-1.5-30b-q4_k"]["compaction"]
+        self.assertEqual(compaction["context_tokens"], 1048576)
+        self.assertEqual(compaction["reserve_tokens"], 524288)
+        self.assertEqual(compaction["post_turn_fraction"], 0.5)
+
     def test_a_qwen_precision_without_tools_in_either_place_is_missing_them(self):
         populate(self.prefix, {"qwen3.8-27b-q4_k_m"})
         family = os.path.join(self.prefix, "bin", "qwen3.8-27b", "q4_k_m")
