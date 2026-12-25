@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added (C chat: non-blocking turns and read-only `/web` UI)
+
+- The C `moirai-chat` now drives a turn as a state machine over the
+  non-blocking `chatframe` step functions, multiplexed with stdin and a new
+  web server in one `poll()` loop. `/web [PORT]` (default 28888, loopback
+  only) prints the URL and a single-use OTP that expires after 10 minutes
+  and serves a read-only page mirroring the shared conversation: history,
+  state, transcript, and live events over server-sent events. Sending
+  messages and approving tools remain terminal-only; `/web off` stops it.
+
 ### Added (stop after client tool calls)
 
 - Dashboard-started Qwen gateways can now stop the model after every completed

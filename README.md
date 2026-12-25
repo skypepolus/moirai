@@ -347,9 +347,15 @@ validated. Before an approved `run_command` executes, the client prints and flus
 stderr are then written live to the terminal; and immediately after it exits (or times out) the client prints and
 flushes `[run_command] end`, with only the final status line repeated after live output. A command that is refused or
 fails before it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`,
-`/compact`, `/history`, `/model`, `/title`, `/tools`
-and `/quit`. The Python reference also has commands such as `/events`, `/file` and `/paste` and displays wake-up
-events. The socket's permissions are its access control; neither client has HTTP mode.
+`/compact`, `/history`, `/model`, `/title`, `/tools`, `/web`
+and `/quit`. `/web [PORT]` (default 28888) starts a read-only web UI on
+`127.0.0.1` only, printing its URL and a single-use OTP that expires after
+10 minutes; `/web off` stops it. The page mirrors the terminal's shared
+conversation (history, state, and a live transcript over server-sent events),
+but sending messages and approving tools stay on the terminal. The Python
+reference also has commands such as `/events`, `/file` and `/paste` and
+displays wake-up events. The socket's permissions are its access control; the
+Python client has no HTTP mode.
 `tests/test_chat_c.py` and `tests/test_chat_client.py` exercise the respective clients against both gateways.
 
 **A reply that stops in the middle.** An engine ends a reply at its generation ceiling: 8,192 generated tokens, unless
