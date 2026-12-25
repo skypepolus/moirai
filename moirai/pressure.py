@@ -13,7 +13,7 @@ def validate_config(config):
     if not isinstance(config, dict) or set(config) - {
             "min_tool_seconds", "estimated_tool_seconds",
             "warn_free_percent", "critical_free_percent", "client_tool_idle_seconds",
-            "client_tool_stop_on_call"}:
+            "client_tool_stop_on_call", "client_tool_stop_on_every_turn"}:
         raise ValueError("pressure_suspend must contain supported fields")
     minimum = config.get("min_tool_seconds", MIN_TOOL_SECONDS)
     estimated = config.get("estimated_tool_seconds", minimum)
@@ -23,6 +23,9 @@ def validate_config(config):
     stop_on_call = config.get("client_tool_stop_on_call", False)
     if type(stop_on_call) is not bool:
         raise ValueError("client_tool_stop_on_call must be true or false")
+    stop_on_every_turn = config.get("client_tool_stop_on_every_turn", False)
+    if type(stop_on_every_turn) is not bool:
+        raise ValueError("client_tool_stop_on_every_turn must be true or false")
     if type(idle) not in (int, float) or idle <= 0:
         raise ValueError("client_tool_idle_seconds must be positive")
     if type(minimum) not in (int, float) or minimum <= 0:

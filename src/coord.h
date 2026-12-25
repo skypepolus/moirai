@@ -35,6 +35,7 @@ typedef struct {
     double pressure_estimated_seconds;
     double idle_seconds; /* "client_tool_idle_seconds" of pressure_suspend; 0 when not configured */
     int stop_on_tool_call; /* "client_tool_stop_on_call" of pressure_suspend */
+    int stop_on_every_turn; /* "client_tool_stop_on_every_turn" of pressure_suspend */
     char* pressure_json;
     size_t pressure_json_n;
     char* history_json;
@@ -209,8 +210,12 @@ int coord_publish_context_usage(Coord* c, const Model* model);
  * again, in the same engine session). Checked again every model->idle_seconds while there is no pressure. */
 void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(void));
 /* Stops the active model after its client tool-call reply has been sent. 0 means off/already stopped/success. */
-int coord_stop_after_tool_call(Coord* c, const Model* model, const char* session_id,
-                               char* err, size_t errlen);
+/* Stops a managed conversation's engine after a completed reply: after every
+ * reply when the model stops on every turn, or after a client tool-call reply
+ * when it stops on tool calls. Returns 0 when stopped or nothing to do, -1
+ * when a tool-call stop was wanted but the reply was not waiting for results. */
+int coord_stop_after_reply(Coord* c, const Model* model, const char* session_id,
+                           int has_tool_call, char* err, size_t errlen);
 /* Runs due idle-suspension work from the gateway's single-process event loop. */
 void coord_idle_tick(Coord* c);
 

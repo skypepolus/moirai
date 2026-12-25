@@ -1463,6 +1463,14 @@ class Coordinator:
                 warning = self._watch_for_results(session)
                 if warning:
                     yield ("warning", warning)
+                else:
+                    warning = self._stop_after_every_turn(session)
+                    if warning:
+                        yield ("warning", warning)
+            elif managed:
+                warning = self._stop_after_every_turn(session)
+                if warning:
+                    yield ("warning", warning)
 
     def _reject_client_turn(self, conversation, session):
         failed_session = session.id
@@ -1536,6 +1544,20 @@ class Coordinator:
                     return
             except EngineError:
                 continue    # a request is running, or the gateway is closing (the wait then ends)
+
+    def _stop_after_every_turn(self, session):
+        """Stops a managed engine after a completed turn, tool calls or not, when configured.
+
+        Returns a warning to show the client when the stop did not shut the engine down cleanly."""
+        config = self.models[session.model].get("pressure_suspend") or {}
+        if not config.get("client_tool_stop_on_every_turn") or session.suspended:
+            return None
+        self._stop_idle_watch()
+        if session.suspend():
+            self._publish_suspended("turn complete; automatic stop is enabled")
+            return None
+        self._drop()
+        return "the model could not be stopped after its turn; the next request will resume it by replay"
 
     def _publish_suspended(self, reason):
         if self.events is not None:

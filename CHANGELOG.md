@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added (stop a model upon every turn)
+
+- A new `pressure_suspend.client_tool_stop_on_every_turn` policy stops a managed
+  conversation's Qwen engine after every completed turn, tool calls or not,
+  resuming from its checkpoint on the next message. The ananke dashboard
+  exposes it as **Stop a model upon every turn** (terminal `Y`,
+  `stop-on-every-turn NAME on|off`); both Python and C gateways implement it.
+
 ### Added (C chat: non-blocking turns and read-only `/web` UI)
 
 - The C `moirai-chat` now drives a turn as a state machine over the

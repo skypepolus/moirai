@@ -1124,6 +1124,41 @@ class ClientToolTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_stop_on_every_turn_suspends_after_plain_replies_and_resumes(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "MOIRAI_LIFECYCLE_QWEN_STOP_ON_EVERY_TURN": "1"})
+                try:
+                    first = fixture.run({"model": "qwen", "moirai_session_id": "new",
+                                         "messages": [{"role": "user", "content": "hello"}]})
+                    self.assertEqual(first["status"], 200, first)
+                    session = first["body"]["moirai_session_id"]
+                    self.assertTrue(self.suspended(fixture), "the engine was not stopped after a plain reply")
+                    self.assertEqual(fixture.state(), [])
+                    second = fixture.run({"model": "qwen", "moirai_session_id": session,
+                                          "messages": [{"role": "user", "content": "again"}]})
+                    self.assertEqual(second["status"], 200, second)
+                    self.assertTrue(self.suspended(fixture),
+                                    "the engine was not stopped after the second plain reply")
+                    self.assertEqual(fixture.state(), [])
+                finally:
+                    fixture.close()
+
+    def test_stop_on_every_turn_streams_the_reply_before_suspending(self):
+        for implementation in self.MANAGED:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, {
+                    "MOIRAI_LIFECYCLE_QWEN_STOP_ON_EVERY_TURN": "1"})
+                try:
+                    reply = fixture.run({"model": "qwen", "moirai_session_id": "new", "stream": True,
+                                         "messages": [{"role": "user", "content": "hello"}]})
+                    self.assertEqual(reply["status"], 200, reply)
+                    self.assertTrue(self.suspended(fixture), "the engine was not stopped")
+                    self.assertEqual(fixture.state(), [])
+                finally:
+                    fixture.close()
+
     def test_the_session_status_tells_the_memory_of_the_gateways_machine(self):
         for implementation in self.MANAGED:
             with self.subTest(implementation=implementation):

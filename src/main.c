@@ -333,6 +333,9 @@ static int load_config(const char* path) {
             const JVal* stop = json_get(pressure, "client_tool_stop_on_call");
             if (stop && stop->type != J_BOOL) return -1;
             out->stop_on_tool_call = stop && stop->boolean;
+            const JVal* every = json_get(pressure, "client_tool_stop_on_every_turn");
+            if (every && every->type != J_BOOL) return -1;
+            out->stop_on_every_turn = every && every->boolean;
         }
         const JVal* history = json_get(m, "history_memory");
         if (history) {
@@ -669,11 +672,14 @@ invalid_progress:
     buf_free(&d);
 }
 
-static void stop_after_tool_call_reply(Coord* coord, const Model* model, const char* session_id, Reply* reply) {
+static void stop_after_reply(Coord* coord, const Model* model, const char* session_id,
+                             int has_tool_call, Reply* reply) {
     char error[256] = "";
-    if (coord_stop_after_tool_call(coord, model, session_id, error, sizeof error) == 0) return;
+    if (coord_stop_after_reply(coord, model, session_id, has_tool_call, error, sizeof error) == 0)
+        return;
     Buf warning = {0};
-    buf_puts(&warning, "the model could not be stopped after its tool call: ");
+    buf_puts(&warning, "the model could not be stopped after its ");
+    buf_puts(&warning, has_tool_call ? "tool call: " : "turn: ");
     buf_puts(&warning, error[0] ? error : "unknown shutdown error");
     on_piece(reply, 2, warning.p, warning.n);
     buf_free(&warning);
@@ -2621,8 +2627,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
             sse_chunk(&r, delta.p, NULL);
             buf_free(&delta);
         }
-        if (rc == 0 && has_tool_call && (r.client || granite_call))
-            stop_after_tool_call_reply(&coord, model, managed, &r);
+        if (rc == 0)
+            stop_after_reply(&coord, model, managed, has_tool_call, &r);
         if (rc == 0)
             sse_chunk(&r, "{}", has_tool_call ? "\"tool_calls\""
                                                : end == 0x17 ? "\"length\"" : "\"stop\"");
@@ -2655,8 +2661,7 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     } else if (end == 0x18) {
         respond_session_error(c, 502, "Bad Gateway", "the backend failed while generating", managed);
     } else {
-        if (has_tool_call && (r.client || granite_call))
-            stop_after_tool_call_reply(&coord, model, managed, &r);
+        stop_after_reply(&coord, model, managed, has_tool_call, &r);
         Buf b = {0};
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":", r.id,
                    (long)time(NULL));

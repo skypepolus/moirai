@@ -1227,8 +1227,10 @@ session instead. While suspended, `ready` reports `"status": "suspended"` (the p
 event stream carries a `suspended` event, and the chat client says so. A request that arrives while the engine is being
 stopped gets HTTP 429 (the chat client waits and sends it again). Releasing a suspended conversation needs no engine.
 Python and C gateways both do this; the setting is not used by other kinds of requests. The ananke dashboard exposes
-the immediate policy as **Stop a model upon every tool call** and the idle policy as **Stop an idle model under memory
-pressure**; both are off by default. `Z` and `idle-suspend`/`stop-on-tool-call` are the terminal and command-line forms.
+the immediate policy as **Stop a model upon every tool call**, the idle policy as **Stop an idle model under memory
+pressure**, and **Stop a model upon every turn** (`pressure_suspend.client_tool_stop_on_every_turn`: stop after every
+completed managed turn, tool calls or not, and resume on the next message); all are off by default. `Z`, `Y` and
+`idle-suspend`/`stop-on-tool-call`/`stop-on-every-turn` are the terminal and command-line forms.
 It writes the selected settings into the configuration it makes at each start. A gateway
 started by hand, without the dashboard, has it only where its configuration says so.
 

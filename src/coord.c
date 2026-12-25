@@ -4067,9 +4067,9 @@ void coord_watch_results(Coord* c, const Model* model, int (*under_pressure)(voi
     __atomic_add_fetch(&c->idle_epoch, 1, __ATOMIC_SEQ_CST);
 }
 
-int coord_stop_after_tool_call(Coord* c, const Model* model, const char* session_id,
-                               char* err, size_t errlen) {
-    if (!model->stop_on_tool_call) return 0;
+int coord_stop_after_reply(Coord* c, const Model* model, const char* session_id,
+                           int has_tool_call, char* err, size_t errlen) {
+    if (!model->stop_on_tool_call && !model->stop_on_every_turn) return 0;
     if (pthread_mutex_trylock(&c->lock) != 0) {
         snprintf(err, errlen, "the gateway became busy before it could stop the model");
         return -1;
@@ -4079,7 +4079,13 @@ int coord_stop_after_tool_call(Coord* c, const Model* model, const char* session
         rc = 0;
     } else if (!c->cur && c->suspended.engine[0]) {
         rc = 0;
-    } else if (!c->cur || !c->cur->awaiting_results) {
+    } else if (model->stop_on_every_turn && c->cur) {
+        stop_idle_watch(c);
+        suspend_current(c, "turn complete; automatic stop is enabled");
+    } else if (model->stop_on_every_turn) {
+        rc = 0; /* nothing live to stop */
+    } else if (!c->cur || !has_tool_call || !c->cur->awaiting_results) {
+        /* A tool-call stop was wanted, but this reply is not waiting for results. */
         snprintf(err, errlen, "the conversation is not waiting for tool results");
         rc = -1;
     } else {
