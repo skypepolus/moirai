@@ -77,6 +77,12 @@ static const ModelSpec MODELS[] = {
            0),
     FAMILY("granite-4.2-8b", "granite-4.2/8b", "granite", "granite-4.2/8b", "granite_backend",
            "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
+    {"granite-4.2-8b-transmla", "granite-4.2/8b-transmla",
+     "granite_session_create", "granite_input_frontend",
+     "granite_output_frontend", "granite_shutdown",
+     "granite-4.2/8b-transmla", "granite_backend",
+     "qwen_weights_aot.bin", "granite_kernels.metallib",
+     FP16, 0, 0, "granite-4.2/8b-transmla", "granite-4.2-8b", 0},
     FAMILY("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
            "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
     {"granite-4.2-30b-512k", "granite-4.2/30b-512k", "granite_session_create",
@@ -84,6 +90,11 @@ static const ModelSpec MODELS[] = {
      "granite-4.2/30b-512k", "granite_backend", "qwen_weights_aot.bin",
      "granite_kernels.metallib", Q4_K_M, 0, 0, "granite-4.2/30b",
      "granite-4.2-30b", 524288},
+    {"granite-4.2-30b-512k-kivi8-g128", "granite-4.2/30b-512k-kivi8-g128",
+     "granite_session_create", "granite_input_frontend", "granite_output_frontend",
+     "granite_shutdown", "granite-4.2/30b-512k-kivi8-g128", "granite_backend",
+     "qwen_weights_aot.bin", "granite_kernels.metallib", Q4_K_M, 0, 0,
+     "granite-4.2/30b", "granite-4.2-30b", 524288},
     FAMILY("mamba-codestral-7b", "mamba-codestral-7b", "codestral", "mamba-codestral-7b",
            "codestral_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
            0),
@@ -255,10 +266,13 @@ static int collect(const char* prefix, Entry** out) {
     return count;
 }
 
-/* The C gateway's own feature set, which is narrower than the Python gateway's. */
-static const char* features(const char* template_id) {
+/* A concise installed-model feature summary. */
+static const char* features(const ModelSpec* spec) {
+    const char* template_id = spec->template_id;
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
+    if (spec->compaction_context)
+        return "client_tools,mcp_orchestration,history_memory,compaction";
     if (!strncmp(template_id, "muse-", 5))
         return "client_tools,mcp_orchestration,compaction";
     return "chat";
@@ -296,7 +310,7 @@ int registry_list(const char* prefix) {
                                          k ? ", " : "", e->missing[k]);
             if (e->nmissing > 3) snprintf(state + used, sizeof state - used, " ...");
         }
-        printf("%-*s  %-9s  %s  [%s]\n", width, e->id, e->label, state, features(e->spec->template_id));
+        printf("%-*s  %-9s  %s  [%s]\n", width, e->id, e->label, state, features(e->spec));
     }
     char* real = expand(prefix);
     fprintf(stderr, "%d of %d models installed under %s\n", installed, count, real);

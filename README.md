@@ -293,6 +293,8 @@ the next chunk written, so while the model is silent its reply runs on (the gate
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
 wins, and `enable_thinking: false` disables thinking. Managed Muse conversations start a rolling compaction
 checkpoint at 524,288 tokens, half of Muse's 1,048,576-token context; `/compact` can force the same checkpoint earlier.
+Granite 4.2 30B KIVI-8 uses the same managed flow; `/compact` can force its
+rolling checkpoint before the automatic 262,144-token boundary.
 Qwen3.8 and Muse Glimmer may return at most eight client-owned
 calls in one reply (four for gateway-owned MCP calls), within a 16 KiB aggregate call-body limit. Muse uses its native
 ATEM `<atem:function_calls>` messages and named `assistant to=TOOL` / `tool TOOL` recipients; the gateway validates
@@ -1342,13 +1344,16 @@ configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_voc
 `{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
 "post_turn_fraction": 0.5, "retrieval": {"mode": "lexical", "limit": 2, "per_turn": true},
 "tokenizer": ..., "aot_vocabulary": ...}`.
-Granite 4.2 30B Extended and Qwen3.8-27B YaRN 512K use the same settings with
+Both Granite 4.2 30B Extended profiles and Qwen3.8-27B YaRN 512K use the same settings with
 an explicit `context_tokens: 524288` and `reserve_tokens: 262144`.
-So a long native managed conversation checkpoints at half of its compiled
-context and resumes from a persisted summary. Each extended profile has a
-524,288-token managed context and a 262,144-token checkpoint threshold. Granite
-caps its active K/V allocation below the hard limit; Qwen's hybrid engine can
-retain the full 32 GiB 512K K/V mapping.
+At 262,144 tokens Moirai requests a summary from the live managed session
+at the next safe boundary and persists it for resume. Qwen's hybrid engine
+can retain the full 32 GiB 512K K/V mapping. `granite-4.2-30b-512k-q4_k_m`
+caps its active FP16 K/V at 278,528 tokens; `granite-4.2-30b-512k-kivi8-g128-q4_k_m`
+supports 524,288 active tokens with the same 50% compaction threshold.
+The Granite profiles have separate backends and session IDs but share the same 30B weights,
+vocabulary, tokenizer and chat format. Granite's opt-in prefill checkpoint
+is a standalone backend operation, not a change to gateway idle suspension.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

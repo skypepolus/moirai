@@ -218,6 +218,28 @@ class CompactionParityTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_kivi_chat_compact_command_forces_compaction_on_both_gateways(self):
+        for implementation in ("python", "c"):
+            with self.subTest(gateway=implementation):
+                trail = Path(self.directory.name) / ("chat-kivi-%s" % implementation)
+                fixture = self.fixture(
+                    implementation, trail,
+                    compaction_template="granite-4.2-30b-512k-kivi8-g128")
+                try:
+                    env = dict(
+                        fixture.env, MOIRAI_PATH=str(fixture.root / "chat-kivi"))
+                    done = subprocess.run(
+                        [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                         "--model", "granite"],
+                        input="alpha\nbeta\n/compact\n/quit\n",
+                        capture_output=True, text=True, cwd=ROOT, timeout=120,
+                        env=dict(os.environ, **env))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("conversation compacted", done.stdout)
+                    self.assertNotIn("nothing to compact", done.stdout)
+                finally:
+                    fixture.close()
+
     def conversation(self, implementation, turns, compaction=None, template=None, **env):
         """Replies, the engine's prompts and the canonical messages of a managed conversation."""
         trail = Path(self.directory.name) / ("trail-%s-%d" % (implementation, len(list(Path(self.directory.name).iterdir()))))
@@ -303,22 +325,24 @@ class CompactionParityTests(unittest.TestCase):
         settings = {"context_tokens": 1024, "reserve_tokens": 128,
                     "recent_messages": 2, "post_turn_fraction": 0.5,
                     "summary_in_session": True}
-        results = [
-            self.conversation(
-                implementation, ["alpha " * 40, "beta " * 45, "needle again"],
-                settings, template="granite-4.2-30b-512k",
-                FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
-                FAKE_MOIRAE_SHORT_REPLY="1")
-            for implementation in ("python", "c")
-        ]
-        self.assertEqual(results[1], results[0])
-        replies, prompts, _canonical = results[1]
-        self.assertTrue(any(
-            "Summarize this whole conversation so far" in prompt
-            for prompt in prompts))
-        self.assertTrue(any(
-            WARNING in reply["body"]["choices"][0]["message"]["content"]
-            for reply in replies[1:]))
+        for template in ("granite-4.2-30b-512k", "granite-4.2-30b-512k-kivi8-g128"):
+            with self.subTest(template=template):
+                results = [
+                    self.conversation(
+                        implementation, ["alpha " * 40, "beta " * 45, "needle again"],
+                        settings, template=template,
+                        FAKE_MOIRAE_TRACK_USAGE="1", FAKE_MOIRAE_CONTEXT_LIMIT="1024",
+                        FAKE_MOIRAE_SHORT_REPLY="1")
+                    for implementation in ("python", "c")
+                ]
+                self.assertEqual(results[1], results[0])
+                replies, prompts, _canonical = results[1]
+                self.assertTrue(any(
+                    "Summarize this whole conversation so far" in prompt
+                    for prompt in prompts))
+                self.assertTrue(any(
+                    WARNING in reply["body"]["choices"][0]["message"]["content"]
+                    for reply in replies[1:]))
 
     def test_muse_compacts_at_half_context_in_both_gateways(self):
         settings = {"context_tokens": 8192, "reserve_tokens": 2048,

@@ -79,6 +79,8 @@ CASES = {
         "<|im_start|>assistant\n<think>\n",
 }
 
+CASES["granite-4.2-30b-512k-kivi8-g128"] = CASES["granite-4.2-30b-512k"]
+
 MODEL_DIRECTORIES = {
     "qwen3.8-27b": "qwen3.8-27b",
     "qwen3.5-27b": "qwen3.5-27b",
@@ -96,6 +98,7 @@ MODEL_DIRECTORIES = {
     "granite-4.2-8b": "granite-4.2-8b",
     "granite-4.2-30b": "granite-4.2-30b",
     "granite-4.2-30b-512k": "granite-4.2-30b",
+    "granite-4.2-30b-512k-kivi8-g128": "granite-4.2-30b",
 }
 
 

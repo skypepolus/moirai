@@ -70,6 +70,15 @@ class RegistryParityTests(unittest.TestCase):
         self.assertEqual(json.loads(c[1]), json.loads(py[1]))
         self.assertEqual(list(json.loads(c[1])["models"]), list(json.loads(py[1])["models"]))
 
+    def test_kivi_list_advertises_explicit_compaction(self):
+        populate(self.prefix, {"granite-4.2-30b-512k-kivi8-g128-q4_k_m"})
+        code, stdout, stderr = c_output("--list-models", "--prefix", self.prefix)
+        self.assertEqual(code, 0, stderr)
+        row = next(line for line in stdout.splitlines()
+                   if line.startswith("granite-4.2-30b-512k-kivi8-g128-q4_k_m "))
+        self.assertIn("history_memory", row)
+        self.assertIn("compaction", row)
+
     def install_minilm(self, skip=None):
         for name in ("bin/minilm/minilm", "bin/minilm/minilm.metallib", "weights/all-MiniLM-L6-v2.aot",
                      "models/all-MiniLM-L6-v2/tokenizer.json"):
@@ -170,7 +179,8 @@ class RegistryParityTests(unittest.TestCase):
                     self.assertEqual(path, os.path.join(family, expected, name) if expected else os.path.join(family, name))
 
     def test_extended_granite_compaction_matches_in_both_registries(self):
-        populate(self.prefix, {"granite-4.2-30b-512k-q4_k_m"})
+        populate(self.prefix, {"granite-4.2-30b-512k-q4_k_m",
+                               "granite-4.2-30b-512k-kivi8-g128-q4_k_m"})
         tokenizer = os.path.join(
             self.prefix, "models", "granite-4.2-30b", "tokenizer.json")
         os.makedirs(os.path.dirname(tokenizer), exist_ok=True)
@@ -178,8 +188,10 @@ class RegistryParityTests(unittest.TestCase):
         py, c = python_output("--discover", "--prefix", self.prefix), \
             c_output("--discover", "--prefix", self.prefix)
         self.assertEqual(json.loads(c[1]), json.loads(py[1]))
-        compaction = json.loads(py[1])["models"][
-            "granite-4.2-30b-512k-q4_k_m"]["compaction"]
+        models = json.loads(py[1])["models"]
+        compaction = models["granite-4.2-30b-512k-q4_k_m"]["compaction"]
+        self.assertEqual(models["granite-4.2-30b-512k-kivi8-g128-q4_k_m"]["compaction"],
+                         compaction)
         self.assertEqual(compaction["context_tokens"], 524288)
         self.assertEqual(compaction["reserve_tokens"], 262144)
         self.assertEqual(compaction["post_turn_fraction"], 0.5)
