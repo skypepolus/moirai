@@ -1,0 +1,4 @@
+{"fact": "cat", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 5.1, "error": null, "reply": " My feline companion is named Quillon.", "recalled": false}
+{"fact": "door", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 5.3, "error": null, "reply": " The digits that unlock the machine room are 13.", "recalled": false}
+{"fact": "codename", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 5.6, "error": null, "reply": " The effort is being labeled as \"Moirai\" internally.", "recalled": false}
+{"fact": "billing", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 20.2, "error": "502 replayed conversation or reply exceeded the engine limit", "reply": "", "recalled": false}

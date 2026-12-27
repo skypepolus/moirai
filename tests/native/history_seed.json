@@ -1,0 +1,164 @@
+{
+ "gateway": {},
+ "steps": [
+  {
+   "note": "a new conversation starts from a history",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "conversation": "new",
+    "thinking": false,
+    "history": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "hello"
+     }
+    ],
+    "input": {
+     "role": "user",
+     "content": "again"
+    }
+   },
+   "save": {
+    "cid": "0.conversation"
+   },
+   "expect": [
+    {
+     "event": "started",
+     "conversation": "~[0-9A-F]{16}"
+    },
+    {
+     "event": "text",
+     "text": "~.*Be brief\\..*hi.*hello.*again.*"
+    },
+    {
+     "event": "end",
+     "finish": "stop",
+     "messages": 5
+    }
+   ]
+  },
+  {
+   "note": "the record",
+   "send": {
+    "v": 1,
+    "op": "conversation.get",
+    "id": "${cid}"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "hi"
+      },
+      {
+       "role": "assistant",
+       "content": "hello"
+      },
+      {
+       "role": "user",
+       "content": "again"
+      },
+      {
+       "role": "assistant"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "note": "a model that cannot render a history",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "fake",
+    "conversation": "new",
+    "history": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "unsupported"
+     }
+    }
+   ]
+  },
+  {
+   "note": "history is not for an existing conversation",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "conversation": "${cid}",
+    "history": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  },
+  {
+   "note": "history is an array",
+   "send": {
+    "v": 1,
+    "op": "turn",
+    "model": "qwen",
+    "history": "no",
+    "input": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "expect": [
+    {
+     "event": "error",
+     "error": {
+      "code": "invalid_request"
+     }
+    }
+   ]
+  }
+ ]
+}

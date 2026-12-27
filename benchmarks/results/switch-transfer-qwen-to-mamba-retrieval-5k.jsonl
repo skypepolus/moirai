@@ -1,0 +1,6 @@
+{"fact": "cat", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 3.0, "error": null, "reply": " Biscuit", "recalled": true}
+{"fact": "door", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 2.3, "error": null, "reply": " The digits that unlock the machine room are 7391.", "recalled": true}
+{"fact": "codename", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 2.3, "error": null, "reply": " The effort is being labeled as \"Marlin: Memory Management and Compaction Improvements.\"", "recalled": true}
+{"fact": "billing", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 2.2, "error": null, "reply": " You are not allowed to touch the billing module.", "recalled": true}
+{"fact": "port", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 2.4, "error": null, "reply": " The datastore is listening on port 5433.", "recalled": true}
+{"fact": "deadline", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 13.0, "error": null, "reply": "\n[Memory warning: conversation context compacted; canonical history remains unchanged]\n The release deadline is the 14th of March.", "recalled": false}

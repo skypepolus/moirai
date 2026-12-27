@@ -1,0 +1,9 @@
+{"case": "read_secret", "attempt": 0, "model": "rwkv7", "answer": "The secret word is MARIGOLD.", "tool_calls": ["Read"], "checks": {"answer": true, "tools": true}, "passed": true, "exit_code": 0, "seconds": 41.3}
+{"case": "read_secret", "attempt": 1, "model": "rwkv7", "answer": "The secret word is MARIGOLD.", "tool_calls": ["Read"], "checks": {"answer": true, "tools": true}, "passed": true, "exit_code": 0, "seconds": 41.4}
+{"case": "read_secret", "attempt": 2, "model": "rwkv7", "answer": "The secret word is MARIGOLD.", "tool_calls": ["Read"], "checks": {"answer": true, "tools": true}, "passed": true, "exit_code": 0, "seconds": 41.5}
+{"case": "read_number", "attempt": 0, "model": "rwkv7", "answer": "The listen_port value is 4711.", "tool_calls": ["Read"], "checks": {"answer": true, "tools": true}, "passed": true, "exit_code": 0, "seconds": 41.5}
+{"case": "read_number", "attempt": 1, "model": "rwkv7", "answer": "The listen_port value is 4711.", "tool_calls": ["Read"], "checks": {"answer": true, "tools": true}, "passed": true, "exit_code": 0, "seconds": 41.3}
+{"case": "read_number", "attempt": 2, "model": "rwkv7", "answer": "The listen_port value is 4711.", "tool_calls": ["Read"], "checks": {"answer": true, "tools": true}, "passed": true, "exit_code": 0, "seconds": 41.7}
+{"case": "no_tool_needed", "attempt": 0, "model": "rwkv7", "answer": "2", "tool_calls": [], "checks": {"answer": false, "tools": true}, "passed": false, "exit_code": 0, "seconds": 38.1}
+{"case": "no_tool_needed", "attempt": 1, "model": "rwkv7", "answer": "2", "tool_calls": [], "checks": {"answer": false, "tools": true}, "passed": false, "exit_code": 0, "seconds": 37.8}
+{"case": "no_tool_needed", "attempt": 2, "model": "rwkv7", "answer": "2", "tool_calls": [], "checks": {"answer": false, "tools": true}, "passed": false, "exit_code": 0, "seconds": 37.8}

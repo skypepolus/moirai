@@ -1,0 +1,137 @@
+{
+ "gateway": {},
+ "steps": [
+  {
+   "note": "hello answers whatever v says",
+   "send": {
+    "v": 99,
+    "op": "hello"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "protocol": [
+      1
+     ],
+     "gateway": {
+      "implementation": "~python|c"
+     },
+     "features": {
+      "cancel": false,
+      "history_seed": true,
+      "unmanaged_turns": true
+     },
+     "limits": {
+      "frame_bytes": 33554432,
+      "tool_result_bytes": 262144
+     }
+    }
+   ]
+  },
+  {
+   "note": "models",
+   "send": {
+    "v": 1,
+    "op": "models"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "default": "fake",
+     "models": [
+      {
+       "id": "fake",
+       "capabilities": {
+        "client_tools": false,
+        "vision": false,
+        "reasoning_control": false
+       }
+      },
+      {
+       "id": "granite",
+       "capabilities": {
+        "client_tools": true,
+        "vision": false,
+        "reasoning_control": false
+       }
+      },
+      {
+       "id": "rwkv",
+       "capabilities": {
+        "client_tools": true,
+        "vision": false,
+        "reasoning_control": false
+       }
+      },
+      {
+       "id": "qwen",
+       "capabilities": {
+        "client_tools": true,
+        "vision": true,
+        "reasoning_control": true
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "note": "ready",
+   "send": {
+    "v": 1,
+    "op": "ready"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "ready": false,
+     "status": "not_loaded"
+    }
+   ]
+  },
+  {
+   "note": "ready, unknown model",
+   "send": {
+    "v": 1,
+    "op": "ready",
+    "model": "nope"
+   },
+   "expect": [
+    {
+     "ok": false,
+     "error": {
+      "code": "not_found"
+     }
+    }
+   ]
+  },
+  {
+   "note": "metrics",
+   "send": {
+    "v": 1,
+    "op": "metrics"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "metrics": {
+      "generations_started": 0
+     }
+    }
+   ]
+  },
+  {
+   "note": "no session",
+   "send": {
+    "v": 1,
+    "op": "session.current"
+   },
+   "expect": [
+    {
+     "ok": true,
+     "session": null
+    }
+   ]
+  }
+ ]
+}

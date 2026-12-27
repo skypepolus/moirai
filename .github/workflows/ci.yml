@@ -1,0 +1,62 @@
+# Fast tier: needs no model weights. Tests that need them skip themselves.
+# The slow tier (real models) is live.yml.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CC: xcrun --sdk macosx clang
+
+jobs:
+  fast:
+    name: Build, tests and table check
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: moirai
+      # The C sources include ananke's headers from ../ananke. If ananke is private,
+      # add a CROSS_REPO_TOKEN secret with read access.
+      - uses: actions/checkout@v4
+        with:
+          repository: skypepolus/ananke
+          path: ananke
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-test.txt
+        working-directory: moirai
+      - run: make ci-fast PYTHON=python
+        working-directory: moirai
+
+  sanitize:
+    name: AddressSanitizer, UBSan and ThreadSanitizer
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: moirai
+      - uses: actions/checkout@v4
+        with:
+          repository: skypepolus/ananke
+          path: ananke
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-test.txt
+        working-directory: moirai
+      - run: make ci-sanitize PYTHON=python
+        working-directory: moirai

@@ -1,0 +1,342 @@
+"""The native protocol (NATIVE_PROTOCOL.md; moirai/native.py, src/native.c) with the fake engine: what the recorded exchanges
+(test_native_recorded.py) cannot say, because it needs two connections at once or a client that goes away, and the checks of
+the Python gateway's own socket code."""
+import json
+import os
+from pathlib import Path
+import signal
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+from moirai import native
+from tests.test_parity import GatewayFixture
+
+IMPLEMENTATIONS = tuple(os.environ.get("TEST_IMPLEMENTATIONS", "python,c").split(","))
+CALL = "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
+TOOLS = [{"name": "read_file", "description": "Read a file",
+          "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+USER = lambda text: {"role": "user", "content": text}
+
+
+def connect(path):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(30)
+    sock.connect(path)
+    return sock
+
+
+def send(sock, frame):
+    body = json.dumps(frame).encode()
+    sock.sendall(struct.pack(">I", len(body)) + body)
+
+
+def receive(sock):
+    """The next frame, or None once the gateway has closed the connection."""
+    header = b""
+    while len(header) < 4:
+        chunk = sock.recv(4 - len(header))
+        if not chunk:
+            return None
+        header += chunk
+    length, body = struct.unpack(">I", header)[0], b""
+    while len(body) < length:
+        body += sock.recv(length - len(body))
+    return json.loads(body)
+
+
+def exchange(fixture, request):
+    """Sends a request and returns every frame the gateway answers with."""
+    sock = connect(fixture.socket)
+    try:
+        send(sock, request)
+        frames = []
+        while True:
+            frame = receive(sock)
+            if frame is None:
+                return frames
+            frames.append(frame)
+    finally:
+        sock.close()
+
+
+def op(name, **fields):
+    return dict({"v": 1, "op": name}, **fields)
+
+
+def turn(**fields):
+    return op("turn", **fields)
+
+
+def kinds(frames):
+    return [frame.get("event") for frame in frames]
+
+
+def joined(frames, kind="text"):
+    return "".join(frame["text"] for frame in frames if frame.get("event") == kind)
+
+
+def error_code(frames):
+    assert len(frames) == 1, frames
+    frame = frames[0]
+    assert frame.get("event") == "error" or frame.get("ok") is False, frame
+    return frame["error"]["code"]
+
+
+class NativeTests(unittest.TestCase):
+    def each(self, scenario, env=None, **options):
+        for implementation in IMPLEMENTATIONS:
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(implementation, env or {}, native=True, **options)
+                try:
+                    scenario(fixture)
+                finally:
+                    fixture.close()
+
+    def test_a_plain_request_keeps_its_record_in_the_python_gateway(self):
+        fixture = GatewayFixture("python", {}, native=True)
+        self.addCleanup(fixture.close)
+        frames = exchange(fixture, turn(input=USER("hello")))
+        self.assertEqual(frames[-1], {"event": "end", "finish": "stop"})
+        self.assertGreater(kinds(frames).count("text"), 1, "the reply arrives as the engine writes it")
+        self.assertEqual(exchange(fixture, op("conversation.list"))[0]["conversations"][0]["messages"], 2)
+
+    def test_replay_progress_reaches_both_native_gateways(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(model="fake", input=USER("replay me")))
+            self.assertEqual(
+                [frame for frame in frames if frame.get("event") == "progress"],
+                [
+                    {"event": "progress", "kind": "replay", "phase": "replaying",
+                     "current": 2048, "total": 8192},
+                    {"event": "progress", "kind": "replay", "phase": "replaying",
+                     "current": 8192, "total": 8192},
+                ])
+        self.each(scenario, {"FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
+
+    def test_a_busy_gateway_refuses_and_a_client_that_goes_away_does_not_stop_the_reply(self):
+        def scenario(fixture):
+            sessions = fixture.root / "sessions"
+            first = connect(fixture.socket)
+            send(first, turn(input=USER("first")))
+            deadline = time.monotonic() + 15
+            while not any((directory / "waiting").exists() for directory in sessions.iterdir()):
+                self.assertLess(time.monotonic(), deadline, "the engine did not start")
+                time.sleep(0.05)
+            refused = exchange(fixture, turn(input=USER("second")))
+            self.assertEqual((error_code(refused), refused[0]["error"]["retry_after"]), ("queue_full", 1))
+            first.close()    # detaches: the gateway finishes the reply on its own
+            stop = threading.Event()
+
+            def release():    # every engine session the gateway starts from now on is let go as well
+                while not stop.is_set():
+                    for directory in sessions.iterdir():
+                        (directory / "release").touch()
+                    time.sleep(0.05)
+
+            thread = threading.Thread(target=release, daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    frames = exchange(fixture, turn(input=USER("third")))
+                    if frames[-1]["event"] == "end":
+                        break
+                    self.assertEqual(error_code(frames), "queue_full")
+                    self.assertLess(time.monotonic(), deadline, "the first reply never finished")
+                    time.sleep(0.1)
+            finally:
+                stop.set()
+                thread.join()
+            self.assertEqual(joined(frames), "echo: third")
+            self.assertEqual(exchange(fixture, op("metrics"))[0]["metrics"]["disconnects_drained"], 1)
+        self.each(scenario, {"FAKE_MOIRAE_HOLD_REPLY": "1"})
+
+    def test_killed_c_client_worker_does_not_reopen_generation_capacity(self):
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_HOLD_REPLY": "1"})
+        try:
+            first = connect(fixture.socket)
+            send(first, turn(input=USER("first")))
+            deadline = time.monotonic() + 10
+            while not list(Path(fixture.root / "sessions").glob("*/waiting")):
+                self.assertLess(time.monotonic(), deadline, "the engine did not start")
+                time.sleep(.05)
+            children = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,command="],
+                capture_output=True, text=True, check=True).stdout.splitlines()
+            worker = next(int(line.split(None, 2)[0]) for line in children
+                          if len(line.split(None, 2)) == 3 and
+                          line.split(None, 2)[1] == str(fixture.process.pid) and
+                          "er-native-client" in line)
+            os.kill(worker, signal.SIGKILL)
+            first.close()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                refused = exchange(fixture, turn(input=USER("second")))
+                if refused[-1].get("error", {}).get("code") == "queue_full":
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("the crashed worker cleared the generation reservation")
+            for directory in Path(fixture.root / "sessions").iterdir():
+                (directory / "release").touch()
+            stop = threading.Event()
+
+            def release_replies():
+                while not stop.is_set():
+                    for directory in Path(fixture.root / "sessions").iterdir():
+                        (directory / "release").touch()
+                    time.sleep(.05)
+
+            releaser = threading.Thread(target=release_replies, daemon=True)
+            releaser.start()
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    reply = exchange(fixture, turn(input=USER("third")))
+                    if reply[-1].get("event") == "end":
+                        break
+                    self.assertEqual(reply[-1].get("error", {}).get("code"), "queue_full")
+                    time.sleep(.05)
+                else:
+                    self.fail("the drained generation never released capacity")
+            finally:
+                stop.set()
+                releaser.join()
+            self.assertEqual(joined(reply), "echo: third")
+        finally:
+            fixture.close()
+
+    def test_events_follow_the_gateway_and_can_be_filtered(self):
+        def scenario(fixture):
+            everything, filtered = connect(fixture.socket), connect(fixture.socket)
+            send(everything, op("events.subscribe"))
+            send(filtered, op("events.subscribe", conversation="00000000000000bb"))
+            self.assertEqual(receive(everything), {"event": "subscribed"})
+            self.assertEqual(receive(filtered), {"event": "subscribed"})
+            ask = connect(fixture.socket)
+            send(ask, op("approval.request", conversation="00000000000000AA", tool="run_command", summary="run: make"))
+            pending = receive(ask)
+            self.assertEqual(pending["event"], "pending")
+            event = receive(everything)
+            self.assertEqual((event["event"], event["type"], event["conversation"], event["approval"]),
+                             ("gateway", "approval_request", "00000000000000AA", pending["approval"]["id"]))
+            self.assertIn("sequence", event)
+            filtered.settimeout(1.0)
+            with self.assertRaises(socket.timeout):    # an event of another conversation is not delivered
+                receive(filtered)
+            for sock in (ask, everything, filtered):
+                sock.close()
+            self.assertEqual(error_code(exchange(fixture, op("events.subscribe", conversation="x"))), "invalid_request")
+        self.each(scenario)
+
+    def test_reasoning_is_published_on_the_dashboard_event_stream(self):
+        def scenario(fixture):
+            events = connect(fixture.socket)
+            send(events, op("events.subscribe"))
+            self.assertEqual(receive(events), {"event": "subscribed"})
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", tools=TOOLS, input=USER("read it")))
+            self.assertEqual(joined(frames, "reasoning"), "Plan it.\n")
+            conversation = frames[0]["conversation"]
+            events.settimeout(5)
+            chunks = []
+            while len("".join(event["text"] for event in chunks)) < len("Plan it.\n"):
+                chunks.append(receive(events))
+            self.assertEqual("".join(event["text"] for event in chunks), "Plan it.\n")
+            for shown in chunks:
+                self.assertEqual((shown["event"], shown["type"], shown["conversation"], shown["model"]),
+                                 ("gateway", "reasoning", conversation, "qwen"))
+                self.assertLessEqual(len(shown["text"].encode("utf-8")), 2000)
+            events.close()
+        self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+
+    def test_an_approval_is_answered_by_someone_else_or_withdrawn_by_closing(self):
+        def scenario(fixture):
+            listing = lambda: exchange(fixture, op("approval.list"))[0]["approvals"]
+            ask = connect(fixture.socket)
+            send(ask, op("approval.request", conversation="00000000000000AA", tool="edit_file", summary="edit a.py",
+                         detail="--- a\n+++ b", can_suspend=True))
+            pending = receive(ask)["approval"]
+            self.assertEqual((pending["state"], pending["detail"]), ("pending", "--- a\n+++ b"))
+            self.assertEqual([entry["id"] for entry in listing()], [pending["id"]])
+            decided = exchange(fixture, op("approval.decide", id=pending["id"], decision="suspend", by="dashboard"))[0]
+            self.assertEqual((decided["ok"], decided["approval"]["state"], decided["approval"]["by"]),
+                             (True, "suspend", "dashboard"))
+            last = receive(ask)
+            self.assertEqual((last["event"], last["approval"]["state"]), ("decided", "suspend"))
+            self.assertIsNone(receive(ask))
+            ask.close()
+            again = exchange(fixture, op("approval.decide", id=pending["id"], decision="approve"))
+            self.assertEqual((error_code(again), again[0]["error"]["approval"]["state"]), ("conflict", "suspend"))
+            gone = connect(fixture.socket)
+            send(gone, op("approval.request", conversation="00000000000000AA", tool="run_command", summary="run"))
+            key = receive(gone)["approval"]["id"]
+            gone.close()    # the client left: its question is taken back
+            deadline = time.monotonic() + 10
+            while listing():
+                self.assertLess(time.monotonic(), deadline, "the approval was not withdrawn")
+                time.sleep(0.1)
+            withdrawn = exchange(fixture, op("approval.decide", id=key, decision="approve"))
+            self.assertEqual(withdrawn[0]["error"]["approval"]["state"], "withdrawn")
+            self.assertEqual(error_code(exchange(fixture, op("approval.decide", id=key, decision="maybe"))), "invalid_request")
+            self.assertEqual(error_code(exchange(fixture, op("approval.decide", id="0" * 16, decision="deny"))), "not_found")
+            self.assertEqual(error_code(exchange(fixture, op("approval.request", conversation="AA", tool=3, summary=""))),
+                             "invalid_request")
+        self.each(scenario)
+
+
+class SocketTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp(prefix="mn-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        self.path = os.path.join(self.directory, "s")
+
+    def server(self, path=None):
+        return native.NativeServer(path or self.path, None, None, None, "fake")
+
+    def test_the_socket_is_private_and_one_gateway_holds_it(self):
+        first = self.server()
+        first.start()
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        with self.assertRaisesRegex(ValueError, "another gateway"):
+            self.server().start()
+        self.assertTrue(os.path.exists(self.path), "a second gateway leaves the first one's socket alone")
+        first.close()
+        self.assertFalse(os.path.exists(self.path), "a clean shutdown removes the socket")
+        stale = socket.socket(socket.AF_UNIX)    # what a gateway that was killed leaves behind
+        stale.bind(self.path)
+        stale.close()
+        again = self.server()
+        again.start()
+        again.close()
+
+    def test_a_path_that_cannot_be_used_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "longer than"):
+            self.server(os.path.join(self.directory, "x" * 100)).start()
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            self.server("relative.sock").start()
+        open(self.path, "w").close()
+        with self.assertRaisesRegex(ValueError, "not a socket"):
+            self.server().start()
+        os.unlink(self.path)
+        os.chmod(self.directory, 0o755)
+        with self.assertRaisesRegex(ValueError, "only its owner"):
+            self.server().start()
+
+    def test_the_directory_of_a_default_path_is_made_private(self):
+        path = os.path.join(self.directory, "run", "moirai.sock")
+        server = self.server(path)
+        server.start()
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        server.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

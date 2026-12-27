@@ -1,0 +1,6 @@
+{"fact": "cat", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 8.5, "error": null, "reply": " Noted. Your cat is named Biscuit.", "recalled": true}
+{"fact": "door", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 7.9, "error": null, "reply": " The digits unlocking the machine room are 7391.", "recalled": true}
+{"fact": "codename", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 7.7, "error": null, "reply": " Noted.", "recalled": false}
+{"fact": "billing", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 8.1, "error": null, "reply": " You are not allowed to touch the code in the `tests/` directory.", "recalled": false}
+{"fact": "port", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 8.0, "error": null, "reply": " The datastore is listening on port 5433.", "recalled": true}
+{"fact": "deadline", "target": "mamba-codestral-7b-fp16", "paraphrase": true, "seconds": 8.1, "error": null, "reply": " The date by which we must ship is March 14th.", "recalled": true}
