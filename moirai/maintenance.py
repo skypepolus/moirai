@@ -32,6 +32,7 @@ META = struct.Struct("<8sIIQQQQIIQI128sI64s32s")
 MAMBA_HEADER = struct.Struct("<8sIIIIQQQ32s")
 RWKV2_HEADER = struct.Struct("<8sIIQIIIIII64sQQQQ")
 RWKV3_HEADER = struct.Struct("<8sIIQIIIIII64sQQQQQ")
+GRANITE_TURN_HEADER = struct.Struct("<8sIIQQQIIQQ")
 IMAGE_PATCH = re.compile(r"^[0-9]+\.patches$")
 
 
@@ -255,6 +256,9 @@ def _state_kind(model_config):
 
     template = model_config.get("chat_template")
     style = CATALOG.get(template, {}).get("style")
+    if (isinstance(template, str) and
+            template.startswith("granite-4.2-") and "512k" in template):
+        return "granite"
     if style == "qwen3_5":
         return "qwen"
     if style == "muse":
@@ -392,6 +396,24 @@ def _rwkv_checkpoint(path, metadata):
         raise _StateUnavailable("rwkv.state does not cover the complete current history")
 
 
+def _granite_checkpoint(path, metadata):
+    raw, info = _read_at(path, GRANITE_TURN_HEADER.size)
+    (magic, version, header_size, start, end, _rng, epoch, flags,
+     payload_bytes, kv_bytes) = GRANITE_TURN_HEADER.unpack(raw)
+    if (magic != b"GRNTUR02" or version != 2
+            or header_size != GRANITE_TURN_HEADER.size or flags != 1):
+        raise _StateUnavailable(
+            "attention.kv is not a completed Granite turn checkpoint")
+    if (start != metadata["start"] or end != metadata["end"]
+            or epoch != metadata["history_epoch"]):
+        raise _StateUnavailable(
+            "the Granite turn checkpoint does not cover the current history")
+    if (not payload_bytes or not kv_bytes
+            or info.st_size != GRANITE_TURN_HEADER.size + payload_bytes + 32):
+        raise _StateUnavailable(
+            "the Granite turn checkpoint has an invalid payload size")
+
+
 def _image_patches(directory):
     if not os.path.lexists(directory):
         return []
@@ -430,6 +452,9 @@ def _state_plan(candidate, models, data):
     if kind == "rwkv":
         _rwkv_checkpoint(os.path.join(directory, "rwkv.state"), metadata)
         files.append("rwkv.state")
+    elif kind == "granite":
+        _granite_checkpoint(os.path.join(directory, "attention.kv"), metadata)
+        files.append("attention.kv")
     else:
         descriptor = _open_engine_file(os.path.join(directory, "attention.kv"))
         os.close(descriptor)

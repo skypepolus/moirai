@@ -514,15 +514,16 @@ activity remains.
 
 `fork` requires a stopped source with a complete, replayable transcript and no
 model-specific controls. It creates a new, clean conversation containing only
-completed messages and the title. For a clean Qwen 3.5/3.8, Muse, or RWKV
-conversation with a valid persistent checkpoint, APFS `clonefile()` makes an
-independent engine-session fork and the next resume continues from its existing
-K/V or recurrent state. The checkpoint and all persistent image patches are
-cloned; volatile sockets, locks, PID links, and backend ownership fields are
-never copied. Pending, unsupported, incomplete, or unavailable state falls back
-to the previous replay-only fork without changing the source. Resume the
-returned conversation ID normally. The result reports `mode: state` or `mode:
-replay` and gives the fallback reason when only replay is possible.
+completed messages and the title. For a clean Qwen 3.5/3.8, Muse, RWKV, or
+Granite 4.2 512K conversation with a valid persistent checkpoint, APFS
+`clonefile()` makes an independent engine-session fork and the next resume
+continues from its existing K/V or recurrent state. The checkpoint and all
+persistent image patches are cloned; volatile sockets, locks, PID links, and
+backend ownership fields are never copied. Pending, unsupported, incomplete,
+or unavailable state falls back to the previous replay-only fork without
+changing the source. Resume the returned conversation ID normally. The result
+reports `mode: state` or `mode: replay` and gives the fallback reason when only
+replay is possible.
 
 `gc list` is a snapshot of engine IDs not referenced by conversations in the
 configured ownership root. Pass `--other-ownership-root PATH` **before** `gc`

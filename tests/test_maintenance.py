@@ -120,6 +120,7 @@ class MaintenanceTests(unittest.TestCase):
             "qwen": "qwen3.8-27b",
             "muse": "muse-glimmer-1.5-30b",
             "rwkv": "rwkv7-1.5b-20260805",
+            "granite": "granite-4.2-30b-512k-kivi8-g128",
         }
         self.model["chat_template"] = templates[kind]
         source = self.source()
@@ -148,6 +149,14 @@ class MaintenanceTests(unittest.TestCase):
                 1, 1, 1, 1, 4, 0, b"R" * 64,
                 4, 4, 4, 4, 0)
             (self.engines / ENGINE / "rwkv.state").write_bytes(header + payload)
+        elif kind == "granite":
+            payload = b"granite-kv-state"
+            header = struct.pack(
+                "<8sIIQQQIIQQ",
+                b"GRNTUR02", 2, 64, 0, end, 123, 0, 1,
+                len(payload), 1024)
+            (self.engines / ENGINE / "attention.kv").write_bytes(
+                header + payload + bytes(32))
         else:
             payload = b"SSSSCCCC"
             header = struct.pack(
@@ -238,7 +247,7 @@ class MaintenanceTests(unittest.TestCase):
         cloned.write_bytes(b"forked-state")
         self.assertEqual(state_path.read_bytes(), state_before)
         self.assertEqual((compaction.load_state(str(self.owners / fork_id)))["engine"], fork_id)
-        if kind != "rwkv":
+        if kind in ("qwen", "muse"):
             self.assertEqual((target / "images" / "3.patches").read_bytes(), b"image-patches")
         self.assertEqual(source.read_bytes(), conversation_before)
 
@@ -250,6 +259,9 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_fork_clones_rwkv_state_without_changing_source(self):
         self.assert_state_fork("rwkv")
+
+    def test_fork_clones_granite_completed_turn_without_changing_source(self):
+        self.assert_state_fork("granite")
 
     def test_state_fork_resumes_without_creating_a_new_engine_session(self):
         self.state_source("qwen")
@@ -303,6 +315,32 @@ class MaintenanceTests(unittest.TestCase):
                 str(self.owners), SOURCE, {"fake": self.model})
         self.assertEqual(result["mode"], "replay")
         self.assertIn("mamba.state", result["state_fallback"])
+        self.assertFalse((self.engines / result["conversation_id"]).exists())
+
+    def test_fork_replays_when_granite_has_only_a_prefill_checkpoint(self):
+        self.state_source("granite")
+        (self.engines / ENGINE / "attention.kv").write_bytes(
+            b"GRNPFL01" + bytes(56))
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            result = maintenance.fork(
+                str(self.owners), SOURCE, {"fake": self.model})
+        self.assertEqual(result["mode"], "replay")
+        self.assertIn("completed Granite turn", result["state_fallback"])
+        self.assertFalse((self.engines / result["conversation_id"]).exists())
+
+    def test_fork_replays_a_stale_granite_completed_turn(self):
+        self.state_source("granite")
+        path = self.engines / ENGINE / "attention.kv"
+        header = list(struct.unpack("<8sIIQQQIIQQ", path.read_bytes()[:64]))
+        header[4] = 11
+        path.write_bytes(
+            struct.pack("<8sIIQQQIIQQ", *header)
+            + path.read_bytes()[64:])
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            result = maintenance.fork(
+                str(self.owners), SOURCE, {"fake": self.model})
+        self.assertEqual(result["mode"], "replay")
+        self.assertIn("current history", result["state_fallback"])
         self.assertFalse((self.engines / result["conversation_id"]).exists())
 
     def test_fork_removes_reserved_state_directories_after_clone_io_error(self):
