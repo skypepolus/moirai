@@ -129,6 +129,34 @@ class CChatTests(unittest.TestCase):
                     list((fixture.root / "sessions").glob(".fork-*")), [])
         self.each(scenario)
 
+    def test_fork_works_immediately_after_resume_before_a_new_turn(self):
+        def scenario(fixture):
+            first = run_chat(
+                fixture, ["source", "/quit"], "--model", "qwen")
+            self.assertEqual((first.returncode, first.stderr), (0, ""))
+            [source] = fixture.native(
+                "conversation.list")["conversations"]
+            done = run_chat(
+                fixture, ["/resume %s" % source["id"], "/fork",
+                          "branch", "/quit"], "--model", "qwen")
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            current = fixture.native(
+                "conversation.list")["conversations"]
+            child = next(item for item in current
+                         if item["messages"] == 4)
+            self.assertIn(
+                "conversation %s (replay fallback)" % child["id"],
+                done.stdout)
+            self.assertEqual(
+                [m["role"] for m in fixture.native(
+                    "conversation.get", id=source["id"])["messages"]],
+                ["user", "assistant"])
+            self.assertEqual(
+                [m["role"] for m in fixture.native(
+                    "conversation.get", id=child["id"])["messages"]],
+                ["user", "assistant", "user", "assistant"])
+        self.each(scenario)
+
     def test_resume_remembers_workspace_without_relisting_tools(self):
         call = ("<function=run_command>\n<parameter=command>\npwd\n</parameter>\n</function>")
         for implementation in ("python", "c"):

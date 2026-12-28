@@ -864,24 +864,42 @@ static int fork_conversation(const char* session_id, Buf* report,
                              char* why, size_t why_size) {
     int admitted = coord_begin_maintenance(&coord, why, why_size);
     if (admitted) return -2;
-    const char* active = coord_managed_id(&coord);
-    if (!active || strcmp(active, session_id)) {
-        snprintf(why, why_size, "session is not active in this gateway");
-        coord_end_maintenance(&coord);
-        return -3;
-    }
     char model_name[256] = "";
     char engine_id[64] = "";
     const char* current_model = coord_current_model(&coord);
     const char* current_engine = coord_current_engine(&coord);
-    if (current_model) snprintf(model_name, sizeof model_name, "%s", current_model);
-    if (current_engine) snprintf(engine_id, sizeof engine_id, "%s", current_engine);
-    if ((!model_name[0] || !engine_id[0]) &&
-        coord.suspended.model && coord.suspended.engine[0]) {
-        snprintf(model_name, sizeof model_name, "%s",
-                 coord.suspended.model->name);
-        snprintf(engine_id, sizeof engine_id, "%s",
-                 coord.suspended.engine);
+    const char* active = coord_managed_id(&coord);
+    if (!active || strcmp(active, session_id)) {
+        if (conversation_fork_source(
+                coord.ownership_root, session_id,
+                model_name, sizeof model_name,
+                engine_id, sizeof engine_id,
+                why, why_size)) {
+            coord_end_maintenance(&coord);
+            return -3;
+        }
+    } else {
+        if (current_model)
+            snprintf(model_name, sizeof model_name, "%s", current_model);
+        if (current_engine)
+            snprintf(engine_id, sizeof engine_id, "%s", current_engine);
+        if ((!model_name[0] || !engine_id[0]) &&
+            coord.suspended.model && coord.suspended.engine[0]) {
+            snprintf(model_name, sizeof model_name, "%s",
+                     coord.suspended.model->name);
+            snprintf(engine_id, sizeof engine_id, "%s",
+                     coord.suspended.engine);
+        }
+        if (!model_name[0] || !engine_id[0]) {
+            snprintf(why, why_size, "the active engine session is unavailable");
+            coord_end_maintenance(&coord);
+            return -3;
+        }
+        if (release_conversation(session_id)) {
+            snprintf(why, why_size, "session did not shut down cleanly");
+            coord_end_maintenance(&coord);
+            return -1;
+        }
     }
     const Model* model = NULL;
     for (size_t i = 0; i < coord.nmodels; i++) {
@@ -890,20 +908,12 @@ static int fork_conversation(const char* session_id, Buf* report,
             break;
         }
     }
-    if (!model || !engine_id[0]) {
-        snprintf(why, why_size, "the active engine session is unavailable");
-        coord_end_maintenance(&coord);
-        return -3;
-    }
-    if (release_conversation(session_id)) {
-        snprintf(why, why_size, "session did not shut down cleanly");
-        coord_end_maintenance(&coord);
-        return -1;
-    }
+    const char* template_style = model ? model->template_style : NULL;
+    int granite_42 = model ? model->granite_42 : 0;
     ConversationFork result;
     int failed = conversation_fork(
         coord.ownership_root, coord.root, session_id, engine_id,
-        model->template_style, model->granite_42,
+        template_style, granite_42,
         &result, why, why_size);
     int saved_errno = errno;
     if (!failed) conversation_fork_json(&result, report);
@@ -3005,7 +3015,8 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
                 respond_error(c, 503, "Service Unavailable", why);
             else if (forked == -3)
                 respond_error(c, 409, "Conflict", why);
-            else if (errno == EINVAL)
+            else if (errno == EWOULDBLOCK || errno == EAGAIN ||
+                     errno == EBUSY || errno == EINVAL)
                 respond_error(c, 409, "Conflict", why);
             else
                 respond_error(c, 500, "Internal Server Error", why);

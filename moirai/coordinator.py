@@ -1010,7 +1010,10 @@ class Coordinator:
         with self.admission():
             if (self._session is None or self._conversation is None
                     or self._conversation.id != session_id.upper()):
-                raise OwnershipError("session is not active in this gateway")
+                from .maintenance import fork
+                return fork(
+                    self.ownership_root, session_id, self.models,
+                    require_quiescent=False)
             self._stop_idle_watch()
             self._conversation.save()
             try:

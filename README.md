@@ -477,8 +477,10 @@ rejected by the engine, and a replay ending
 with `ETB` is conservatively treated as incomplete. XML import/export is not
 implemented.
 
-`/fork` is different from replay-based model switching. It first shuts the
-active engine down at a clean turn boundary. When the stopped session has a
+`/fork` is different from replay-based model switching. If the conversation is
+open, it first shuts the active engine down at a clean turn boundary. A clean
+conversation that was already released, including one selected with
+`--last` or `/resume`, is cloned directly from its durable record. When the stopped session has a
 validated persistent KV/recurrent checkpoint and the same APFS volume supports
 `clonefile()`, the gateway clones `history.tokens`, `context.meta` and the
 engine checkpoint, gives them a new session ID, and switches the chat client to

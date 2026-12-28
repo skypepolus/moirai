@@ -16,6 +16,14 @@ typedef struct {
     int pending_preserved;
 } ConversationFork;
 
+/* Finds the newest exact link for a clean conversation record. Empty model
+ * and engine values mean the record has no resumable engine link. */
+int conversation_fork_source(
+    const char* ownership_root, const char* source_id,
+    char* model, size_t model_size,
+    char* engine_id, size_t engine_size,
+    char* why, size_t why_size);
+
 /*
  * Forks a stopped, clean conversation. Durable engine state is cloned on a
  * supporting APFS volume when `source_engine_id` is the exact current link;

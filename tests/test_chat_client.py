@@ -120,6 +120,29 @@ class ClientTests(unittest.TestCase):
                     list((fixture.root / "sessions").glob(".fork-*")), [])
         self.each(scenario)
 
+    def test_fork_works_immediately_after_resume_before_a_new_turn(self):
+        def scenario(fixture):
+            first = run_chat(
+                fixture, ["source", "/quit"], "--model", "qwen")
+            self.assertEqual(first[0], 0)
+            [source] = conversations(fixture)
+            code, out, err = run_chat(
+                fixture, ["/resume %s" % source["id"], "/fork",
+                          "branch", "/quit"], "--model", "qwen")
+            self.assertEqual((code, err), (0, ""))
+            current = conversations(fixture)
+            child = next(item for item in current
+                         if item["messages"] == 4)
+            self.assertIn(
+                "conversation %s (replay fallback)" % child["id"], out)
+            self.assertEqual(
+                roles_of(fixture, source["id"]),
+                ["user", "assistant"])
+            self.assertEqual(
+                roles_of(fixture, child["id"]),
+                ["user", "assistant", "user", "assistant"])
+        self.each(scenario)
+
     def test_chat_shows_engine_replay_progress(self):
         for implementation in IMPLEMENTATIONS:
             with self.subTest(implementation=implementation):

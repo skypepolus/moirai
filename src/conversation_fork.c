@@ -720,6 +720,74 @@ static void put_owner(Buf* out, const JVal* source_owner, const char* id) {
     buf_putc(out, '}');
 }
 
+int conversation_fork_source(
+    const char* ownership_root, const char* source_id,
+    char* model, size_t model_size,
+    char* engine_id, size_t engine_size,
+    char* why, size_t why_size) {
+    if (!model || !model_size || !engine_id || !engine_size ||
+        !valid_id(source_id)) {
+        explain(why, why_size, "invalid conversation ID");
+        errno = EINVAL;
+        return -1;
+    }
+    model[0] = engine_id[0] = '\0';
+    char id[SESSION_ID_LEN + 1], directory[1100];
+    upper_id(id, source_id);
+    if (private_directory(ownership_root) ||
+        pathf(directory, sizeof directory, "%s/%s", ownership_root, id)) {
+        explain(why, why_size, "ownership root is unavailable");
+        return -1;
+    }
+    JVal* conversation = history_read_conversation(directory, id);
+    if (!conversation) {
+        explain(why, why_size, "conversation record is missing or invalid");
+        errno = EINVAL;
+        return -1;
+    }
+    const JVal* messages = json_get(conversation, "messages");
+    const JVal* links = json_get(conversation, "links");
+    if (messages && messages->type == J_ARR &&
+        links && links->type == J_ARR) {
+        for (size_t i = links->count; i > 0; i--) {
+            const JVal* link = links->items[i - 1];
+            const JVal* link_id = json_get(link, "id");
+            const JVal* revision = json_get(link, "revision");
+            const JVal* digest = json_get(link, "digest");
+            if (!link_id || link_id->type != J_STR ||
+                link_id->len != SESSION_ID_LEN ||
+                !revision || revision->type != J_NUM ||
+                revision->num != messages->count ||
+                !digest || digest->type != J_STR || digest->len != 64)
+                continue;
+            Buf canonical = {0};
+            unsigned char sum[CC_SHA256_DIGEST_LENGTH];
+            char actual[65];
+            json_put_canonical(&canonical, messages);
+            CC_SHA256(canonical.p, (CC_LONG)canonical.n, sum);
+            static const char hex[] = "0123456789abcdef";
+            for (size_t j = 0; j < sizeof sum; j++) {
+                actual[2 * j] = hex[sum[j] >> 4];
+                actual[2 * j + 1] = hex[sum[j] & 15];
+            }
+            actual[64] = '\0';
+            buf_free(&canonical);
+            if (memcmp(actual, digest->str, 64)) continue;
+            const JVal* identity = json_get(link, "identity");
+            const JVal* name = json_get(identity, "model");
+            if (!name || name->type != J_STR ||
+                name->len >= model_size) continue;
+            snprintf(engine_id, engine_size, "%.*s",
+                     SESSION_ID_LEN, link_id->str);
+            memcpy(model, name->str, name->len);
+            model[name->len] = '\0';
+            break;
+        }
+    }
+    json_free(conversation);
+    return 0;
+}
+
 static int copy_compaction(const char* ownership_root, const char* source_id,
                            const char* target_directory, const char* target_id,
                            int state) {
@@ -773,7 +841,8 @@ static int plan_state(
                 "the linked engine has no supported durable state format");
         return 0;
     }
-    if (!valid_id(source_engine_id)) {
+    if (source_engine_id && source_engine_id[0] &&
+        !valid_id(source_engine_id)) {
         explain(fallback, fallback_size,
                 "the active engine session ID is unavailable");
         return 0;
