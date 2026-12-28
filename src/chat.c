@@ -82,6 +82,7 @@ static const char HELP[] =
     "  /list [N]         the newest conversations\n"
     "  /new              release this conversation and start another\n"
     "  /resume ID        go on with a conversation; restore its remembered workspace\n"
+    "  /fork             make an independent copy and continue in it\n"
     "  /compact          summarize older messages and replace the active model context\n"
     "  /history [N]      the last N messages (default 10)\n"
     "  /model [ID]       show models, or switch the conversation\n"
@@ -1583,6 +1584,47 @@ static int compact(Chat* chat) {
     return 0;
 }
 
+static int fork_conversation_command(Chat* chat) {
+    if (!chat->session[0]) {
+        fprintf(stderr, "moirai-chat: send a message first\n");
+        return -1;
+    }
+    Buf extra = {0};
+    buf_puts(&extra, "\"id\":");
+    json_put_str(&extra, chat->session);
+    puts("forking conversation...");
+    fflush(stdout);
+    JVal* reply = unary(chat, "conversation.fork", extra.p);
+    buf_free(&extra);
+    if (!reply) {
+        /* A fork releases the source before cloning it. On a publication
+         * failure the conversation is still resumable, but is no longer
+         * active in the gateway. */
+        JVal* current = unary(chat, "session.current", "");
+        const JVal* session = current ? json_get(current, "session") : NULL;
+        if (current && (!session || session->type == J_NULL))
+            chat->session_active = 0;
+        json_free(current);
+        return -1;
+    }
+    const JVal* id = json_get(reply, "conversation_id");
+    if (!id || id->type != J_STR || id->len != SESSION_ID_LEN) {
+        json_free(reply);
+        fprintf(stderr, "moirai-chat: the gateway returned no fork ID\n");
+        return -1;
+    }
+    snprintf(chat->session, sizeof chat->session, "%s", id->str);
+    chat->session_active = 0;
+    if (remember_workspace(chat))
+        fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n",
+                strerror(errno));
+    const JVal* mode = json_get(reply, "mode");
+    printf("conversation %s%s\n", chat->session,
+           streq(mode, "state") ? " (copy-on-write state)" : " (replay fallback)");
+    json_free(reply);
+    return 0;
+}
+
 /* A turn, driven without blocking: the gateway connection stays O_NONBLOCK
  * and every phase is advanced one chatframe step at a time from the main
  * poll() loop, so the web server is serviced between frames. The synchronous
@@ -2016,6 +2058,8 @@ static int command(Chat* chat, char* line) {
         return set_title(chat, line + 6 + (line[6] == ' ' ? 1 : 0));
     if (!strcmp(line, "/compact"))
         return compact(chat);
+    if (!strcmp(line, "/fork"))
+        return fork_conversation_command(chat);
     if (!strcmp(line, "/new")) {
         if (release(chat, 1)) return -1;
         chat->session[0] = 0;

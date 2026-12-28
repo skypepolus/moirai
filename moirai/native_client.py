@@ -55,9 +55,10 @@ class NativeClient:
 
     # ---- plumbing ----
 
-    def _unary(self, op, **fields):
+    def _unary(self, op, _timeout=60, **fields):
         try:
-            reply = self.gateway.unary(dict({"op": op}, **fields))
+            reply = self.gateway.unary(
+                dict({"op": op}, **fields), timeout=_timeout)
         except Unavailable as error:
             raise GatewayError("cannot reach the gateway at %s: %s" % (self.path, error)) from None
         except BadRequest as error:
@@ -106,6 +107,11 @@ class NativeClient:
 
     def compact(self, session_id):
         return self._unary("conversation.compact", id=session_id).get("status", "compacted")
+
+    def fork(self, session_id):
+        return {key: value for key, value in self._unary(
+            "conversation.fork", id=session_id, _timeout=1300).items()
+            if key != "ok"}
 
     def release(self, session_id):
         self._unary("conversation.release", id=session_id)

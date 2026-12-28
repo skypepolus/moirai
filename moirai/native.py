@@ -358,6 +358,7 @@ class NativeServer:
             "session.current": self._current, "conversation.list": self._list, "conversation.get": self._get,
             "conversation.title": self._title, "conversation.release": self._release,
             "conversation.suspend": self._suspend, "conversation.compact": self._compact,
+            "conversation.fork": self._fork,
             "approval.list": self._approval_list,
             "approval.decide": self._approval_decide,
         }
@@ -570,6 +571,10 @@ class NativeServer:
         compacted = self._conversation_call(
             lambda: self.coordinator.compact(identifier))
         return {"status": "compacted" if compacted is True else "not_needed"}
+
+    def _fork(self, request):
+        identifier = self._identifier(request)
+        return self._conversation_call(lambda: self.coordinator.fork(identifier))
 
     # -- approvals --
 

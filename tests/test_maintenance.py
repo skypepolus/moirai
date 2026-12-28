@@ -250,9 +250,38 @@ class MaintenanceTests(unittest.TestCase):
         if kind in ("qwen", "muse"):
             self.assertEqual((target / "images" / "3.patches").read_bytes(), b"image-patches")
         self.assertEqual(source.read_bytes(), conversation_before)
+        self.assertEqual(list(self.owners.glob(".fork-*")), [])
+        self.assertEqual(list(self.engines.glob(".fork-*")), [])
 
     def test_fork_clones_qwen_checkpoint_without_changing_source(self):
         self.assert_state_fork("qwen")
+
+    def test_state_fork_allows_model_specific_control_records(self):
+        source = self.state_source("qwen")
+        conversation = Conversation(
+            str(self.owners), SOURCE, allow_unclean=True)
+        try:
+            conversation.data["messages"][1]["controls"] = [
+                "think", "/think"]
+            conversation.data["messages"][1]["tool_events"] = [{
+                "name": "clock/now", "arguments": {}, "result": {"time": "now"}
+            }]
+            link = conversation.data["links"][0]
+            link["digest"] = conversation._digest()
+            conversation.save()
+        finally:
+            conversation.close()
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            result = maintenance.fork(
+                str(self.owners), SOURCE, {"fake": self.model})
+        self.assertEqual(result["mode"], "state")
+        child = result["conversation_id"]
+        cloned = Conversation.read(
+            str(self.owners / child / "conversation.json"), child)
+        self.assertEqual(cloned["messages"][1]["controls"],
+                         ["think", "/think"])
+        self.assertEqual(
+            cloned["messages"][1]["tool_events"][0]["name"], "clock/now")
 
     def test_fork_clones_muse_checkpoint_without_changing_source(self):
         self.assert_state_fork("muse")
@@ -306,6 +335,8 @@ class MaintenanceTests(unittest.TestCase):
             result["conversation_id"])
         self.assertEqual(record["links"], [])
         self.assertFalse((self.engines / result["conversation_id"]).exists())
+        self.assertEqual(list(self.owners.glob(".fork-*")), [])
+        self.assertEqual(list(self.engines.glob(".fork-*")), [])
 
     def test_fork_replays_when_clean_checkpoint_is_missing(self):
         self.state_source("qwen")
@@ -391,6 +422,13 @@ class MaintenanceTests(unittest.TestCase):
             data[field] = True
             source.write_text(json.dumps(data))
         data["messages"][1]["controls"] = ["think"]
+        source.write_text(json.dumps(data))
+        with self.assertRaises(OwnershipError):
+            maintenance.fork(str(self.owners), SOURCE)
+        data["messages"][1]["controls"] = []
+        data["messages"][1]["tool_events"] = [{
+            "name": "clock/now", "arguments": {}, "result": {"time": "now"}
+        }]
         source.write_text(json.dumps(data))
         with self.assertRaises(OwnershipError):
             maintenance.fork(str(self.owners), SOURCE)

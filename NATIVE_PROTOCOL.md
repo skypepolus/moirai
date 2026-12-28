@@ -290,6 +290,13 @@ All are unary unless said otherwise.
   calls) and the system prompt it added, which is not the `history` form of section 6.
 - **`conversation.title`** `{"id", "title"}`: sets it (the open conversation only).
 - **`conversation.release`** `{"id"}`: closes the open conversation cleanly, so another process may take it.
+- **`conversation.fork`** `{"id"}` -> `{"ok": true, "source_id", "conversation_id", "mode": "state" | "replay",
+  "engine_id" | null, "state_kind"?, "state_fallback"?, "pending_preserved_in_source": false, "message_count"}`.
+  The gateway serializes this as a maintenance action, shuts down the open engine cleanly, and publishes an
+  independent conversation. `mode: "state"` means a checkpoint-capable Moirae session was copied with
+  APFS `clonefile()` and re-keyed; `mode: "replay"` means no durable engine link was attached. A replay fallback is
+  valid only for a complete replayable transcript without model-specific controls. The source remains clean and
+  resumable; the operation does **not** open the child in the gateway. The next `turn` with `conversation_id` selects it.
 - **`conversation.suspend`** `{"id"}`: stops the engine of the open conversation while its client runs the tools of the
   last reply (it must be waiting for their results; else `conversation_busy`). The next `turn` starts it again, from the
   engine's checkpoint where it has one. Suspending a suspended conversation is fine.
@@ -298,7 +305,7 @@ All are unary unless said otherwise.
   gateway reports `conversation_busy` or `queue_full` if another request is active, and `engine_failed` if the model
   does not support compaction or the summary cannot be created.
 
-An unknown or invalid ID is `not_found`. `release`, `suspend`, `compact` and `title` on a conversation this gateway does
+An unknown or invalid ID is `not_found`. `release`, `suspend`, `compact`, `fork` and `title` on a conversation this gateway does
 not have open are `conversation_busy`, as today's 409.
 
 ### 8.3 `events.subscribe` (streaming)

@@ -329,7 +329,7 @@ moirai-chat --resume 09B4 --no-workspace                             # do not re
 ```
 
 The installed C client supports model listing/selection, list/resume/last/history, streamed turns, reasoning, titles,
-explicit `/compact` checkpoints,
+copy-on-write `/fork` sessions and explicit `/compact` checkpoints,
 client-owned workspace tools and terminal/gateway approvals. It currently supports `read_file`, `search`,
 `memory_status`, `edit_file` and `run_command`; event subscription and additional commands remain in the Python client. Use
 `make install-client-python` for the full reference client.
@@ -349,8 +349,8 @@ validated. Before an approved `run_command` executes, the client prints and flus
 stderr are then written live to the terminal; and immediately after it exits (or times out) the client prints and
 flushes `[run_command] end`, with only the final status line repeated after live output. A command that is refused or
 fails before it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`,
-`/compact`, `/history`, `/model`, `/title`, `/tools`, `/web`
-and `/quit`. `/web [PORT]` (default 28888) starts a read-only web UI on
+`/compact`, `/history`, `/model`, `/title`, `/tools`, `/web`,
+`/fork` and `/quit`. `/web [PORT]` (default 28888) starts a read-only web UI on
 `127.0.0.1` only, printing its URL and a single-use OTP that expires after
 10 minutes; `/web off` stops it. The page mirrors the terminal's shared
 conversation (history, state, and a live transcript over server-sent events),
@@ -476,6 +476,18 @@ either. Without `compaction` on the target there is no token-budget preflight; o
 rejected by the engine, and a replay ending
 with `ETB` is conservatively treated as incomplete. XML import/export is not
 implemented.
+
+`/fork` is different from replay-based model switching. It first shuts the
+active engine down at a clean turn boundary. When the stopped session has a
+validated persistent KV/recurrent checkpoint and the same APFS volume supports
+`clonefile()`, the gateway clones `history.tokens`, `context.meta` and the
+engine checkpoint, gives them a new session ID, and switches the chat client to
+the child. Qwen 3.5/3.8, Muse, RWKV-7 and Granite 4.2 512K completed-turn
+checkpoints are eligible. The parent's live files are not changed; sockets,
+locks and PID links are recreated for the child. If no exact checkpoint exists
+or cloning is unsupported, the fork keeps the canonical replayable transcript
+and starts a new engine on the next message. The command explicitly reports
+`copy-on-write state` or `replay fallback`.
 
 A conversation can transfer to the other interface after a clean shutdown.
 Resume is rejected if ownership metadata is missing, the conversation is locked,

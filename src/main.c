@@ -22,6 +22,7 @@
 #include "buf.h"
 #include "compaction.h"
 #include "conversations.h"
+#include "conversation_fork.h"
 #include "approvals.h"
 #include "coord.h"
 #include "engine_gc.h"
@@ -850,10 +851,65 @@ static int release_conversation(const char* session_id) {
     if (coord.engine_id[0] && active_model) {
         int seeded = coord_engine_seeded(&coord);
         char* tools_key = coord_current_tools_key(&coord);
-        persist_engine_link(active_model, coord.engine_id, seeded ? 1 : 0, 0, seeded, tools_key);
+        int failed = persist_engine_link(
+            active_model, coord.engine_id, seeded ? 1 : 0,
+            0, seeded, tools_key);
         free(tools_key);
+        if (failed) return -1;
     }
     return coord_release(&coord, session_id);
+}
+
+static int fork_conversation(const char* session_id, Buf* report,
+                             char* why, size_t why_size) {
+    int admitted = coord_begin_maintenance(&coord, why, why_size);
+    if (admitted) return -2;
+    const char* active = coord_managed_id(&coord);
+    if (!active || strcmp(active, session_id)) {
+        snprintf(why, why_size, "session is not active in this gateway");
+        coord_end_maintenance(&coord);
+        return -3;
+    }
+    char model_name[256] = "";
+    char engine_id[64] = "";
+    const char* current_model = coord_current_model(&coord);
+    const char* current_engine = coord_current_engine(&coord);
+    if (current_model) snprintf(model_name, sizeof model_name, "%s", current_model);
+    if (current_engine) snprintf(engine_id, sizeof engine_id, "%s", current_engine);
+    if ((!model_name[0] || !engine_id[0]) &&
+        coord.suspended.model && coord.suspended.engine[0]) {
+        snprintf(model_name, sizeof model_name, "%s",
+                 coord.suspended.model->name);
+        snprintf(engine_id, sizeof engine_id, "%s",
+                 coord.suspended.engine);
+    }
+    const Model* model = NULL;
+    for (size_t i = 0; i < coord.nmodels; i++) {
+        if (!strcmp(coord.models[i].name, model_name)) {
+            model = &coord.models[i];
+            break;
+        }
+    }
+    if (!model || !engine_id[0]) {
+        snprintf(why, why_size, "the active engine session is unavailable");
+        coord_end_maintenance(&coord);
+        return -3;
+    }
+    if (release_conversation(session_id)) {
+        snprintf(why, why_size, "session did not shut down cleanly");
+        coord_end_maintenance(&coord);
+        return -1;
+    }
+    ConversationFork result;
+    int failed = conversation_fork(
+        coord.ownership_root, coord.root, session_id, engine_id,
+        model->template_style, model->granite_42,
+        &result, why, why_size);
+    int saved_errno = errno;
+    if (!failed) conversation_fork_json(&result, report);
+    coord_end_maintenance(&coord);
+    if (failed) errno = saved_errno;
+    return failed;
 }
 
 static int matching_engine(const Model* model, const char* conversation_id,
@@ -2930,11 +2986,33 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
     static const char title_suffix[] = "/title";
     static const char suspend_suffix[] = "/suspend";
     static const char compact_suffix[] = "/compact";
+    static const char fork_suffix[] = "/fork";
     const size_t prefix_n = sizeof release_prefix - 1;
     const size_t release_n = sizeof release_suffix - 1;
     const size_t title_n = sizeof title_suffix - 1;
     if (strcmp(method, "OPTIONS") == 0) {
         respond(c, 204, "No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "POST") == 0 &&
+               !strncmp(path, release_prefix, prefix_n) &&
+               plen == prefix_n + SESSION_ID_LEN + sizeof fork_suffix - 1 &&
+               !strcmp(path + plen - (sizeof fork_suffix - 1), fork_suffix)) {
+        char sid[17] = "", why[512] = "";
+        memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+        Buf report = {0};
+        int forked = fork_conversation(sid, &report, why, sizeof why);
+        if (forked < 0) {
+            if (forked == -2)
+                respond_error(c, 503, "Service Unavailable", why);
+            else if (forked == -3)
+                respond_error(c, 409, "Conflict", why);
+            else if (errno == EINVAL)
+                respond_error(c, 409, "Conflict", why);
+            else
+                respond_error(c, 500, "Internal Server Error", why);
+        } else {
+            respond_json(c, 200, "OK", &report);
+        }
+        buf_free(&report);
     } else if (strcmp(method, "POST") == 0 &&
                !strncmp(path, release_prefix, prefix_n) &&
                plen > prefix_n + release_n &&

@@ -339,7 +339,8 @@ static void op_session_action(Peer* peer, const JVal* req, const char* action) {
     }
     snprintf(target, sizeof target, "/v1/moirai/sessions/%s/%s", id, action);
     ask(peer, "POST", target, body.p ? body.p : "", body.n,
-        !strcmp(action, "compact") ? WRAP : JUST_OK, 0);
+        !strcmp(action, "compact") || !strcmp(action, "fork")
+            ? WRAP : JUST_OK, 0);
     buf_free(&body);
 }
 
@@ -1145,6 +1146,7 @@ static void dispatch(Peer* peer, const JVal* req) {
     else if (!strcmp(name, "conversation.release")) op_session_action(peer, req, "release");
     else if (!strcmp(name, "conversation.suspend")) op_session_action(peer, req, "suspend");
     else if (!strcmp(name, "conversation.compact")) op_session_action(peer, req, "compact");
+    else if (!strcmp(name, "conversation.fork")) op_session_action(peer, req, "fork");
     else if (!strcmp(name, "approval.list")) op_approval_list(peer);
     else if (!strcmp(name, "approval.decide")) op_approval_decide(peer, req);
     else if (!strcmp(name, "turn")) op_turn(peer, req);

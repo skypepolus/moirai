@@ -1005,6 +1005,55 @@ class Coordinator:
             self._publish_context_usage(model)
             return result == "saved"
 
+    def fork(self, session_id):
+        """Stops one completed conversation and forks its durable state or canonical history."""
+        with self.admission():
+            if (self._session is None or self._conversation is None
+                    or self._conversation.id != session_id.upper()):
+                raise OwnershipError("session is not active in this gateway")
+            self._stop_idle_watch()
+            self._conversation.save()
+            try:
+                clean = self._drop()
+            except (EngineError, OwnershipError, OSError, ValueError) as error:
+                recovered = self._make_source_replayable_after_failed_close(
+                    session_id)
+                raise OwnershipError(
+                    "session did not shut down cleanly; the source %s" %
+                    ("was kept for replay" if recovered
+                     else "needs inspection")) from error
+            if not clean:
+                recovered = self._make_source_replayable_after_failed_close(
+                    session_id)
+                raise OwnershipError(
+                    "session did not shut down cleanly; the source %s" %
+                    ("was kept for replay" if recovered
+                     else "needs inspection"))
+            from .maintenance import fork
+            return fork(
+                self.ownership_root, session_id, self.models,
+                require_quiescent=False)
+
+    def _make_source_replayable_after_failed_close(self, session_id):
+        try:
+            conversation = Conversation(
+                self.ownership_root, session_id, allow_unclean=True)
+            try:
+                data = conversation.data
+                if (data["complete"] and data["replayable"]
+                        and not data["pending"]):
+                    from .maintenance import _validate_replay_fork
+                    _validate_replay_fork(data)
+                    data["status"] = "clean"
+                    data["links"] = []
+                    conversation.save()
+                    return True
+            finally:
+                conversation.close()
+        except (OwnershipError, OSError, ValueError):
+            pass
+        return False
+
     def _publish_context_usage(self, model):
         """Publishes the active managed session's real token usage to the live event stream."""
         session, conversation = self._session, self._conversation

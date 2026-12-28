@@ -40,6 +40,7 @@ HELP = """Commands:
   /list [N]         the newest conversations
   /new              leave this conversation and start another
   /resume ID        go on with a conversation and restore its remembered workspace
+  /fork             make an independent copy and continue in it
   /compact          summarize older messages and replace the active model context
   /history [N]      the last N messages of this conversation (default 10)
   /model [ID]       show the models, or switch this conversation to ID
@@ -739,6 +740,24 @@ class Chat:
                     status = self.client.compact(self.session)
                     self.say("conversation compacted" if status == "compacted"
                              else "nothing to compact: recent messages are already retained")
+            elif word == "/fork":
+                if self.session == "new":
+                    self.say("send a message first: a conversation has to exist before it can be forked",
+                             style="warn")
+                else:
+                    self.say("forking conversation...")
+                    result = self.client.fork(self.session)
+                    child = result["conversation_id"]
+                    self.unfollow()
+                    self.session = child
+                    try:
+                        self._remember_workspace(child)
+                    except OSError as error:
+                        self.say("workspace preference was not saved: %s" % error, style="warn")
+                    self.follow(child)
+                    self.say("conversation %s (%s)" % (
+                        child, "copy-on-write state" if result.get("mode") == "state"
+                        else "replay fallback"), style="dim")
             elif word == "/history":
                 if self.session == "new":
                     self.say("nothing yet")

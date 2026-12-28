@@ -89,6 +89,37 @@ def error_code(frames):
     return frame["error"]["code"]
 
 
+def install_qwen_checkpoint(fixture):
+    engine = next(
+        path for path in (fixture.root / "sessions").iterdir()
+        if (path / "input_frames").exists())
+    metadata = bytearray(296)
+    metadata[:8] = b"MOIRAE01"
+    metadata[8:12] = (4).to_bytes(4, "little")
+    metadata[12:16] = (296).to_bytes(4, "little")
+    metadata[16:24] = int(engine.name, 16).to_bytes(8, "little")
+    metadata[32:40] = (12).to_bytes(8, "little")
+    metadata[40:48] = (64).to_bytes(8, "little")
+    metadata[48:52] = (128).to_bytes(4, "little")
+    model = b"qwen3.8-27b"
+    metadata[200:200 + len(model)] = model
+    metadata[264:268] = b"fp16"
+    (engine / "context.meta").write_bytes(metadata)
+    (engine / "history.tokens").write_bytes(
+        struct.pack("<64I", *range(64)))
+    (engine / "backend.lock").touch(mode=0o600)
+    payload = b"SSSSCCCC"
+    checkpoint = struct.pack(
+        "<8sIIIIQQQ32s",
+        b"MAMBAST1", 1, 80, 0, 1, 10, 4, 4, b"M" * 32)
+    (engine / "mamba.state").write_bytes(checkpoint + payload)
+    (engine / "attention.kv").write_bytes(b"parent-kv-state")
+    for name in ("context.meta", "history.tokens",
+                 "mamba.state", "attention.kv"):
+        (engine / name).chmod(0o600)
+    return engine
+
+
 class NativeTests(unittest.TestCase):
     def each(self, scenario, env=None, **options):
         for implementation in IMPLEMENTATIONS:
@@ -106,6 +137,108 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(frames[-1], {"event": "end", "finish": "stop"})
         self.assertGreater(kinds(frames).count("text"), 1, "the reply arrives as the engine writes it")
         self.assertEqual(exchange(fixture, op("conversation.list"))[0]["conversations"][0]["messages"], 2)
+
+    def test_fork_clones_clean_engine_state_and_switches_the_child(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("hello")))
+            source = frames[0]["conversation"]
+            engine = install_qwen_checkpoint(fixture)
+            original = (engine / "attention.kv").read_bytes()
+
+            forked = fixture.native("conversation.fork", id=source)
+            self.assertTrue(forked.get("ok"), forked)
+            self.assertEqual((forked["mode"], forked["state_kind"]),
+                             ("state", "qwen"))
+            child = forked["conversation_id"]
+            cloned = fixture.root / "sessions" / child
+            self.assertNotEqual(
+                (engine / "attention.kv").stat().st_ino,
+                (cloned / "attention.kv").stat().st_ino)
+            self.assertEqual((cloned / "attention.kv").read_bytes(), original)
+            self.assertEqual(
+                int.from_bytes((cloned / "context.meta").read_bytes()[16:24], "little"),
+                int(child, 16))
+            self.assertTrue((cloned / "backend.lock").is_file())
+            self.assertEqual(
+                list((fixture.root / "ownership").glob(".fork-*")), [])
+            self.assertEqual(
+                list((fixture.root / "sessions").glob(".fork-*")), [])
+
+            continued = exchange(fixture, turn(
+                model="qwen", conversation=child, input=USER("branch")))
+            self.assertEqual(continued[0]["conversation"], child)
+            child_record = fixture.native(
+                "conversation.get", id=child)
+            source_record = fixture.native(
+                "conversation.get", id=source)
+            self.assertEqual(len(child_record["messages"]), 4)
+            self.assertEqual(len(source_record["messages"]), 2)
+            self.assertEqual(child_record["model"], "qwen")
+            self.assertEqual((engine / "attention.kv").read_bytes(), original)
+            fixture.release(child)
+        self.each(scenario, {"FAKE_MOIRAE_CONTROL": "1"})
+
+    def test_fork_failure_leaves_the_source_resumable(self):
+        fixture = GatewayFixture(
+            "python", {"FAKE_MOIRAE_CONTROL": "1"})
+        try:
+            first = exchange(fixture, turn(
+                model="fake", conversation="new", input=USER("source")))
+            source = first[0]["conversation"]
+            refused = fixture.native("conversation.fork", id=source)
+            self.assertFalse(refused.get("ok"), refused)
+            self.assertEqual(
+                fixture.native("conversation.get", id=source)["messages"],
+                [{"role": "user", "content": "source"},
+                 {"role": "assistant", "content": "<think>echo: source"}])
+            continued = exchange(fixture, turn(
+                model="fake", conversation=source, input=USER("again")))
+            self.assertEqual(continued[0]["conversation"], source)
+            self.assertEqual(
+                len(fixture.native(
+                    "conversation.get", id=source)["messages"]), 4)
+            fixture.release(source)
+        finally:
+            fixture.close()
+
+    def test_fork_keeps_the_source_resumable_when_shutdown_fails(self):
+        def scenario(fixture):
+            first = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("source")))
+            source = first[0]["conversation"]
+            forked = fixture.native("conversation.fork", id=source)
+            if fixture.implementation == "python":
+                self.assertFalse(forked.get("ok"), forked)
+            else:
+                self.assertTrue(forked.get("ok"), forked)
+            continued = exchange(fixture, turn(
+                model="qwen", conversation=source, input=USER("again")))
+            self.assertEqual(continued[0]["conversation"], source)
+            self.assertGreaterEqual(
+                len(fixture.native(
+                    "conversation.get", id=source)["messages"]), 4)
+        self.each(scenario, {"FAKE_MOIRAE_SHUTDOWN_FAIL": "1"})
+
+    def test_fork_accepts_a_clean_suspended_conversation(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("hello")))
+            source = frames[0]["conversation"]
+            current = fixture.native("session.current")["session"]
+            self.assertEqual(current["session_id"], source)
+            install_qwen_checkpoint(fixture)
+            forked = fixture.native("conversation.fork", id=source)
+            self.assertTrue(forked.get("ok"), forked)
+            self.assertEqual(
+                (forked["mode"], forked["state_kind"]), ("state", "qwen"))
+            child = forked["conversation_id"]
+            continued = exchange(fixture, turn(
+                model="qwen", conversation=child, input=USER("branch")))
+            self.assertEqual(continued[0]["conversation"], child)
+            fixture.release(child)
+        self.each(scenario, {
+            "MOIRAI_LIFECYCLE_QWEN_STOP_ON_EVERY_TURN": "1"})
 
     def test_replay_progress_reaches_both_native_gateways(self):
         def scenario(fixture):

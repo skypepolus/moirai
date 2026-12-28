@@ -76,7 +76,10 @@ static void stop_idle_watch(Coord* c) {
 }
 
 static int acquire_generation(Coord* c, char* err, size_t errlen) {
-    if (pthread_mutex_trylock(&c->lock) == 0) return 0;
+    if (pthread_mutex_trylock(&c->lock) == 0) {
+        if (!c->maintenance_busy) return 0;
+        pthread_mutex_unlock(&c->lock);
+    }
     pthread_mutex_lock(&c->admission);
     if (c->queued >= (unsigned long)c->queue_limit) {
         c->queue_rejections++;
@@ -114,8 +117,11 @@ static int acquire_generation(Coord* c, char* err, size_t errlen) {
             continue;
         }
         if (pthread_mutex_trylock(&c->lock) == 0) {
-            rc = 0;
-            break;
+            if (!c->maintenance_busy) {
+                rc = 0;
+                break;
+            }
+            pthread_mutex_unlock(&c->lock);
         }
     }
     c->queued--;
@@ -2735,6 +2741,26 @@ void coord_note_client_call(Coord* c, const char* json, size_t n, const char* ca
 
 int coord_admit(Coord* c, char* err, size_t errlen) {
     return acquire_generation(c, err, errlen);
+}
+
+int coord_begin_maintenance(Coord* c, char* err, size_t errlen) {
+    if (coord_admit(c, err, errlen)) return -1;
+    c->maintenance_busy = 1;
+    c->active = 1;
+    ipc_generation_started();
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+void coord_end_maintenance(Coord* c) {
+    pthread_mutex_lock(&c->lock);
+    c->maintenance_busy = 0;
+    c->active = 0;
+    pthread_mutex_unlock(&c->lock);
+    ipc_generation_finished();
+    pthread_mutex_lock(&c->admission);
+    pthread_cond_signal(&c->admission_cond);
+    pthread_mutex_unlock(&c->admission);
 }
 
 /* A summary being written: its text, and how the compaction's progress hears of it (once a second). */

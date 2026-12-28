@@ -86,6 +86,40 @@ class ClientTests(unittest.TestCase):
             self.assertIn("conversation %s" % item["id"], out)
         self.each(scenario)
 
+    def test_fork_switches_to_an_independent_conversation_and_workspace(self):
+        def scenario(fixture):
+            with tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "client"
+                workspace = Path(directory) / "workspace"
+                workspace.mkdir()
+                code, out, err = run_chat(
+                    fixture, ["hello", "/fork", "continued", "/quit"],
+                    "--model", "qwen", "--workspace", str(workspace),
+                    env={"MOIRAI_PATH": str(state)})
+                self.assertEqual((code, err), (0, ""))
+                items = conversations(fixture)
+                source = next(item for item in items if item["messages"] == 2)
+                child = next(item for item in items if item["messages"] == 4)
+                self.assertNotEqual(source["id"], child["id"])
+                self.assertIn("conversation %s (replay fallback)" % child["id"], out)
+                self.assertIn("echo:", out)
+                preference = state / "chat" / "workspaces" / (child["id"] + ".json")
+                self.assertTrue(preference.is_file())
+                self.assertEqual(
+                    json.loads(preference.read_text())["workspace"],
+                    str(workspace.resolve()))
+                self.assertEqual(
+                    roles_of(fixture, source["id"]),
+                    ["user", "assistant"])
+                self.assertEqual(
+                    roles_of(fixture, child["id"]),
+                    ["user", "assistant", "user", "assistant"])
+                self.assertEqual(
+                    list((fixture.root / "ownership").glob(".fork-*")), [])
+                self.assertEqual(
+                    list((fixture.root / "sessions").glob(".fork-*")), [])
+        self.each(scenario)
+
     def test_chat_shows_engine_replay_progress(self):
         for implementation in IMPLEMENTATIONS:
             with self.subTest(implementation=implementation):
@@ -179,6 +213,7 @@ class ClientTests(unittest.TestCase):
             self.assertIn("1 msg" if False else "2 msg", out)
             code, out, _ = run_chat(fixture, ["/help", "/model", "/model nothing", "/frob", "/new", "/title x", "/quit"])
             self.assertIn("/resume ID", out)
+            self.assertIn("/fork", out)
             self.assertIn("fake  (current)", out)
             self.assertIn("! the gateway has no model nothing", out)
             self.assertIn("unknown command", out)
@@ -492,6 +527,20 @@ class InstalledLauncherTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
+    def test_fork_has_room_for_gateway_shutdown_and_queueing(self):
+        from unittest import mock
+        client = NativeClient("/nowhere")
+        with mock.patch.object(
+                client.gateway, "unary",
+                return_value={"ok": True, "conversation_id": "ABC"}
+        ) as unary:
+            self.assertEqual(
+                client.fork("0123456789ABCDEF"),
+                {"conversation_id": "ABC"})
+        unary.assert_called_once_with(
+            {"op": "conversation.fork", "id": "0123456789ABCDEF"},
+            timeout=1300)
+
     def test_the_client_is_chosen_by_the_option_the_environment_and_the_default_socket(self):
         import argparse
         from unittest import mock

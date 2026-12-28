@@ -88,6 +88,47 @@ class CChatTests(unittest.TestCase):
             self.assertIn(conversation["id"], listed.stdout)
         self.each(scenario)
 
+    def test_fork_switches_to_an_independent_conversation_and_workspace(self):
+        def scenario(fixture):
+            with tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "client"
+                workspace = Path(directory) / "workspace"
+                workspace.mkdir()
+                done = run_chat(
+                    fixture, ["hello", "/fork", "continued", "/quit"],
+                    "--model", "qwen", "--workspace", str(workspace),
+                    env={"MOIRAI_PATH": str(state)})
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                conversations = fixture.native(
+                    "conversation.list")["conversations"]
+                source = next(item for item in conversations
+                              if item["messages"] == 2)
+                child = next(item for item in conversations
+                             if item["messages"] == 4)
+                self.assertNotEqual(source["id"], child["id"])
+                self.assertIn(
+                    "conversation %s (replay fallback)" % child["id"],
+                    done.stdout)
+                preference = state / "chat" / "workspaces" / (
+                    child["id"] + ".json")
+                self.assertTrue(preference.is_file())
+                self.assertEqual(
+                    json.loads(preference.read_text())["workspace"],
+                    str(workspace.resolve()))
+                self.assertEqual(
+                    [m["role"] for m in fixture.native(
+                        "conversation.get", id=source["id"])["messages"]],
+                    ["user", "assistant"])
+                self.assertEqual(
+                    [m["role"] for m in fixture.native(
+                        "conversation.get", id=child["id"])["messages"]],
+                    ["user", "assistant", "user", "assistant"])
+                self.assertEqual(
+                    list((fixture.root / "ownership").glob(".fork-*")), [])
+                self.assertEqual(
+                    list((fixture.root / "sessions").glob(".fork-*")), [])
+        self.each(scenario)
+
     def test_resume_remembers_workspace_without_relisting_tools(self):
         call = ("<function=run_command>\n<parameter=command>\npwd\n</parameter>\n</function>")
         for implementation in ("python", "c"):
@@ -801,6 +842,7 @@ class CChatTests(unittest.TestCase):
                 "/frob", "/title x", "/quit"], "--model", "fake")
             self.assertEqual(done.returncode, 0)
             self.assertIn("/resume ID", done.stdout)
+            self.assertIn("/fork", done.stdout)
             self.assertIn("fake  (current)", done.stdout)
             self.assertIn("! the gateway has no model missing", done.stdout)
             self.assertIn("echo: /not a command", done.stdout)
