@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added (Gemma 4 31B text)
+
+- `gemma-4-31b` is now served as a text-only model in Q8_0 and Q4_K_M:
+  an AOT converter for `google/gemma-4-31B-it`, Metal engines with
+  chunked prefill and single-token decode over per-layer KV caches
+  (8192-token context cap), a UDS session backend with sampling, BPE
+  frontends using the canonical Gemma 4 chat template, and registry
+  entries in both gateways. Precision parity was verified against an
+  FP16 CPU oracle and the Hugging Face reference; the Q8_0 engine
+  matches the oracle to <=3% relative L2 per layer and Q4_K_M
+  reproduces the Q8_0 greedy decode chain. Vision and audio towers
+  remain out of scope for this release.
+
 ### Changed (reply inactivity and progress)
 
 - Both gateways stop stalled replies after 10 seconds without progress,
