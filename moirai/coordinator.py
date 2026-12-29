@@ -26,6 +26,7 @@ from . import resources
 
 SHUTTING_DOWN = "coordinator is shutting down"
 CLIENT_TOOL_REPAIR_MARKER = "[Moirai tool-format correction]"
+CLIENT_TOOL_ROLLBACK_STYLES = ("qwen3_5", "muse")
 
 
 def _client_tool_repair(reason, style):
@@ -824,7 +825,7 @@ class Coordinator:
                     raise
                 reason = str(error)
                 if _repair_reason is None:
-                    if (self._style(model) == "qwen3_5"
+                    if (self._style(model) in CLIENT_TOOL_ROLLBACK_STYLES
                             and session.rollback()):
                         repair = (conversation.id if session_id is not None else None, reason)
                     else:
@@ -1430,7 +1431,7 @@ class Coordinator:
                 session.send(
                     message, raw=raw_template,
                     rollback_checkpoint=client_tools is not None and
-                    self._style(session.model) == "qwen3_5")
+                    self._style(session.model) in CLIENT_TOOL_ROLLBACK_STYLES)
             except ContextLengthError:
                 # The engine took none of the prompt, so the turn never happened and the chat can go on.
                 conversation.abandon()

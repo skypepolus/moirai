@@ -306,14 +306,20 @@ elif role == "output":
                 out.write(b"\x03")
                 out.flush()
                 continue
-            if os.environ.get("FAKE_MOIRAE_MUSE_CALLS"):
+            if (os.environ.get("FAKE_MOIRAE_MUSE_CALLS") and
+                    (not os.environ.get("FAKE_MOIRAE_MUSE_TRIGGER") or
+                     os.environ["FAKE_MOIRAE_MUSE_TRIGGER"] in text)):
                 if "<tool_output name=" in text and not os.environ.get("FAKE_MOIRAE_MUSE_ALWAYS"):
                     out.write(b"\x02\x1eMuse remembered answer\x1a\x03")
                     out.flush()
                     continue
                 out.write(b"\x02\x1d<think>\x1a\x1ePlanning.\x1a\x1d</think>\x1a"
                           b"\x1eChecking.\x1a")
-                for call in json.loads(os.environ["FAKE_MOIRAE_MUSE_CALLS"]):
+                configured = os.environ["FAKE_MOIRAE_MUSE_CALLS"]
+                if ("[Moirai tool-format correction]" in text and
+                        os.environ.get("FAKE_MOIRAE_MUSE_REPAIR_CALLS")):
+                    configured = os.environ["FAKE_MOIRAE_MUSE_REPAIR_CALLS"]
+                for call in json.loads(configured):
                     out.write(b"\x1d<tool_call>\x1a\x1e" + call.encode() +
                               b"\x1a\x1d</tool_call>\x1a")
                 out.write(b"\x03")

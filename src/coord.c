@@ -696,6 +696,12 @@ static int client_tools_structured(const Model* model, int managed, const Client
     return managed && (!strcmp(model->template_style, "granite_h") || !strcmp(model->template_style, "rwkv"));
 }
 
+static int client_tools_rollback(const Model* model) {
+    return model->template_style &&
+           (!strcmp(model->template_style, "qwen3_5") ||
+            !strcmp(model->template_style, "muse"));
+}
+
 char* coord_client_tools_key(const Model* model, int managed,
                              const ClientTool* tools, size_t ntools) {
     if (!client_tools_structured(model, managed, tools, ntools)) return NULL;
@@ -3445,8 +3451,7 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
         if (s) {
             int sent = session_send(
                 c, s, &prompt, raw,
-                ntools && tools[0].client_owned &&
-                model->template_style && !strcmp(model->template_style, "qwen3_5"),
+                ntools && tools[0].client_owned && client_tools_rollback(model),
                 err, errlen);
             if (sent == 0 && session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
                 rc = 0;
@@ -3534,7 +3539,7 @@ int coord_generate_admitted(Coord* c, const Model* model, ChatMessage* messages,
     if (rc == COORD_INVALID_TOOL_OUTPUT && validate && ntools && tools[0].client_owned) {
         char* reason = strdup(err);
         if (reason) {
-            if (!model->template_style || strcmp(model->template_style, "qwen3_5") ||
+            if (!client_tools_rollback(model) ||
                 session_rollback(c, c->cur, err, errlen) != 0) {
                 if (getenv("MOIRAI_DEBUG_RESUME"))
                     fprintf(stderr, "moirai: client-tool repair has no usable checkpoint; "

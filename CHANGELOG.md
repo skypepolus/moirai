@@ -173,9 +173,11 @@
   checks eight calls, a rejected ninth call, streaming error metadata and
   rollback in both gateways.
 - A malformed client-owned call now gets one format-correction attempt in a
-  bounded engine rollback before a canonical-replay fallback. Qwen reuses an
-  in-process pre-turn checkpoint and truncates the rejected prompt/output tail,
-  while engines without that checkpoint retain the fresh-session behavior.
+  bounded engine rollback before a canonical-replay fallback. Qwen and Muse
+  reuse an in-process pre-turn checkpoint and truncate the rejected
+  prompt/output tail, while engines without that checkpoint retain the
+  fresh-session behavior. Muse snapshots its sliding-attention rings and
+  preserves the durable checkpoint at the restored boundary.
   Repeated failure still returns HTTP 422; neither malformed output nor the
   prompt-only correction enters canonical history.
 - Both chat clients now flush reasoning while it is generated, and
