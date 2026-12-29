@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added (Muse KIVI-8 G128)
+
+- Python and C discovery offer `muse-glimmer-1.5-30b-kivi8-g128-q4_k`
+  alongside ordinary Muse when its runtime is installed. It shares the
+  ordinary assets, multimodal template and 1M context, with independent
+  checkpoint, fork and client-tool rollback state. Ordinary Muse stays first.
+
 ### Added (stop a model upon every turn)
 
 - A new `pressure_suspend.client_tool_stop_on_every_turn` policy stops a managed

@@ -291,7 +291,7 @@ finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply
 `</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
-wins, and `enable_thinking: false` disables thinking. Managed Muse conversations start a rolling compaction
+wins, and `enable_thinking: false` disables thinking. Both managed Muse profiles start a rolling compaction
 checkpoint at 524,288 tokens, half of Muse's 1,048,576-token context; `/compact` can force the same checkpoint earlier.
 Granite 4.2 30B KIVI-8 uses the same managed flow; `/compact` can force its
 rolling checkpoint before the automatic 262,144-token boundary.
@@ -301,9 +301,9 @@ ATEM `<atem:function_calls>` messages and named `assistant to=TOOL` / `tool TOOL
 the call's allowed name, argument types, required fields, and schema properties before returning an OpenAI
 `tool_calls` response. The chat clients put the limit first in
 the `edit_file` description and require large edits to continue in later tool rounds instead of repeating an oversized
-payload. When a client-owned call cannot be read, the gateway keeps one in-process pre-prompt checkpoint for Qwen3.8,
-rolls the session back to that boundary, and
-asks for one corrected call; Muse and other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
+payload. When a client-owned call cannot be read, the gateway rolls Qwen3.5/3.8
+and both Muse profiles back to an in-process pre-prompt checkpoint and asks for
+one corrected call. Other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
 the corrected call also fails, the gateway returns `invalid_tool_output`. Neither malformed output nor the repair-only
 instruction is committed, and a repaired live session is not advertised as an exact resumable engine link after release.
 `tests/test_proxy.py` runs
@@ -1375,6 +1375,13 @@ supports 524,288 active tokens with the same 50% compaction threshold.
 The Granite profiles have separate backends and session IDs but share the same 30B weights,
 vocabulary, tokenizer and chat format. Granite's opt-in prefill checkpoint
 is a standalone backend operation, not a change to gateway idle suspension.
+
+`muse-glimmer-1.5-30b-q4_k` (ordinary FP16 K/V) is discovered before
+`muse-glimmer-1.5-30b-kivi8-g128-q4_k` (experimental global KIVI-8).
+Both use the ordinary Muse tokenizer, vocabulary, weights and vision tower,
+but each requires its own binaries and Metal library. Their 1M context,
+512K managed compaction threshold, client tools and `/fork` behavior match.
+Switching profiles cannot reuse the other profile's engine checkpoint.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

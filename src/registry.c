@@ -67,6 +67,10 @@ static const ModelSpec MODELS[] = {
      "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
      "muse-glimmer-1.5-30b", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
      "muse_glimmer_kernels.metallib", Q4_K, 0, 0, NULL, NULL, 1048576},
+    {"muse-glimmer-1.5-30b-kivi8-g128", "muse-glimmer-1.5-30b-kivi8-g128", "muse_session_create",
+     "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
+     "muse-glimmer-1.5-30b-kivi8-g128", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
+     "muse_glimmer_kernels.metallib", Q4_K, 0, 0, "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", 1048576},
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
@@ -210,7 +214,8 @@ static size_t vocabulary_path(char* out, size_t size, const char* prefix, const 
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
     if (!strncmp(s->template_id, "muse-", 5))
-        return join(out, size, bin, s->backend_dir, "muse_vocab_aot.bin", NULL);
+        return join(out, size, bin, s->weights_dir ? s->weights_dir : s->backend_dir,
+                    "muse_vocab_aot.bin", NULL);
     if (!s->weights_dir) return 0;
     return join(out, size, bin, s->weights_dir, "qwen_vocab_aot.bin", NULL);
 }
@@ -253,7 +258,7 @@ static int collect(const char* prefix, Entry** out) {
             if (!strncmp(s->template_id, "muse-", 5)) {
                 char bin[1024];
                 snprintf(bin, sizeof bin, "%s/bin", prefix);
-                join(path, sizeof path, bin, s->backend_dir,
+                join(path, sizeof path, bin, s->weights_dir ? s->weights_dir : s->backend_dir,
                      "muse_glimmer_vision_aot.bin", NULL);
                 if (!regular(path)) note_missing(e, path);
             }
@@ -271,10 +276,10 @@ static const char* features(const ModelSpec* spec) {
     const char* template_id = spec->template_id;
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
-    if (spec->compaction_context)
-        return "client_tools,mcp_orchestration,history_memory,compaction";
     if (!strncmp(template_id, "muse-", 5))
         return "client_tools,mcp_orchestration,compaction";
+    if (spec->compaction_context)
+        return "client_tools,mcp_orchestration,history_memory,compaction";
     return "chat";
 }
 

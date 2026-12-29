@@ -300,6 +300,7 @@ class WireTests(unittest.TestCase):
             "qwen3.8-27b-512k": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",
             "qwen3.5-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5_V35",
             "muse-glimmer-1.5-30b": "MOIRAE_CHAT_TEMPLATE_MUSE",
+            "muse-glimmer-1.5-30b-kivi8-g128": "MOIRAE_CHAT_TEMPLATE_MUSE",
         }
         self.assertEqual(set(CATALOG), set(model_macros))
 
