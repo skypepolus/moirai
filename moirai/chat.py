@@ -35,7 +35,7 @@ from .native_wire import default_socket
 MAX_FILE_BYTES = 256 * 1024
 MAX_ROUNDS = 256    # calls of the model's tools in answer to one message
 MAX_WORKSPACE_STATE_BYTES = 16 * 1024
-THINK_END = "</think>"
+THINK_START, THINK_END = "<think>", "</think>"
 HELP = """Commands:
   /list [N]         the newest conversations
   /new              leave this conversation and start another
@@ -47,7 +47,7 @@ HELP = """Commands:
   /title TEXT       set the conversation's title (empty TEXT clears it)
   /effort LEVEL     the reasoning effort of the next conversation: low, medium, xhigh or default
   /think on|off     let the model reason before it answers (a new conversation)
-  /reasoning show|hide   show the reasoning as it comes, or only the answer
+  /reasoning show|hide   show reasoning or only the answer, including in history
   /events on|off    show tool calls and wake-ups as they happen
   /tools            the workspace the model's tools work in, and what they may do
   /file PATH        attach a UTF-8 file to the next message
@@ -99,38 +99,40 @@ def compaction_line(event, said=None):
             "failed": "compacting: failed"}.get(phase, "")
 
 
-class Reasoning:
-    """Splits a Qwen3.8 reply into its reasoning and its answer: the reasoning ends at `</think>`."""
+def _saved_marker(text, marker, at=0):
+    while True:
+        cut = text.find(marker, at)
+        if cut <= at or text[cut - 1] not in "`'\"":
+            return cut
+        at = cut + len(marker)
+        if marker == THINK_END and not text.startswith(text[cut - 1], at):
+            return cut
 
-    def __init__(self, enabled):
-        self.enabled = enabled
-        self.done = not enabled
-        self.held = ""
-        self.leading = enabled    # the blank lines between `</think>` and the answer are not part of it
 
-    def _answer(self, text):
-        if self.leading:
-            text = text.lstrip("\n")
-            self.leading = not text
-        return [("answer", text)] if text else []
-
-    def feed(self, text):
-        """[("think" | "answer", text)] for a piece of the reply."""
-        if self.done:
-            return self._answer(text)
-        self.held += text
-        at = self.held.find(THINK_END)
-        if at >= 0:
-            think, answer = self.held[:at], self.held[at + len(THINK_END):]
-            self.held, self.done = "", True
-            return ([("think", think)] if think else []) + self._answer(answer)
-        keep = len(THINK_END) - 1    # the end of this piece may be the start of the marker
-        out, self.held = self.held[:-keep], self.held[-keep:]
-        return [("think", out)] if out else []
-
-    def flush(self):
-        text, self.held = self.held, ""
-        return [("think", text)] if text else []
+def saved_reply(text):
+    """Recover assistant channels from saved text, not the current model's settings."""
+    explicit = text.startswith(THINK_START)
+    if not explicit:
+        # A prompt-open reply has only a closing marker. Leave inline examples alone.
+        close = _saved_marker(text, THINK_END)
+        if close < 0 or THINK_START in text[:close]:
+            yield "text", text
+            return
+    at = len(THINK_START) if explicit else 0
+    thinking = True
+    while at < len(text):
+        marker = THINK_END if thinking else THINK_START
+        cut = _saved_marker(text, marker, at) if thinking or explicit else -1
+        words = text[at:] if cut < 0 else text[at:cut]
+        if words:
+            yield ("reasoning" if thinking else "text"), words
+        if cut < 0:
+            break
+        at = cut + len(marker)
+        if thinking:
+            while at < len(text) and text[at] == "\n":
+                at += 1
+        thinking = not thinking
 
 
 class Chat:
@@ -231,10 +233,6 @@ class Chat:
             raise GatewayError("the gateway has no model %s (it has: %s)" % (model, ", ".join(names)))
         self.model = model or self.model or names[0]
 
-    def reasoning_on(self):
-        capabilities = next((m["capabilities"] for m in self.models if m["id"] == self.model), {})
-        return bool(capabilities.get("reasoning_control")) and self.thinking is not False
-
     def history(self, session_id, count=10):
         found = self.client.conversation(session_id)
         messages = found["messages"][-count:]
@@ -242,8 +240,16 @@ class Chat:
         if skipped:
             self.say("  ... %d earlier message(s)" % skipped, style="dim")
         for message in messages:
-            who = {"user": "you", "assistant": "model"}.get(message["role"], message["role"])
-            self.say("%s> %s" % (who, _printable(message["content"])))
+            if message["role"] == "assistant":
+                self.say("model> ", end="")
+                last = None
+                for kind, words in saved_reply(message["content"]):
+                    if self._write(kind, words, last):
+                        last = kind
+                self.say()
+            else:
+                who = "you" if message["role"] == "user" else message["role"]
+                self.say("%s> %s" % (who, _printable(message["content"])))
         return found
 
     def _workspace_file(self, session_id):
@@ -443,9 +449,7 @@ class Chat:
                 raise
 
     def _stream(self, text, results):
-        reasoning = Reasoning(self.reasoning_on())
-        shown = False
-        last = "answer"
+        last = None
         calls = []
         replay_open = False
         self.suspended = False    # a request starts the model again
@@ -463,13 +467,9 @@ class Chat:
                         self._remember_workspace(value)
                     except OSError as error:
                         self.say("workspace preference was not saved: %s" % error, style="warn")
-                elif kind == "text":
-                    for part, words in reasoning.feed(value):
-                        shown = self._write(part, words, last) or shown
-                        last = part
-                elif kind == "reasoning":
-                    shown = self._write("think", value, last) or shown
-                    last = "think"
+                elif kind in ("text", "reasoning"):
+                    if self._write(kind, value, last):
+                        last = kind
                 elif kind == "progress":
                     line = replay_line(value)
                     if line:
@@ -478,8 +478,6 @@ class Chat:
                         self.say(prefix + "  [%s]" % line, end="" if replay_open else "\n", style="dim")
                 elif kind == "calls":
                     calls = value
-            for part, words in reasoning.flush():
-                shown = self._write(part, words, last) or shown
         except KeyboardInterrupt:
             self.say("\n(interrupted; the gateway finishes the turn)", style="warn")
             return []
@@ -489,7 +487,7 @@ class Chat:
         if calls:
             self.say("")
         else:
-            self.say("" if shown else "(no reply)")
+            self.say("" if last else "(no reply)")
         return calls
 
     # ---- the model's tools, which run here ----
@@ -717,12 +715,12 @@ class Chat:
         if not self.tools_on():
             self.say("the model %s does not take them in a conversation" % self.model, style="warn")
 
-    def _write(self, part, words, last):
-        if part == "think" and not self.show_reasoning:
+    def _write(self, kind, words, last):
+        if kind == "reasoning" and not self.show_reasoning:
             return False
-        if part == "answer" and last == "think" and self.show_reasoning:
+        if last and last != kind:
             self.say("")
-        self.say(_printable(words), end="", style="reasoning" if part == "think" else None)
+        self.say(_printable(words), end="", style="reasoning" if kind == "reasoning" else None)
         return True
 
     # ---- commands ----
@@ -937,8 +935,8 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="list the newest conversations and exit")
     parser.add_argument("--keep", action="store_true", help="leave the conversation open in the gateway on exit")
     parser.add_argument("--effort", choices=("low", "medium", "xhigh"), help="the reasoning effort (Qwen3.8)")
-    parser.add_argument("--no-think", action="store_true", help="no reasoning before the answer (Qwen3.8)")
-    parser.add_argument("--hide-reasoning", action="store_true", help="show only the answer")
+    parser.add_argument("--no-think", action="store_true", help="disable thinking on models that support it")
+    parser.add_argument("--hide-reasoning", action="store_true", help="hide reasoning in replies and history")
     parser.add_argument("--tool-rounds", "--max-tool-rounds", dest="tool_rounds", type=positive_int,
                         default=MAX_ROUNDS, metavar="N",
                         help="maximum client-tool rounds for one message (default: %d)" % MAX_ROUNDS)

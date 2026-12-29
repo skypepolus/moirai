@@ -871,6 +871,7 @@ class Coordinator:
                     self._compaction = {}
             if repair is not None:
                 repair_session, reason = repair
+                yield ("_retry", None)
                 yield from self.generate(
                     model, messages, repair_session, client_tools, _admitted=True,
                     thinking=thinking, effort=effort, progress=progress,
@@ -1460,10 +1461,8 @@ class Coordinator:
                 conversation.abandon()
                 self._drop()
                 raise
-            if client_tools is not None and self._style(session.model) == "qwen3_5":
-                events = self._qwen_client_events(session, client_tools, tool_events)
-            elif client_tools is not None and self._style(session.model) == "muse":
-                events = self._muse_client_events(session, client_tools, tool_events)
+            if client_tools is not None and self._style(session.model) in ("qwen3_5", "muse"):
+                events = self._structured_client_events(session, client_tools)
             elif client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events, record=not managed)
             elif self._style(session.model) == "muse" and orchestration is not None:
@@ -2192,12 +2191,14 @@ class Coordinator:
         yield ("client_tool_call", call)
         yield ("end", "TOOL")
 
-    def _qwen_client_events(self, session, tools, tool_events):
-        """A Qwen3.8 reply to a request with client-owned tools: its words, then its calls for the client to run."""
+    def _structured_client_events(self, session, tools):
+        """Stream leading reasoning, but hold the answer and tool bodies until the calls validate."""
         from . import mcp_orchestration
 
+        muse = self._style(session.model) == "muse"
+        thinking = not muse and session.thinking is not False
         schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
-        events, size, reason, streamed, thinking = [], 0, None, 0, True
+        events, size, reason, streamed = [], 0, None, 0
         for event in session.events(self.reply_timeout):
             if event[0] == "end":
                 reason = event[1]
@@ -2208,12 +2209,15 @@ class Coordinator:
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:
                 raise EngineError("client tool model output exceeds size limit")
-            events.append(event)
-            if thinking:
+            if muse and event == ("control", "<think>"):
+                thinking = True
+            if thinking and len(events) == streamed and (
+                    event[0] == "text" or event[1] in ("<think>", "</think>")):
                 yield event
                 streamed += 1
                 if event == ("control", "</think>"):
                     thinking = False
+            events.append(event)
         if reason is None:
             raise EngineError("client tool model output reply did not end")
         reply, call = self._split_qwen_call(events)
@@ -2224,66 +2228,20 @@ class Coordinator:
         if reason != "ETX":
             raise InvalidToolOutputError("client tool request did not complete")
         try:
-            calls = mcp_orchestration.parse_qwen_calls(
-                call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS,
-                client_owned=True)
+            if muse:
+                calls = mcp_orchestration.parse_muse_calls(
+                    call, schemas, max_calls=mcp_orchestration.MAX_MUSE_CLIENT_CALLS,
+                    client_owned=True)
+            else:
+                calls = mcp_orchestration.parse_qwen_calls(
+                    call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS,
+                    client_owned=True)
         except ValueError as exc:
             if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
                 detail = repr(call)
                 if len(detail) > 2000:
                     detail = detail[:2000] + "..."
-                print("moirai: rejected client tool frame: %s" % detail, file=sys.stderr)
-            raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
-        yield from reply[streamed:]
-        for name, arguments in calls:
-            call_id = "call_" + __import__("uuid").uuid4().hex
-            yield ("client_tool_call", {
-                "id": call_id, "type": "function",
-                "function": {"name": name, "arguments": json.dumps(
-                    arguments, ensure_ascii=True, allow_nan=False)}})
-        yield ("end", "TOOL")
-
-    def _muse_client_events(self, session, tools, tool_events):
-        """A Muse reply with client-owned tools: commentary, then one or more ATEM calls."""
-        from . import mcp_orchestration
-
-        schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
-        events, size, reason, streamed, thinking = [], 0, None, 0, True
-        for event in session.events(self.reply_timeout):
-            if event[0] == "end":
-                reason = event[1]
-                break
-            if event[0] == "progress":
-                yield event
-                continue
-            size += len(event[1].encode("utf-8"))
-            if size > 256 * 1024:
-                raise EngineError("client tool model output exceeds size limit")
-            events.append(event)
-            if thinking:
-                yield event
-                streamed += 1
-                if event == ("control", "</think>"):
-                    thinking = False
-        if reason is None:
-            raise EngineError("client tool model output reply did not end")
-        reply, call = self._split_qwen_call(events)
-        if call is None:
-            yield from reply[streamed:]
-            yield ("end", reason)
-            return
-        if reason != "ETX":
-            raise InvalidToolOutputError("client tool request did not complete")
-        try:
-            calls = mcp_orchestration.parse_muse_calls(
-                call, schemas, max_calls=mcp_orchestration.MAX_MUSE_CLIENT_CALLS,
-                client_owned=True)
-        except ValueError as exc:
-            if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
-                detail = repr(call)
-                if len(detail) > 2000:
-                    detail = detail[:2000] + "..."
-                print("moirai: rejected Muse client tool frame: %s" % detail, file=sys.stderr)
+                print("moirai: rejected %sclient tool frame: %s" % ("Muse " if muse else "", detail), file=sys.stderr)
             raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
         yield from reply[streamed:]
         for name, arguments in calls:

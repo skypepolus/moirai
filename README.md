@@ -68,8 +68,10 @@ answered 502).
 `enable_thinking` (`false` starts the reply after an empty, closed `<think>` block) and
 `reasoning_effort` (`xhigh`, the default, `medium` or `low`: a system instruction for Qwen and a
 last-user-turn suffix for Granite 4.2), at the top level of the request or in `chat_template_kwargs`, as Qwen's own
-tooling sends them. Any other value is an HTTP 400; a model without `reasoning_control` ignores both. The
-reply holds the reasoning, then `</think>`, then the answer. The thinking choice applies to every turn, in
+tooling sends them. Any other value is an HTTP 400; a model without `reasoning_control` ignores both.
+This capability means thinking is **switchable**, not that only these models can produce reasoning.
+DeepSeek R1 starts in reasoning and Muse Glimmer can select a reasoning channel during its reply.
+The thinking choice applies to every turn, in
 a live session too (a later turn goes to it as a continuation of the history, not a new prompt). The effort is
 part of the system turn that opens a conversation, so another effort starts a new engine session, and a
 managed conversation keeps the effort of its first turn.
@@ -300,8 +302,8 @@ through the C gateway before it became the default; see ROADMAP, Phase 17, for w
 assistant/tool content is still separate work. Notes on the OpenAI shapes: the `developer` role is always a system message; a
 `chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
-finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by
-`</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
+finish chunk after it; and `--reasoning think` (the default) writes reasoning into `content` with `</think>` before
+the answer, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
 wins, and `enable_thinking: false` disables thinking. Both managed Muse profiles start a rolling compaction
@@ -354,9 +356,18 @@ the terminal or dashboard answer first through the gateway's approval record.
 instead installs the Python reference launcher under the same command name.
 
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
-compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
-model's reasoning in gray, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
-happen. `--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
+compaction, replay and wake-ups all apply. Both clients show reasoning in gray on a color terminal, without printing
+the control markers. This applies to Qwen3.5/3.8, Granite 4.2, DeepSeek R1 and both Muse Glimmer profiles.
+`NO_COLOR` or redirecting output disables the color, not the text.
+
+`--hide-reasoning` hides reasoning in live replies, `/history`, `/resume`, `--resume` and `--last`, including
+the C client's `/web` view. The Python client can also change the display with `/reasoning show|hide`.
+Saved assistant messages are split at their reasoning markers; an unmarked message stays visible. This is a
+display preference, not redaction: the gateway keeps the original transcript for replay. To turn off generation
+of reasoning on a model with `reasoning_control`, use `--no-think` instead.
+
+The client prints tool calls and their results as they happen.
+`--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
 is 256. Reasoning frames are printed and flushed as the model emits them, even while a client-owned call is still being
 validated. Before an approved `run_command` executes, the client prints and flushes `[run_command] start`; stdout and
 stderr are then written live to the terminal; and immediately after it exits (or times out) the client prints and
@@ -839,8 +850,8 @@ request ends (a streamed request gets it as one chunk). Everything is the same i
 `tests/test_chat_template_oracle.py`).
 
 **Client-owned tools** (`tools` in the request, as an IDE sends them) work the same way, except that Moirai does not
-run the calls: the reply holds the words before them as `content` (with the reasoning's `<think>` markers, as any
-reply has) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
+run the calls: the proxy returns the words before them as `content` (reasoning follows the proxy's `--reasoning`
+setting) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
 Client-owned replies may contain at most eight calls in one reply, independently of the four-call MCP limit.
 The client runs them and sends the conversation back, with each result as a `tool` message. A request without
 `moirai_session_id` is stateless: the model's own template renders the whole history, its tools, the earlier calls and
@@ -1032,7 +1043,7 @@ While a reasoning model is generating, both gateways publish `reasoning` events.
 immediately and later chunks are flushed every 100 ms or at the 2,000-byte bound, so a connected dashboard follows the
 turn without waiting for its final answer. `reasoning`, arguments and results are cut at 2,000 bytes (never inside a
 UTF-8 character), with `truncated` set for tool data. The event stream is ephemeral and native-only: the proxy does not
-expose it, and reasoning is never added to the canonical conversation record. `tests/test_tool_events.py` compares
+expose it, and these dashboard events are not appended to the original assistant message. `tests/test_tool_events.py` compares
 server/client tool events and verifies that reasoning arrives before a held reply completes.
 
 ### Read-only conversation history MCP server

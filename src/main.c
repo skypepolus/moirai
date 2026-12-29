@@ -525,7 +525,6 @@ static void new_id(char* out, size_t n) {
     snprintf(out, n, "chatcmpl-%lx%x", (unsigned long)time(NULL), __sync_fetch_and_add(&counter, 1));
 }
 
-/* Text pieces of the reply; <think> markers pass so UIs can fold reasoning. */
 static int is_think(const char* s, size_t n) {
     Str open = STR("<think>"), close = STR("</think>");
     return (n == open.n && memcmp(s, open.p, n) == 0) ||
@@ -546,6 +545,8 @@ typedef struct {
     int muse;  /* Muse's ATEM calls use the same tool-message collector */
     int client;/* ... and they are calls of the client's tools, which it runs */
     int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
+    int muse_channels; /* Muse chooses to=self or to=user in the reply, even without tools */
+    int thinking_off;
     int reasoning;
     int reasoning_default;
     QwenFrame frame;
@@ -612,13 +613,6 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
         return;
     }
     if ((r->qwen || r->muse) && qwen_frame_piece(&r->frame, is_control, s, n)) return;
-    int reasoning_piece = r->reasoning;
-    if (is_control && n == 7 && !memcmp(s, "<think>", 7)) {
-        r->reasoning = 1;
-        reasoning_piece = 1;
-    } else if (is_control && n == 8 && !memcmp(s, "</think>", 8)) {
-        reasoning_piece = 1;
-    }
     if (is_control && n == 11 && !memcmp(s, "<tool_call>", 11)) {
         r->tool_state = 1;
         r->tool_text.n = 0;
@@ -633,26 +627,29 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
         else buf_put(&r->tool_text, s, n);
         return;
     }
-    if (is_control && !is_think(s, n)) return;
-    if (!r->stream || r->hold) {
-        if (r->stream && r->hold) {
-            Buf d = {0};
-            buf_puts(&d, "{\"content\":");
-            json_put_string(&d, s, n);
-            buf_putc(&d, '}');
-            sse_chunk_out(r, d.p, NULL, reasoning_piece && r->client ? NULL : &r->held);
-            buf_free(&d);
+    int reasoning_piece = r->reasoning;
+    if (is_control) {
+        if (!is_think(s, n) || r->thinking_off) return;
+        int opening = n == 7;
+        if (r->muse_channels) {
+            r->reasoning = opening;
+            if (!opening && r->stream)
+                sse_chunk_out(r, "{\"reasoning_content\":null}", NULL,
+                              r->hold && (!r->client || r->held.n) ? &r->held : NULL);
+            return;
         }
-        buf_put(&r->text, s, n);
-        if (is_control && n == 8 && !memcmp(s, "</think>", 8)) r->reasoning = 0;
-        return;
+        if (r->reasoning_default && (opening || !r->reasoning)) return;
+        r->reasoning = opening;
+        reasoning_piece = 1;
     }
-
+    if (!r->stream || r->hold) buf_put(&r->text, s, n);
+    if (!r->stream) return;
     Buf d = {0};
-    buf_puts(&d, "{\"content\":");
+    buf_puts(&d, r->muse_channels && reasoning_piece ? "{\"reasoning_content\":" : "{\"content\":");
     json_put_string(&d, s, n);
     buf_putc(&d, '}');
-    sse_chunk(r, d.p, NULL);
+    int live = r->client && reasoning_piece && !r->held.n;
+    sse_chunk_out(r, d.p, NULL, r->hold && !live ? &r->held : NULL);
     buf_free(&d);
 }
 
@@ -1403,6 +1400,8 @@ static int qwen_called(const Reply* r, int end, int* rc, char* err, size_t errle
 }
 
 static void reset_reply_attempt(Reply* r) {
+    if (r->stream && r->conn->native && r->client)
+        sse_chunk(r, "{\"moirai_retry\":true}", NULL);
     r->text.n = 0;
     r->held.n = 0;
     r->tool_text.n = 0;
@@ -1502,6 +1501,7 @@ static void qwen_forget_calls(Reply* r) {
     qwen_frame_reset(&r->frame);
     r->text.n = 0; /* what came before the calls is not part of the answer that follows their results */
     r->held.n = 0;
+    r->reasoning = r->reasoning_default;
 }
 
 /* The query of a Qwen3.8 history search (qwen_query of moirai/history_memory.py): the one argument, text that is not
@@ -2370,7 +2370,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.qwen = (r.client && qwen_model) || (qwen_model && n_client_tools && !tools_value);
     r.muse = muse_model && n_client_tools > 0 && (r.client || !tools_value);
     r.hold = r.qwen || r.muse || (n_client_tools > 0 && client_tools[0].client_owned);
-    r.reasoning_default = r.qwen && reasoning.thinking != 0;
+    r.muse_channels = c->native && muse_model;
+    r.thinking_off = c->native && qwen_model && reasoning.thinking == 0;
+    r.reasoning_default = host_reasoning_open(model->name, reasoning.thinking);
     r.reasoning = r.reasoning_default;
     new_id(r.id, sizeof r.id);
     int end = 0;
@@ -3206,7 +3208,10 @@ int host_model_known(const char* name) {
 int host_reasoning_open(const char* name, int thinking) {
     for (size_t i = 0; i < coord.nmodels; i++) {
         const Model* model = &coord.models[i];
-        if (!strcmp(model->name, name)) return model_capabilities(model).reasoning_control && (thinking >= 0 ? thinking : model->thinking);
+        if (strcmp(model->name, name)) continue;
+        const char* style = model->template_style ? model->template_style : "";
+        return !strcmp(style, "deepseek") ||
+               (!strcmp(style, "qwen3_5") && (thinking >= 0 ? thinking : model->thinking));
     }
     return 0;
 }

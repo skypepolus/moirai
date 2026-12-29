@@ -609,8 +609,8 @@ class UnitTests(unittest.TestCase):
     def test_reasoning_uses_gray_ansi_color_and_answers_stay_normal(self):
         out = io.StringIO()
         shown = chat.Chat(NativeClient("/nowhere"), out, color=True)
-        shown._write("think", "private plan", "answer")
-        shown._write("answer", "public answer", "think")
+        shown._write("reasoning", "private plan", None)
+        shown._write("text", "public answer", "reasoning")
         self.assertIn("\033[90mprivate plan\033[0m", out.getvalue())
         self.assertTrue(out.getvalue().endswith("\npublic answer"))
 
@@ -661,21 +661,22 @@ class UnitTests(unittest.TestCase):
         self.assertLess(text.index("exit code 0"), text.index("[run_command] end"),
                         "the result must be shown before the end boundary")
 
-    def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
-        text = "I think so.\n</think>\n\nThe answer."
-        for cut in range(1, len(text)):
-            reasoning, parts = chat.Reasoning(True), []
-            parts += reasoning.feed(text[:cut]) + reasoning.feed(text[cut:]) + reasoning.flush()
-            self.assertEqual("".join(w for k, w in parts if k == "think"), "I think so.\n", cut)
-            self.assertEqual("".join(w for k, w in parts if k == "answer"), "The answer.", cut)
-
-    def test_a_reply_without_reasoning_is_all_answer(self):
-        reasoning = chat.Reasoning(False)
-        self.assertEqual(reasoning.feed("plain"), [("answer", "plain")])
-        unfinished = chat.Reasoning(True)
-        parts = unfinished.feed("never closed") + unfinished.flush()
-        self.assertEqual("".join(words for kind, words in parts if kind == "think"), "never closed")
-        self.assertEqual([kind for kind, _ in parts if kind != "think"], [])
+    def test_reasoning_command_controls_only_assistant_history(self):
+        from unittest import mock
+        client, out = mock.Mock(), io.StringIO()
+        shown = chat.Chat(client, out, color=True)
+        shown.session = "0123456789ABCDEF"
+        client.conversation.return_value = {"messages": [
+            {"role": "tool", "content": "<think>literal</think>"},
+            {"role": "assistant", "content": "<think>plan</think>answer"},
+        ]}
+        shown.command("/reasoning hide")
+        shown.command("/history")
+        self.assertNotIn("plan", out.getvalue())
+        self.assertIn("tool> <think>literal</think>\nmodel> answer", out.getvalue())
+        shown.command("/reasoning show")
+        shown.command("/history")
+        self.assertIn("model> \033[90mplan\033[0m\nanswer", out.getvalue())
 
     def test_the_user_approves_a_tool_once_or_always(self):
         from unittest import mock

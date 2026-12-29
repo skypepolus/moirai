@@ -1360,6 +1360,7 @@ static void tool_request(Chat* chat, Buf* request, const ToolCall* calls, size_t
     json_put_str(request, chat->model);
     buf_puts(request, ",\"conversation\":");
     json_put_str(request, chat->session);
+    if (chat->no_thinking) buf_puts(request, ",\"thinking\":false");
     buf_puts(request, ",\"input\":{\"role\":\"tool_results\",\"results\":[");
     for (size_t i = 0; i < n_calls; i++) {
         if (i) buf_putc(request, ',');
@@ -1490,13 +1491,92 @@ static int resolve_session(Chat* chat, const char* prefix) {
     return 0;
 }
 
-static void print_message(const JVal* message) {
-    const JVal* role = json_get(message, "role");
+static JVal* get_history(Chat* chat) {
+    Buf extra = {0};
+    buf_puts(&extra, "\"id\":");
+    json_put_str(&extra, chat->session);
+    JVal* reply = unary(chat, "conversation.get", extra.p);
+    buf_free(&extra);
+    if (!reply) return NULL;
+    const JVal* messages = json_get(reply, "messages");
+    int valid = messages && messages->type == J_ARR;
+    for (size_t i = 0; valid && i < messages->count; i++)
+        valid = json_str(json_get(messages->items[i], "role")) && json_str(json_get(messages->items[i], "content"));
+    if (valid) return reply;
+    fprintf(stderr, "moirai-chat: invalid conversation history\n");
+    json_free(reply);
+    return NULL;
+}
+
+typedef struct {
+    const char* at;
+    const char* end;
+    int thinking;
+    int explicit_channels;
+} SavedMessage;
+
+static const char* saved_marker(const char* at, const char* end, Str marker) {
+    for (;;) {
+        const char* cut = memmem(at, end - at, marker.p, marker.n);
+        if (!cut || cut == at || !strchr("`'\"", cut[-1])) return cut;
+        at = cut + marker.n;
+        if (marker.p[1] == '/' && (at == end || *at != cut[-1])) return cut;
+    }
+}
+
+/* Only saved assistant messages need splitting. The opening marker may have
+ * been part of the prompt, but a pair quoted inside an answer is ordinary text. */
+static SavedMessage saved_message(const JVal* message) {
     const JVal* content = json_get(message, "content");
-    const char* who = role && role->type == J_STR && !strcmp(role->str, "assistant") ? "model" :
-                      role && role->type == J_STR && !strcmp(role->str, "user") ? "you" : role->str;
+    SavedMessage out = {content->str, content->str + content->len, 0, 0};
+    if (!streq(json_get(message, "role"), "assistant")) return out;
+    if (content->len >= sizeof("<think>") - 1 && !memcmp(out.at, LIT("<think>"))) {
+        out.explicit_channels = out.thinking = 1;
+        out.at += sizeof("<think>") - 1;
+    } else {
+        const char* close = saved_marker(out.at, out.end, STR("</think>"));
+        out.thinking = close && !memmem(out.at, close - out.at, LIT("<think>"));
+    }
+    return out;
+}
+
+static Str saved_piece(SavedMessage* message, const Chat* chat) {
+    Str marker = message->thinking ? STR("</think>") : STR("<think>");
+    const char* start = message->at;
+    const char* cut = message->thinking || message->explicit_channels
+        ? saved_marker(start, message->end, marker) : NULL;
+    int hidden = message->thinking && chat->hide_reasoning;
+    message->at = cut ? cut + marker.n : message->end;
+    if (message->thinking)
+        while (message->at < message->end && *message->at == '\n') message->at++;
+    message->thinking = !message->thinking;
+    return (Str){start, hidden ? 0 : (size_t)((cut ? cut : message->end) - start)};
+}
+
+typedef enum { CHAT_EMPTY, CHAT_REASONING, CHAT_TEXT } ChatChannel;
+
+static void print_piece(const Chat* chat, ChatChannel* last, ChatChannel channel, Str piece) {
+    if (!piece.n) return;
+    if (channel != *last) {
+        if (*last == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
+        if (*last != CHAT_EMPTY) putchar('\n');
+        if (channel == CHAT_REASONING && chat->color) fputs("\033[90m", stdout);
+        *last = channel;
+    }
+    fwrite(piece.p, 1, piece.n, stdout);
+}
+
+static void print_message(const Chat* chat, const JVal* message) {
+    const JVal* role = json_get(message, "role");
+    SavedMessage shown = saved_message(message);
+    const char* who = streq(role, "assistant") ? "model" : streq(role, "user") ? "you" : role->str;
     printf("%s> ", who);
-    if (content && content->type == J_STR) printf("%s", content->str);
+    ChatChannel last = CHAT_EMPTY;
+    while (shown.at < shown.end) {
+        ChatChannel channel = shown.thinking ? CHAT_REASONING : CHAT_TEXT;
+        print_piece(chat, &last, channel, saved_piece(&shown, chat));
+    }
+    if (last == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
     putchar('\n');
 }
 
@@ -1505,17 +1585,13 @@ static int show_history(Chat* chat, int count) {
         fprintf(stderr, "moirai-chat: send a message first\n");
         return -1;
     }
-    Buf extra = {0};
-    buf_puts(&extra, "\"id\":");
-    json_put_str(&extra, chat->session);
-    JVal* reply = unary(chat, "conversation.get", extra.p);
-    buf_free(&extra);
+    JVal* reply = get_history(chat);
     if (!reply) return -1;
     const JVal* messages = json_get(reply, "messages");
-    size_t start = messages && count > 0 && messages->count > (size_t)count ?
+    size_t start = count > 0 && messages->count > (size_t)count ?
         messages->count - (size_t)count : 0;
-    for (size_t i = start; messages && i < messages->count; i++)
-        print_message(messages->items[i]);
+    for (size_t i = start; i < messages->count; i++)
+        print_message(chat, messages->items[i]);
     const JVal* model = json_get(reply, "model");
     if (model && model->type == J_STR && (!chat->model || strcmp(chat->model, model->str))) {
         free(chat->model);
@@ -1639,7 +1715,7 @@ typedef struct {
     Buf request; /* owned payload for the current round; borrowed by frame until written */
     int first_round;
     int round;
-    int reasoning;
+    ChatChannel channel;
     char progress_phase[32];
     int progress_part;
     int replay_line;
@@ -1757,28 +1833,13 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
             if (remember_workspace(chat))
                 fprintf(stderr, "moirai-chat: workspace preference was not saved: %s\n", strerror(errno));
         }
-    } else if (streq(event, "reasoning")) {
-        if (!t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[90m", stdout);
-        t->reasoning = 1;
+    } else if (streq(event, "reasoning") || streq(event, "text")) {
+        int thinking = streq(event, "reasoning");
         const JVal* piece = json_get(frame, "text");
-        if (!chat->hide_reasoning && piece && piece->type == J_STR) {
-            fwrite(piece->str, 1, piece->len, stdout);
+        if ((!thinking || !chat->hide_reasoning) && piece && piece->type == J_STR) {
+            print_piece(chat, &t->channel, thinking ? CHAT_REASONING : CHAT_TEXT, (Str){piece->str, piece->len});
             fflush(stdout);
-            web_emit(&chat->web, "reasoning", piece->str);
-        }
-    } else if (streq(event, "text")) {
-        const JVal* piece = json_get(frame, "text");
-        if (piece && piece->type == J_STR) {
-            if (t->reasoning) {
-                if (!chat->hide_reasoning) {
-                    if (chat->color) fputs("\033[0m", stdout);
-                    fputs("</think>\n\n", stdout);
-                }
-                t->reasoning = 0;
-            }
-            fwrite(piece->str, 1, piece->len, stdout);
-            fflush(stdout);
-            web_emit(&chat->web, "text", piece->str);
+            web_emit(&chat->web, event->str, piece->str);
         }
     } else if (streq(event, "warning")) {
         const JVal* message = json_get(frame, "message");
@@ -1834,7 +1895,7 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
         }
     } else if (streq(event, "tool_call")) {
         if (t->n_calls >= sizeof t->calls / sizeof t->calls[0]) {
-            if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+            if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
             json_free(frame);
             if (t->fd >= 0) close(t->fd);
             t->fd = -1;
@@ -1852,8 +1913,8 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
             snprintf(call->name, sizeof call->name, "%s", name->str);
         json_put_value(&call->arguments, arguments);
     } else if (streq(event, "end")) {
-        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
-        t->reasoning = 0;
+        if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
+        t->channel = CHAT_EMPTY;
         json_free(frame);
         if (t->fd >= 0) close(t->fd);
         t->fd = -1;
@@ -1872,7 +1933,7 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
                      t->round + 1 == chat->tool_rounds);
         return turn_next_round(chat, t, next) ? -1 : 0;
     } else if (streq(event, "error")) {
-        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
         gateway_error(frame);
         json_free(frame);
         if (t->fd >= 0) close(t->fd);
@@ -1901,7 +1962,7 @@ static int turn_step(Chat* chat, TurnState* t) {
     cf_status status = chatframe_read_step(&t->frame);
     if (status == CF_AGAIN) return 0;
     if (status == CF_FAILED) {
-        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
         fprintf(stderr, "\nmoirai-chat: the gateway closed the connection\n");
         return -1;
     }
@@ -1910,7 +1971,7 @@ static int turn_step(Chat* chat, TurnState* t) {
     JVal* frame = body ? json_parse((const char*)body, length) : NULL;
     chatframe_reset(&t->frame);
     if (!frame) {
-        if (t->reasoning && !chat->hide_reasoning && chat->color) fputs("\033[0m", stdout);
+        if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
         fprintf(stderr, "\nmoirai-chat: the gateway closed the connection\n");
         return -1;
     }
@@ -1963,17 +2024,37 @@ static int web_history_callback(void* ctx, Buf* out) {
         buf_puts(out, "{\"error\":\"no conversation yet\"}");
         return 404;
     }
-    Buf extra = {0};
-    buf_puts(&extra, "\"id\":");
-    json_put_str(&extra, chat->session);
-    JVal* reply = unary(chat, "conversation.get", extra.p);
-    buf_free(&extra);
+    JVal* reply = get_history(chat);
     if (!reply) return 502;
     buf_puts(out, "{\"session\":");
     json_put_str(out, chat->session);
-    buf_puts(out, ",\"messages\":");
-    json_put_value(out, json_get(reply, "messages"));
-    buf_putc(out, '}');
+    const JVal* messages = json_get(reply, "messages");
+    buf_puts(out, ",\"messages\":[");
+    for (size_t i = 0; i < messages->count; i++) {
+        const JVal* message = messages->items[i];
+        SavedMessage shown = saved_message(message);
+        if (i) buf_putc(out, ',');
+        if (!shown.thinking) {
+            json_put_value(out, message);
+            continue;
+        }
+        Buf text = {0}, reasoning = {0};
+        while (shown.at < shown.end) {
+            Buf* channel = shown.thinking ? &reasoning : &text;
+            Str piece = saved_piece(&shown, chat);
+            if (piece.n) buf_put_str(channel, piece);
+        }
+        buf_puts(out, "{\"role\":\"assistant\",\"content\":");
+        json_put_string(out, text.p ? text.p : "", text.n);
+        if (reasoning.n) {
+            buf_puts(out, ",\"reasoning\":");
+            json_put_string(out, reasoning.p, reasoning.n);
+        }
+        buf_putc(out, '}');
+        buf_free(&text);
+        buf_free(&reasoning);
+    }
+    buf_puts(out, "]}");
     json_free(reply);
     return 200;
 }

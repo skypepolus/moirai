@@ -20,6 +20,9 @@ from tests.test_parity import GatewayFixture
 
 IMPLEMENTATIONS = tuple(os.environ.get("TEST_IMPLEMENTATIONS", "python,c").split(","))
 CALL = "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
+MUSE_CALL = ('<atem:function_calls>\n<atem:invoke name="read_file">\n'
+             '<atem:parameter name="path">README.md</atem:parameter>\n'
+             '</atem:invoke>\n</atem:function_calls>')
 TOOLS = [{"name": "read_file", "description": "Read a file",
           "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
 USER = lambda text: {"role": "user", "content": text}
@@ -404,26 +407,80 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(error_code(exchange(fixture, op("events.subscribe", conversation="x"))), "invalid_request")
         self.each(scenario)
 
-    def test_reasoning_is_published_on_the_dashboard_event_stream(self):
+    def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
+        text = "I think so.\n</think>\n\nThe answer."
+        for cut in range(1, len(text)):
+            split = native.Reasoning(True)
+            parts = split.feed(text[:cut]) + split.feed(text[cut:]) + split.flush()
+            self.assertEqual("".join(w for k, w in parts if k == "reasoning"), "I think so.\n", cut)
+            self.assertEqual("".join(w for k, w in parts if k == "text"), "The answer.", cut)
+        unfinished = native.Reasoning(True)
+        self.assertEqual(unfinished.feed("plan</th"), [("reasoning", "plan")])
+        self.assertEqual(unfinished.flush(), [("reasoning", "</th")])
+
+    def test_reasoning_channels_follow_the_template_not_the_model_name_or_switch(self):
+        implicit = ({"FAKE_MOIRAE_QWEN_CALLS": "[]"}, "Plan it.\n", "Checking.\n\n", "Plan it.\n</think>\n\nChecking.\n\n")
+        explicit = ({"FAKE_MOIRAE_MUSE_CALLS": "[]"}, "Planning.", "Checking.", "<think>Planning.</think>Checking.")
+        plain = ({"FAKE_MOIRAE_SHORT_REPLY": "1"}, "", "ok", "ok")
+        for template, (env, plan, answer, saved) in (
+                ("qwen3.5-27b", implicit), ("granite-4.2-30b-512k-kivi8-g128", implicit),
+                ("deepseek-r1-distill-llama-70b", implicit), ("deepseek-v2-lite-chat", plain),
+                ("rwkv7-1.5b-20260805", plain), ("muse-glimmer-1.5-30b", plain),
+                ("muse-glimmer-1.5-30b", explicit), ("muse-glimmer-1.5-30b-kivi8-g128", explicit)):
+            def scenario(fixture):
+                frames = exchange(fixture, turn(model="fake", conversation="new", input=USER("answer")))
+                self.assertEqual((joined(frames, "reasoning"), joined(frames)), (plan, answer), frames)
+                record = fixture.native("conversation.get", id=frames[0]["conversation"])
+                self.assertEqual(record["messages"][-1], {"role": "assistant", "content": saved})
+            with self.subTest(template=template, plan=plan):
+                self.each(scenario, env, chat_template=template)
+
+    def test_muse_tool_without_self_channel_never_streams_the_call_body(self):
         def scenario(fixture):
+            frames = exchange(fixture, turn(model="fake", conversation="new", input=USER("read it"), tools=TOOLS))
+            self.assertEqual((joined(frames, "reasoning"), joined(frames)), ("", "Checking."), frames)
+            self.assertEqual(frames[-2]["arguments"], {"path": "README.md"})
+            record = fixture.native("conversation.get", id=frames[0]["conversation"])
+            self.assertEqual(record["messages"][-2], {"role": "assistant", "content": "Checking."})
+        self.each(scenario, {"FAKE_MOIRAE_MUSE_DIRECT": "1", "FAKE_MOIRAE_MUSE_CALLS": json.dumps([MUSE_CALL])},
+                  chat_template="muse-glimmer-1.5-30b")
+
+    def test_tool_repair_reopens_reasoning_without_replaying_it_as_answer_text(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(model="qwen", conversation="new", input=USER("read it"), tools=TOOLS))
+            self.assertEqual(joined(frames, "reasoning"), "Plan it.\nPlan it.\n", frames)
+            self.assertEqual(joined(frames), "Checking.\n\n")
+            self.assertEqual(frames[-2]["arguments"], {"path": "README.md"})
+        self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps(["<function=read_file>bad"]),
+                             "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([CALL]),
+                             "FAKE_MOIRAE_ROLLBACK": "1", "FAKE_MOIRAE_TRACK_USAGE": "1"})
+
+    def test_reasoning_is_published_on_the_dashboard_event_stream(self):
+        def scenario(fixture, model, plan):
             events = connect(fixture.socket)
+            self.addCleanup(events.close)
             send(events, op("events.subscribe"))
             self.assertEqual(receive(events), {"event": "subscribed"})
             frames = exchange(fixture, turn(
-                model="qwen", conversation="new", tools=TOOLS, input=USER("read it")))
-            self.assertEqual(joined(frames, "reasoning"), "Plan it.\n")
+                model=model, conversation="new", tools=TOOLS, input=USER("read it")))
+            self.assertEqual(joined(frames, "reasoning"), plan)
             conversation = frames[0]["conversation"]
             events.settimeout(5)
             chunks = []
-            while len("".join(event["text"] for event in chunks)) < len("Plan it.\n"):
-                chunks.append(receive(events))
-            self.assertEqual("".join(event["text"] for event in chunks), "Plan it.\n")
+            while len("".join(event["text"] for event in chunks)) < len(plan):
+                event = receive(events)
+                self.assertEqual(event["type"], "reasoning", event)
+                chunks.append(event)
+            self.assertEqual("".join(event["text"] for event in chunks), plan)
             for shown in chunks:
                 self.assertEqual((shown["event"], shown["type"], shown["conversation"], shown["model"]),
-                                 ("gateway", "reasoning", conversation, "qwen"))
+                                 ("gateway", "reasoning", conversation, model))
                 self.assertLessEqual(len(shown["text"].encode("utf-8")), 2000)
             events.close()
-        self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        self.each(lambda fixture: scenario(fixture, "qwen", "Plan it.\n"),
+                  {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        self.each(lambda fixture: scenario(fixture, "fake", "Planning."),
+                  {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([MUSE_CALL])}, chat_template="muse-glimmer-1.5-30b")
 
     def test_an_approval_is_answered_by_someone_else_or_withdrawn_by_closing(self):
         def scenario(fixture):

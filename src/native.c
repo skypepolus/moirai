@@ -515,6 +515,7 @@ typedef struct {
     int started;  /* the `started` frame has been sent (it waits for the first thing the turn does, see ensure_started) */
     char finish[24];
     int reasoning, done, leading; /* the splitter of the reasoning from the answer */
+    int retry;
     Buf held;
     Buf dashboard_reasoning;
     int dashboard_reasoning_at;
@@ -575,6 +576,8 @@ static void emit_text(Turn* t, const char* kind, const char* s, size_t n) {
     Buf b = {0};
     buf_puts(&b, "{\"event\":");
     json_put_str(&b, kind);
+    if (t->retry && !strcmp(kind, "reasoning")) buf_puts(&b, ",\"retry\":true");
+    t->retry = 0;
     buf_puts(&b, ",\"text\":");
     json_put_string(&b, s, n);
     buf_putc(&b, '}');
@@ -603,6 +606,7 @@ static void split_feed(Turn* t, const char* s, size_t n) {
     if (at) {
         size_t before = (size_t)(at - t->held.p), after = t->held.n - before - THINK_END_LEN;
         if (before) emit_text(t, "reasoning", t->held.p, before);
+        flush_dashboard_reasoning(t);
         char* rest = str_dup_n(at + THINK_END_LEN, after);
         t->held.n = 0;
         t->done = 1;
@@ -610,16 +614,15 @@ static void split_feed(Turn* t, const char* s, size_t n) {
         free(rest);
         return;
     }
-    const size_t keep = THINK_END_LEN - 1; /* the end of this piece may be the start of the marker */
-    if (t->held.n > keep) {
-        size_t cut = t->held.n - keep;
-        while (cut > 0 && ((unsigned char)t->held.p[cut] & 0xC0) == 0x80) cut--; /* never inside a UTF-8 sequence */
-        if (cut) {
-            emit_text(t, "reasoning", t->held.p, cut);
-            memmove(t->held.p, t->held.p + cut, t->held.n - cut);
-            t->held.n -= cut;
-            t->held.p[t->held.n] = '\0';
-        }
+    /* Only hold a suffix that could start the ASCII marker, never part of a UTF-8 character. */
+    size_t keep = t->held.n < THINK_END_LEN ? t->held.n : THINK_END_LEN - 1;
+    while (keep && memcmp(t->held.p + t->held.n - keep, THINK_END, keep)) keep--;
+    size_t cut = t->held.n - keep;
+    if (cut) {
+        emit_text(t, "reasoning", t->held.p, cut);
+        memmove(t->held.p, t->held.p + cut, keep);
+        t->held.n = keep;
+        t->held.p[keep] = '\0';
     }
 }
 
@@ -681,6 +684,20 @@ static void handle_chunk(Turn* t, const JVal* root) {
     const JVal* choices = json_get(root, "choices");
     const JVal* choice = choices && choices->type == J_ARR && choices->count ? choices->items[0] : NULL;
     const JVal* delta = json_get(choice, "delta");
+    if (json_get(delta, "moirai_retry")) {
+        split_flush(t);
+        t->done = !t->reasoning;
+        t->leading = t->reasoning;
+        t->retry = 1;
+        return;
+    }
+    const JVal* reasoning = json_get(delta, "reasoning_content");
+    if (reasoning && reasoning->type == J_STR && reasoning->len)
+        emit_text(t, "reasoning", reasoning->str, reasoning->len);
+    if (reasoning && reasoning->type == J_NULL) {
+        flush_dashboard_reasoning(t);
+        t->leading = 1;
+    }
     const char* content = json_str(json_get(delta, "content"));
     if (content && *content) split_feed(t, content, json_get(delta, "content")->len);
     const JVal* calls = json_get(delta, "tool_calls");

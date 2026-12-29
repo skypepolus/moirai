@@ -225,11 +225,17 @@ one terminal frame, `end` or `error`.
 | `progress` | `kind: "prefill"`, `phase: "prefilling"`, `current`, `total` | Reading only the new prompt, including new input after a checkpoint resume |
 | `progress` | `kind: "compaction"`, `phase`, `mode`, `part`, `parts`, `tokens`?, `seconds` | the fields of today's `compaction_progress` (`summarizing`, `starting`, `reading`, `done`, `failed`); today an SSE comment |
 | `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
-| `reasoning` | `text` | the model's thinking, for a model that has a thinking mode, **new**: today the stream carries `<think>` and `</think>` as text and the client splits at `</think>`. The gateway knows whether the prompt it rendered ended inside an open `<think>` and tracks the boundary, so no client needs to |
+| `reasoning` | `text`, `retry`? | reasoning without its control markers; `retry: true` on the first reasoning piece of a tool-format correction distinguishes it from the previous attempt |
 | `text` | `text` | the answer |
 | `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (8.3) |
 | `end` | `finish`, `conversation`?, `messages`? | terminal |
 | `error` | `error` | terminal, section 5 |
+
+Clients display `reasoning` and `text` directly. `reasoning_control` describes whether a request can switch
+thinking on or off, not which events a model can send. Qwen3.5/3.8 and Granite 4.2 open reasoning in the prompt
+unless disabled; DeepSeek R1 always opens it. Muse Glimmer explicitly selects `assistant to=self` in its output
+and can answer or call a tool without reasoning. Only the validated call is sent as `tool_call`; the reasoning
+of an attempt that needs a correction can already have been streamed.
 
 Prefill and replay report completed work in token-equivalents, including
 completed layers within a batch. `total` is the number of tokens still to
@@ -298,7 +304,8 @@ All are unary unless said otherwise.
   "status", "active"}]}`, newest first, `limit` 1 to 500 (default 50): `conversation_api.listing`.
 - **`conversation.get`** `{"id"}` -> `{"ok": true, "id", "title", "model", "status", "active", "modified", "messages":
   [{"role", "content"}]}`. These are the gateway's **canonical records**: its roles include `tool_calls` (the JSON of the
-  calls) and the system prompt it added, which is not the `history` form of section 6.
+  calls) and the system prompt it added, which is not the `history` form of section 6. Unlike live `turn` events,
+  saved assistant `content` retains reasoning markers for replay. Hiding reasoning in a client does not edit it.
 - **`conversation.title`** `{"id", "title"}`: sets it (the open conversation only).
 - **`conversation.release`** `{"id"}`: closes the open conversation cleanly, so another process may take it.
 - **`conversation.fork`** `{"id"}` -> `{"ok": true, "source_id", "conversation_id", "mode": "state" | "replay",
@@ -437,9 +444,7 @@ operations and chat behavior are covered by `tests/test_parity.py`, `test_conver
    `AF_UNIX` it is. The "ignore what you do not know" rule leaves room.
 5. **`conversation.get` for a long conversation** returns the whole record. Paging by `after` and `limit` can
    be added without changing the reply for those that fit.
-6. **The `reasoning` boundary** for a model whose template does not open `<think>` itself needs a check per template; the
-   catalog says which have a thinking mode (`reasoning_control`).
-7. **Linux.** `getpeereid` is the BSD and macOS call; Linux has `SO_PEERCRED`. The project targets macOS, and the check
+6. **Linux.** `getpeereid` is the BSD and macOS call; Linux has `SO_PEERCRED`. The project targets macOS, and the check
    is one function either way.
 
 ## 14. Order of work

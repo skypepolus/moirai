@@ -148,8 +148,11 @@ class Reasoning:
             think, answer = self.held[:at], self.held[at + len(THINK_END):]
             self.held, self.done = "", True
             return ([("reasoning", think)] if think else []) + self._answer(answer)
-        keep = len(THINK_END) - 1    # the end of this piece may be the start of the marker
-        out, self.held = self.held[:-keep], self.held[-keep:]
+        # Only a possible marker prefix needs to wait for the next piece.
+        cut = self.held.rfind("<")
+        if cut < 0 or not THINK_END.startswith(self.held[cut:]):
+            cut = len(self.held)
+        out, self.held = self.held[:cut], self.held[cut:]
         return [("reasoning", out)] if out else []
 
     def flush(self):
@@ -335,7 +338,9 @@ class Turn:
             raise NativeError("invalid_request", "compaction must be true or false", param="compaction")
         self.compaction = compaction
         default = CATALOG.get(template, {}).get("thinking", True)
-        self.reasoning = bool(features["reasoning_control"] and (default if thinking is None else thinking))
+        # DeepSeek R1 always opens reasoning in its prompt. Muse selects a channel in the reply.
+        self.reasoning = style == "deepseek" or (style == "qwen3_5" and (default if thinking is None else thinking))
+        self.muse_channels = style == "muse"
 
 
 # ---- the server ----
@@ -685,6 +690,7 @@ class NativeServer:
 
     def _relay(self, generation, turn, send, started, conversation):
         split = Reasoning(turn.reasoning)
+        muse_reasoning = retry = False
         calls, finish, first = 0, "stop", True
         dashboard_reasoning = ""
         dashboard_reasoning_at = None
@@ -725,20 +731,42 @@ class NativeServer:
                 reasoning_chunk()
 
         def pieces(found):
+            nonlocal retry
             for channel, text in found:
+                frame = {"event": channel, "text": text}
                 if channel == "reasoning":
                     dashboard(text)
+                    if retry:
+                        frame["retry"] = True
                 else:
                     reasoning_chunk()
-                send({"event": channel, "text": text})
+                retry = False
+                send(frame)
 
         for event in generation:
-            if first and event[0] != "progress":
+            if first and event[0] not in ("progress", "_retry"):
                 self.coordinator.note_first_event(started)
                 first = False
             kind = event[0]
-            if kind == "text" or (kind == "control" and THINK_MARKER.match(event[1])):
-                pieces(split.feed(event[1]))
+            if kind == "_retry":
+                pieces(split.flush())
+                reasoning_chunk()
+                split = Reasoning(turn.reasoning)
+                muse_reasoning = False
+                retry = True
+            elif kind == "control" and THINK_MARKER.fullmatch(event[1]):
+                if turn.muse_channels:
+                    muse_reasoning = event[1] == "<think>"
+                    split.leading = not muse_reasoning
+                elif turn.reasoning:
+                    if event[1] == THINK_END and not split.done:
+                        pieces(split.feed(THINK_END))
+                elif turn.thinking is not False:
+                    pieces(split.feed(event[1]))
+                if event[1] == THINK_END:
+                    reasoning_chunk()
+            elif kind == "text":
+                pieces([("reasoning", event[1])] if muse_reasoning else split.feed(event[1]))
             elif kind == "client_tool_call":
                 pieces(split.flush())
                 reasoning_chunk()

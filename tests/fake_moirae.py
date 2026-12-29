@@ -318,8 +318,10 @@ elif role == "output":
                     out.write(b"\x02\x1eMuse remembered answer\x1a\x03")
                     out.flush()
                     continue
-                out.write(b"\x02\x1d<think>\x1a\x1ePlanning.\x1a\x1d</think>\x1a"
-                          b"\x1eChecking.\x1a")
+                out.write(b"\x02")
+                if not os.environ.get("FAKE_MOIRAE_MUSE_DIRECT"):
+                    out.write(b"\x1d<think>\x1a\x1ePlan\x1a\x1ening.\x1a\x1d</think>\x1a")
+                out.write(b"\x1eChecking.\x1a")
                 configured = os.environ["FAKE_MOIRAE_MUSE_CALLS"]
                 if ("[Moirai tool-format correction]" in text and
                         os.environ.get("FAKE_MOIRAE_MUSE_REPAIR_CALLS")):
