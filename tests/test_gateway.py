@@ -365,8 +365,8 @@ class WireTests(unittest.TestCase):
     def test_parser_handles_replay_progress_outside_a_reply(self):
         parser = wire.ReplyParser()
         events = list(parser.feed(b"\x0e24576/")) + list(
-            parser.feed(b"131144\x1a\x01"))
-        self.assertEqual(events, [("progress", 24576, 131144), ("ready",)])
+            parser.feed(b"131144\x1a\x0f12/")) + list(parser.feed(b"23\x1a\x01"))
+        self.assertEqual(events, [("progress", 24576, 131144), ("prefill", 12, 23), ("ready",)])
 
     def test_invalid_explicit_template_is_rejected(self):
         for invalid in ("not-a-template", None, 123):

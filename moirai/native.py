@@ -733,7 +733,7 @@ class NativeServer:
                 send({"event": channel, "text": text})
 
         for event in generation:
-            if first:
+            if first and event[0] != "progress":
                 self.coordinator.note_first_event(started)
                 first = False
             kind = event[0]
@@ -749,9 +749,7 @@ class NativeServer:
             elif kind == "warning":
                 send({"event": "warning", "message": event[1]})
             elif kind == "progress":
-                send({"event": "progress", "kind": "replay",
-                      "phase": "replaying",
-                      "current": event[1], "total": event[2]})
+                send(dict(event[1], event="progress"))
             elif kind == "end":
                 pieces(split.flush())
                 reasoning_chunk()

@@ -407,7 +407,11 @@ static int load_config(const char* path) {
     const JVal* t = json_get(root, "ready_timeout");
     coord.ready_ms = (t && t->type == J_NUM ? (int)t->num : 900) * 1000;
     t = json_get(root, "reply_timeout");
-    coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 1800) * 1000;
+    if (t && (t->type != J_NUM || !(t->num > 0))) {
+        fprintf(stderr, "moirai: reply_timeout must be positive\n");
+        return -1;
+    }
+    coord.reply_ms = (int)(1000 * (t && t->num < REPLY_IDLE_SECONDS ? t->num : REPLY_IDLE_SECONDS));
     v = json_str(json_get(root, "ownership_root"));
     coord.ownership_root = v ? expand(v) : default_session_root("MOIRAI_PATH", "~/.moirai");
     if (!coord.ownership_root) return -1;
@@ -574,7 +578,7 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
     sse_chunk_out(r, delta_json, finish, NULL);
 }
 
-/* A compaction's progress, as an SSE comment: a client may ignore it, and it keeps the connection alive. */
+/* Progress stays separate from generated text, even for a buffered tool reply. */
 static void on_progress(void* ctx, const char* fields, size_t n) {
     Reply* r = ctx;
     if (!r->stream) return;
@@ -589,28 +593,7 @@ static void on_progress(void* ctx, const char* fields, size_t n) {
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
     if (is_control == 3) {
-        char payload[96];
-        unsigned long long current = 0, total = 0;
-        int used = 0;
-        if (n >= sizeof payload) goto invalid_progress;
-        memcpy(payload, s, n);
-        payload[n] = 0;
-        if (sscanf(payload, "%llu/%llu%n", &current, &total, &used) != 2 ||
-            used != (int)n || total == 0 || current > total) {
-invalid_progress:
-            fprintf(stderr, "moirai: invalid engine replay progress\n");
-            return;
-        }
-        if (r->stream) {
-            Buf b = {0};
-            buf_printf(
-                &b, ": moirai-progress "
-                "{\"kind\":\"replay\",\"phase\":\"replaying\","
-                "\"current\":%llu,\"total\":%llu}\n\n",
-                current, total);
-            write_all(r->conn, b.p, b.n);
-            buf_free(&b);
-        }
+        on_progress(ctx, s, n);
         return;
     }
     if (is_control == 2) {

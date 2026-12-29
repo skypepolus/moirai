@@ -550,6 +550,21 @@ class InstalledLauncherTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
+    def test_terminal_rewrites_long_replay_progress_and_finishes_before_reply(self):
+        from unittest import mock
+        out = io.StringIO()
+        out.isatty = lambda: True
+        client = mock.Mock()
+        client.send.return_value = [
+            ("progress", {"kind": "replay", "current": n, "total": 330220})
+            for n in (0, 330219, 330220)
+        ] + [("text", "answer")]
+        chat.Chat(client, out=out)._stream("question", None)
+        display = out.getvalue()
+        self.assertEqual(display.count("\r"), 2)
+        self.assertIn("99.999%", display)
+        self.assertIn("100.000%)]\nanswer", display)
+
     def test_fork_has_room_for_gateway_shutdown_and_queueing(self):
         from unittest import mock
         client = NativeClient("/nowhere")

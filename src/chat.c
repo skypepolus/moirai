@@ -1642,6 +1642,7 @@ typedef struct {
     int reasoning;
     char progress_phase[32];
     int progress_part;
+    int replay_line;
     ToolCall calls[32];
     size_t n_calls;
 } TurnState;
@@ -1740,6 +1741,14 @@ static int turn_next_round(Chat* chat, TurnState* t, Buf next) {
  * -1 when it ended in error, 0 to keep reading frames. */
 static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
     const JVal* event = json_get(frame, "event");
+    int replay = streq(event, "progress") && streq(json_get(frame, "kind"), "replay");
+    int prefill = streq(event, "progress") && streq(json_get(frame, "kind"), "prefill");
+    if (t->replay_line && !replay && !prefill) {
+        putchar('\n');
+        if (streq(event, "reasoning") || streq(event, "text")) fputs("model> ", stdout);
+        fflush(stdout);
+        t->replay_line = 0;
+    }
     if (streq(event, "started")) {
         const JVal* id = json_get(frame, "conversation");
         if (id && id->type == J_STR) {
@@ -1775,17 +1784,21 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
         const JVal* message = json_get(frame, "message");
         printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
     } else if (streq(event, "progress")) {
-        const char* progress_kind = json_str(json_get(frame, "kind"));
-        if (progress_kind && !strcmp(progress_kind, "replay")) {
+        if (replay || prefill) {
             const JVal* current = json_get(frame, "current");
             const JVal* total = json_get(frame, "total");
             if (current && current->type == J_NUM &&
                 total && total->type == J_NUM && total->num > 0 &&
                 current->num >= 0 && current->num <= total->num) {
-                printf(
-                    "\n[replaying %.0f/%.0f tokens (%.1f%%)]\n",
-                    current->num, total->num,
-                    current->num * 100.0 / total->num);
+                int tty = isatty(STDOUT_FILENO);
+                int digits = total->num >= 10000 ? 3 : 1;
+                unsigned scale = digits == 3 ? 1000 : 10;
+                unsigned percent = (unsigned)(current->num * (100 * scale) / total->num);
+                printf("%s[%s %.0f/%.0f tokens (%u.%0*u%%)]%s",
+                       t->replay_line ? "\r" : "\n", replay ? "replaying" : "prefilling",
+                       current->num, total->num,
+                       percent / scale, digits, percent % scale, tty ? "" : "\n");
+                t->replay_line = tty;
                 fflush(stdout);
             }
             json_free(frame);

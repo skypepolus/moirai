@@ -34,6 +34,7 @@ struct Session {
     char id[64];
     pid_t backend, output;
     int out_fd;
+    int timed_out;
     ChatMessage* messages;
     size_t nmessages;
     int seeded; /* the engine has consumed the canonical record represented by messages */
@@ -285,7 +286,7 @@ static void reap(pid_t* pid, int wait_ms) {
     while (alive(pid) && now_ms() < deadline) sleep_ms(50);
     if (*pid > 0) {
         kill(*pid, SIGTERM);
-        deadline = now_ms() + (stopping ? 3000 : 10000);
+        deadline = now_ms() + (!wait_ms ? 200 : stopping ? 3000 : 10000);
         while (alive(pid) && now_ms() < deadline) sleep_ms(50);
     }
     if (*pid > 0) {
@@ -297,13 +298,14 @@ static void reap(pid_t* pid, int wait_ms) {
 
 static void session_close(Session* s) {
     if (!s) return;
-    if (s->model->shutdown.n && s->id[0]) {
+    /* A stalled engine cannot service its shutdown socket during prefill. */
+    if (!s->timed_out && s->model->shutdown.n && s->id[0]) {
         Buf o = {0}, e = {0};
         run(&s->model->shutdown, s->id, NULL, 0, &o, &e);
         buf_free(&o);
         buf_free(&e);
     }
-    int wait_ms = s->model->shutdown.n ? 30000 : 100;
+    int wait_ms = s->timed_out ? 0 : s->model->shutdown.n ? 30000 : 100;
     reap(&s->backend, wait_ms);
     reap(&s->output, wait_ms);
     if (s->out_fd >= 0) close(s->out_fd);
@@ -625,46 +627,97 @@ typedef struct {
     CoordEmit emit;
     void* ctx;
     int end;
+    int rendered_replay;
+    int invalid_progress;
+    long last_activity;
+    uint64_t current, total;
 } ReplyCtx;
+
+static int replay_counts(const char* data, size_t n, uint64_t* current, uint64_t* total) {
+    uint64_t value = 0;
+    size_t slash = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (data[i] == '/' && i && !slash) {
+            *current = value;
+            value = 0;
+            slash = i + 1;
+        } else {
+            unsigned digit = (unsigned)(data[i] - '0');
+            if (i - slash >= 20 || digit > 9 || value > (UINT64_MAX - digit) / 10) return -1;
+            value = value * 10 + digit;
+        }
+    }
+    if (!slash || !value || *current > value) return -1;
+    *total = value;
+    return 0;
+}
 
 static void on_reply_event(void* ctx, WireEvent ev, const char* d, size_t n) {
     ReplyCtx* r = ctx;
-    if (ev == WIRE_TEXT) r->emit(r->ctx, 0, d, n);
-    else if (ev == WIRE_CONTROL) r->emit(r->ctx, 1, d, n);
-    else if (ev == WIRE_PROGRESS) r->emit(r->ctx, 3, d, n);
-    else if (ev == WIRE_END) r->end = (unsigned char)d[0];
+    if (r->invalid_progress) return;
+    if (ev == WIRE_TEXT || ev == WIRE_CONTROL) {
+        if (n) r->last_activity = now_ms();
+        r->emit(r->ctx, ev == WIRE_CONTROL, d, n);
+    } else if (ev == WIRE_PROGRESS || ev == WIRE_PREFILL) {
+        uint64_t current, total;
+        if (replay_counts(d, n, &current, &total)) {
+            r->invalid_progress = 1;
+            return;
+        }
+        if (r->total && (total != r->total || current <= r->current)) return;
+        if (current) r->last_activity = now_ms();
+        r->current = current;
+        r->total = total;
+        int replay = ev == WIRE_PROGRESS || r->rendered_replay;
+        char fields[160];
+        int len = snprintf(fields, sizeof fields,
+                           "\"kind\":\"%s\",\"phase\":\"%s\",\"current\":%llu,\"total\":%llu",
+                           replay ? "replay" : "prefill", replay ? "replaying" : "prefilling",
+                           (unsigned long long)current, (unsigned long long)total);
+        r->emit(r->ctx, 3, fields, (size_t)len);
+    } else if (ev == WIRE_END) r->end = (unsigned char)d[0];
 }
 
-static int session_reply(Coord* c, Session* s, CoordEmit emit, void* ctx, int* end, char* err,
-                         size_t errlen) {
+static int session_reply(Coord* c, Session* s, int rendered_replay, CoordEmit emit, void* ctx,
+                         int* end, char* err, size_t errlen) {
     WireParser parser;
-    ReplyCtx r = {emit, ctx, 0};
+    ReplyCtx r = {.emit = emit, .ctx = ctx, .rendered_replay = rendered_replay, .last_activity = now_ms()};
     wire_parser_init(&parser);
-    long deadline = now_ms() + c->reply_ms;
     while (!r.end) {
         if (stopping) {
             snprintf(err, errlen, "the gateway is shutting down");
-            wire_parser_free(&parser);
-            return -1;
+            goto failed;
+        }
+        long remaining = r.last_activity + c->reply_ms - now_ms();
+        if (remaining <= 0) {
+            s->timed_out = 1;
+            snprintf(err, errlen, "timed out waiting for the reply: no progress for %g seconds",
+                     c->reply_ms / 1000.0);
+            goto failed;
         }
         struct pollfd pfd = {s->out_fd, POLLIN, 0};
-        int p = poll(&pfd, 1, 200);
-        if (p == 0 && !stopping && now_ms() < deadline) continue;
+        int p = poll(&pfd, 1, remaining > 200 ? 200 : (int)remaining);
+        if (!p || (p < 0 && errno == EINTR)) continue;
         unsigned char tmp[4096];
         ssize_t n = p > 0 ? read(s->out_fd, tmp, sizeof tmp) : -1;
-        if (p <= 0 || n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
             snprintf(err, errlen, "%s", stopping ? "the gateway is shutting down"
-                                       : p == 0 ? "timed out waiting for the reply"
                                                 : "output frontend stopped before the reply ended");
-            wire_parser_free(&parser);
-            return -1;
+            goto failed;
         }
-        deadline = now_ms() + c->reply_ms;
         wire_feed(&parser, tmp, (size_t)n, on_reply_event, &r);
+        if (r.invalid_progress) {
+            snprintf(err, errlen, "invalid replay progress");
+            goto failed;
+        }
     }
     wire_parser_free(&parser);
     *end = r.end;
     return 0;
+failed:
+    wire_parser_free(&parser);
+    return -1;
 }
 
 static int same_messages(const Session* s, ChatMessage* messages, size_t n) {
@@ -999,6 +1052,10 @@ typedef struct {
 
 static void collect_reply(void* ctx, int control, const char* text, size_t n) {
     TextCollector* collector = ctx;
+    if (control == 3) {
+        collector->emit(collector->ctx, control, text, n);
+        return;
+    }
     if (collector->announce) {
         note_progress(collector->announce, "done", -1);
         collector->announce->compacting.active = 0;
@@ -2788,7 +2845,9 @@ static void count_piece(SummaryReply* reply) {
 /* Collects the text of a reply and drops its control tokens. */
 static void collect_summary(void* ctx, int control, const char* text, size_t n) {
     SummaryReply* reply = ctx;
-    if (!control) {
+    if (control == 3 && reply->c->progress) {
+        reply->c->progress(reply->c->progress_ctx, text, n);
+    } else if (!control) {
         buf_put(&reply->text, text, n);
         count_piece(reply);
     }
@@ -2803,11 +2862,10 @@ static int mentions(const char* text, size_t n, const char* word) {
 
 static void collect_live_summary(void* ctx, int control, const char* text, size_t n) {
     SummaryReply* reply = ctx;
-    if (!control) {
-        buf_put(&reply->text, text, n);
-        count_piece(reply);
-    } else if (mentions(text, n, "tool_call")) {
+    if (control == 1 && mentions(text, n, "tool_call")) {
         reply->called = 1;
+    } else {
+        collect_summary(ctx, control, text, n);
     }
 }
 
@@ -2825,7 +2883,7 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
     SummaryReply reply = {c, {0}, 0, 0, now_ms()};
     int stop = 0, rc = -1;
     if (session_send(c, c->cur, &prompt, raw, 0, err, errlen) == 0 &&
-        session_reply(c, c->cur, collect_live_summary, &reply, &stop, err, errlen) == 0) {
+        session_reply(c, c->cur, 0, collect_live_summary, &reply, &stop, err, errlen) == 0) {
         Buf text = {0};
         if (reply.called)
             snprintf(err, errlen, "the model answered the summary request with a tool call");
@@ -2878,7 +2936,7 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         Session* temporary = session_open(c, model, err, errlen);
         int done = -1, stop = 0;
         if (temporary && session_send(c, temporary, &prompt, raw, 0, err, errlen) == 0 &&
-            session_reply(c, temporary, collect_summary, &reply, &stop, err, errlen) == 0) {
+            session_reply(c, temporary, 0, collect_summary, &reply, &stop, err, errlen) == 0) {
             /* ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept. */
             if (stop != 0x03 && stop != 0x17)
                 snprintf(err, errlen, "compaction summary did not complete normally");
@@ -3449,11 +3507,14 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
             emit(ctx, 2, COMPACTION_WARNING_MESSAGE, sizeof COMPACTION_WARNING_MESSAGE - 1);    /* 2: a warning, not text */
         }
         if (s) {
+            int replay = 0;
+            for (size_t i = 0; !reuse && !replay && i < effective_n; ++i)
+                replay = role_is(&effective[i], "assistant");
             int sent = session_send(
                 c, s, &prompt, raw,
                 ntools && tools[0].client_owned && client_tools_rollback(model),
                 err, errlen);
-            if (sent == 0 && session_reply(c, s, collect_reply, &collector, end, err, errlen) == 0)
+            if (sent == 0 && session_reply(c, s, replay, collect_reply, &collector, end, err, errlen) == 0)
                 rc = 0;
             /* The engine took none of a prompt it refused for its size, so a session in use stays good. */
             kept = sent != 0 && reuse && prompt_too_long(err);
@@ -3485,6 +3546,17 @@ static int coord_generate_attempt(Coord* c, const Model* model, ChatMessage* mes
             /* The engine took part of a turn the record does not have: nothing may resume it. */
             char failed[sizeof c->cur->id];
             memcpy(failed, c->cur->id, sizeof failed);
+            if (c->cur->timed_out && c->ownership_root) {
+                /* A started frame already gave the client this ID, even on the first turn. */
+                char path[1024];
+                struct stat st;
+                snprintf(path, sizeof path, "%s/%s/conversation.json", c->ownership_root, c->managed_id);
+                if (lstat(path, &st) != 0 && errno == ENOENT) {
+                    write_managed_conversation(c, NULL, 0);
+                    if (access(path, R_OK) != 0)
+                        fprintf(stderr, "moirai: could not retain conversation %s after timeout\n", c->managed_id);
+                }
+            }
             session_close(c->cur);
             c->cur = NULL;
             forget_links(c);
@@ -3811,7 +3883,7 @@ int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
             note_progress(c, "reading", -1);
             rc = session_send(c, c->cur, &full_prompt, wire_raw, 0, err, errlen);
             if (rc == 0)
-                rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
+                rc = session_reply(c, c->cur, 1, collect_reply, &collector, end, err, errlen);
             else if (prompt_too_long(err))
                 rc = COORD_CONTEXT_EXCEEDED;
             if (rc == 0 && *end == 0x18) {
@@ -3851,7 +3923,7 @@ int coord_tool_followup(Coord* c, const Model* model, const Buf* prompt,
     TextCollector collector = {emit, ctx, {0}, 0, NULL};
     rc = session_send(c, c->cur, prompt, 1, 0, err, errlen);
     if (rc == 0)
-        rc = session_reply(c, c->cur, collect_reply, &collector, end, err, errlen);
+        rc = session_reply(c, c->cur, 0, collect_reply, &collector, end, err, errlen);
     else if (prompt_too_long(err))
         rc = COORD_CONTEXT_EXCEEDED;
     if (rc == 0 && *end != 0x18 && c->cur->nmessages) {
@@ -3879,6 +3951,7 @@ restore:
     note_progress(c, "failed", -1);
     c->compacting.active = 0;
 done:
+    if (c->cur && c->cur->timed_out) discard_rejected_session(c);
     if (canonical) {
         for (size_t i = 0; i < canonical_n; i++) {
             free(canonical[i].role);

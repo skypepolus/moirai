@@ -234,9 +234,22 @@ protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_P
 user is closed). The socket is the only way in: there are no HTTP endpoints, no `--host`/`--port`, and no bearer token or
 CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), held to the same recorded exchanges
 (`tests/native/`, `tests/test_native_recorded.py`); the proxy below is its network adapter and works against either gateway.
-The default `reply_timeout` is 1,800 seconds of silence from the output frontend; each emitted reply or control chunk
-resets the deadline. Override the positive value in the gateway JSON for a different silent-prefill allowance, then
-restart the gateway.
+Both gateways use a **10-second inactivity timer** once the engine accepts a
+prompt, including the wait for the first token. There is no total time limit
+on prefill, replay or generation. Higher completed-work counts, nonempty
+reply text and control tokens reset the timer. Duplicate counts, raw bytes
+and incomplete frames do not. A stalled engine is stopped without waiting
+for its shutdown helper. Model startup (`ready_timeout`), queueing and tool
+execution have separate limits. `reply_timeout` can request a shorter idle
+window; larger values in older configurations are capped at 10 seconds.
+
+`moirai-chat` shows `prefilling` for new input and `replaying` for history
+being read again, including a transcript rendered into a fresh session.
+The terminal updates one line about once a second as work completes;
+redirected output gets separate lines. Percentages describe the pending
+work, not the full context or time remaining. Upgrade the engine, output
+frontend, gateway and chat client together: a silent older engine can time
+out during a long prompt.
 
 ### OpenAI proxy
 
@@ -1298,8 +1311,8 @@ session summarizes itself, `runs`
 for temporary sessions), `part` and `parts` (the run being summarized, of how many), `tokens` (the pieces of the summary
 written so far, in `summarizing`, reported about once a second) and `seconds` since the compaction began. `moirai-chat`
 prints a line for each step and the dashboard's terminal view lists the compactions that go on beside the tool calls.
-A request that is not streamed has only the events. There is no percentage: the length of a summary is not known
-beforehand, and the prefill of the new session reports no progress yet (`TODO.md`, item 7).
+A request that is not streamed has only the events. There is no percentage for writing a summary because its length
+is unknown. Reading the replacement prompt reports prefill or replay progress separately.
 
 After every completed managed turn, both gateways publish `context_usage` with the
 active engine's real `used_tokens`, `context_tokens` and `percent`, and the

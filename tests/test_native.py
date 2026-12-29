@@ -253,6 +253,41 @@ class NativeTests(unittest.TestCase):
                 ])
         self.each(scenario, {"FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
 
+    def test_newly_rendered_history_is_replay_but_its_next_turn_is_prefill(self):
+        def scenario(fixture):
+            first = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("continue"),
+                history=[USER("earlier"), {"role": "assistant", "content": "noted"}]))
+            self.assertEqual(first[0]["event"], "started", first)
+            session = first[0]["conversation"]
+            second = exchange(fixture, turn(model="qwen", conversation=session, input=USER("next")))
+            for frames, kind in ((first, "replay"), (second, "prefill")):
+                self.assertEqual(frames[-1]["event"], "end", frames)
+                self.assertEqual([(f["kind"], f["current"]) for f in frames if f["event"] == "progress"],
+                                 [(kind, 2048), (kind, 8192)])
+                self.assertNotIn("2048/8192", joined(frames))
+            fixture.release(session)
+        self.each(scenario, {"FAKE_MOIRAE_REPLAY_PROGRESS": "prefill"})
+
+    def test_only_advancing_replay_counts_extend_the_reply_deadline(self):
+        def scenario(fixture):
+            config = json.loads(fixture.config_path.read_text())
+            config["reply_timeout"] = 1
+            fixture.config_path.write_text(json.dumps(config))
+            fixture.restart()
+            frames = exchange(fixture, turn(model="fake", conversation="new", input=USER("rebuild")))
+            self.assertEqual([f["current"] for f in frames if f["event"] == "progress"], [0, 1, 2, 3])
+            self.assertEqual(frames[-1]["event"], "error", frames)
+            self.assertIn("no progress", frames[-1]["error"]["message"])
+            self.assertEqual(joined(frames), "")
+            session = frames[0]["conversation"]
+            self.assertEqual(fixture.native("conversation.get", id=session)["messages"], [])
+
+        # Processing takes longer than one idle window, then the count sticks.
+        steps = [[0, "0/5"], [.4, "1/5"], [.4, "2/5"], [.4, "3/5"],
+                 [.35, "3/5"], [.35, "2/5"], [.35, "3/5"], [.35, "5/5"]]
+        self.each(scenario, {"FAKE_MOIRAE_REPLAY_STEPS": json.dumps(steps)})
+
     def test_a_busy_gateway_refuses_and_a_client_that_goes_away_does_not_stop_the_reply(self):
         def scenario(fixture):
             sessions = fixture.root / "sessions"

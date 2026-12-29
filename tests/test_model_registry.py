@@ -319,7 +319,7 @@ class CommandLineTests(unittest.TestCase):
             config = json.loads(out)
             self.assertEqual(config["default_model"], "granite-4.0-h-small-q4_k_m")
             self.assertEqual(config["session_root"], prefix + "/session")
-            self.assertEqual(config["reply_timeout"], 1800)
+            self.assertEqual(config["reply_timeout"], 10)
             moirai_config.validate(config)
 
     def test_discover_fails_when_nothing_is_installed(self):

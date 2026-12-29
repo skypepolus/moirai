@@ -1,6 +1,8 @@
 #ifndef MOIRAI_REGISTRY_H
 #define MOIRAI_REGISTRY_H
 
+#define REPLY_IDLE_SECONDS 10
+
 /*
  * The install layout of every model Moirae serves. Mirrors
  * moirai/model_registry.py, and tests/test_registry_parity.py keeps the two

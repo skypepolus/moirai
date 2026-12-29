@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed (reply inactivity and progress)
+
+- Both gateways stop stalled replies after 10 seconds without progress,
+  including before the first token. Advancing prefill or replay and actual
+  reply output keep a turn alive regardless of its total duration.
+- Both chat clients show prefill and replay percentages in place on a
+  terminal, including when the gateway resubmits a whole conversation.
+
 ### Added (Muse KIVI-8 G128)
 
 - Python and C discovery offer `muse-glimmer-1.5-30b-kivi8-g128-q4_k`

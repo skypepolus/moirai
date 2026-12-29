@@ -25,6 +25,7 @@ from .processes import ProcessRegistry, global_snapshot
 from . import resources
 
 SHUTTING_DOWN = "coordinator is shutting down"
+REPLY_IDLE_SECONDS = 10
 CLIENT_TOOL_REPAIR_MARKER = "[Moirai tool-format correction]"
 CLIENT_TOOL_ROLLBACK_STYLES = ("qwen3_5", "muse")
 
@@ -103,6 +104,10 @@ def _canonical_json(value):
 
 class EngineError(RuntimeError):
     pass
+
+
+class ReplyTimeoutError(EngineError):
+    """An accepted prompt stopped making progress."""
 
 
 class InvalidToolOutputError(EngineError):
@@ -276,6 +281,7 @@ def _resume_directory(session_root, session_id):
 
 class Session:
     suspended = False  # its engine was stopped to free memory while the conversation stays open
+    _reply_timed_out = False
     awaiting_results = False  # its last reply called the client's tools, whose results have not come
     last_call_id = None  # the ID of the call the model made last (Granite-H and RWKV-7 read it in the result)
     repaired = False  # this engine session also holds a prompt-only correction and cannot represent the canonical link
@@ -370,7 +376,8 @@ class Session:
             else:
                 time.sleep(0.1)
 
-    def send(self, message, raw=False, rollback_checkpoint=False):
+    def send(self, message, raw=False, rollback_checkpoint=False, replay=False):
+        self.rendered_replay = replay
         if raw:
             for name in wire.image_names(message):
                 try:
@@ -428,14 +435,32 @@ class Session:
     def events(self, reply_timeout):
         parser = wire.ReplyParser()
         fd = self.output.stdout.fileno()
+        current = total = 0
+        deadline = time.monotonic() + reply_timeout
         while True:
-            if not select.select([fd], [], [], reply_timeout)[0]:
-                raise EngineError("timed out waiting for the reply")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                self._reply_timed_out = True
+                raise ReplyTimeoutError("timed out waiting for the reply: no progress for %g seconds" % reply_timeout)
             data = os.read(fd, 4096)
             if not data:
                 raise EngineError("output frontend stopped before the reply ended")
             for event in parser.feed(data):
-                if event[0] in ("text", "control", "progress"):
+                if event[0] in ("progress", "prefill"):
+                    if total and (event[2] != total or event[1] <= current):
+                        continue
+                    current, total = event[1:]
+                    if current:
+                        deadline = time.monotonic() + reply_timeout
+                    replay = event[0] == "progress" or self.rendered_replay
+                    yield ("progress", {
+                        "kind": "replay" if replay else "prefill",
+                        "phase": "replaying" if replay else "prefilling",
+                        "current": current, "total": total,
+                    })
+                elif event[0] in ("text", "control"):
+                    if event[1]:
+                        deadline = time.monotonic() + reply_timeout
                     yield event
                 elif event[0] == "protocol_error":
                     raise EngineError(event[1])
@@ -469,12 +494,15 @@ class Session:
 
     def _close(self):
         shutdown = self.cfg.get("shutdown")
-        clean = self._shutdown() and self.healthy
+        clean = not self._reply_timed_out and self._shutdown() and self.healthy
         processes = getattr(self, "processes", None)
         timeout = 30 if shutdown else 0.1
         for proc in (self.backend, self.output):
-            reaped = (processes.reap(proc, timeout) if processes is not None
-                      else _reap_legacy(proc, timeout))
+            if self._reply_timed_out and processes is not None:
+                reaped = processes.reap(proc, 0, terminate_timeout=0.2)
+            else:
+                reaped = (processes.reap(proc, timeout) if processes is not None
+                          else _reap_legacy(proc, timeout))
             if not reaped:
                 clean = False
         if self.output is not None and self.output.stdout:
@@ -511,7 +539,7 @@ class Coordinator:
     """
 
     def __init__(self, models, session_root=None, ready_timeout=900,
-                 reply_timeout=1800, ownership_root=None, mcp_servers=None,
+                 reply_timeout=REPLY_IDLE_SECONDS, ownership_root=None, mcp_servers=None,
                  queue_limit=2, queue_wait=30, wakeups=None):
         for model, config in models.items():
             if "chat_template" in config:
@@ -539,7 +567,7 @@ class Coordinator:
         self.models = models
         self.session_root = session_root or paths.engine_session_root()
         self.ready_timeout = ready_timeout
-        self.reply_timeout = reply_timeout
+        self.reply_timeout = min(reply_timeout, REPLY_IDLE_SECONDS)
         self.ownership_root = ownership_root or paths.ownership_session_root()
         self.mcp_servers = mcp_servers or {}
         self.wakeups = wakeups  # the validated `wakeups` section (wakeups.validate_config), or None
@@ -1263,15 +1291,9 @@ class Coordinator:
             except OSError:
                 pass    # the client went away; the generation is drained as any is
 
-    def _note_replay_progress(self, current, total):
+    def _note_replay_progress(self, fields):
         if self._progress is None:
             return
-        fields = {
-            "kind": "replay",
-            "phase": "replaying",
-            "current": current,
-            "total": total,
-        }
         try:
             self._progress(fields)
         except OSError:
@@ -1294,7 +1316,7 @@ class Coordinator:
             if event[0] == "end":
                 reason = event[1]
             elif event[0] == "progress":
-                self._note_replay_progress(event[1], event[2])
+                self._note_replay_progress(event[1])
             elif event[0] == "text":
                 text.append(event[1])
                 pieces += 1
@@ -1430,6 +1452,7 @@ class Coordinator:
             try:
                 session.send(
                     message, raw=raw_template,
+                    replay=not reuse and any(role == "assistant" for role, _ in canonical),
                     rollback_checkpoint=client_tools is not None and
                     self._style(session.model) in CLIENT_TOOL_ROLLBACK_STYLES)
             except ContextLengthError:
@@ -1498,6 +1521,9 @@ class Coordinator:
                 yield event
         except InvalidToolOutputError:
             conversation.abandon()
+            raise
+        except ReplyTimeoutError:
+            self._reject_client_turn(conversation, session)
             raise
         except BaseException:
             session.healthy = False
@@ -1647,7 +1673,7 @@ class Coordinator:
                     reason = event[1]
                     break
                 if event[0] == "progress":
-                    self._note_replay_progress(event[1], event[2])
+                    self._note_replay_progress(event[1])
                     continue
                 size += len(event[1].encode("utf-8"))
                 if size > 256 * 1024:
@@ -2036,7 +2062,7 @@ class Coordinator:
             tools=mcp_orchestration.qwen_tool_schemas(catalog))
         if rendered is None:
             raise EngineError("tool-boundary checkpoint cannot render the replacement prompt")
-        self._session.send(wire.encode_segments(rendered), raw=True)
+        self._session.send(wire.encode_segments(rendered), raw=True, replay=True)
         self._note_progress("reading")
         return self._session
 
@@ -2292,7 +2318,7 @@ class Coordinator:
                 reason = event[1]
                 break
             if event[0] == "progress":
-                self._note_replay_progress(event[1], event[2])
+                self._note_replay_progress(event[1])
                 continue
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:

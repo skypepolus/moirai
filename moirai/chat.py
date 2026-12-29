@@ -59,14 +59,17 @@ HELP = """Commands:
 
 
 def replay_line(event):
-    """One line about replaying a persisted conversation prefix."""
-    if event.get("kind") != "replay":
+    """Show sub-percent steps on long replays without rounding up to completion."""
+    if event.get("kind") not in ("replay", "prefill"):
         return ""
     current, total = event.get("current"), event.get("total")
     if not isinstance(current, int) or not isinstance(total, int) or total <= 0 or not 0 <= current <= total:
         return ""
-    return "replaying {:,}/{:,} tokens ({:.1f}%)".format(
-        current, total, current * 100.0 / total)
+    digits = 3 if total >= 10000 else 1
+    scale = 10 ** digits
+    percent = current * 100 * scale // total
+    label = "replaying" if event["kind"] == "replay" else "prefilling"
+    return f"{label} {current:,}/{total:,} tokens ({percent // scale}.{percent % scale:0{digits}d}%)"
 
 
 def _printable(text):
@@ -444,10 +447,14 @@ class Chat:
         shown = False
         last = "answer"
         calls = []
+        replay_open = False
         self.suspended = False    # a request starts the model again
         try:
             for kind, value in self.client.send(self.model, self.session, text, self.effort, self.thinking,
                                                 self.workspace.tools() if self.tools_on() else None, results):
+                if replay_open and kind != "progress":
+                    self.say()
+                    replay_open = False
                 if kind == "session":
                     if value != self.session:
                         self.session = value
@@ -466,7 +473,9 @@ class Chat:
                 elif kind == "progress":
                     line = replay_line(value)
                     if line:
-                        self.say("  [%s]" % line, style="dim")
+                        prefix = "\r" if replay_open else ""
+                        replay_open = self.out.isatty()
+                        self.say(prefix + "  [%s]" % line, end="" if replay_open else "\n", style="dim")
                 elif kind == "calls":
                     calls = value
             for part, words in reasoning.flush():
@@ -474,6 +483,9 @@ class Chat:
         except KeyboardInterrupt:
             self.say("\n(interrupted; the gateway finishes the turn)", style="warn")
             return []
+        finally:
+            if replay_open:
+                self.say()
         if calls:
             self.say("")
         else:

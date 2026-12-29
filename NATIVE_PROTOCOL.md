@@ -221,7 +221,8 @@ one terminal frame, `end` or `error`.
 | Event | Fields | |
 | --- | --- | --- |
 | `started` | `conversation`, `model` | first, for a managed turn only (today's `X-Moirai-Session-Id`). The proxy records the ID here |
-| `progress` | `kind: "replay"`, `phase: "replaying"`, `current`, `total` | Muse is replaying a conversation prefix after its last checkpoint; both counts are tokens, and progress keeps the inactivity timer alive |
+| `progress` | `kind: "replay"`, `phase: "replaying"`, `current`, `total` | Reading a persisted history or a conversation rendered into a fresh engine |
+| `progress` | `kind: "prefill"`, `phase: "prefilling"`, `current`, `total` | Reading only the new prompt, including new input after a checkpoint resume |
 | `progress` | `kind: "compaction"`, `phase`, `mode`, `part`, `parts`, `tokens`?, `seconds` | the fields of today's `compaction_progress` (`summarizing`, `starting`, `reading`, `done`, `failed`); today an SSE comment |
 | `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
 | `reasoning` | `text` | the model's thinking, for a model that has a thinking mode, **new**: today the stream carries `<think>` and `</think>` as text and the client splits at `</think>`. The gateway knows whether the prompt it rendered ended inside an open `<think>` and tracks the boundary, so no client needs to |
@@ -229,6 +230,16 @@ one terminal frame, `end` or `error`.
 | `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (8.3) |
 | `end` | `finish`, `conversation`?, `messages`? | terminal |
 | `error` | `error` | terminal, section 5 |
+
+Prefill and replay report completed work in token-equivalents, including
+completed layers within a batch. `total` is the number of tokens still to
+process at the start of this engine submission, excluding any restored
+prefix. It stays fixed; `0 <= current <= total`. The percentage is
+`100 * current / total`. These frames precede the corresponding reply,
+never enter its text, and can repeat for another engine call in the same
+turn. Only an increasing count or a nonempty reply piece renews the
+10-second engine inactivity timer. A zero or repeated count is not a
+heartbeat. Time to first token is otherwise unbounded.
 
 `finish` is `stop` (the model ended its reply), `length` (the engine cut it short: at its generation ceiling, 8,192
 tokens unless its `MOIRAE_QWEN_MAX_GEN_TOKENS` says otherwise, or at a full context or history; today `ETB`) or

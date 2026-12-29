@@ -129,7 +129,7 @@ typedef struct {
 void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx);
 
 /* Called for each piece of the reply: text, or a control token name. */
-/* is_control: 0 text, 1 control token, 2 warning text, 3 replay progress as current/total */
+/* is_control: 0 text, 1 control token, 2 warning text, 3 prefill/replay progress JSON members */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 typedef int (*CoordReplyValidate)(void* ctx, int end, char* err, size_t errlen);
 

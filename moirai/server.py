@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 
-from .coordinator import Coordinator
+from .coordinator import Coordinator, REPLY_IDLE_SECONDS
 from . import approvals, model_registry, settings
 from .config import load as load_config
 
@@ -40,7 +40,7 @@ def _discover(prefix):
     print(json.dumps({
         "default_model": next(iter(models)),
         "session_root": prefix.rstrip("/") + "/session",
-        "ready_timeout": 900, "reply_timeout": 1800,
+        "ready_timeout": 900, "reply_timeout": REPLY_IDLE_SECONDS,
         "models": models,
     }, indent=2, ensure_ascii=False))
     return 0
@@ -95,7 +95,7 @@ def main(argv=None):
     socket_path = native_protocol.default_path() if socket_path == "default" else os.path.expanduser(socket_path)
     coordinator = Coordinator(
         config["models"], config.get("session_root"),
-        config.get("ready_timeout", 900), config.get("reply_timeout", 1800),
+        config.get("ready_timeout", 900), config.get("reply_timeout", REPLY_IDLE_SECONDS),
         config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30), config.get("wakeups"))

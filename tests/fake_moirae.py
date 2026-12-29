@@ -199,10 +199,15 @@ elif role == "output":
         if os.path.exists(p):
             text = open(p).read()
             os.remove(p)
-            if os.environ.get("FAKE_MOIRAE_REPLAY_PROGRESS"):
-                out.write(b"\x0e2048/8192\x1a")
-                out.flush()
-                out.write(b"\x0e8192/8192\x1a")
+            progress = os.environ.get("FAKE_MOIRAE_REPLAY_PROGRESS")
+            if progress:
+                marker = b"\x0f" if progress == "prefill" else b"\x0e"
+                for counts in (b"2048/8192", b"8192/8192"):
+                    out.write(marker + counts + b"\x1a")
+                    out.flush()
+            for delay, counts in json.loads(os.environ.get("FAKE_MOIRAE_REPLAY_STEPS", "[]")):
+                time.sleep(delay)
+                out.write(b"\x0e" + counts.encode("ascii") + b"\x1a")
                 out.flush()
             if os.environ.get("FAKE_MOIRAE_STREAM_FOREVER"):
                 out.write(b"\x02")
