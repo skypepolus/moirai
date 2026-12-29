@@ -67,6 +67,10 @@ static const ModelSpec MODELS[] = {
      "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
      "muse-glimmer-1.5-30b", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
      "muse_glimmer_kernels.metallib", Q4_K, 0, 0, NULL, NULL, 1048576},
+    {"muse-glimmer-1.5-30b-kivi8-g128", "muse-glimmer-1.5-30b-kivi8-g128", "muse_session_create",
+     "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
+     "muse-glimmer-1.5-30b-kivi8-g128", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
+     "muse_glimmer_kernels.metallib", Q4_K, 0, 0, "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", 1048576},
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
@@ -77,6 +81,12 @@ static const ModelSpec MODELS[] = {
            0),
     FAMILY("granite-4.2-8b", "granite-4.2/8b", "granite", "granite-4.2/8b", "granite_backend",
            "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
+    {"granite-4.2-8b-transmla", "granite-4.2/8b-transmla",
+     "granite_session_create", "granite_input_frontend",
+     "granite_output_frontend", "granite_shutdown",
+     "granite-4.2/8b-transmla", "granite_backend",
+     "qwen_weights_aot.bin", "granite_kernels.metallib",
+     FP16, 0, 0, "granite-4.2/8b-transmla", "granite-4.2-8b", 0},
     FAMILY("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
            "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib", ALL, 0),
     {"granite-4.2-30b-512k", "granite-4.2/30b-512k", "granite_session_create",
@@ -84,6 +94,11 @@ static const ModelSpec MODELS[] = {
      "granite-4.2/30b-512k", "granite_backend", "qwen_weights_aot.bin",
      "granite_kernels.metallib", Q4_K_M, 0, 0, "granite-4.2/30b",
      "granite-4.2-30b", 524288},
+    {"granite-4.2-30b-512k-kivi8-g128", "granite-4.2/30b-512k-kivi8-g128",
+     "granite_session_create", "granite_input_frontend", "granite_output_frontend",
+     "granite_shutdown", "granite-4.2/30b-512k-kivi8-g128", "granite_backend",
+     "qwen_weights_aot.bin", "granite_kernels.metallib", Q4_K_M, 0, 0,
+     "granite-4.2/30b", "granite-4.2-30b", 524288},
     FAMILY("mamba-codestral-7b", "mamba-codestral-7b", "codestral", "mamba-codestral-7b",
            "codestral_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib", ALL,
            0),
@@ -202,7 +217,8 @@ static size_t vocabulary_path(char* out, size_t size, const char* prefix, const 
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
     if (!strncmp(s->template_id, "muse-", 5))
-        return join(out, size, bin, s->backend_dir, "muse_vocab_aot.bin", NULL);
+        return join(out, size, bin, s->weights_dir ? s->weights_dir : s->backend_dir,
+                    "muse_vocab_aot.bin", NULL);
     if (!s->weights_dir) return 0;
     return join(out, size, bin, s->weights_dir, "qwen_vocab_aot.bin", NULL);
 }
@@ -245,7 +261,7 @@ static int collect(const char* prefix, Entry** out) {
             if (!strncmp(s->template_id, "muse-", 5)) {
                 char bin[1024];
                 snprintf(bin, sizeof bin, "%s/bin", prefix);
-                join(path, sizeof path, bin, s->backend_dir,
+                join(path, sizeof path, bin, s->weights_dir ? s->weights_dir : s->backend_dir,
                      "muse_glimmer_vision_aot.bin", NULL);
                 if (!regular(path)) note_missing(e, path);
             }
@@ -258,12 +274,15 @@ static int collect(const char* prefix, Entry** out) {
     return count;
 }
 
-/* The C gateway's own feature set, which is narrower than the Python gateway's. */
-static const char* features(const char* template_id) {
+/* A concise installed-model feature summary. */
+static const char* features(const ModelSpec* spec) {
+    const char* template_id = spec->template_id;
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
     if (!strncmp(template_id, "muse-", 5))
         return "client_tools,mcp_orchestration,compaction";
+    if (spec->compaction_context)
+        return "client_tools,mcp_orchestration,history_memory,compaction";
     return "chat";
 }
 
@@ -299,7 +318,7 @@ int registry_list(const char* prefix) {
                                          k ? ", " : "", e->missing[k]);
             if (e->nmissing > 3) snprintf(state + used, sizeof state - used, " ...");
         }
-        printf("%-*s  %-9s  %s  [%s]\n", width, e->id, e->label, state, features(e->spec->template_id));
+        printf("%-*s  %-9s  %s  [%s]\n", width, e->id, e->label, state, features(e->spec));
     }
     char* real = expand(prefix);
     fprintf(stderr, "%d of %d models installed under %s\n", installed, count, real);
@@ -416,8 +435,8 @@ int registry_discover(const char* prefix) {
     Buf json = {0};
     json_put_string(&json, default_model, default_model_n);
     printf("%s,\n  \"session_root\": \"%.*s/session\",\n  \"ready_timeout\": 900,\n"
-           "  \"reply_timeout\": 1800,\n%s",
-           json.p, (int)length, prefix, out.p);
+           "  \"reply_timeout\": %d,\n%s",
+           json.p, (int)length, prefix, REPLY_IDLE_SECONDS, out.p);
     buf_free(&json);
     buf_free(&out);
     return 0;

@@ -22,6 +22,7 @@
 #include "buf.h"
 #include "compaction.h"
 #include "conversations.h"
+#include "conversation_fork.h"
 #include "approvals.h"
 #include "coord.h"
 #include "engine_gc.h"
@@ -406,7 +407,11 @@ static int load_config(const char* path) {
     const JVal* t = json_get(root, "ready_timeout");
     coord.ready_ms = (t && t->type == J_NUM ? (int)t->num : 900) * 1000;
     t = json_get(root, "reply_timeout");
-    coord.reply_ms = (t && t->type == J_NUM ? (int)t->num : 1800) * 1000;
+    if (t && (t->type != J_NUM || !(t->num > 0))) {
+        fprintf(stderr, "moirai: reply_timeout must be positive\n");
+        return -1;
+    }
+    coord.reply_ms = (int)(1000 * (t && t->num < REPLY_IDLE_SECONDS ? t->num : REPLY_IDLE_SECONDS));
     v = json_str(json_get(root, "ownership_root"));
     coord.ownership_root = v ? expand(v) : default_session_root("MOIRAI_PATH", "~/.moirai");
     if (!coord.ownership_root) return -1;
@@ -520,7 +525,6 @@ static void new_id(char* out, size_t n) {
     snprintf(out, n, "chatcmpl-%lx%x", (unsigned long)time(NULL), __sync_fetch_and_add(&counter, 1));
 }
 
-/* Text pieces of the reply; <think> markers pass so UIs can fold reasoning. */
 static int is_think(const char* s, size_t n) {
     Str open = STR("<think>"), close = STR("</think>");
     return (n == open.n && memcmp(s, open.p, n) == 0) ||
@@ -541,6 +545,8 @@ typedef struct {
     int muse;  /* Muse's ATEM calls use the same tool-message collector */
     int client;/* ... and they are calls of the client's tools, which it runs */
     int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
+    int muse_channels; /* Muse chooses to=self or to=user in the reply, even without tools */
+    int thinking_off;
     int reasoning;
     int reasoning_default;
     QwenFrame frame;
@@ -573,7 +579,7 @@ static void sse_chunk(Reply* r, const char* delta_json, const char* finish) {
     sse_chunk_out(r, delta_json, finish, NULL);
 }
 
-/* A compaction's progress, as an SSE comment: a client may ignore it, and it keeps the connection alive. */
+/* Progress stays separate from generated text, even for a buffered tool reply. */
 static void on_progress(void* ctx, const char* fields, size_t n) {
     Reply* r = ctx;
     if (!r->stream) return;
@@ -588,28 +594,7 @@ static void on_progress(void* ctx, const char* fields, size_t n) {
 static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     Reply* r = ctx;
     if (is_control == 3) {
-        char payload[96];
-        unsigned long long current = 0, total = 0;
-        int used = 0;
-        if (n >= sizeof payload) goto invalid_progress;
-        memcpy(payload, s, n);
-        payload[n] = 0;
-        if (sscanf(payload, "%llu/%llu%n", &current, &total, &used) != 2 ||
-            used != (int)n || total == 0 || current > total) {
-invalid_progress:
-            fprintf(stderr, "moirai: invalid engine replay progress\n");
-            return;
-        }
-        if (r->stream) {
-            Buf b = {0};
-            buf_printf(
-                &b, ": moirai-progress "
-                "{\"kind\":\"replay\",\"phase\":\"replaying\","
-                "\"current\":%llu,\"total\":%llu}\n\n",
-                current, total);
-            write_all(r->conn, b.p, b.n);
-            buf_free(&b);
-        }
+        on_progress(ctx, s, n);
         return;
     }
     if (is_control == 2) {
@@ -628,13 +613,6 @@ invalid_progress:
         return;
     }
     if ((r->qwen || r->muse) && qwen_frame_piece(&r->frame, is_control, s, n)) return;
-    int reasoning_piece = r->reasoning;
-    if (is_control && n == 7 && !memcmp(s, "<think>", 7)) {
-        r->reasoning = 1;
-        reasoning_piece = 1;
-    } else if (is_control && n == 8 && !memcmp(s, "</think>", 8)) {
-        reasoning_piece = 1;
-    }
     if (is_control && n == 11 && !memcmp(s, "<tool_call>", 11)) {
         r->tool_state = 1;
         r->tool_text.n = 0;
@@ -649,26 +627,29 @@ invalid_progress:
         else buf_put(&r->tool_text, s, n);
         return;
     }
-    if (is_control && !is_think(s, n)) return;
-    if (!r->stream || r->hold) {
-        if (r->stream && r->hold) {
-            Buf d = {0};
-            buf_puts(&d, "{\"content\":");
-            json_put_string(&d, s, n);
-            buf_putc(&d, '}');
-            sse_chunk_out(r, d.p, NULL, reasoning_piece && r->client ? NULL : &r->held);
-            buf_free(&d);
+    int reasoning_piece = r->reasoning;
+    if (is_control) {
+        if (!is_think(s, n) || r->thinking_off) return;
+        int opening = n == 7;
+        if (r->muse_channels) {
+            r->reasoning = opening;
+            if (!opening && r->stream)
+                sse_chunk_out(r, "{\"reasoning_content\":null}", NULL,
+                              r->hold && (!r->client || r->held.n) ? &r->held : NULL);
+            return;
         }
-        buf_put(&r->text, s, n);
-        if (is_control && n == 8 && !memcmp(s, "</think>", 8)) r->reasoning = 0;
-        return;
+        if (r->reasoning_default && (opening || !r->reasoning)) return;
+        r->reasoning = opening;
+        reasoning_piece = 1;
     }
-
+    if (!r->stream || r->hold) buf_put(&r->text, s, n);
+    if (!r->stream) return;
     Buf d = {0};
-    buf_puts(&d, "{\"content\":");
+    buf_puts(&d, r->muse_channels && reasoning_piece ? "{\"reasoning_content\":" : "{\"content\":");
     json_put_string(&d, s, n);
     buf_putc(&d, '}');
-    sse_chunk(r, d.p, NULL);
+    int live = r->client && reasoning_piece && !r->held.n;
+    sse_chunk_out(r, d.p, NULL, r->hold && !live ? &r->held : NULL);
     buf_free(&d);
 }
 
@@ -850,10 +831,75 @@ static int release_conversation(const char* session_id) {
     if (coord.engine_id[0] && active_model) {
         int seeded = coord_engine_seeded(&coord);
         char* tools_key = coord_current_tools_key(&coord);
-        persist_engine_link(active_model, coord.engine_id, seeded ? 1 : 0, 0, seeded, tools_key);
+        int failed = persist_engine_link(
+            active_model, coord.engine_id, seeded ? 1 : 0,
+            0, seeded, tools_key);
         free(tools_key);
+        if (failed) return -1;
     }
     return coord_release(&coord, session_id);
+}
+
+static int fork_conversation(const char* session_id, Buf* report,
+                             char* why, size_t why_size) {
+    int admitted = coord_begin_maintenance(&coord, why, why_size);
+    if (admitted) return -2;
+    char model_name[256] = "";
+    char engine_id[64] = "";
+    const char* current_model = coord_current_model(&coord);
+    const char* current_engine = coord_current_engine(&coord);
+    const char* active = coord_managed_id(&coord);
+    if (!active || strcmp(active, session_id)) {
+        if (conversation_fork_source(
+                coord.ownership_root, session_id,
+                model_name, sizeof model_name,
+                engine_id, sizeof engine_id,
+                why, why_size)) {
+            coord_end_maintenance(&coord);
+            return -3;
+        }
+    } else {
+        if (current_model)
+            snprintf(model_name, sizeof model_name, "%s", current_model);
+        if (current_engine)
+            snprintf(engine_id, sizeof engine_id, "%s", current_engine);
+        if ((!model_name[0] || !engine_id[0]) &&
+            coord.suspended.model && coord.suspended.engine[0]) {
+            snprintf(model_name, sizeof model_name, "%s",
+                     coord.suspended.model->name);
+            snprintf(engine_id, sizeof engine_id, "%s",
+                     coord.suspended.engine);
+        }
+        if (!model_name[0] || !engine_id[0]) {
+            snprintf(why, why_size, "the active engine session is unavailable");
+            coord_end_maintenance(&coord);
+            return -3;
+        }
+        if (release_conversation(session_id)) {
+            snprintf(why, why_size, "session did not shut down cleanly");
+            coord_end_maintenance(&coord);
+            return -1;
+        }
+    }
+    const Model* model = NULL;
+    for (size_t i = 0; i < coord.nmodels; i++) {
+        if (!strcmp(coord.models[i].name, model_name)) {
+            model = &coord.models[i];
+            break;
+        }
+    }
+    const char* template_style = model ? model->template_style : NULL;
+    int granite_42 = model ? model->granite_42 : 0;
+    ConversationFork result;
+    int failed = conversation_fork(
+        coord.ownership_root, coord.root, session_id, engine_id,
+        template_style, granite_42,
+        &result, why, why_size);
+    int saved_errno = errno;
+    if (!failed) conversation_fork_json(&result, report);
+    coord_end_maintenance(&coord);
+    if (failed) errno = saved_errno;
+    return failed;
 }
 
 static int matching_engine(const Model* model, const char* conversation_id,
@@ -1354,6 +1400,8 @@ static int qwen_called(const Reply* r, int end, int* rc, char* err, size_t errle
 }
 
 static void reset_reply_attempt(Reply* r) {
+    if (r->stream && r->conn->native && r->client)
+        sse_chunk(r, "{\"moirai_retry\":true}", NULL);
     r->text.n = 0;
     r->held.n = 0;
     r->tool_text.n = 0;
@@ -1453,6 +1501,7 @@ static void qwen_forget_calls(Reply* r) {
     qwen_frame_reset(&r->frame);
     r->text.n = 0; /* what came before the calls is not part of the answer that follows their results */
     r->held.n = 0;
+    r->reasoning = r->reasoning_default;
 }
 
 /* The query of a Qwen3.8 history search (qwen_query of moirai/history_memory.py): the one argument, text that is not
@@ -2321,7 +2370,9 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     r.qwen = (r.client && qwen_model) || (qwen_model && n_client_tools && !tools_value);
     r.muse = muse_model && n_client_tools > 0 && (r.client || !tools_value);
     r.hold = r.qwen || r.muse || (n_client_tools > 0 && client_tools[0].client_owned);
-    r.reasoning_default = r.qwen && reasoning.thinking != 0;
+    r.muse_channels = c->native && muse_model;
+    r.thinking_off = c->native && qwen_model && reasoning.thinking == 0;
+    r.reasoning_default = host_reasoning_open(model->name, reasoning.thinking);
     r.reasoning = r.reasoning_default;
     new_id(r.id, sizeof r.id);
     int end = 0;
@@ -2930,11 +2981,34 @@ static void route(Conn* c, const char* method, char* path, size_t plen, const ch
     static const char title_suffix[] = "/title";
     static const char suspend_suffix[] = "/suspend";
     static const char compact_suffix[] = "/compact";
+    static const char fork_suffix[] = "/fork";
     const size_t prefix_n = sizeof release_prefix - 1;
     const size_t release_n = sizeof release_suffix - 1;
     const size_t title_n = sizeof title_suffix - 1;
     if (strcmp(method, "OPTIONS") == 0) {
         respond(c, 204, "No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "POST") == 0 &&
+               !strncmp(path, release_prefix, prefix_n) &&
+               plen == prefix_n + SESSION_ID_LEN + sizeof fork_suffix - 1 &&
+               !strcmp(path + plen - (sizeof fork_suffix - 1), fork_suffix)) {
+        char sid[17] = "", why[512] = "";
+        memcpy(sid, path + prefix_n, SESSION_ID_LEN);
+        Buf report = {0};
+        int forked = fork_conversation(sid, &report, why, sizeof why);
+        if (forked < 0) {
+            if (forked == -2)
+                respond_error(c, 503, "Service Unavailable", why);
+            else if (forked == -3)
+                respond_error(c, 409, "Conflict", why);
+            else if (errno == EWOULDBLOCK || errno == EAGAIN ||
+                     errno == EBUSY || errno == EINVAL)
+                respond_error(c, 409, "Conflict", why);
+            else
+                respond_error(c, 500, "Internal Server Error", why);
+        } else {
+            respond_json(c, 200, "OK", &report);
+        }
+        buf_free(&report);
     } else if (strcmp(method, "POST") == 0 &&
                !strncmp(path, release_prefix, prefix_n) &&
                plen > prefix_n + release_n &&
@@ -3134,7 +3208,10 @@ int host_model_known(const char* name) {
 int host_reasoning_open(const char* name, int thinking) {
     for (size_t i = 0; i < coord.nmodels; i++) {
         const Model* model = &coord.models[i];
-        if (!strcmp(model->name, name)) return model_capabilities(model).reasoning_control && (thinking >= 0 ? thinking : model->thinking);
+        if (strcmp(model->name, name)) continue;
+        const char* style = model->template_style ? model->template_style : "";
+        return !strcmp(style, "deepseek") ||
+               (!strcmp(style, "qwen3_5") && (thinking >= 0 ? thinking : model->thinking));
     }
     return 0;
 }

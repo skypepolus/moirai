@@ -76,6 +76,12 @@ MODELS = (
           ("q4_k",), vocabulary="muse_vocab_aot.bin",
           vision="muse_glimmer_vision_aot.bin", precision_tools=True,
           compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
+    _spec("muse-glimmer-1.5-30b-kivi8-g128", "muse-glimmer-1.5-30b-kivi8-g128", "muse",
+          "muse-glimmer-1.5-30b-kivi8-g128", "muse_glimmer_backend",
+          "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
+          ("q4_k",), weights_dir="muse-glimmer-1.5-30b", asset_model="muse-glimmer-1.5-30b",
+          vocabulary="muse_vocab_aot.bin", vision="muse_glimmer_vision_aot.bin", precision_tools=True,
+          compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
           "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),
@@ -85,10 +91,22 @@ MODELS = (
           "granite-4.0-h-small", "granite_h_backend", "granite_h_weights_aot.bin", "granite_h_kernels.metallib"),
     _spec("granite-4.2-8b", "granite-4.2/8b", "granite", "granite-4.2/8b",
           "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib"),
+    _spec("granite-4.2-8b-transmla", "granite-4.2/8b-transmla", "granite",
+          "granite-4.2/8b-transmla", "granite_backend",
+          "qwen_weights_aot.bin", "granite_kernels.metallib", ("fp16",),
+          weights_dir="granite-4.2/8b-transmla",
+          asset_model="granite-4.2-8b",
+          vocabulary="qwen_vocab_aot.bin"),
     _spec("granite-4.2-30b", "granite-4.2/30b", "granite", "granite-4.2/30b",
           "granite_backend", "qwen_weights_aot.bin", "granite_kernels.metallib"),
     _spec("granite-4.2-30b-512k", "granite-4.2/30b-512k", "granite",
           "granite-4.2/30b-512k", "granite_backend", "qwen_weights_aot.bin",
+          "granite_kernels.metallib", ("q4_k_m",),
+          weights_dir="granite-4.2/30b", asset_model="granite-4.2-30b",
+          vocabulary="qwen_vocab_aot.bin",
+          compaction={"context_tokens": 524288, "reserve_tokens": 262144}),
+    _spec("granite-4.2-30b-512k-kivi8-g128", "granite-4.2/30b-512k-kivi8-g128", "granite",
+          "granite-4.2/30b-512k-kivi8-g128", "granite_backend", "qwen_weights_aot.bin",
           "granite_kernels.metallib", ("q4_k_m",),
           weights_dir="granite-4.2/30b", asset_model="granite-4.2-30b",
           vocabulary="qwen_vocab_aot.bin",
@@ -175,11 +193,10 @@ def _paths(spec, precision, prefix):
     kernels = os.path.join(os.path.dirname(backend), spec["kernels"])
     files = dict(tools, backend=backend)
     data = [weights, kernels]
-    if "vocabulary" in spec:
-        data.append(os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]),
-                                 spec["vocabulary"]))
-    if "vision" in spec:
-        data.append(os.path.join(bin_root, spec["backend_dir"], spec["vision"]))
+    for asset in ("vocabulary", "vision"):
+        if asset in spec:
+            data.append(os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]),
+                                     spec[asset]))
     return files, data
 
 

@@ -7,7 +7,7 @@ import shutil
 
 from . import paths
 from .settings import apply_builtin_mcp
-from .coordinator import Coordinator
+from .coordinator import Coordinator, REPLY_IDLE_SECONDS
 from .mcp_cli import MCPCommandError
 from .mcp_registry import MCPRegistry
 
@@ -41,7 +41,7 @@ def validate(config):
         config["wakeups"] = validate_wakeups(config["wakeups"], models, config.get("mcp_servers", {}))
     Coordinator(
         models, config.get("session_root"),
-        config.get("ready_timeout", 900), config.get("reply_timeout", 1800),
+        config.get("ready_timeout", 900), config.get("reply_timeout", REPLY_IDLE_SECONDS),
         config.get("ownership_root"),
         config.get("mcp_servers", {}), config.get("queue_limit", 2),
         config.get("queue_wait", 30))

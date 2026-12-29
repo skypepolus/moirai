@@ -20,6 +20,9 @@ from tests.test_parity import GatewayFixture
 
 IMPLEMENTATIONS = tuple(os.environ.get("TEST_IMPLEMENTATIONS", "python,c").split(","))
 CALL = "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
+MUSE_CALL = ('<atem:function_calls>\n<atem:invoke name="read_file">\n'
+             '<atem:parameter name="path">README.md</atem:parameter>\n'
+             '</atem:invoke>\n</atem:function_calls>')
 TOOLS = [{"name": "read_file", "description": "Read a file",
           "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
 USER = lambda text: {"role": "user", "content": text}
@@ -89,6 +92,37 @@ def error_code(frames):
     return frame["error"]["code"]
 
 
+def install_qwen_checkpoint(fixture):
+    engine = next(
+        path for path in (fixture.root / "sessions").iterdir()
+        if (path / "input_frames").exists())
+    metadata = bytearray(296)
+    metadata[:8] = b"MOIRAE01"
+    metadata[8:12] = (4).to_bytes(4, "little")
+    metadata[12:16] = (296).to_bytes(4, "little")
+    metadata[16:24] = int(engine.name, 16).to_bytes(8, "little")
+    metadata[32:40] = (12).to_bytes(8, "little")
+    metadata[40:48] = (64).to_bytes(8, "little")
+    metadata[48:52] = (128).to_bytes(4, "little")
+    model = b"qwen3.8-27b"
+    metadata[200:200 + len(model)] = model
+    metadata[264:268] = b"fp16"
+    (engine / "context.meta").write_bytes(metadata)
+    (engine / "history.tokens").write_bytes(
+        struct.pack("<64I", *range(64)))
+    (engine / "backend.lock").touch(mode=0o600)
+    payload = b"SSSSCCCC"
+    checkpoint = struct.pack(
+        "<8sIIIIQQQ32s",
+        b"MAMBAST1", 1, 80, 0, 1, 10, 4, 4, b"M" * 32)
+    (engine / "mamba.state").write_bytes(checkpoint + payload)
+    (engine / "attention.kv").write_bytes(b"parent-kv-state")
+    for name in ("context.meta", "history.tokens",
+                 "mamba.state", "attention.kv"):
+        (engine / name).chmod(0o600)
+    return engine
+
+
 class NativeTests(unittest.TestCase):
     def each(self, scenario, env=None, **options):
         for implementation in IMPLEMENTATIONS:
@@ -107,6 +141,108 @@ class NativeTests(unittest.TestCase):
         self.assertGreater(kinds(frames).count("text"), 1, "the reply arrives as the engine writes it")
         self.assertEqual(exchange(fixture, op("conversation.list"))[0]["conversations"][0]["messages"], 2)
 
+    def test_fork_clones_clean_engine_state_and_switches_the_child(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("hello")))
+            source = frames[0]["conversation"]
+            engine = install_qwen_checkpoint(fixture)
+            original = (engine / "attention.kv").read_bytes()
+
+            forked = fixture.native("conversation.fork", id=source)
+            self.assertTrue(forked.get("ok"), forked)
+            self.assertEqual((forked["mode"], forked["state_kind"]),
+                             ("state", "qwen"))
+            child = forked["conversation_id"]
+            cloned = fixture.root / "sessions" / child
+            self.assertNotEqual(
+                (engine / "attention.kv").stat().st_ino,
+                (cloned / "attention.kv").stat().st_ino)
+            self.assertEqual((cloned / "attention.kv").read_bytes(), original)
+            self.assertEqual(
+                int.from_bytes((cloned / "context.meta").read_bytes()[16:24], "little"),
+                int(child, 16))
+            self.assertTrue((cloned / "backend.lock").is_file())
+            self.assertEqual(
+                list((fixture.root / "ownership").glob(".fork-*")), [])
+            self.assertEqual(
+                list((fixture.root / "sessions").glob(".fork-*")), [])
+
+            continued = exchange(fixture, turn(
+                model="qwen", conversation=child, input=USER("branch")))
+            self.assertEqual(continued[0]["conversation"], child)
+            child_record = fixture.native(
+                "conversation.get", id=child)
+            source_record = fixture.native(
+                "conversation.get", id=source)
+            self.assertEqual(len(child_record["messages"]), 4)
+            self.assertEqual(len(source_record["messages"]), 2)
+            self.assertEqual(child_record["model"], "qwen")
+            self.assertEqual((engine / "attention.kv").read_bytes(), original)
+            fixture.release(child)
+        self.each(scenario, {"FAKE_MOIRAE_CONTROL": "1"})
+
+    def test_fork_failure_leaves_the_source_resumable(self):
+        fixture = GatewayFixture(
+            "python", {"FAKE_MOIRAE_CONTROL": "1"})
+        try:
+            first = exchange(fixture, turn(
+                model="fake", conversation="new", input=USER("source")))
+            source = first[0]["conversation"]
+            refused = fixture.native("conversation.fork", id=source)
+            self.assertFalse(refused.get("ok"), refused)
+            self.assertEqual(
+                fixture.native("conversation.get", id=source)["messages"],
+                [{"role": "user", "content": "source"},
+                 {"role": "assistant", "content": "<think>echo: source"}])
+            continued = exchange(fixture, turn(
+                model="fake", conversation=source, input=USER("again")))
+            self.assertEqual(continued[0]["conversation"], source)
+            self.assertEqual(
+                len(fixture.native(
+                    "conversation.get", id=source)["messages"]), 4)
+            fixture.release(source)
+        finally:
+            fixture.close()
+
+    def test_fork_keeps_the_source_resumable_when_shutdown_fails(self):
+        def scenario(fixture):
+            first = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("source")))
+            source = first[0]["conversation"]
+            forked = fixture.native("conversation.fork", id=source)
+            if fixture.implementation == "python":
+                self.assertFalse(forked.get("ok"), forked)
+            else:
+                self.assertTrue(forked.get("ok"), forked)
+            continued = exchange(fixture, turn(
+                model="qwen", conversation=source, input=USER("again")))
+            self.assertEqual(continued[0]["conversation"], source)
+            self.assertGreaterEqual(
+                len(fixture.native(
+                    "conversation.get", id=source)["messages"]), 4)
+        self.each(scenario, {"FAKE_MOIRAE_SHUTDOWN_FAIL": "1"})
+
+    def test_fork_accepts_a_clean_suspended_conversation(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("hello")))
+            source = frames[0]["conversation"]
+            current = fixture.native("session.current")["session"]
+            self.assertEqual(current["session_id"], source)
+            install_qwen_checkpoint(fixture)
+            forked = fixture.native("conversation.fork", id=source)
+            self.assertTrue(forked.get("ok"), forked)
+            self.assertEqual(
+                (forked["mode"], forked["state_kind"]), ("state", "qwen"))
+            child = forked["conversation_id"]
+            continued = exchange(fixture, turn(
+                model="qwen", conversation=child, input=USER("branch")))
+            self.assertEqual(continued[0]["conversation"], child)
+            fixture.release(child)
+        self.each(scenario, {
+            "MOIRAI_LIFECYCLE_QWEN_STOP_ON_EVERY_TURN": "1"})
+
     def test_replay_progress_reaches_both_native_gateways(self):
         def scenario(fixture):
             frames = exchange(fixture, turn(model="fake", input=USER("replay me")))
@@ -119,6 +255,41 @@ class NativeTests(unittest.TestCase):
                      "current": 8192, "total": 8192},
                 ])
         self.each(scenario, {"FAKE_MOIRAE_REPLAY_PROGRESS": "1"})
+
+    def test_newly_rendered_history_is_replay_but_its_next_turn_is_prefill(self):
+        def scenario(fixture):
+            first = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("continue"),
+                history=[USER("earlier"), {"role": "assistant", "content": "noted"}]))
+            self.assertEqual(first[0]["event"], "started", first)
+            session = first[0]["conversation"]
+            second = exchange(fixture, turn(model="qwen", conversation=session, input=USER("next")))
+            for frames, kind in ((first, "replay"), (second, "prefill")):
+                self.assertEqual(frames[-1]["event"], "end", frames)
+                self.assertEqual([(f["kind"], f["current"]) for f in frames if f["event"] == "progress"],
+                                 [(kind, 2048), (kind, 8192)])
+                self.assertNotIn("2048/8192", joined(frames))
+            fixture.release(session)
+        self.each(scenario, {"FAKE_MOIRAE_REPLAY_PROGRESS": "prefill"})
+
+    def test_only_advancing_replay_counts_extend_the_reply_deadline(self):
+        def scenario(fixture):
+            config = json.loads(fixture.config_path.read_text())
+            config["reply_timeout"] = 1
+            fixture.config_path.write_text(json.dumps(config))
+            fixture.restart()
+            frames = exchange(fixture, turn(model="fake", conversation="new", input=USER("rebuild")))
+            self.assertEqual([f["current"] for f in frames if f["event"] == "progress"], [0, 1, 2, 3])
+            self.assertEqual(frames[-1]["event"], "error", frames)
+            self.assertIn("no progress", frames[-1]["error"]["message"])
+            self.assertEqual(joined(frames), "")
+            session = frames[0]["conversation"]
+            self.assertEqual(fixture.native("conversation.get", id=session)["messages"], [])
+
+        # Processing takes longer than one idle window, then the count sticks.
+        steps = [[0, "0/5"], [.4, "1/5"], [.4, "2/5"], [.4, "3/5"],
+                 [.35, "3/5"], [.35, "2/5"], [.35, "3/5"], [.35, "5/5"]]
+        self.each(scenario, {"FAKE_MOIRAE_REPLAY_STEPS": json.dumps(steps)})
 
     def test_a_busy_gateway_refuses_and_a_client_that_goes_away_does_not_stop_the_reply(self):
         def scenario(fixture):
@@ -236,26 +407,80 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(error_code(exchange(fixture, op("events.subscribe", conversation="x"))), "invalid_request")
         self.each(scenario)
 
-    def test_reasoning_is_published_on_the_dashboard_event_stream(self):
+    def test_reasoning_is_split_at_its_end_marker_however_the_stream_is_cut(self):
+        text = "I think so.\n</think>\n\nThe answer."
+        for cut in range(1, len(text)):
+            split = native.Reasoning(True)
+            parts = split.feed(text[:cut]) + split.feed(text[cut:]) + split.flush()
+            self.assertEqual("".join(w for k, w in parts if k == "reasoning"), "I think so.\n", cut)
+            self.assertEqual("".join(w for k, w in parts if k == "text"), "The answer.", cut)
+        unfinished = native.Reasoning(True)
+        self.assertEqual(unfinished.feed("plan</th"), [("reasoning", "plan")])
+        self.assertEqual(unfinished.flush(), [("reasoning", "</th")])
+
+    def test_reasoning_channels_follow_the_template_not_the_model_name_or_switch(self):
+        implicit = ({"FAKE_MOIRAE_QWEN_CALLS": "[]"}, "Plan it.\n", "Checking.\n\n", "Plan it.\n</think>\n\nChecking.\n\n")
+        explicit = ({"FAKE_MOIRAE_MUSE_CALLS": "[]"}, "Planning.", "Checking.", "<think>Planning.</think>Checking.")
+        plain = ({"FAKE_MOIRAE_SHORT_REPLY": "1"}, "", "ok", "ok")
+        for template, (env, plan, answer, saved) in (
+                ("qwen3.5-27b", implicit), ("granite-4.2-30b-512k-kivi8-g128", implicit),
+                ("deepseek-r1-distill-llama-70b", implicit), ("deepseek-v2-lite-chat", plain),
+                ("rwkv7-1.5b-20260805", plain), ("muse-glimmer-1.5-30b", plain),
+                ("muse-glimmer-1.5-30b", explicit), ("muse-glimmer-1.5-30b-kivi8-g128", explicit)):
+            def scenario(fixture):
+                frames = exchange(fixture, turn(model="fake", conversation="new", input=USER("answer")))
+                self.assertEqual((joined(frames, "reasoning"), joined(frames)), (plan, answer), frames)
+                record = fixture.native("conversation.get", id=frames[0]["conversation"])
+                self.assertEqual(record["messages"][-1], {"role": "assistant", "content": saved})
+            with self.subTest(template=template, plan=plan):
+                self.each(scenario, env, chat_template=template)
+
+    def test_muse_tool_without_self_channel_never_streams_the_call_body(self):
         def scenario(fixture):
+            frames = exchange(fixture, turn(model="fake", conversation="new", input=USER("read it"), tools=TOOLS))
+            self.assertEqual((joined(frames, "reasoning"), joined(frames)), ("", "Checking."), frames)
+            self.assertEqual(frames[-2]["arguments"], {"path": "README.md"})
+            record = fixture.native("conversation.get", id=frames[0]["conversation"])
+            self.assertEqual(record["messages"][-2], {"role": "assistant", "content": "Checking."})
+        self.each(scenario, {"FAKE_MOIRAE_MUSE_DIRECT": "1", "FAKE_MOIRAE_MUSE_CALLS": json.dumps([MUSE_CALL])},
+                  chat_template="muse-glimmer-1.5-30b")
+
+    def test_tool_repair_reopens_reasoning_without_replaying_it_as_answer_text(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(model="qwen", conversation="new", input=USER("read it"), tools=TOOLS))
+            self.assertEqual(joined(frames, "reasoning"), "Plan it.\nPlan it.\n", frames)
+            self.assertEqual(joined(frames), "Checking.\n\n")
+            self.assertEqual(frames[-2]["arguments"], {"path": "README.md"})
+        self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps(["<function=read_file>bad"]),
+                             "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([CALL]),
+                             "FAKE_MOIRAE_ROLLBACK": "1", "FAKE_MOIRAE_TRACK_USAGE": "1"})
+
+    def test_reasoning_is_published_on_the_dashboard_event_stream(self):
+        def scenario(fixture, model, plan):
             events = connect(fixture.socket)
+            self.addCleanup(events.close)
             send(events, op("events.subscribe"))
             self.assertEqual(receive(events), {"event": "subscribed"})
             frames = exchange(fixture, turn(
-                model="qwen", conversation="new", tools=TOOLS, input=USER("read it")))
-            self.assertEqual(joined(frames, "reasoning"), "Plan it.\n")
+                model=model, conversation="new", tools=TOOLS, input=USER("read it")))
+            self.assertEqual(joined(frames, "reasoning"), plan)
             conversation = frames[0]["conversation"]
             events.settimeout(5)
             chunks = []
-            while len("".join(event["text"] for event in chunks)) < len("Plan it.\n"):
-                chunks.append(receive(events))
-            self.assertEqual("".join(event["text"] for event in chunks), "Plan it.\n")
+            while len("".join(event["text"] for event in chunks)) < len(plan):
+                event = receive(events)
+                self.assertEqual(event["type"], "reasoning", event)
+                chunks.append(event)
+            self.assertEqual("".join(event["text"] for event in chunks), plan)
             for shown in chunks:
                 self.assertEqual((shown["event"], shown["type"], shown["conversation"], shown["model"]),
-                                 ("gateway", "reasoning", conversation, "qwen"))
+                                 ("gateway", "reasoning", conversation, model))
                 self.assertLessEqual(len(shown["text"].encode("utf-8")), 2000)
             events.close()
-        self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        self.each(lambda fixture: scenario(fixture, "qwen", "Plan it.\n"),
+                  {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL])})
+        self.each(lambda fixture: scenario(fixture, "fake", "Planning."),
+                  {"FAKE_MOIRAE_MUSE_CALLS": json.dumps([MUSE_CALL])}, chat_template="muse-glimmer-1.5-30b")
 
     def test_an_approval_is_answered_by_someone_else_or_withdrawn_by_closing(self):
         def scenario(fixture):

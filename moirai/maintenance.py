@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import ctypes
 import errno
 import fcntl
 import json
@@ -13,6 +14,7 @@ import secrets
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,17 @@ from .ownership import OwnershipError, SessionOwnership, _identity, _private_dir
 ID = re.compile(r"^[0-9A-Fa-f]{16}$")
 OWNER_LOCK = "owner.lock"
 BACKEND_LOCK = "backend.lock"
+META_SIZE = 296
+META = struct.Struct("<8sIIQQQQIIQI128sI64s32s")
+MAMBA_HEADER = struct.Struct("<8sIIIIQQQ32s")
+RWKV2_HEADER = struct.Struct("<8sIIQIIIIII64sQQQQ")
+RWKV3_HEADER = struct.Struct("<8sIIQIIIIII64sQQQQQ")
+GRANITE_TURN_HEADER = struct.Struct("<8sIIQQQIIQQ")
+IMAGE_PATCH = re.compile(r"^[0-9]+\.patches$")
+
+
+class _StateUnavailable(RuntimeError):
+    pass
 
 
 class LockBusy(OwnershipError):
@@ -198,16 +211,22 @@ def inspect(ownership_root, conversation_id, show_pending=False):
     return result
 
 
-def _validate_recoverable(data):
-    if data["status"] == "clean" and not data["pending"]:
-        raise OwnershipError("conversation is clean; recovery is not needed")
+def _validate_forkable(data):
     if not data["complete"] or not data["replayable"]:
         raise OwnershipError("conversation does not have a complete replayable transcript")
-    if any(message.get("controls") for message in data["messages"]):
-        raise OwnershipError("conversation contains model-specific control tokens")
+
+
+def _validate_replay_fork(data):
+    if any(message.get("controls") or message.get("tool_events")
+           or any(segment.get("type") == "control"
+                  for segment in message.get("segments", []))
+           for message in data["messages"]):
+        raise OwnershipError(
+            "conversation contains model-specific control tokens or tool events")
 
 
 def _locked_source_engines(stack, root, conversation_id, data):
+    locked = {}
     for link in data["links"]:
         identity = _link_identity(link)
         directory = _directory(root, link["id"])
@@ -226,46 +245,490 @@ def _locked_source_engines(stack, root, conversation_id, data):
         if state["processes"] or any(value in ("listening", "unknown")
                                      for value in state["sockets"].values()):
             raise OwnershipError("engine may still be active or its state is unknown: " + link["id"])
+        locked[link["id"]] = {"link": link, "identity": identity,
+                              "record": record, "directory": engine_dir}
+    return locked
 
 
-def fork(ownership_root, conversation_id):
+def _command_name(command):
+    if isinstance(command, str):
+        command = [command]
+    if not isinstance(command, list) or not command or not isinstance(command[0], str):
+        return ""
+    return os.path.basename(command[0])
+
+
+def _state_kind(model_config):
+    from .chat_templates import CATALOG
+
+    template = model_config.get("chat_template")
+    style = CATALOG.get(template, {}).get("style")
+    if (isinstance(template, str) and
+            template.startswith("granite-4.2-") and "512k" in template):
+        return "granite"
+    if style == "qwen3_5":
+        return "qwen"
+    if style == "muse":
+        return "muse"
+    if style == "rwkv":
+        return "rwkv"
+    backend = _command_name(model_config.get("backend"))
+    if backend == "qwen3_5_backend":
+        return "qwen"
+    if backend == "muse_glimmer_backend":
+        return "muse"
+    if backend == "rwkv7_backend":
+        return "rwkv"
+    raise _StateUnavailable("the linked engine has no supported durable state format")
+
+
+def _open_engine_file(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _StateUnavailable("%s: %s" % (path, exc.strerror)) from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise _StateUnavailable(path + " is not a regular user-owned file")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _read_at(path, size):
+    descriptor = _open_engine_file(path)
+    try:
+        data = os.pread(descriptor, size, 0)
+        if len(data) != size:
+            raise _StateUnavailable(path + " is truncated")
+        return data, os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _cstring(value, field):
+    if b"\0" not in value:
+        raise _StateUnavailable(field + " is not terminated")
+    return value.split(b"\0", 1)[0]
+
+
+def _session_metadata(path, source_id):
+    raw, info = _read_at(path, META_SIZE)
+    if info.st_size != META_SIZE:
+        raise _StateUnavailable("context.meta has an invalid size")
+    try:
+        values = META.unpack(raw)
+    except struct.error as exc:
+        raise _StateUnavailable("context.meta cannot be decoded") from exc
+    magic, version, struct_size, session_id = values[:4]
+    if magic != b"MOIRAE01" or version != 4 or struct_size != META_SIZE:
+        raise _StateUnavailable("context.meta has an unsupported format")
+    if session_id != int(source_id, 16):
+        raise _StateUnavailable("context.meta belongs to a different engine session")
+    start, end, capacity, context_limit, status, owner, backend_pid = values[4:11]
+    if (start > end or end > capacity or capacity == 0
+            or start > (1 << 64) - 1 - context_limit):
+        raise _StateUnavailable("context.meta has invalid history offsets")
+    if status != 0 or owner != 0 or backend_pid != 0 or _cstring(values[11], "backend_kv_path"):
+        raise _StateUnavailable("the engine session is not quiescent and clean")
+    model = _cstring(values[13], "model")
+    precision = _cstring(values[14], "precision")
+    if not model or not precision:
+        raise _StateUnavailable("context.meta has no model or precision")
+    return {
+        "raw": raw,
+        "start": start,
+        "end": end,
+        "capacity": capacity,
+        "context_limit": context_limit,
+        "history_epoch": values[12],
+        "model": model,
+        "precision": precision,
+    }
+
+
+def _history_file(path, metadata):
+    descriptor = _open_engine_file(path)
+    try:
+        info = os.fstat(descriptor)
+        expected = metadata["capacity"] * 4
+        if info.st_size < expected:
+            raise _StateUnavailable("history.tokens is shorter than its declared capacity")
+    finally:
+        os.close(descriptor)
+
+
+def _mamba_checkpoint(path, metadata, kind):
+    raw, info = _read_at(path, MAMBA_HEADER.size)
+    magic, version, header_size, epoch, flags, covers_end, ssm_bytes, conv_bytes, _ = (
+        MAMBA_HEADER.unpack(raw))
+    if (magic != b"MAMBAST1" or version != 1 or header_size != MAMBA_HEADER.size
+            or not flags & 1):
+        raise _StateUnavailable("mamba.state is not a persistent K/V checkpoint")
+    if info.st_size != MAMBA_HEADER.size + ssm_bytes + conv_bytes:
+        raise _StateUnavailable("mamba.state has an invalid payload size")
+    if (covers_end <= metadata["start"] or covers_end > metadata["end"]
+            or covers_end - metadata["start"] >= metadata["context_limit"]):
+        raise _StateUnavailable("mamba.state does not cover the current history prefix")
+    if ((kind == "qwen" and (epoch != 0 or metadata["history_epoch"] != 0))
+            or (kind == "muse" and epoch != metadata["history_epoch"])):
+        raise _StateUnavailable("mamba.state belongs to a different history epoch")
+
+
+def _rwkv_checkpoint(path, metadata):
+    prefix, _ = _read_at(path, 16)
+    magic, version, header_size = struct.unpack("<8sII", prefix)
+    if magic == b"RWKVST03" and version == 3 and header_size == RWKV3_HEADER.size:
+        raw, info = _read_at(path, RWKV3_HEADER.size)
+        values = RWKV3_HEADER.unpack(raw)
+        history_base = values[-1]
+    elif magic == b"RWKVST02" and version == 2 and header_size == RWKV2_HEADER.size:
+        raw, info = _read_at(path, RWKV2_HEADER.size)
+        values = RWKV2_HEADER.unpack(raw)
+        history_base = 0
+    else:
+        raise _StateUnavailable("rwkv.state has an unsupported format")
+    seen_tokens = values[3]
+    history_epoch = values[9]
+    channel_bytes, time_bytes, wkv_bytes, first_value_bytes = values[11:15]
+    if info.st_size != header_size + channel_bytes + time_bytes + wkv_bytes + first_value_bytes:
+        raise _StateUnavailable("rwkv.state has an invalid payload size")
+    if history_epoch != metadata["history_epoch"] or seen_tokens < history_base:
+        raise _StateUnavailable("rwkv.state belongs to a different history epoch")
+    processed = seen_tokens - history_base
+    expected = metadata["end"] - metadata["start"]
+    if processed != expected:
+        raise _StateUnavailable("rwkv.state does not cover the complete current history")
+
+
+def _granite_checkpoint(path, metadata):
+    raw, info = _read_at(path, GRANITE_TURN_HEADER.size)
+    (magic, version, header_size, start, end, _rng, epoch, flags,
+     payload_bytes, kv_bytes) = GRANITE_TURN_HEADER.unpack(raw)
+    if (magic != b"GRNTUR02" or version != 2
+            or header_size != GRANITE_TURN_HEADER.size or flags != 1):
+        raise _StateUnavailable(
+            "attention.kv is not a completed Granite turn checkpoint")
+    if (start != metadata["start"] or end != metadata["end"]
+            or epoch != metadata["history_epoch"]):
+        raise _StateUnavailable(
+            "the Granite turn checkpoint does not cover the current history")
+    if (not payload_bytes or not kv_bytes
+            or info.st_size != GRANITE_TURN_HEADER.size + payload_bytes + 32):
+        raise _StateUnavailable(
+            "the Granite turn checkpoint has an invalid payload size")
+
+
+def _image_patches(directory):
+    if not os.path.lexists(directory):
+        return []
+    _private_directory(directory, False)
+    result = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not IMAGE_PATCH.fullmatch(entry.name):
+                continue
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                raise _StateUnavailable("an image patch is not a regular file")
+            result.append(entry.name)
+    return sorted(result)
+
+
+def _state_plan(candidate, models, data):
+    if data["status"] != "clean" or data["pending"]:
+        raise _StateUnavailable("state cloning requires a clean conversation without a pending turn")
+    if candidate["record"].get("status") != "clean":
+        raise _StateUnavailable("the linked engine ownership record is not clean")
+    turns = candidate["record"].get("turns")
+    if type(turns) is not int or turns < 0:
+        raise _StateUnavailable("the linked engine ownership record has an invalid turn count")
+    model = candidate["identity"]["model"]
+    model_config = models.get(model) if models is not None else None
+    if model_config is None:
+        raise _StateUnavailable("the configured model identity is unavailable")
+    if _identity(model, model_config, candidate["identity"]["engine_root"]) != candidate["identity"]:
+        raise _StateUnavailable("the current model configuration does not match the linked engine")
+    kind = _state_kind(model_config)
+    directory = candidate["directory"]
+    metadata = _session_metadata(os.path.join(directory, "context.meta"), candidate["link"]["id"])
+    history = os.path.join(directory, "history.tokens")
+    _history_file(history, metadata)
+    files = ["history.tokens", "context.meta"]
+    if kind == "rwkv":
+        _rwkv_checkpoint(os.path.join(directory, "rwkv.state"), metadata)
+        files.append("rwkv.state")
+    elif kind == "granite":
+        _granite_checkpoint(os.path.join(directory, "attention.kv"), metadata)
+        files.append("attention.kv")
+    else:
+        descriptor = _open_engine_file(os.path.join(directory, "attention.kv"))
+        os.close(descriptor)
+        _mamba_checkpoint(os.path.join(directory, "mamba.state"), metadata, kind)
+        files.extend(("mamba.state", "attention.kv"))
+    patches = _image_patches(os.path.join(directory, "images")) if kind in ("qwen", "muse") else []
+    return {
+        "kind": kind,
+        "model": model,
+        "model_config": model_config,
+        "source": candidate,
+        "metadata": metadata,
+        "files": files,
+        "patches": patches,
+        "turns": turns,
+    }
+
+
+def _state_fork_plan(source, locked, models):
+    if not locked:
+        raise _StateUnavailable("the conversation has no linked engine session")
+    revision = len(source.data["messages"])
+    digest = source._digest()
+    for link in reversed(source.data["links"]):
+        if (link.get("revision") == revision and link.get("digest") == digest):
+            candidate = locked[link["id"]]
+            try:
+                return _state_plan(candidate, models, source.data)
+            except _StateUnavailable:
+                raise
+            except (OSError, OwnershipError, ValueError, struct.error) as exc:
+                raise _StateUnavailable("the linked engine state is unavailable: %s" % exc) from exc
+    raise _StateUnavailable("no linked engine exactly represents the completed conversation")
+
+
+def _clone_file(source, target_directory, name):
+    source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    target_fd = os.open(target_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(source_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise _StateUnavailable(source + " is not a regular user-owned file")
+        try:
+            clone = ctypes.CDLL(None, use_errno=True).fclonefileat
+        except AttributeError as exc:
+            raise _StateUnavailable("clonefile() is unavailable") from exc
+        clone.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+        clone.restype = ctypes.c_int
+        if clone(source_fd, target_fd, os.fsencode(name), 0) != 0:
+            error = ctypes.get_errno()
+            if error in {errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                         errno.EXDEV, errno.ENOSPC}:
+                raise _StateUnavailable("clonefile() is unavailable: " + os.strerror(error))
+            raise OSError(error, os.strerror(error), source)
+        destination_fd = os.open(os.path.join(target_directory, name),
+                                 os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(destination_fd)
+        finally:
+            os.close(destination_fd)
+        os.fsync(target_fd)
+    finally:
+        os.close(target_fd)
+        os.close(source_fd)
+
+
+def _sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _rewrite_session_id(path, session_id):
+    descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        raw = os.pread(descriptor, META_SIZE, 0)
+        if len(raw) != META_SIZE:
+            raise OwnershipError("cloned context.meta is truncated")
+        values = list(META.unpack(raw))
+        values[3] = int(session_id, 16)
+        values[8] = 0
+        values[9] = 0
+        values[10] = 0
+        values[11] = b""
+        updated = META.pack(*values)
+        if os.pwrite(descriptor, updated, 0) != len(updated):
+            raise OwnershipError("could not rewrite cloned context.meta")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _clone_engine_session(plan, session_id, destination=None):
+    source = plan["source"]
+    engine_root = source["identity"]["engine_root"]
+    destination = destination or os.path.join(engine_root, session_id)
+    try:
+        os.mkdir(destination, 0o700)
+    except FileExistsError:
+        raise
+    try:
+        for name in plan["files"]:
+            _clone_file(os.path.join(source["directory"], name), destination, name)
+        if plan["patches"]:
+            images = os.path.join(destination, "images")
+            os.mkdir(images, 0o700)
+            for name in plan["patches"]:
+                _clone_file(os.path.join(source["directory"], "images", name), images, name)
+        _rewrite_session_id(os.path.join(destination, "context.meta"), session_id)
+        descriptor = os.open(os.path.join(destination, BACKEND_LOCK),
+                             os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _sync_directory(destination)
+        _sync_directory(os.path.dirname(destination))
+        return destination
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def _reserve_fork_id(root, engine_root=None):
+    for _ in range(100):
+        new_id = secrets.token_hex(8).upper()
+        if os.path.lexists(os.path.join(root, new_id)):
+            continue
+        if engine_root is not None:
+            if os.path.realpath(engine_root) == os.path.realpath(root):
+                raise _StateUnavailable("engine and ownership roots are the same")
+            if os.path.lexists(os.path.join(engine_root, new_id)):
+                continue
+        owner_stage = tempfile.mkdtemp(prefix=".fork-", dir=root)
+        os.chmod(owner_stage, 0o700)
+        directory = os.path.join(owner_stage, new_id)
+        os.mkdir(directory, 0o700)
+        engine_stage = None
+        engine_directory = None
+        if engine_root is not None:
+            try:
+                engine_stage = tempfile.mkdtemp(
+                    prefix=".fork-", dir=engine_root)
+                os.chmod(engine_stage, 0o700)
+                engine_directory = os.path.join(engine_stage, new_id)
+            except BaseException:
+                shutil.rmtree(owner_stage)
+                raise
+        _sync_directory(owner_stage)
+        return (new_id, owner_stage, directory,
+                engine_stage, engine_directory)
+    raise OwnershipError("could not allocate a new conversation ID")
+
+
+def fork(ownership_root, conversation_id, models=None, require_quiescent=True):
     root = _root(ownership_root)
     conversation_id = _id(conversation_id)
     source = Conversation(root, conversation_id, allow_unclean=True)
     try:
-        _validate_recoverable(source.data)
+        _validate_forkable(source.data)
         with contextlib.ExitStack() as stack:
-            _locked_source_engines(stack, root, conversation_id, source.data)
-            for _ in range(100):
-                new_id = secrets.token_hex(8).upper()
-                directory = os.path.join(root, new_id)
+            state_plan = None
+            state_reason = None
+            if require_quiescent:
+                locked = _locked_source_engines(
+                    stack, root, conversation_id, source.data)
                 try:
-                    os.mkdir(directory, 0o700)
-                    break
-                except FileExistsError:
-                    continue
+                    state_plan = _state_fork_plan(source, locked, models or {})
+                except _StateUnavailable as exc:
+                    state_reason = str(exc)
             else:
-                raise OwnershipError("could not allocate a new conversation ID")
+                try:
+                    locked = _locked_source_engines(
+                        stack, root, conversation_id, source.data)
+                    state_plan = _state_fork_plan(
+                        source, locked, models or {})
+                except (OSError, OwnershipError, _StateUnavailable) as exc:
+                    state_reason = str(exc)
+            if state_plan is None:
+                _validate_replay_fork(source.data)
+            state_root = (state_plan["source"]["identity"]["engine_root"]
+                          if state_plan is not None else None)
             try:
-                target = Conversation(root, new_id, create=True)
+                (new_id, owner_stage, directory,
+                 engine_stage, engine_directory) = _reserve_fork_id(
+                    root, state_root)
+            except _StateUnavailable as exc:
+                state_reason = str(exc)
+                state_plan = None
+                (new_id, owner_stage, directory,
+                 engine_stage, engine_directory) = _reserve_fork_id(root)
+            try:
+                if state_plan is not None:
+                    try:
+                        _clone_engine_session(
+                            state_plan, new_id, engine_directory)
+                    except _StateUnavailable as exc:
+                        state_reason = str(exc)
+                        state_plan = None
+                if state_plan is None:
+                    _validate_replay_fork(source.data)
+                target = Conversation(owner_stage, new_id, create=True)
                 try:
                     target.data["messages"] = copy.deepcopy(source.data["messages"])
                     target.data["title"] = source.data["title"]
                     target.data["status"] = "clean"
+                    if state_plan is not None:
+                        owner = SessionOwnership(
+                            owner_stage, new_id, state_plan["model"],
+                            state_plan["model_config"],
+                            state_plan["source"]["identity"]["engine_root"],
+                            new=True, conversation_id=new_id)
+                        try:
+                            owner.save("clean", state_plan["turns"])
+                        finally:
+                            owner.close()
+                        link = copy.deepcopy(state_plan["source"]["link"])
+                        link["id"] = new_id
+                        target.data["links"] = [link]
                     target.save()
-                    # The summary applies to the same messages, whichever conversation holds them.
                     from . import compaction
                     saved = compaction.load_state(source.directory)
                     if saved:
+                        if state_plan is not None:
+                            saved = dict(saved, engine=new_id)
                         compaction.save_state(target.directory, saved)
                 finally:
                     target.close()
+                if state_plan is not None:
+                    os.rename(
+                        engine_directory,
+                        os.path.join(state_root, new_id))
+                os.rename(
+                    directory, os.path.join(root, new_id))
+                if state_plan is not None:
+                    _sync_directory(state_root)
+                try:
+                    _sync_directory(root)
+                except OSError as exc:
+                    print(
+                        "moirai: fork %s was published, but its "
+                        "directory sync failed: %s" %
+                        (new_id, exc), file=sys.stderr)
             except BaseException:
-                shutil.rmtree(directory)
+                if state_plan is not None:
+                    final_engine = os.path.join(state_root, new_id)
+                    if os.path.lexists(final_engine):
+                        shutil.rmtree(final_engine)
+                shutil.rmtree(owner_stage, ignore_errors=True)
+                if engine_stage is not None:
+                    shutil.rmtree(engine_stage, ignore_errors=True)
                 raise
-        return {"source_id": conversation_id, "conversation_id": new_id,
+            shutil.rmtree(owner_stage, ignore_errors=True)
+            if engine_stage is not None:
+                shutil.rmtree(engine_stage, ignore_errors=True)
+        result = {"source_id": conversation_id, "conversation_id": new_id,
+                  "mode": "state" if state_plan is not None else "replay",
+                  "engine_id": new_id if state_plan is not None else None,
                 "pending_preserved_in_source": source.data["pending"],
                 "message_count": len(source.data["messages"])}
+        if state_plan is not None:
+            result["state_kind"] = state_plan["kind"]
+        elif state_reason:
+            result["state_fallback"] = state_reason
+        return result
     finally:
         source.close()
 
@@ -464,7 +927,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         with open(args.config, encoding="utf-8") as source:
-            config = json.load(source)
+            config = paths.expand_config(json.load(source))
         root = config.get("ownership_root") or paths.ownership_session_root()
         engine_root = config.get("session_root") or paths.engine_session_root()
         if args.command == "inspect":
@@ -472,7 +935,7 @@ def main(argv=None):
         elif args.command == "fork":
             conversation_id = _id(args.conversation_id)
             _confirm("FORK", conversation_id, args.confirm)
-            result = fork(root, conversation_id)
+            result = fork(root, conversation_id, config["models"])
         elif args.command == "stop":
             engine_id = _id(args.engine_id)
             _confirm("STOP", engine_id, args.confirm)

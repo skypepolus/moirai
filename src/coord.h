@@ -78,6 +78,7 @@ typedef struct {
     size_t managed_title_n;
     int conversation_fd;
     int owner_fd;
+    int maintenance_busy;
     unsigned long generations, active, busy_rejections, queue_rejections, queue_timeouts;
     unsigned long disconnects_drained; /* replies whose client went away, which went on to the end */
     unsigned long queued;
@@ -128,7 +129,7 @@ typedef struct {
 void coord_set_progress(Coord* c, void (*progress)(void* ctx, const char* fields, size_t n), void* ctx);
 
 /* Called for each piece of the reply: text, or a control token name. */
-/* is_control: 0 text, 1 control token, 2 warning text, 3 replay progress as current/total */
+/* is_control: 0 text, 1 control token, 2 warning text, 3 prefill/replay progress JSON members */
 typedef void (*CoordEmit)(void* ctx, int is_control, const char* s, size_t n);
 typedef int (*CoordReplyValidate)(void* ctx, int end, char* err, size_t errlen);
 
@@ -160,6 +161,8 @@ int coord_generate(Coord* c, const Model* model, ChatMessage* messages, size_t n
                    ClientTool* tools, size_t ntools, Reasoning reasoning, CoordEmit emit,
                    void* ctx, int* end, char* err, size_t errlen);
 int coord_admit(Coord* c, char* err, size_t errlen);
+int coord_begin_maintenance(Coord* c, char* err, size_t errlen);
+void coord_end_maintenance(Coord* c);
 /* Adds the calls (the JSON of a "tool_calls" message) the last reply made to the live session's messages, where the
  * next request's history has them. */
 void coord_note_calls(Coord* c, const char* json, size_t n);

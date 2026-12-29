@@ -19,13 +19,14 @@ import unittest
 from tests.test_parity import GatewayFixture, ROOT
 
 
-def run_chat(fixture, lines, *args, env=None):
+def run_chat(fixture, lines, *args, env=None, python=False):
     environment = dict(os.environ)
     if hasattr(fixture, "root"):
         environment["MOIRAI_PATH"] = str(fixture.root / "chat-client")
     environment.update(env or {})
+    command = [sys.executable, "-m", "moirai.chat"] if python else [str(ROOT / "build" / "moirai-chat")]
     return subprocess.run(
-        [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket, *args],
+        [*command, "--socket", fixture.socket, *args],
         input="".join(line + "\n" for line in lines),
         capture_output=True, text=True, cwd=ROOT, timeout=60,
         env=environment)
@@ -86,6 +87,75 @@ class CChatTests(unittest.TestCase):
             listed = run_chat(fixture, [], "--list")
             self.assertEqual(listed.returncode, 0)
             self.assertIn(conversation["id"], listed.stdout)
+        self.each(scenario)
+
+    def test_fork_switches_to_an_independent_conversation_and_workspace(self):
+        def scenario(fixture):
+            with tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "client"
+                workspace = Path(directory) / "workspace"
+                workspace.mkdir()
+                done = run_chat(
+                    fixture, ["hello", "/fork", "continued", "/quit"],
+                    "--model", "qwen", "--workspace", str(workspace),
+                    env={"MOIRAI_PATH": str(state)})
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                conversations = fixture.native(
+                    "conversation.list")["conversations"]
+                source = next(item for item in conversations
+                              if item["messages"] == 2)
+                child = next(item for item in conversations
+                             if item["messages"] == 4)
+                self.assertNotEqual(source["id"], child["id"])
+                self.assertIn(
+                    "conversation %s (replay fallback)" % child["id"],
+                    done.stdout)
+                preference = state / "chat" / "workspaces" / (
+                    child["id"] + ".json")
+                self.assertTrue(preference.is_file())
+                self.assertEqual(
+                    json.loads(preference.read_text())["workspace"],
+                    str(workspace.resolve()))
+                self.assertEqual(
+                    [m["role"] for m in fixture.native(
+                        "conversation.get", id=source["id"])["messages"]],
+                    ["user", "assistant"])
+                self.assertEqual(
+                    [m["role"] for m in fixture.native(
+                        "conversation.get", id=child["id"])["messages"]],
+                    ["user", "assistant", "user", "assistant"])
+                self.assertEqual(
+                    list((fixture.root / "ownership").glob(".fork-*")), [])
+                self.assertEqual(
+                    list((fixture.root / "sessions").glob(".fork-*")), [])
+        self.each(scenario)
+
+    def test_fork_works_immediately_after_resume_before_a_new_turn(self):
+        def scenario(fixture):
+            first = run_chat(
+                fixture, ["source", "/quit"], "--model", "qwen")
+            self.assertEqual((first.returncode, first.stderr), (0, ""))
+            [source] = fixture.native(
+                "conversation.list")["conversations"]
+            done = run_chat(
+                fixture, ["/resume %s" % source["id"], "/fork",
+                          "branch", "/quit"], "--model", "qwen")
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            current = fixture.native(
+                "conversation.list")["conversations"]
+            child = next(item for item in current
+                         if item["messages"] == 4)
+            self.assertIn(
+                "conversation %s (replay fallback)" % child["id"],
+                done.stdout)
+            self.assertEqual(
+                [m["role"] for m in fixture.native(
+                    "conversation.get", id=source["id"])["messages"]],
+                ["user", "assistant"])
+            self.assertEqual(
+                [m["role"] for m in fixture.native(
+                    "conversation.get", id=child["id"])["messages"]],
+                ["user", "assistant", "user", "assistant"])
         self.each(scenario)
 
     def test_resume_remembers_workspace_without_relisting_tools(self):
@@ -349,8 +419,74 @@ class CChatTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_both_clients_show_and_hide_reasoning_live_and_on_resume(self):
+        for implementation in ("python", "c"):
+            for template, channel, thought in (("muse-glimmer-1.5-30b-kivi8-g128", "MUSE", "Planning."),
+                                               ("deepseek-r1", "QWEN", "Plan it."),
+                                               ("granite-4.2-30b", "QWEN", "Plan it.")):
+                fixture = GatewayFixture(implementation, {"FAKE_MOIRAE_%s_CALLS" % channel: "[]"},
+                                         chat_template=template)
+                try:
+                    for python in (False, True):
+                        with self.subTest(gateway=implementation, model=template, python=python):
+                            shown = run_chat(fixture, ["question", "/history", "/quit"],
+                                             "--model", "fake", python=python)
+                            hidden = run_chat(fixture, ["next", "/quit"], "--last", "--hide-reasoning",
+                                              python=python)
+                            for result in (shown, hidden):
+                                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                                self.assertEqual(result.stdout.count("Checking."), 2, result.stdout)
+                                self.assertNotRegex(result.stdout, r"</?think>|\033\[")
+                            self.assertEqual(shown.stdout.count(thought), 2)
+                            self.assertNotIn(thought, hidden.stdout)
+                finally:
+                    fixture.close()
+
+    def test_history_preserves_examples_and_hides_only_assistant_reasoning(self):
+        from tests.test_native import USER, exchange, turn
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_SHORT_REPLY": "1"})
+        self.addCleanup(fixture.close)
+        example = "Use <think>example</think> or `</think>`."
+        history = [
+            USER("<think>literal</think>"), {"role": "assistant", "content": example},
+            USER("next"), {"role": "assistant", "content": "<think>first</think>One.<think>second</think>Two. `<think>`"},
+            USER("last"), {"role": "assistant", "content": "<think>unfinished"},
+        ]
+        frames = exchange(fixture, turn(model="qwen", conversation="new", history=history,
+                                        input=USER("answer"), thinking=False))
+        session = frames[0]["conversation"]
+        fixture.release(session)
+        stored = fixture.native("conversation.get", id=session)["messages"]
+        for python in (False, True):
+            with self.subTest(python=python):
+                shown = run_chat(fixture, ["/quit"], "--resume", session, python=python)
+                hidden = run_chat(fixture, ["/resume " + session, "/quit"], "--hide-reasoning", python=python)
+                for result in (shown, hidden):
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    self.assertIn("you> <think>literal</think>", result.stdout)
+                    self.assertIn("model> " + example, result.stdout)
+                    self.assertIn("model> ok", result.stdout)
+                self.assertIn("first\nOne.\nsecond\nTwo. `<think>`", shown.stdout)
+                self.assertIn("model> unfinished", shown.stdout)
+                self.assertIn("model> One.Two. `<think>`", hidden.stdout)
+                self.assertNotRegex(hidden.stdout, "first|second|unfinished")
+        self.assertEqual(fixture.native("conversation.get", id=session)["messages"], stored)
+
+    def test_no_think_keeps_the_answer_after_client_tool_results(self):
+        from tests.test_native import CALL
+        fixture = GatewayFixture("python", {"FAKE_MOIRAE_QWEN_CALLS": json.dumps([CALL]),
+                                            "FAKE_MOIRAE_SHORT_REPLY": "1"})
+        self.addCleanup(fixture.close)
+        with tempfile.TemporaryDirectory() as workspace:
+            Path(workspace, "README.md").write_text("Note.")
+            result = run_chat(fixture, ["read it", "/quit"], "--model", "qwen", "--workspace", workspace,
+                              "--no-think", "--hide-reasoning")
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertIn("model> ok", result.stdout)
+            self.assertNotIn("</think>", result.stdout)
+
     def test_reasoning_is_gray_only_when_stdout_is_a_terminal(self):
-        fixture = GatewayFixture("c", {})
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_QWEN_CALLS": "[]"})
         master = slave = None
         try:
             master, slave = pty.openpty()
@@ -368,18 +504,20 @@ class CChatTests(unittest.TestCase):
 
             reader = threading.Thread(target=read_terminal, daemon=True)
             reader.start()
+            env = dict(os.environ, MOIRAI_PATH=str(fixture.root / "chat-client"))
+            env.pop("NO_COLOR", None)
             process = subprocess.Popen(
                 [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
                  "--model", "qwen"],
                 stdin=slave, stdout=slave, stderr=subprocess.PIPE,
-                cwd=ROOT)
-            os.write(master, b"think about it\n/quit\n")
+                cwd=ROOT, env=env)
+            os.write(master, b"think about it\n/history\n/quit\n")
             _, error = process.communicate(timeout=60)
             os.close(slave)
             slave = None
             reader.join(timeout=5)
-            self.assertIn(b"\033[90m", output)
-            self.assertIn(b"\033[0m", output)
+            self.assertEqual(output.count(b"\033[90mPlan it.\r\n\033[0m\r\nChecking."), 2, output)
+            self.assertNotIn(b"</think>", output)
             self.assertEqual(process.returncode, 0, error)
             plain = subprocess.run(
                 [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
@@ -801,6 +939,7 @@ class CChatTests(unittest.TestCase):
                 "/frob", "/title x", "/quit"], "--model", "fake")
             self.assertEqual(done.returncode, 0)
             self.assertIn("/resume ID", done.stdout)
+            self.assertIn("/fork", done.stdout)
             self.assertIn("fake  (current)", done.stdout)
             self.assertIn("! the gateway has no model missing", done.stdout)
             self.assertIn("echo: /not a command", done.stdout)
@@ -825,12 +964,12 @@ def free_port():
 class WebTests(unittest.TestCase):
     """The C chat's read-only web UI (/web): OTP gate, shared conversation."""
 
-    def start_chat(self, fixture, port):
+    def start_chat(self, fixture, port, *options):
         env = dict(os.environ)
         env["MOIRAI_PATH"] = str(fixture.root / "chat-client")
         proc = subprocess.Popen(
             [str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
-             "--model", "fake"],
+             "--model", "fake", *options],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, cwd=ROOT, env=env)
         lines = []
@@ -862,6 +1001,10 @@ class WebTests(unittest.TestCase):
         except Exception:
             proc.kill()
             proc.wait(timeout=5)
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
 
     def test_web_default_port_and_bad_arguments(self):
         fixture = GatewayFixture("c", {})
@@ -925,6 +1068,33 @@ class WebTests(unittest.TestCase):
                 self.stop_chat(proc, wait_for)
         finally:
             fixture.close()
+
+    def test_web_history_and_live_transcript_respect_hidden_reasoning(self):
+        fixture = GatewayFixture("c", {"FAKE_MOIRAE_MUSE_CALLS": "[]"}, chat_template="muse-glimmer-1.5-30b")
+        self.addCleanup(fixture.close)
+        for options in ((), ("--hide-reasoning",)):
+            with self.subTest(options=options):
+                port = free_port()
+                proc, wait_for = self.start_chat(fixture, port, *options)
+                try:
+                    proc.stdin.write(f"/web {port}\nquestion\n")
+                    proc.stdin.flush()
+                    otp = wait_for(r"OTP: (\d{6})").group(1)
+                    wait_for(r"Checking\.")
+                    base = f"http://127.0.0.1:{port}"
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+                    opener.open(base + "/auth", data=f"otp={otp}".encode(), timeout=5).close()
+                    history = json.loads(opener.open(base + "/api/history", timeout=5).read())
+                    transcript = json.loads(opener.open(base + "/api/transcript", timeout=5).read())
+                    expected = {"role": "assistant", "content": "Checking."}
+                    if not options:
+                        expected["reasoning"] = "Planning."
+                    self.assertEqual(history["messages"][-1], expected)
+                    self.assertEqual("".join(e["text"] for e in transcript if e["kind"] == "reasoning"),
+                                     expected.get("reasoning", ""))
+                    self.assertEqual("".join(e["text"] for e in transcript if e["kind"] == "text"), "Checking.")
+                finally:
+                    self.stop_chat(proc, wait_for)
 
     def test_web_mirrors_the_shared_conversation(self):
         fixture = GatewayFixture("c", {})

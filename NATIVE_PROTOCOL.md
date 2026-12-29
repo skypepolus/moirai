@@ -221,14 +221,31 @@ one terminal frame, `end` or `error`.
 | Event | Fields | |
 | --- | --- | --- |
 | `started` | `conversation`, `model` | first, for a managed turn only (today's `X-Moirai-Session-Id`). The proxy records the ID here |
-| `progress` | `kind: "replay"`, `phase: "replaying"`, `current`, `total` | Muse is replaying a conversation prefix after its last checkpoint; both counts are tokens, and progress keeps the inactivity timer alive |
+| `progress` | `kind: "replay"`, `phase: "replaying"`, `current`, `total` | Reading a persisted history or a conversation rendered into a fresh engine |
+| `progress` | `kind: "prefill"`, `phase: "prefilling"`, `current`, `total` | Reading only the new prompt, including new input after a checkpoint resume |
 | `progress` | `kind: "compaction"`, `phase`, `mode`, `part`, `parts`, `tokens`?, `seconds` | the fields of today's `compaction_progress` (`summarizing`, `starting`, `reading`, `done`, `failed`); today an SSE comment |
 | `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
-| `reasoning` | `text` | the model's thinking, for a model that has a thinking mode, **new**: today the stream carries `<think>` and `</think>` as text and the client splits at `</think>`. The gateway knows whether the prompt it rendered ended inside an open `<think>` and tracks the boundary, so no client needs to |
+| `reasoning` | `text`, `retry`? | reasoning without its control markers; `retry: true` on the first reasoning piece of a tool-format correction distinguishes it from the previous attempt |
 | `text` | `text` | the answer |
 | `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (8.3) |
 | `end` | `finish`, `conversation`?, `messages`? | terminal |
 | `error` | `error` | terminal, section 5 |
+
+Clients display `reasoning` and `text` directly. `reasoning_control` describes whether a request can switch
+thinking on or off, not which events a model can send. Qwen3.5/3.8 and Granite 4.2 open reasoning in the prompt
+unless disabled; DeepSeek R1 always opens it. Muse Glimmer explicitly selects `assistant to=self` in its output
+and can answer or call a tool without reasoning. Only the validated call is sent as `tool_call`; the reasoning
+of an attempt that needs a correction can already have been streamed.
+
+Prefill and replay report completed work in token-equivalents, including
+completed layers within a batch. `total` is the number of tokens still to
+process at the start of this engine submission, excluding any restored
+prefix. It stays fixed; `0 <= current <= total`. The percentage is
+`100 * current / total`. These frames precede the corresponding reply,
+never enter its text, and can repeat for another engine call in the same
+turn. Only an increasing count or a nonempty reply piece renews the
+10-second engine inactivity timer. A zero or repeated count is not a
+heartbeat. Time to first token is otherwise unbounded.
 
 `finish` is `stop` (the model ended its reply), `length` (the engine cut it short: at its generation ceiling, 8,192
 tokens unless its `MOIRAE_QWEN_MAX_GEN_TOKENS` says otherwise, or at a full context or history; today `ETB`) or
@@ -287,9 +304,17 @@ All are unary unless said otherwise.
   "status", "active"}]}`, newest first, `limit` 1 to 500 (default 50): `conversation_api.listing`.
 - **`conversation.get`** `{"id"}` -> `{"ok": true, "id", "title", "model", "status", "active", "modified", "messages":
   [{"role", "content"}]}`. These are the gateway's **canonical records**: its roles include `tool_calls` (the JSON of the
-  calls) and the system prompt it added, which is not the `history` form of section 6.
+  calls) and the system prompt it added, which is not the `history` form of section 6. Unlike live `turn` events,
+  saved assistant `content` retains reasoning markers for replay. Hiding reasoning in a client does not edit it.
 - **`conversation.title`** `{"id", "title"}`: sets it (the open conversation only).
 - **`conversation.release`** `{"id"}`: closes the open conversation cleanly, so another process may take it.
+- **`conversation.fork`** `{"id"}` -> `{"ok": true, "source_id", "conversation_id", "mode": "state" | "replay",
+  "engine_id" | null, "state_kind"?, "state_fallback"?, "pending_preserved_in_source": false, "message_count"}`.
+  The gateway serializes this as a maintenance action, shuts down the open engine cleanly, and publishes an
+  independent conversation. `mode: "state"` means a checkpoint-capable Moirae session was copied with
+  APFS `clonefile()` and re-keyed; `mode: "replay"` means no durable engine link was attached. A replay fallback is
+  valid only for a complete replayable transcript without model-specific controls. The source remains clean and
+  resumable; the operation does **not** open the child in the gateway. The next `turn` with `conversation_id` selects it.
 - **`conversation.suspend`** `{"id"}`: stops the engine of the open conversation while its client runs the tools of the
   last reply (it must be waiting for their results; else `conversation_busy`). The next `turn` starts it again, from the
   engine's checkpoint where it has one. Suspending a suspended conversation is fine.
@@ -298,7 +323,7 @@ All are unary unless said otherwise.
   gateway reports `conversation_busy` or `queue_full` if another request is active, and `engine_failed` if the model
   does not support compaction or the summary cannot be created.
 
-An unknown or invalid ID is `not_found`. `release`, `suspend`, `compact` and `title` on a conversation this gateway does
+An unknown or invalid ID is `not_found`. `release`, `suspend`, `compact`, `fork` and `title` on a conversation this gateway does
 not have open are `conversation_busy`, as today's 409.
 
 ### 8.3 `events.subscribe` (streaming)
@@ -419,9 +444,7 @@ operations and chat behavior are covered by `tests/test_parity.py`, `test_conver
    `AF_UNIX` it is. The "ignore what you do not know" rule leaves room.
 5. **`conversation.get` for a long conversation** returns the whole record. Paging by `after` and `limit` can
    be added without changing the reply for those that fit.
-6. **The `reasoning` boundary** for a model whose template does not open `<think>` itself needs a check per template; the
-   catalog says which have a thinking mode (`reasoning_control`).
-7. **Linux.** `getpeereid` is the BSD and macOS call; Linux has `SO_PEERCRED`. The project targets macOS, and the check
+6. **Linux.** `getpeereid` is the BSD and macOS call; Linux has `SO_PEERCRED`. The project targets macOS, and the check
    is one function either way.
 
 ## 14. Order of work

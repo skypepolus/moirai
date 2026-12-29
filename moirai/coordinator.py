@@ -25,7 +25,9 @@ from .processes import ProcessRegistry, global_snapshot
 from . import resources
 
 SHUTTING_DOWN = "coordinator is shutting down"
+REPLY_IDLE_SECONDS = 10
 CLIENT_TOOL_REPAIR_MARKER = "[Moirai tool-format correction]"
+CLIENT_TOOL_ROLLBACK_STYLES = ("qwen3_5", "muse")
 
 
 def _client_tool_repair(reason, style):
@@ -102,6 +104,10 @@ def _canonical_json(value):
 
 class EngineError(RuntimeError):
     pass
+
+
+class ReplyTimeoutError(EngineError):
+    """An accepted prompt stopped making progress."""
 
 
 class InvalidToolOutputError(EngineError):
@@ -275,6 +281,7 @@ def _resume_directory(session_root, session_id):
 
 class Session:
     suspended = False  # its engine was stopped to free memory while the conversation stays open
+    _reply_timed_out = False
     awaiting_results = False  # its last reply called the client's tools, whose results have not come
     last_call_id = None  # the ID of the call the model made last (Granite-H and RWKV-7 read it in the result)
     repaired = False  # this engine session also holds a prompt-only correction and cannot represent the canonical link
@@ -369,7 +376,8 @@ class Session:
             else:
                 time.sleep(0.1)
 
-    def send(self, message, raw=False, rollback_checkpoint=False):
+    def send(self, message, raw=False, rollback_checkpoint=False, replay=False):
+        self.rendered_replay = replay
         if raw:
             for name in wire.image_names(message):
                 try:
@@ -427,14 +435,32 @@ class Session:
     def events(self, reply_timeout):
         parser = wire.ReplyParser()
         fd = self.output.stdout.fileno()
+        current = total = 0
+        deadline = time.monotonic() + reply_timeout
         while True:
-            if not select.select([fd], [], [], reply_timeout)[0]:
-                raise EngineError("timed out waiting for the reply")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                self._reply_timed_out = True
+                raise ReplyTimeoutError("timed out waiting for the reply: no progress for %g seconds" % reply_timeout)
             data = os.read(fd, 4096)
             if not data:
                 raise EngineError("output frontend stopped before the reply ended")
             for event in parser.feed(data):
-                if event[0] in ("text", "control", "progress"):
+                if event[0] in ("progress", "prefill"):
+                    if total and (event[2] != total or event[1] <= current):
+                        continue
+                    current, total = event[1:]
+                    if current:
+                        deadline = time.monotonic() + reply_timeout
+                    replay = event[0] == "progress" or self.rendered_replay
+                    yield ("progress", {
+                        "kind": "replay" if replay else "prefill",
+                        "phase": "replaying" if replay else "prefilling",
+                        "current": current, "total": total,
+                    })
+                elif event[0] in ("text", "control"):
+                    if event[1]:
+                        deadline = time.monotonic() + reply_timeout
                     yield event
                 elif event[0] == "protocol_error":
                     raise EngineError(event[1])
@@ -468,12 +494,15 @@ class Session:
 
     def _close(self):
         shutdown = self.cfg.get("shutdown")
-        clean = self._shutdown() and self.healthy
+        clean = not self._reply_timed_out and self._shutdown() and self.healthy
         processes = getattr(self, "processes", None)
         timeout = 30 if shutdown else 0.1
         for proc in (self.backend, self.output):
-            reaped = (processes.reap(proc, timeout) if processes is not None
-                      else _reap_legacy(proc, timeout))
+            if self._reply_timed_out and processes is not None:
+                reaped = processes.reap(proc, 0, terminate_timeout=0.2)
+            else:
+                reaped = (processes.reap(proc, timeout) if processes is not None
+                          else _reap_legacy(proc, timeout))
             if not reaped:
                 clean = False
         if self.output is not None and self.output.stdout:
@@ -510,7 +539,7 @@ class Coordinator:
     """
 
     def __init__(self, models, session_root=None, ready_timeout=900,
-                 reply_timeout=1800, ownership_root=None, mcp_servers=None,
+                 reply_timeout=REPLY_IDLE_SECONDS, ownership_root=None, mcp_servers=None,
                  queue_limit=2, queue_wait=30, wakeups=None):
         for model, config in models.items():
             if "chat_template" in config:
@@ -538,7 +567,7 @@ class Coordinator:
         self.models = models
         self.session_root = session_root or paths.engine_session_root()
         self.ready_timeout = ready_timeout
-        self.reply_timeout = reply_timeout
+        self.reply_timeout = min(reply_timeout, REPLY_IDLE_SECONDS)
         self.ownership_root = ownership_root or paths.ownership_session_root()
         self.mcp_servers = mcp_servers or {}
         self.wakeups = wakeups  # the validated `wakeups` section (wakeups.validate_config), or None
@@ -824,7 +853,7 @@ class Coordinator:
                     raise
                 reason = str(error)
                 if _repair_reason is None:
-                    if (self._style(model) == "qwen3_5"
+                    if (self._style(model) in CLIENT_TOOL_ROLLBACK_STYLES
                             and session.rollback()):
                         repair = (conversation.id if session_id is not None else None, reason)
                     else:
@@ -842,6 +871,7 @@ class Coordinator:
                     self._compaction = {}
             if repair is not None:
                 repair_session, reason = repair
+                yield ("_retry", None)
                 yield from self.generate(
                     model, messages, repair_session, client_tools, _admitted=True,
                     thinking=thinking, effort=effort, progress=progress,
@@ -1004,6 +1034,58 @@ class Coordinator:
             result = self._checkpoint_after_turn(model, config, force=True)
             self._publish_context_usage(model)
             return result == "saved"
+
+    def fork(self, session_id):
+        """Stops one completed conversation and forks its durable state or canonical history."""
+        with self.admission():
+            if (self._session is None or self._conversation is None
+                    or self._conversation.id != session_id.upper()):
+                from .maintenance import fork
+                return fork(
+                    self.ownership_root, session_id, self.models,
+                    require_quiescent=False)
+            self._stop_idle_watch()
+            self._conversation.save()
+            try:
+                clean = self._drop()
+            except (EngineError, OwnershipError, OSError, ValueError) as error:
+                recovered = self._make_source_replayable_after_failed_close(
+                    session_id)
+                raise OwnershipError(
+                    "session did not shut down cleanly; the source %s" %
+                    ("was kept for replay" if recovered
+                     else "needs inspection")) from error
+            if not clean:
+                recovered = self._make_source_replayable_after_failed_close(
+                    session_id)
+                raise OwnershipError(
+                    "session did not shut down cleanly; the source %s" %
+                    ("was kept for replay" if recovered
+                     else "needs inspection"))
+            from .maintenance import fork
+            return fork(
+                self.ownership_root, session_id, self.models,
+                require_quiescent=False)
+
+    def _make_source_replayable_after_failed_close(self, session_id):
+        try:
+            conversation = Conversation(
+                self.ownership_root, session_id, allow_unclean=True)
+            try:
+                data = conversation.data
+                if (data["complete"] and data["replayable"]
+                        and not data["pending"]):
+                    from .maintenance import _validate_replay_fork
+                    _validate_replay_fork(data)
+                    data["status"] = "clean"
+                    data["links"] = []
+                    conversation.save()
+                    return True
+            finally:
+                conversation.close()
+        except (OwnershipError, OSError, ValueError):
+            pass
+        return False
 
     def _publish_context_usage(self, model):
         """Publishes the active managed session's real token usage to the live event stream."""
@@ -1210,15 +1292,9 @@ class Coordinator:
             except OSError:
                 pass    # the client went away; the generation is drained as any is
 
-    def _note_replay_progress(self, current, total):
+    def _note_replay_progress(self, fields):
         if self._progress is None:
             return
-        fields = {
-            "kind": "replay",
-            "phase": "replaying",
-            "current": current,
-            "total": total,
-        }
         try:
             self._progress(fields)
         except OSError:
@@ -1241,7 +1317,7 @@ class Coordinator:
             if event[0] == "end":
                 reason = event[1]
             elif event[0] == "progress":
-                self._note_replay_progress(event[1], event[2])
+                self._note_replay_progress(event[1])
             elif event[0] == "text":
                 text.append(event[1])
                 pieces += 1
@@ -1377,17 +1453,16 @@ class Coordinator:
             try:
                 session.send(
                     message, raw=raw_template,
+                    replay=not reuse and any(role == "assistant" for role, _ in canonical),
                     rollback_checkpoint=client_tools is not None and
-                    self._style(session.model) == "qwen3_5")
+                    self._style(session.model) in CLIENT_TOOL_ROLLBACK_STYLES)
             except ContextLengthError:
                 # The engine took none of the prompt, so the turn never happened and the chat can go on.
                 conversation.abandon()
                 self._drop()
                 raise
-            if client_tools is not None and self._style(session.model) == "qwen3_5":
-                events = self._qwen_client_events(session, client_tools, tool_events)
-            elif client_tools is not None and self._style(session.model) == "muse":
-                events = self._muse_client_events(session, client_tools, tool_events)
+            if client_tools is not None and self._style(session.model) in ("qwen3_5", "muse"):
+                events = self._structured_client_events(session, client_tools)
             elif client_tools is not None:
                 events = self._client_tool_events(session, client_tools, tool_events, record=not managed)
             elif self._style(session.model) == "muse" and orchestration is not None:
@@ -1445,6 +1520,9 @@ class Coordinator:
                 yield event
         except InvalidToolOutputError:
             conversation.abandon()
+            raise
+        except ReplyTimeoutError:
+            self._reject_client_turn(conversation, session)
             raise
         except BaseException:
             session.healthy = False
@@ -1594,7 +1672,7 @@ class Coordinator:
                     reason = event[1]
                     break
                 if event[0] == "progress":
-                    self._note_replay_progress(event[1], event[2])
+                    self._note_replay_progress(event[1])
                     continue
                 size += len(event[1].encode("utf-8"))
                 if size > 256 * 1024:
@@ -1983,7 +2061,7 @@ class Coordinator:
             tools=mcp_orchestration.qwen_tool_schemas(catalog))
         if rendered is None:
             raise EngineError("tool-boundary checkpoint cannot render the replacement prompt")
-        self._session.send(wire.encode_segments(rendered), raw=True)
+        self._session.send(wire.encode_segments(rendered), raw=True, replay=True)
         self._note_progress("reading")
         return self._session
 
@@ -2113,12 +2191,14 @@ class Coordinator:
         yield ("client_tool_call", call)
         yield ("end", "TOOL")
 
-    def _qwen_client_events(self, session, tools, tool_events):
-        """A Qwen3.8 reply to a request with client-owned tools: its words, then its calls for the client to run."""
+    def _structured_client_events(self, session, tools):
+        """Stream leading reasoning, but hold the answer and tool bodies until the calls validate."""
         from . import mcp_orchestration
 
+        muse = self._style(session.model) == "muse"
+        thinking = not muse and session.thinking is not False
         schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
-        events, size, reason, streamed, thinking = [], 0, None, 0, True
+        events, size, reason, streamed = [], 0, None, 0
         for event in session.events(self.reply_timeout):
             if event[0] == "end":
                 reason = event[1]
@@ -2129,12 +2209,15 @@ class Coordinator:
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:
                 raise EngineError("client tool model output exceeds size limit")
-            events.append(event)
-            if thinking:
+            if muse and event == ("control", "<think>"):
+                thinking = True
+            if thinking and len(events) == streamed and (
+                    event[0] == "text" or event[1] in ("<think>", "</think>")):
                 yield event
                 streamed += 1
                 if event == ("control", "</think>"):
                     thinking = False
+            events.append(event)
         if reason is None:
             raise EngineError("client tool model output reply did not end")
         reply, call = self._split_qwen_call(events)
@@ -2145,66 +2228,20 @@ class Coordinator:
         if reason != "ETX":
             raise InvalidToolOutputError("client tool request did not complete")
         try:
-            calls = mcp_orchestration.parse_qwen_calls(
-                call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS,
-                client_owned=True)
+            if muse:
+                calls = mcp_orchestration.parse_muse_calls(
+                    call, schemas, max_calls=mcp_orchestration.MAX_MUSE_CLIENT_CALLS,
+                    client_owned=True)
+            else:
+                calls = mcp_orchestration.parse_qwen_calls(
+                    call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS,
+                    client_owned=True)
         except ValueError as exc:
             if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
                 detail = repr(call)
                 if len(detail) > 2000:
                     detail = detail[:2000] + "..."
-                print("moirai: rejected client tool frame: %s" % detail, file=sys.stderr)
-            raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
-        yield from reply[streamed:]
-        for name, arguments in calls:
-            call_id = "call_" + __import__("uuid").uuid4().hex
-            yield ("client_tool_call", {
-                "id": call_id, "type": "function",
-                "function": {"name": name, "arguments": json.dumps(
-                    arguments, ensure_ascii=True, allow_nan=False)}})
-        yield ("end", "TOOL")
-
-    def _muse_client_events(self, session, tools, tool_events):
-        """A Muse reply with client-owned tools: commentary, then one or more ATEM calls."""
-        from . import mcp_orchestration
-
-        schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
-        events, size, reason, streamed, thinking = [], 0, None, 0, True
-        for event in session.events(self.reply_timeout):
-            if event[0] == "end":
-                reason = event[1]
-                break
-            if event[0] == "progress":
-                yield event
-                continue
-            size += len(event[1].encode("utf-8"))
-            if size > 256 * 1024:
-                raise EngineError("client tool model output exceeds size limit")
-            events.append(event)
-            if thinking:
-                yield event
-                streamed += 1
-                if event == ("control", "</think>"):
-                    thinking = False
-        if reason is None:
-            raise EngineError("client tool model output reply did not end")
-        reply, call = self._split_qwen_call(events)
-        if call is None:
-            yield from reply[streamed:]
-            yield ("end", reason)
-            return
-        if reason != "ETX":
-            raise InvalidToolOutputError("client tool request did not complete")
-        try:
-            calls = mcp_orchestration.parse_muse_calls(
-                call, schemas, max_calls=mcp_orchestration.MAX_MUSE_CLIENT_CALLS,
-                client_owned=True)
-        except ValueError as exc:
-            if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
-                detail = repr(call)
-                if len(detail) > 2000:
-                    detail = detail[:2000] + "..."
-                print("moirai: rejected Muse client tool frame: %s" % detail, file=sys.stderr)
+                print("moirai: rejected %sclient tool frame: %s" % ("Muse " if muse else "", detail), file=sys.stderr)
             raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
         yield from reply[streamed:]
         for name, arguments in calls:
@@ -2239,7 +2276,7 @@ class Coordinator:
                 reason = event[1]
                 break
             if event[0] == "progress":
-                self._note_replay_progress(event[1], event[2])
+                self._note_replay_progress(event[1])
                 continue
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:

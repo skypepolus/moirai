@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from moirai import config as moirai_config, model_registry  # noqa: E402
+from moirai import compaction, config as moirai_config, model_registry  # noqa: E402
 from moirai.chat_templates import CATALOG, capabilities  # noqa: E402
 from moirai.server import main  # noqa: E402
 
@@ -60,8 +60,12 @@ class RegistryTests(unittest.TestCase):
         by_template = {spec["template"]: spec for spec in model_registry.MODELS}
         expected = {  # Makefile rule prefix -> (template, build directory)
             "granite_8b": ("granite-4.2-8b", "granite-4.2/8b"),
+            "granite_8b_transmla": (
+                "granite-4.2-8b-transmla", "granite-4.2/8b-transmla"),
             "granite_30b": ("granite-4.2-30b", "granite-4.2/30b"),
             "granite_30b_512k": ("granite-4.2-30b-512k", "granite-4.2/30b-512k"),
+            "granite_30b_512k_kivi8_g128": (
+                "granite-4.2-30b-512k-kivi8-g128", "granite-4.2/30b-512k-kivi8-g128"),
             "r1_llama_70b": ("deepseek-r1-distill-llama-70b",
                              "deepseek-r1-distill-llama-70b"),
             "qwen_72b": ("qwen2.5-72b", "qwen2.5/72b"),
@@ -160,10 +164,23 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_extended_granite_reuses_the_30b_assets_and_compacts_at_half_context(self):
         install(self.prefix, spec_for("granite-4.2-30b-512k"), "q4_k_m")
+        kivi = "granite-4.2-30b-512k-kivi8-g128"
+        install(self.prefix, spec_for(kivi), "q4_k_m", weights=False)
         tokenizer = Path(self.prefix, "models", "granite-4.2-30b", "tokenizer.json")
         tokenizer.parent.mkdir(parents=True, exist_ok=True)
         tokenizer.write_text("{}")
-        config = model_registry.discover(self.prefix)["granite-4.2-30b-512k-q4_k_m"]
+        models = model_registry.discover(self.prefix)
+        config = models["granite-4.2-30b-512k-q4_k_m"]
+        compressed = models[kivi + "-q4_k_m"]
+        self.assertEqual(compressed["chat_template"], kivi)
+        self.assertEqual(compressed["backend"],
+                         "%s/bin/granite-4.2/30b-512k-kivi8-g128/q4_k_m/granite_backend" % self.prefix)
+        self.assertEqual(compressed["compaction"], config["compaction"])
+        live = compressed["compaction"]
+        self.assertTrue(live["summary_in_session"])
+        self.assertTrue(live["managed_only"])
+        self.assertFalse(compaction.post_turn_needed(live, 262143, 524288))
+        self.assertTrue(compaction.post_turn_needed(live, 262144, 524288))
         self.assertEqual(config["backend"],
                          "%s/bin/granite-4.2/30b-512k/q4_k_m/granite_backend" % self.prefix)
         self.assertTrue(config["compaction"]["tokenizer"].endswith(
@@ -173,6 +190,32 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(config["compaction"]["context_tokens"], 524288)
         self.assertEqual(config["compaction"]["reserve_tokens"], 262144)
         self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
+
+    def test_transmla_granite_reuses_the_8b_tokenizer_and_template_assets(self):
+        install(
+            self.prefix, spec_for("granite-4.2-8b-transmla"), "fp16"
+        )
+        tokenizer = Path(
+            self.prefix, "models", "granite-4.2-8b", "tokenizer.json"
+        )
+        tokenizer.parent.mkdir(parents=True, exist_ok=True)
+        tokenizer.write_text("{}")
+        config = model_registry.discover(self.prefix)[
+            "granite-4.2-8b-transmla-fp16"
+        ]
+        self.assertEqual(
+            config["chat_template"], "granite-4.2-8b-transmla"
+        )
+        self.assertTrue(
+            config["compaction"]["tokenizer"].endswith(
+                "/models/granite-4.2-8b/tokenizer.json"
+            )
+        )
+        self.assertTrue(
+            config["compaction"]["aot_vocabulary"].endswith(
+                "/bin/granite-4.2/8b-transmla/qwen_vocab_aot.bin"
+            )
+        )
 
     def test_muse_is_discoverable_with_its_precision_frontends(self):
         install(self.prefix, spec_for("muse-glimmer-1.5-30b"), "q4_k")
@@ -195,12 +238,15 @@ class DiscoveryTests(unittest.TestCase):
     def test_muse_requires_its_vision_aot(self):
         spec = spec_for("muse-glimmer-1.5-30b")
         install(self.prefix, spec, "q4_k")
+        packed = "muse-glimmer-1.5-30b-kivi8-g128"
+        install(self.prefix, spec_for(packed), "q4_k", weights=False)
+        self.assertIn(packed + "-q4_k", model_registry.discover(self.prefix))
         vision = (Path(self.prefix) / "bin" / "muse-glimmer-1.5-30b" /
                   "muse_glimmer_vision_aot.bin")
         vision.unlink()
-        self.assertNotIn(
-            "muse-glimmer-1.5-30b-q4_k",
-            model_registry.discover(self.prefix))
+        models = model_registry.discover(self.prefix)
+        self.assertNotIn("muse-glimmer-1.5-30b-q4_k", models)
+        self.assertNotIn(packed + "-q4_k", models)
 
     def test_extended_qwen_reuses_the_27b_assets_and_compacts_at_half_context(self):
         install(self.prefix, spec_for("qwen3.8-27b-512k"), "q4_k_m")
@@ -273,7 +319,7 @@ class CommandLineTests(unittest.TestCase):
             config = json.loads(out)
             self.assertEqual(config["default_model"], "granite-4.0-h-small-q4_k_m")
             self.assertEqual(config["session_root"], prefix + "/session")
-            self.assertEqual(config["reply_timeout"], 1800)
+            self.assertEqual(config["reply_timeout"], 10)
             moirai_config.validate(config)
 
     def test_discover_fails_when_nothing_is_installed(self):
@@ -320,6 +366,8 @@ class CapabilityTests(unittest.TestCase):
             "client_tools": True, "mcp_orchestration": True,
             "history_memory": True, "compaction": True,
             "reasoning_control": True, "vision": False})
+        self.assertEqual(capabilities("granite-4.2-30b-512k-kivi8-g128"),
+                         capabilities("granite-4.2-30b-512k"))
         self.assertFalse(any(capabilities("not-a-template").values()))
 
     def test_compaction_covers_the_hybrids_that_have_a_chat_template(self):
@@ -335,7 +383,9 @@ class CapabilityTests(unittest.TestCase):
                          if capabilities(template)["client_tools"])
         self.assertEqual(enabled, [
             "granite-4.0-h-small", "granite-4.2-30b", "granite-4.2-30b-512k",
-            "granite-4.2-8b", "muse-glimmer-1.5-30b", "qwen3.5-27b",
+            "granite-4.2-30b-512k-kivi8-g128",
+            "granite-4.2-8b", "granite-4.2-8b-transmla",
+            "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-kivi8-g128", "qwen3.5-27b",
             "qwen3.8-27b", "qwen3.8-27b-512k",
             "rwkv7-1.5b-20260805"])
 
