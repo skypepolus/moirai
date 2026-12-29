@@ -663,6 +663,22 @@ def _render_marked(model, messages, thinking=None, effort=None, tools=None):
                 parts.append("%s%s%s" % (_control("[INST]"), content, _control("[/INST]")))
         return "".join(parts)
 
+    if style == "gemma":
+        # Gemma 4 canonical template, thinking off: BOS, one turn per message
+        # closed by <turn|>, and a generation prompt opening an empty thought
+        # channel. A leading system message becomes a system turn; the
+        # assistant role is rendered as "model".
+        parts = [_control("<bos>")]
+        for role, content in _roles(messages):
+            if role == "tool":
+                continue
+            parts.append("%s%s\n%s%s\n" % (
+                _control("<|turn>"), "model" if role == "assistant" else role,
+                content, _control("<turn|>")))
+        parts.append(_control("<|turn>") + "model\n"
+                     + _control("<|channel>") + "thought\n" + _control("<channel|>"))
+        return "".join(parts)
+
     if style == "qwen3_5":
         if spec.get("granite_42"):
             return _granite42_render(

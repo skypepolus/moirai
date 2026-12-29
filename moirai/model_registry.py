@@ -110,6 +110,9 @@ MODELS = (
           "falcon3", "falcon3-10b-instruct-1.58bit", "falcon3_backend",
           "bitnet_weights_aot.bin", "falcon3_kernels.metallib", ("fp16",),
           single_precision=True),
+    _spec("gemma-4-31b", "gemma-4-31b", "gemma4", "gemma-4-31b",
+          "gemma4_backend", "gemma_weights_aot.bin", "gemma4_kernels.metallib",
+          ("q8_0", "q4_k_m"), vocabulary="gemma_vocab_aot.bin"),
     # RWKV reads its weights and tokenizer from outside the bin directory and
     # picks FP16 or Q8_0 from the weights file, so one entry covers both.
     {
