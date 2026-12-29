@@ -1,0 +1,26 @@
+{
+  "host": "127.0.0.1",
+  "port": 8090,
+  "default_model": "gemma-4-31b-q4_k_m",
+  "session_root": "~/.moirae/session",
+  "ready_timeout": 900,
+  "reply_timeout": 1800,
+  "models": {
+    "gemma-4-31b-q4_k_m": {
+      "chat_template": "gemma-4-31b",
+      "session_create": "~/.moirae/bin/gemma-4-31b/gemma4_session_create",
+      "backend": "~/.moirae/bin/gemma-4-31b/q4_k_m/gemma4_backend",
+      "input_frontend": "~/.moirae/bin/gemma-4-31b/gemma4_input_frontend",
+      "output_frontend": "~/.moirae/bin/gemma-4-31b/gemma4_output_frontend",
+      "shutdown": "~/.moirae/bin/gemma-4-31b/gemma4_shutdown"
+    },
+    "gemma-4-31b-q8_0": {
+      "chat_template": "gemma-4-31b",
+      "session_create": "~/.moirae/bin/gemma-4-31b/gemma4_session_create",
+      "backend": "~/.moirae/bin/gemma-4-31b/q8_0/gemma4_backend",
+      "input_frontend": "~/.moirae/bin/gemma-4-31b/gemma4_input_frontend",
+      "output_frontend": "~/.moirae/bin/gemma-4-31b/gemma4_output_frontend",
+      "shutdown": "~/.moirae/bin/gemma-4-31b/gemma4_shutdown"
+    }
+  }
+}
