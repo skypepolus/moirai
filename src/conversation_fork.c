@@ -17,6 +17,7 @@
 #include "history.h"
 #include "json.h"
 #include "session_id.h"
+#include "sqlite3.h"
 
 enum {
     META_SIZE = 296,
@@ -271,6 +272,22 @@ static const char* state_name(int kind) {
     return names[kind];
 }
 
+static int messages_digest(const JVal* messages, char out[65]) {
+    if (!messages || messages->type != J_ARR) return -1;
+    Buf canonical = {0};
+    json_put_canonical(&canonical, messages);
+    unsigned char sum[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(canonical.p, (CC_LONG)canonical.n, sum);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof sum; i++) {
+        out[2 * i] = hex[sum[i] >> 4];
+        out[2 * i + 1] = hex[sum[i] & 15];
+    }
+    out[64] = '\0';
+    buf_free(&canonical);
+    return 0;
+}
+
 static int socket_absent(const char* directory, const char* name) {
     char path[1200];
     if (pathf(path, sizeof path, "%s/%s", directory, name)) return 0;
@@ -289,18 +306,8 @@ static int complete_link(const JVal* link, const JVal* messages,
         !revision || revision->type != J_NUM ||
         revision->num != messages->count ||
         !digest || digest->type != J_STR || digest->len != 64) return 0;
-    Buf canonical = {0};
-    json_put_canonical(&canonical, messages);
-    unsigned char sum[CC_SHA256_DIGEST_LENGTH];
     char actual[65];
-    CC_SHA256(canonical.p, (CC_LONG)canonical.n, sum);
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < sizeof sum; i++) {
-        actual[2 * i] = hex[sum[i] >> 4];
-        actual[2 * i + 1] = hex[sum[i] & 15];
-    }
-    actual[64] = '\0';
-    buf_free(&canonical);
+    if (messages_digest(messages, actual)) return 0;
     return !memcmp(actual, digest->str, 64);
 }
 
@@ -472,6 +479,250 @@ static int clone_file(const char* source, int target, const char* name,
     }
     if (close(input)) return -1;
     return 0;
+}
+
+static void remove_sqlite_file(const char* path) {
+    static const char* suffixes[] = {"", "-journal", "-wal", "-shm"};
+    for (size_t i = 0; i < sizeof suffixes / sizeof *suffixes; i++) {
+        char named[1280];
+        if (pathf(named, sizeof named, "%s%s", path, suffixes[i]) == 0)
+            unlink(named);
+    }
+}
+
+static int sqlite_sidecar(const char* path, char* error, size_t error_size) {
+    static const char* suffixes[] = {"-journal", "-wal", "-shm"};
+    for (size_t i = 0; i < sizeof suffixes / sizeof *suffixes; i++) {
+        char named[1280];
+        if (pathf(named, sizeof named, "%s%s", path, suffixes[i])) return -1;
+        struct stat info;
+        if (lstat(named, &info) == 0) {
+            snprintf(error, error_size, "active SQLite sidecar %s", suffixes[i] + 1);
+            return 1;
+        }
+        if (errno != ENOENT) {
+            snprintf(error, error_size, "cannot inspect SQLite sidecar: %s", strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int sqlite_table(sqlite3* db, const char* name,
+                        char* error, size_t error_size) {
+    sqlite3_stmt* statement = NULL;
+    int rc = sqlite3_prepare_v2(
+        db, "SELECT 1 FROM sqlite_master WHERE name = ?", -1, &statement, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(error, error_size, "%s", sqlite3_errmsg(db));
+        return -1;
+    }
+    sqlite3_bind_text(statement, 1, name, -1, SQLITE_STATIC);
+    rc = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (rc == SQLITE_ROW) return 0;
+    snprintf(error, error_size, "missing %s table", name);
+    return -1;
+}
+
+static int sqlite_text(sqlite3_stmt* statement, int column, const char* expected) {
+    const unsigned char* value = sqlite3_column_text(statement, column);
+    return sqlite3_column_type(statement, column) == SQLITE_TEXT &&
+           value && !strcmp((const char*)value, expected);
+}
+
+static int sync_file(const char* path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    int result = fsync(fd);
+    if (close(fd) && !result) result = -1;
+    return result;
+}
+
+static int rekey_history_index(
+    const char* path, int vector, const char* source_id,
+    const char* target_id, const char* digest, size_t message_count,
+    char* error, size_t error_size) {
+    sqlite3* db = NULL;
+    sqlite3_stmt* statement = NULL;
+    int transaction = 0, result = -1;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        snprintf(error, error_size, "%s", db ? sqlite3_errmsg(db) : "cannot open SQLite index");
+        goto done;
+    }
+    sqlite3_busy_timeout(db, 1000);
+    sqlite3_stmt* mode = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA journal_mode=DELETE", -1, &mode, NULL) != SQLITE_OK ||
+        sqlite3_step(mode) != SQLITE_ROW ||
+        sqlite3_column_type(mode, 0) != SQLITE_TEXT ||
+        strcmp((const char*)sqlite3_column_text(mode, 0), "delete")) {
+        sqlite3_finalize(mode);
+        snprintf(error, error_size, "cannot put the cloned index in delete-journal mode");
+        goto done;
+    }
+    sqlite3_finalize(mode);
+    if (sqlite_table(db, vector ? "chunks" : "messages", error, error_size))
+        goto done;
+    if (vector && sqlite_table(db, "progress", error, error_size)) goto done;
+    const char* query = vector
+        ? "SELECT version, conversation_id, digest, model FROM metadata"
+        : "SELECT version, conversation_id, digest FROM metadata";
+    if (sqlite3_prepare_v2(db, query, -1, &statement, NULL) != SQLITE_OK) {
+        snprintf(error, error_size, "%s", sqlite3_errmsg(db));
+        goto done;
+    }
+    int rc = sqlite3_step(statement);
+    if (rc != SQLITE_ROW ||
+        sqlite3_column_type(statement, 0) != SQLITE_INTEGER ||
+        sqlite3_column_int(statement, 0) != 1 ||
+        !sqlite_text(statement, 1, source_id) ||
+        !sqlite_text(statement, 2, digest) ||
+        (vector && (!sqlite3_column_text(statement, 3) ||
+                    sqlite3_column_type(statement, 3) != SQLITE_TEXT ||
+                    !*sqlite3_column_text(statement, 3))) ||
+        sqlite3_step(statement) != SQLITE_DONE) {
+        sqlite3_finalize(statement);
+        statement = NULL;
+        snprintf(error, error_size, "index is stale or incompatible");
+        goto done;
+    }
+    sqlite3_finalize(statement);
+    statement = NULL;
+    if (vector) {
+        if (sqlite3_prepare_v2(
+                db, "SELECT message_count FROM progress", -1, &statement, NULL) != SQLITE_OK) {
+            snprintf(error, error_size, "%s", sqlite3_errmsg(db));
+            goto done;
+        }
+        if (sqlite3_step(statement) != SQLITE_ROW ||
+            sqlite3_column_type(statement, 0) != SQLITE_INTEGER ||
+            sqlite3_column_int64(statement, 0) != (sqlite3_int64)message_count ||
+            sqlite3_step(statement) != SQLITE_DONE) {
+            sqlite3_finalize(statement);
+            statement = NULL;
+            snprintf(error, error_size, "index has invalid progress");
+            goto done;
+        }
+        sqlite3_finalize(statement);
+        statement = NULL;
+    }
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        snprintf(error, error_size, "%s", sqlite3_errmsg(db));
+        goto done;
+    }
+    transaction = 1;
+    if (sqlite3_prepare_v2(
+            db, "UPDATE metadata SET conversation_id = ? WHERE conversation_id = ?",
+            -1, &statement, NULL) != SQLITE_OK) {
+        snprintf(error, error_size, "%s", sqlite3_errmsg(db));
+        goto done;
+    }
+    sqlite3_bind_text(statement, 1, target_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(statement, 2, source_id, -1, SQLITE_STATIC);
+    if (sqlite3_step(statement) != SQLITE_DONE || sqlite3_changes(db) != 1) {
+        snprintf(error, error_size, "index metadata was not unique");
+        goto done;
+    }
+    sqlite3_finalize(statement);
+    statement = NULL;
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        snprintf(error, error_size, "%s", sqlite3_errmsg(db));
+        goto done;
+    }
+    transaction = 0;
+    result = 0;
+done:
+    sqlite3_finalize(statement);
+    if (transaction) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    if (db && sqlite3_close(db) && !result) {
+        snprintf(error, error_size, "could not close the cloned SQLite index");
+        result = -1;
+    }
+    if (!result) {
+        char sidecar_error[384] = "";
+        int sidecar = sqlite_sidecar(path, sidecar_error, sizeof sidecar_error);
+        if (sidecar) {
+            snprintf(error, error_size, "%s",
+                     sidecar_error[0] ? sidecar_error : "the cloned index retained an SQLite sidecar");
+            result = -1;
+        }
+    }
+    if (!result && sync_file(path) < 0) result = -1;
+    return result;
+}
+
+static void append_index_fallback(
+    ConversationFork* result, const char* name, const char* detail) {
+    char one[640];
+    snprintf(one, sizeof one, "%s%s%s%s",
+             result->index_fallback[0] ? "; " : "",
+             name, detail && detail[0] ? ": " : "", detail ? detail : "");
+    size_t used = strlen(result->index_fallback);
+    size_t room = sizeof result->index_fallback - 1 - used;
+    strncat(result->index_fallback + used, one,
+            room < strlen(one) ? room : strlen(one));
+}
+
+static void copy_history_index(
+    const char* source_directory, const char* target_directory,
+    const char* source_id, const char* target_id, const char* digest,
+    const char* name, int vector, size_t message_count, ConversationFork* result) {
+    char source[1200], target[1200], error[384] = "";
+    if (pathf(source, sizeof source, "%s/%s", source_directory, name) ||
+        pathf(target, sizeof target, "%s/%s", target_directory, name)) {
+        append_index_fallback(result, name, strerror(errno));
+        return;
+    }
+    struct stat info;
+    if (lstat(source, &info)) {
+        if (errno != ENOENT) append_index_fallback(result, name, strerror(errno));
+        return;
+    }
+    int sidecar = sqlite_sidecar(source, error, sizeof error);
+    if (sidecar) {
+        append_index_fallback(result, name, error[0] ? error : "cannot inspect SQLite sidecars");
+        return;
+    }
+    int target_fd = open(target_directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (target_fd < 0) {
+        append_index_fallback(result, name, strerror(errno));
+        return;
+    }
+    int unavailable = 0;
+    int cloned = clone_file(source, target_fd, name, &unavailable);
+    if (close(target_fd) && !cloned) cloned = -1;
+    if (cloned) {
+        append_index_fallback(result, name,
+                              unavailable ? "clonefile() is unavailable" : strerror(errno));
+        remove_sqlite_file(target);
+        return;
+    }
+    if (rekey_history_index(
+            target, vector, source_id, target_id, digest, message_count,
+            error, sizeof error)) {
+        remove_sqlite_file(target);
+        append_index_fallback(result, name, error);
+        return;
+    }
+    if (vector) result->vector_index_cloned = 1;
+    else result->history_index_cloned = 1;
+}
+
+static void copy_history_indexes(
+    const char* source_directory, const char* target_directory,
+    const char* source_id, const char* target_id, const JVal* messages,
+    ConversationFork* result) {
+    char digest[65];
+    if (messages_digest(messages, digest)) {
+        append_index_fallback(result, "history indexes", "cannot digest canonical messages");
+        return;
+    }
+    copy_history_index(
+        source_directory, target_directory, source_id, target_id, digest,
+        "history.sqlite3", 0, messages->count, result);
+    copy_history_index(
+        source_directory, target_directory, source_id, target_id, digest,
+        "history-vectors.sqlite3", 1, messages->count, result);
 }
 
 static int rewrite_metadata(const char* path, const char* new_id) {
@@ -794,7 +1045,7 @@ static int copy_compaction(const char* ownership_root, const char* source_id,
     char path[1200];
     if (pathf(path, sizeof path, "%s/%s/compaction.json",
              ownership_root, source_id)) return -1;
-    JVal* source = read_json(path, 1u << 20);
+    JVal* source = read_json(path, 8u << 20);
     if (!source) return errno == ENOENT ? 0 : -1;
     const JVal* version = json_get(source, "version");
     const JVal* covers = json_get(source, "covers");
@@ -1090,6 +1341,9 @@ int conversation_fork(
     buf_free(&body);
     if (copy_compaction(ownership_root, result->source_id, target_directory,
                         result->conversation_id, state.present)) goto publish_error;
+    copy_history_indexes(
+        directory, target_directory, result->source_id, result->conversation_id,
+        messages, result);
     if (sync_directory(target_directory)) goto publish_error;
     if (state.present) {
         if (sync_directory(engine_stage)) goto publish_error;
@@ -1142,6 +1396,21 @@ void conversation_fork_json(const ConversationFork* result, Buf* out) {
     } else if (result->fallback[0]) {
         buf_puts(out, ",\"state_fallback\":");
         json_put_str(out, result->fallback);
+    }
+    buf_puts(out, ",\"history_indexes\":[");
+    int first = 1;
+    if (result->history_index_cloned) {
+        json_put_str(out, "history.sqlite3");
+        first = 0;
+    }
+    if (result->vector_index_cloned) {
+        if (!first) buf_putc(out, ',');
+        json_put_str(out, "history-vectors.sqlite3");
+    }
+    buf_putc(out, ']');
+    if (result->index_fallback[0]) {
+        buf_puts(out, ",\"history_index_fallback\":");
+        json_put_str(out, result->index_fallback);
     }
     buf_puts(out, ",\"pending_preserved_in_source\":");
     buf_puts(out, result->pending_preserved ? "true" : "false");

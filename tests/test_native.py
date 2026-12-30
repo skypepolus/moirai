@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -123,6 +124,38 @@ def install_qwen_checkpoint(fixture):
     return engine
 
 
+def install_history_indexes(fixture, conversation_id):
+    from moirai import history, history_vectors
+
+    root = fixture.root / "ownership"
+    history.rebuild(str(root), conversation_id)
+    messages, digest = history._snapshot(
+        str(root / conversation_id), conversation_id)
+    path = root / conversation_id / history_vectors.INDEX_NAME
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE metadata (version INTEGER NOT NULL, "
+            "conversation_id TEXT NOT NULL, digest TEXT NOT NULL, "
+            "model TEXT NOT NULL)")
+        database.execute(
+            "CREATE TABLE chunks (position INTEGER NOT NULL, "
+            "start INTEGER NOT NULL, end INTEGER NOT NULL, "
+            "vector BLOB NOT NULL)")
+        database.execute(
+            "CREATE TABLE progress (message_count INTEGER NOT NULL)")
+        database.execute(
+            "INSERT INTO metadata VALUES (?, ?, ?, ?)",
+            (history_vectors.INDEX_VERSION, conversation_id, digest,
+             "embedding-v1"))
+        database.execute(
+            "INSERT INTO progress VALUES (?)", (len(messages),))
+        database.execute(
+            "INSERT INTO chunks VALUES (0, 0, 5, ?)",
+            (struct.pack("<3f", 1.0, 0.0, 0.0),))
+    path.chmod(0o600)
+    return digest
+
+
 class NativeTests(unittest.TestCase):
     def each(self, scenario, env=None, **options):
         for implementation in IMPLEMENTATIONS:
@@ -148,12 +181,31 @@ class NativeTests(unittest.TestCase):
             source = frames[0]["conversation"]
             engine = install_qwen_checkpoint(fixture)
             original = (engine / "attention.kv").read_bytes()
+            digest = install_history_indexes(fixture, source)
 
             forked = fixture.native("conversation.fork", id=source)
             self.assertTrue(forked.get("ok"), forked)
             self.assertEqual((forked["mode"], forked["state_kind"]),
                              ("state", "qwen"))
             child = forked["conversation_id"]
+            self.assertEqual(forked["history_indexes"], [
+                "history.sqlite3", "history-vectors.sqlite3"])
+            child_history = fixture.root / "ownership" / child
+            for name in ("history.sqlite3", "history-vectors.sqlite3"):
+                with sqlite3.connect(
+                        fixture.root / "ownership" / source / name) as database:
+                    row = database.execute(
+                        "SELECT conversation_id, digest FROM metadata").fetchone()
+                    self.assertEqual(row, (source, digest))
+                with sqlite3.connect(child_history / name) as database:
+                    row = database.execute(
+                        "SELECT conversation_id, digest FROM metadata").fetchone()
+                    self.assertEqual(row, (child, digest))
+            from moirai import history
+            self.assertEqual(
+                history.search(
+                    str(fixture.root / "ownership"), child, "hello"
+                )["results"][0]["message_index"], 0)
             cloned = fixture.root / "sessions" / child
             self.assertNotEqual(
                 (engine / "attention.kv").stat().st_ino,
@@ -180,6 +232,27 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(child_record["model"], "qwen")
             self.assertEqual((engine / "attention.kv").read_bytes(), original)
             fixture.release(child)
+        self.each(scenario, {"FAKE_MOIRAE_CONTROL": "1"})
+
+    def test_fork_omits_a_stale_history_index_without_dropping_state(self):
+        def scenario(fixture):
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("source")))
+            source = frames[0]["conversation"]
+            install_qwen_checkpoint(fixture)
+            install_history_indexes(fixture, source)
+            with sqlite3.connect(
+                    fixture.root / "ownership" / source / "history.sqlite3") as database:
+                database.execute("UPDATE metadata SET digest = ?", ("0" * 64,))
+            forked = fixture.native("conversation.fork", id=source)
+            self.assertTrue(forked.get("ok"), forked)
+            self.assertEqual(forked["mode"], "state")
+            self.assertEqual(forked["history_indexes"], [
+                "history-vectors.sqlite3"])
+            self.assertIn("history.sqlite3", forked["history_index_fallback"])
+            child = fixture.root / "ownership" / forked["conversation_id"]
+            self.assertFalse((child / "history.sqlite3").exists())
+            self.assertTrue((child / "history-vectors.sqlite3").is_file())
         self.each(scenario, {"FAKE_MOIRAE_CONTROL": "1"})
 
     def test_fork_failure_leaves_the_source_resumable(self):

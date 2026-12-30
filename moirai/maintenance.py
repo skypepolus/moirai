@@ -13,13 +13,14 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 
-from . import paths
+from . import history, history_vectors, paths
 from .conversation import Conversation
 from .coordinator import _expand
 from .ownership import OwnershipError, SessionOwnership, _identity, _private_directory, maintenance_lock
@@ -528,6 +529,96 @@ def _clone_file(source, target_directory, name):
         os.close(source_fd)
 
 
+def _remove_sqlite_file(path):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            os.unlink(path + suffix)
+        except FileNotFoundError:
+            pass
+
+
+def _rekey_history_index(path, name, source_id, target_id, digest, message_count):
+    for suffix in ("-journal", "-wal", "-shm"):
+        if os.path.lexists(path + suffix):
+            raise OwnershipError("the cloned index has an active SQLite sidecar")
+    connection = sqlite3.connect(path)
+    try:
+        journal = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if journal is None or journal[0].lower() != "delete":
+            raise OwnershipError("could not put the cloned index in delete-journal mode")
+        if name == history.INDEX_NAME:
+            rows = connection.execute(
+                "SELECT version, conversation_id, digest FROM metadata").fetchall()
+            expected_tables = ("messages",)
+            if len(rows) != 1 or rows[0] != (
+                    history.INDEX_VERSION, source_id, digest):
+                raise OwnershipError("the full-text index is stale or incompatible")
+        elif name == history_vectors.INDEX_NAME:
+            rows = connection.execute(
+                "SELECT version, conversation_id, digest, model FROM metadata").fetchall()
+            expected_tables = ("chunks", "progress")
+            if (len(rows) != 1 or rows[0][:3] != (
+                    history_vectors.INDEX_VERSION, source_id, digest)
+                    or not isinstance(rows[0][3], str) or not rows[0][3]):
+                raise OwnershipError("the vector index is stale or incompatible")
+            progress = connection.execute(
+                "SELECT message_count FROM progress").fetchall()
+            if len(progress) != 1 or progress[0][0] != message_count:
+                raise OwnershipError("the vector index has invalid progress")
+        else:
+            raise OwnershipError("unknown history index")
+        for table in expected_tables:
+            found = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+            if found is None:
+                raise OwnershipError("the index is missing its %s table" % table)
+        with connection:
+            cursor = connection.execute(
+                "UPDATE metadata SET conversation_id = ? WHERE conversation_id = ?",
+                (target_id, source_id))
+            if cursor.rowcount != 1:
+                raise OwnershipError("the index metadata did not have one source conversation")
+    finally:
+        connection.close()
+    for suffix in ("-journal", "-wal", "-shm"):
+        if os.path.lexists(path + suffix):
+            raise OwnershipError("the cloned index retained an SQLite %s sidecar" % suffix[1:])
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise OwnershipError("the cloned index is not a private regular file")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _clone_history_indexes(source, target_directory, target_id):
+    cloned, fallback = [], []
+    digest = source._digest()
+    for name in (history.INDEX_NAME, history_vectors.INDEX_NAME):
+        original = os.path.join(source.directory, name)
+        if not os.path.lexists(original):
+            continue
+        target = os.path.join(target_directory, name)
+        try:
+            for suffix in ("-journal", "-wal", "-shm"):
+                if os.path.lexists(original + suffix):
+                    raise OwnershipError("the source index has an active SQLite sidecar")
+            _clone_file(original, target_directory, name)
+            _rekey_history_index(
+                target, name, source.id, target_id, digest,
+                len(source.data["messages"]))
+            cloned.append(name)
+        except (OSError, OwnershipError, sqlite3.Error, _StateUnavailable) as exc:
+            _remove_sqlite_file(target)
+            fallback.append("%s: %s" % (name, exc))
+    if cloned:
+        _sync_directory(target_directory)
+    return cloned, "; ".join(fallback)
+
+
 def _sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -690,6 +781,8 @@ def fork(ownership_root, conversation_id, models=None, require_quiescent=True):
                         if state_plan is not None:
                             saved = dict(saved, engine=new_id)
                         compaction.save_state(target.directory, saved)
+                    history_indexes, history_index_fallback = _clone_history_indexes(
+                        source, directory, new_id)
                 finally:
                     target.close()
                 if state_plan is not None:
@@ -722,12 +815,15 @@ def fork(ownership_root, conversation_id, models=None, require_quiescent=True):
         result = {"source_id": conversation_id, "conversation_id": new_id,
                   "mode": "state" if state_plan is not None else "replay",
                   "engine_id": new_id if state_plan is not None else None,
+                  "history_indexes": history_indexes,
                 "pending_preserved_in_source": source.data["pending"],
                 "message_count": len(source.data["messages"])}
         if state_plan is not None:
             result["state_kind"] = state_plan["kind"]
         elif state_reason:
             result["state_fallback"] = state_reason
+        if history_index_fallback:
+            result["history_index_fallback"] = history_index_fallback
         return result
     finally:
         source.close()

@@ -12,8 +12,11 @@ typedef struct {
     char mode[16];
     char state_kind[16];
     char fallback[512];
+    char index_fallback[512];
     size_t message_count;
     int pending_preserved;
+    int history_index_cloned;
+    int vector_index_cloned;
 } ConversationFork;
 
 /* Finds the newest exact link for a clean conversation record. Empty model
@@ -27,8 +30,10 @@ int conversation_fork_source(
 /*
  * Forks a stopped, clean conversation. Durable engine state is cloned on a
  * supporting APFS volume when `source_engine_id` is the exact current link;
- * otherwise a replay-only child is published. `template_style` and `granite_42`
- * identify the model-specific checkpoint format. Returns 0 or -1 with why.
+ * otherwise a replay-only child is published. Valid SQLite recall indexes are
+ * cloned and re-keyed independently; index failure never changes the fork
+ * mode. `template_style` and `granite_42` identify the model-specific
+ * checkpoint format. Returns 0 or -1 with why.
  */
 int conversation_fork(
     const char* ownership_root, const char* engine_root,

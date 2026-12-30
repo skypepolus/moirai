@@ -5,6 +5,7 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from moirai import maintenance
+from moirai import history, history_vectors, maintenance
 from moirai.conversation import Conversation
 from moirai.coordinator import Session
 from moirai.ownership import OwnershipError, SessionOwnership, maintenance_lock
@@ -175,6 +176,37 @@ class MaintenanceTests(unittest.TestCase):
         }))
         return source
 
+    def write_history_indexes(self):
+        directory = self.owners / SOURCE
+        messages, digest = history._snapshot(str(directory), SOURCE)
+        full = directory / history.INDEX_NAME
+        with sqlite3.connect(full) as db:
+            db.execute("CREATE TABLE metadata (version INTEGER NOT NULL, "
+                       "conversation_id TEXT NOT NULL, digest TEXT NOT NULL)")
+            db.execute("CREATE VIRTUAL TABLE messages USING fts5("
+                       "position UNINDEXED, role UNINDEXED, content)")
+            db.execute("INSERT INTO metadata VALUES (?, ?, ?)",
+                       (history.INDEX_VERSION, SOURCE, digest))
+            db.executemany("INSERT INTO messages VALUES (?, ?, ?)",
+                           ((i, message["role"], message["content"])
+                            for i, message in enumerate(messages)))
+        full.chmod(0o600)
+        vector = directory / history_vectors.INDEX_NAME
+        with sqlite3.connect(vector) as db:
+            db.execute("CREATE TABLE metadata (version INTEGER NOT NULL, "
+                       "conversation_id TEXT NOT NULL, digest TEXT NOT NULL, "
+                       "model TEXT NOT NULL)")
+            db.execute("CREATE TABLE chunks (position INTEGER NOT NULL, "
+                       "start INTEGER NOT NULL, end INTEGER NOT NULL, "
+                       "vector BLOB NOT NULL)")
+            db.execute("CREATE TABLE progress (message_count INTEGER NOT NULL)")
+            db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?)",
+                       (history_vectors.INDEX_VERSION, SOURCE, digest, "embedding-v1"))
+            db.execute("INSERT INTO progress VALUES (?)", (len(messages),))
+            db.execute("INSERT INTO chunks VALUES (0, 0, 5, ?)",
+                       (struct.pack("<3f", 1.0, 0.0, 0.0),))
+        vector.chmod(0o600)
+
     def test_fork_preserves_pending_and_replays_completed_history(self):
         source = self.source()
         before = source.read_bytes()
@@ -218,12 +250,15 @@ class MaintenanceTests(unittest.TestCase):
             "summary": "The user said first.",
             "engine": ENGINE,
         })
+        self.write_history_indexes()
         with mock.patch.object(maintenance, "_processes", return_value=[]):
             result = maintenance.fork(
                 str(self.owners), SOURCE, {"fake": self.model})
         self.assertEqual((result["mode"], result["state_kind"]), ("state", kind))
         fork_id = result["conversation_id"]
         self.assertEqual(result["engine_id"], fork_id)
+        self.assertEqual(result["history_indexes"],
+                         [history.INDEX_NAME, history_vectors.INDEX_NAME])
         target = self.engines / fork_id
         record = Conversation.read(
             str(self.owners / fork_id / "conversation.json"), fork_id)
@@ -247,6 +282,22 @@ class MaintenanceTests(unittest.TestCase):
         cloned.write_bytes(b"forked-state")
         self.assertEqual(state_path.read_bytes(), state_before)
         self.assertEqual((compaction.load_state(str(self.owners / fork_id)))["engine"], fork_id)
+        _, digest = history._snapshot(str(self.owners / fork_id), fork_id)
+        for name in (history.INDEX_NAME, history_vectors.INDEX_NAME):
+            with sqlite3.connect(self.owners / SOURCE / name) as db:
+                self.assertEqual(
+                    db.execute("SELECT conversation_id, digest FROM metadata").fetchone(),
+                    (SOURCE, digest))
+            with sqlite3.connect(self.owners / fork_id / name) as db:
+                columns = 3 if name == history.INDEX_NAME else 4
+                row = db.execute(
+                    "SELECT * FROM metadata").fetchone()
+                self.assertEqual(row[0], 1)
+                self.assertEqual(row[1], fork_id)
+                self.assertEqual(row[2], digest)
+                self.assertEqual(len(row), columns)
+        self.assertEqual(
+            history.search(str(self.owners), fork_id, "first")["results"][0]["message_index"], 0)
         if kind in ("qwen", "muse"):
             self.assertEqual((target / "images" / "3.patches").read_bytes(), b"image-patches")
         self.assertEqual(source.read_bytes(), conversation_before)
@@ -397,6 +448,35 @@ class MaintenanceTests(unittest.TestCase):
         with mock.patch.object(maintenance, "_processes", return_value=[]):
             fork_id = maintenance.fork(str(self.owners), SOURCE)["conversation_id"]
         self.assertEqual(compaction.load_state(str(self.owners / fork_id)), state)
+
+    def test_fork_omits_a_stale_sqlite_index_without_failing(self):
+        self.state_source("qwen")
+        self.write_history_indexes()
+        with sqlite3.connect(self.owners / SOURCE / history.INDEX_NAME) as db:
+            db.execute("UPDATE metadata SET digest = ?", ("0" * 64,))
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            result = maintenance.fork(
+                str(self.owners), SOURCE, {"fake": self.model})
+        child = self.owners / result["conversation_id"]
+        self.assertEqual(result["mode"], "state")
+        self.assertFalse((child / history.INDEX_NAME).exists())
+        self.assertTrue((child / history_vectors.INDEX_NAME).is_file())
+        self.assertEqual(result["history_indexes"], [history_vectors.INDEX_NAME])
+        self.assertIn(history.INDEX_NAME, result["history_index_fallback"])
+        self.assertIn("stale", result["history_index_fallback"])
+
+    def test_fork_omits_a_sqlite_index_with_a_live_sidecar(self):
+        self.state_source("qwen")
+        self.write_history_indexes()
+        (self.owners / SOURCE / (history.INDEX_NAME + "-wal")).touch(mode=0o600)
+        with mock.patch.object(maintenance, "_processes", return_value=[]):
+            result = maintenance.fork(
+                str(self.owners), SOURCE, {"fake": self.model})
+        child = self.owners / result["conversation_id"]
+        self.assertEqual(result["mode"], "state")
+        self.assertFalse((child / history.INDEX_NAME).exists())
+        self.assertTrue((child / history_vectors.INDEX_NAME).is_file())
+        self.assertIn("sidecar", result["history_index_fallback"])
 
     def test_fork_refuses_active_or_uncertain_engines(self):
         self.source()
