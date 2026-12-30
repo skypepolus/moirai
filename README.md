@@ -559,9 +559,14 @@ continues from its existing K/V or recurrent state. The checkpoint and all
 persistent image patches are cloned; volatile sockets, locks, PID links, and
 backend ownership fields are never copied. Pending, unsupported, incomplete,
 or unavailable state falls back to the previous replay-only fork without
-changing the source. Resume the returned conversation ID normally. The result
-reports `mode: state` or `mode: replay` and gives the fallback reason when only
-replay is possible.
+changing the source. A valid published `history.sqlite3` and
+`history-vectors.sqlite3` are also cloned with APFS `clonefile()` and re-keyed
+to the child conversation ID through SQLite. The canonical digest and index
+schema are checked first; a missing, stale, incompatible, journaled, or
+unclonable index is omitted for rebuild rather than affecting the engine fork.
+The result reports the cloned index names and any per-index fallback.
+Resume the returned conversation ID normally. The result reports `mode: state`
+or `mode: replay` and gives the fallback reason when only replay is possible.
 
 `gc list` is a snapshot of engine IDs not referenced by conversations in the
 configured ownership root. Pass `--other-ownership-root PATH` **before** `gc`
@@ -651,7 +656,9 @@ change; searches reject a missing, stale or incompatible index. A rebuild
 replaces the index only after a complete snapshot is written. If a conversation
 changes during indexing or search, retry after rebuilding. Interrupted rebuilds
 may leave private `.history-*.sqlite3` temporary files. Removing a conversation
-directory also removes its index, but is not secure erasure.
+directory also removes its index, but is not secure erasure. `/fork` preserves
+a valid, journal-free index by cloning it and changing only its metadata
+`conversation_id`; otherwise the child omits it for a normal rebuild.
 
 #### Semantic search
 
@@ -706,6 +713,9 @@ vector index after the conversation, model, provider, or relevant runtime change
 Failed or interrupted rebuilds do not replace the previous index; interruption
 may leave private `.history-vectors-*.sqlite3` temporary files. Treat the model
 directory as trusted, since loading a model uses the installed ML libraries.
+Forks preserve a valid vector index with the same clone-and-rekey path. The
+embedding-model identity is retained, while the child conversation ID replaces
+the source ID.
 
 Both gateways serve these operations of the native protocol (NATIVE_PROTOCOL.md, section 8; the proxy does not pass them on):
 
@@ -1230,6 +1240,11 @@ gateway requires `aot_vocabulary`, the model's `qwen_vocab_aot.bin` (the tokeniz
 frontend uses), and ignores `tokenizer`. Give both to share one configuration. For a prompt with
 no text that looks like a special token the two counts agree exactly.
 
+When `summary_max_chars` is omitted and `context_tokens` is known, the effective
+limit is `max(12000, context_tokens / 4)`, capped at 400,000 characters. It
+counts one character as one token for a conservative budget; the prompt
+still asks for a concise summary, so this is an acceptance ceiling, not a target.
+
 Long read-only history searches can optionally suspend the model under macOS
 memory pressure:
 
@@ -1335,12 +1350,19 @@ clean engine session and reports the error; it does not silently discard the
 pending turn or delete canonical messages. A summary the engine's generation cap cut off (the
 reply ends with ETB instead of ETX) is kept up to its last complete sentence, since the cap is
 small (512 tokens by default) and the summary prompt asks for at most 250 words; a cut summary
-with no complete sentence fails the compaction. Compaction currently supports the
-catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h`, `devstral` and `qwen3_5` (Qwen3.8) templates.
-A thinking model's summary is requested with its thinking off, so the summary is the reply and not its reasoning.
+with no complete sentence fails the compaction. Explicit `self`/`<think>`
+reasoning is excluded from the summary text. The error now distinguishes an
+empty final answer from one that exceeds the configured character limit.
+Compaction currently supports the
+catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h`, `devstral`,
+`qwen3_5` and `muse` templates.
+A thinking model's fresh summary session is requested with thinking off and
+low reasoning effort. A reused live session may still reason before producing
+the final summary; only that final answer is saved.
 `reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
-and take the values shown above when left out. The tokenizer and configured
-limits are preflighted at startup.
+and take the values shown above when left out, except that a known `context_tokens`
+raises the omitted summary limit to one quarter of context when that is larger,
+up to 400,000 characters. The tokenizer and configured limits are preflighted at startup.
 
 The remaining options suit a model with a long context:
 
@@ -1354,7 +1376,7 @@ The remaining options suit a model with a long context:
   12,000 characters stalls the chat for minutes where four requests of 36,000 do not. It is capped to what fits the
   engine's context with the summary before it, counting a token for each character, and never below `summary_max_chars`.
   A single message longer than the request is still refused (HTTP 409).
-- **`summary_in_session: true`** (Qwen3.5/3.8 and Granite 4.2) asks the live session, which already holds the conversation in its KV
+- **`summary_in_session: true`** asks the live session, which already holds the conversation in its KV
   cache, to summarize it, so a compaction costs the summary's reply (a few hundred tokens, about 20 s on Qwen3.8-27B)
   and the small prefill of the new session, where the runs above have to read the whole prefix again. The request is
   one more user turn, with thinking off, that asks for a summary of the whole conversation so far, the earlier summary
@@ -1365,7 +1387,11 @@ The remaining options suit a model with a long context:
   engine can still fit the result and leaves at least a quarter of the remaining context for a later live summary; the
   incoming result prompt is counted when it arrives. If that check does not leave room for the summary request and its
   bounded output, compaction happens before the result is sent. The summary covers more than the older messages (the
-  recent ones too, which are also kept as they were).
+  recent ones too, which are also kept as they were). A reused Muse session may
+  choose `assistant to=self` before answering. Its reasoning is allowed at the
+  50% checkpoint threshold, but it is excluded from the bounded summary that
+  replaces the context. If live summarization fails, the normal low-effort
+  temporary-session runs remain the fallback.
 - **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
   otherwise an error for a request that is not a managed conversation.
 - **`post_turn_fraction`** is a number greater than zero and at most one. After a

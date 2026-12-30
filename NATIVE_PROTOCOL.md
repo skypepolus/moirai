@@ -309,12 +309,16 @@ All are unary unless said otherwise.
 - **`conversation.title`** `{"id", "title"}`: sets it (the open conversation only).
 - **`conversation.release`** `{"id"}`: closes the open conversation cleanly, so another process may take it.
 - **`conversation.fork`** `{"id"}` -> `{"ok": true, "source_id", "conversation_id", "mode": "state" | "replay",
-  "engine_id" | null, "state_kind"?, "state_fallback"?, "pending_preserved_in_source": false, "message_count"}`.
+  "engine_id" | null, "state_kind"?, "state_fallback"?, "history_indexes": [string],
+  "history_index_fallback"?, "pending_preserved_in_source": false, "message_count"}`.
   The gateway serializes this as a maintenance action, shuts down the open engine cleanly, and publishes an
   independent conversation. `mode: "state"` means a checkpoint-capable Moirae session was copied with
   APFS `clonefile()` and re-keyed; `mode: "replay"` means no durable engine link was attached. A replay fallback is
   valid only for a complete replayable transcript without model-specific controls. The source remains clean and
   resumable; the operation does **not** open the child in the gateway. The next `turn` with `conversation_id` selects it.
+  Valid published full-text and vector SQLite indexes are APFS-cloned and their metadata conversation ID is updated
+  transactionally. Stale, journaled, incompatible or uncloneable indexes are omitted and reported in
+  `history_index_fallback`; this does not change the engine state mode.
 - **`conversation.suspend`** `{"id"}`: stops the engine of the open conversation while its client runs the tools of the
   last reply (it must be waiting for their results; else `conversation_busy`). The next `turn` starts it again, from the
   engine's checkpoint where it has one. Suspending a suspended conversation is fine.
