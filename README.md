@@ -68,8 +68,10 @@ answered 502).
 `enable_thinking` (`false` starts the reply after an empty, closed `<think>` block) and
 `reasoning_effort` (`xhigh`, the default, `medium` or `low`: a system instruction for Qwen and a
 last-user-turn suffix for Granite 4.2), at the top level of the request or in `chat_template_kwargs`, as Qwen's own
-tooling sends them. Any other value is an HTTP 400; a model without `reasoning_control` ignores both. The
-reply holds the reasoning, then `</think>`, then the answer. The thinking choice applies to every turn, in
+tooling sends them. Any other value is an HTTP 400; a model without `reasoning_control` ignores both.
+This capability means thinking is **switchable**, not that only these models can produce reasoning.
+DeepSeek R1 starts in reasoning and Muse Glimmer can select a reasoning channel during its reply.
+The thinking choice applies to every turn, in
 a live session too (a later turn goes to it as a continuation of the history, not a new prompt). The effort is
 part of the system turn that opens a conversation, so another effort starts a new engine session, and a
 managed conversation keeps the effort of its first turn.
@@ -234,9 +236,22 @@ protocol, [NATIVE_PROTOCOL.md](NATIVE_PROTOCOL.md), on a Unix socket (`$MOIRAI_P
 user is closed). The socket is the only way in: there are no HTTP endpoints, no `--host`/`--port`, and no bearer token or
 CORS in a gateway. Both gateways serve it (`moirai/native.py`, `src/native.c`), held to the same recorded exchanges
 (`tests/native/`, `tests/test_native_recorded.py`); the proxy below is its network adapter and works against either gateway.
-The default `reply_timeout` is 1,800 seconds of silence from the output frontend; each emitted reply or control chunk
-resets the deadline. Override the positive value in the gateway JSON for a different silent-prefill allowance, then
-restart the gateway.
+Both gateways use a **10-second inactivity timer** once the engine accepts a
+prompt, including the wait for the first token. There is no total time limit
+on prefill, replay or generation. Higher completed-work counts, nonempty
+reply text and control tokens reset the timer. Duplicate counts, raw bytes
+and incomplete frames do not. A stalled engine is stopped without waiting
+for its shutdown helper. Model startup (`ready_timeout`), queueing and tool
+execution have separate limits. `reply_timeout` can request a shorter idle
+window; larger values in older configurations are capped at 10 seconds.
+
+`moirai-chat` shows `prefilling` for new input and `replaying` for history
+being read again, including a transcript rendered into a fresh session.
+The terminal updates one line about once a second as work completes;
+redirected output gets separate lines. Percentages describe the pending
+work, not the full context or time remaining. Upgrade the engine, output
+frontend, gateway and chat client together: a silent older engine can time
+out during a long prompt.
 
 ### OpenAI proxy
 
@@ -287,11 +302,11 @@ through the C gateway before it became the default; see ROADMAP, Phase 17, for w
 assistant/tool content is still separate work. Notes on the OpenAI shapes: the `developer` role is always a system message; a
 `chat_template_kwargs` that is not an object is always refused; an error before the first event (a prompt that does not fit,
 a full queue) is a real HTTP status also for a streamed request; an error in a stream has `type: moirai_error` and no
-finish chunk after it; and `--reasoning think` (the default) writes a Qwen reply's reasoning into `content` ended by
-`</think>`, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
+finish chunk after it; and `--reasoning think` (the default) writes reasoning into `content` with `</think>` before
+the answer, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
-wins, and `enable_thinking: false` disables thinking. Managed Muse conversations start a rolling compaction
+wins, and `enable_thinking: false` disables thinking. Both managed Muse profiles start a rolling compaction
 checkpoint at 524,288 tokens, half of Muse's 1,048,576-token context; `/compact` can force the same checkpoint earlier.
 Granite 4.2 30B KIVI-8 uses the same managed flow; `/compact` can force its
 rolling checkpoint before the automatic 262,144-token boundary.
@@ -301,9 +316,9 @@ ATEM `<atem:function_calls>` messages and named `assistant to=TOOL` / `tool TOOL
 the call's allowed name, argument types, required fields, and schema properties before returning an OpenAI
 `tool_calls` response. The chat clients put the limit first in
 the `edit_file` description and require large edits to continue in later tool rounds instead of repeating an oversized
-payload. When a client-owned call cannot be read, the gateway keeps one in-process pre-prompt checkpoint for Qwen3.8,
-rolls the session back to that boundary, and
-asks for one corrected call; Muse and other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
+payload. When a client-owned call cannot be read, the gateway rolls Qwen3.5/3.8
+and both Muse profiles back to an in-process pre-prompt checkpoint and asks for
+one corrected call. Other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
 the corrected call also fails, the gateway returns `invalid_tool_output`. Neither malformed output nor the repair-only
 instruction is committed, and a repaired live session is not advertised as an exact resumable engine link after release.
 `tests/test_proxy.py` runs
@@ -329,7 +344,7 @@ moirai-chat --resume 09B4 --no-workspace                             # do not re
 ```
 
 The installed C client supports model listing/selection, list/resume/last/history, streamed turns, reasoning, titles,
-explicit `/compact` checkpoints,
+copy-on-write `/fork` sessions and explicit `/compact` checkpoints,
 client-owned workspace tools and terminal/gateway approvals. It currently supports `read_file`, `search`,
 `memory_status`, `edit_file` and `run_command`; event subscription and additional commands remain in the Python client. Use
 `make install-client-python` for the full reference client.
@@ -341,16 +356,25 @@ the terminal or dashboard answer first through the gateway's approval record.
 instead installs the Python reference launcher under the same command name.
 
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
-compaction, replay and wake-ups all apply. The client shows the history when it resumes, streams the reply (a Qwen3.8
-model's reasoning in gray, `--hide-reasoning` to leave it out), prints the model's tool calls and their results as they
-happen. `--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
+compaction, replay and wake-ups all apply. Both clients show reasoning in gray on a color terminal, without printing
+the control markers. This applies to Qwen3.5/3.8, Granite 4.2, DeepSeek R1 and both Muse Glimmer profiles.
+`NO_COLOR` or redirecting output disables the color, not the text.
+
+`--hide-reasoning` hides reasoning in live replies, `/history`, `/resume`, `--resume` and `--last`, including
+the C client's `/web` view. The Python client can also change the display with `/reasoning show|hide`.
+Saved assistant messages are split at their reasoning markers; an unmarked message stays visible. This is a
+display preference, not redaction: the gateway keeps the original transcript for replay. To turn off generation
+of reasoning on a model with `reasoning_control`, use `--no-think` instead.
+
+The client prints tool calls and their results as they happen.
+`--tool-rounds N` (or `--max-tool-rounds N`) overrides the client-side limit for one model request; the default
 is 256. Reasoning frames are printed and flushed as the model emits them, even while a client-owned call is still being
 validated. Before an approved `run_command` executes, the client prints and flushes `[run_command] start`; stdout and
 stderr are then written live to the terminal; and immediately after it exits (or times out) the client prints and
 flushes `[run_command] end`, with only the final status line repeated after live output. A command that is refused or
 fails before it runs shows its error with no boundaries. The C client's `/help` lists `/list`, `/new`, `/resume`,
-`/compact`, `/history`, `/model`, `/title`, `/tools`, `/web`
-and `/quit`. `/web [PORT]` (default 28888) starts a read-only web UI on
+`/compact`, `/history`, `/model`, `/title`, `/tools`, `/web`,
+`/fork` and `/quit`. `/web [PORT]` (default 28888) starts a read-only web UI on
 `127.0.0.1` only, printing its URL and a single-use OTP that expires after
 10 minutes; `/web off` stops it. The page mirrors the terminal's shared
 conversation (history, state, and a live transcript over server-sent events),
@@ -477,6 +501,20 @@ rejected by the engine, and a replay ending
 with `ETB` is conservatively treated as incomplete. XML import/export is not
 implemented.
 
+`/fork` is different from replay-based model switching. If the conversation is
+open, it first shuts the active engine down at a clean turn boundary. A clean
+conversation that was already released, including one selected with
+`--last` or `/resume`, is cloned directly from its durable record. When the stopped session has a
+validated persistent KV/recurrent checkpoint and the same APFS volume supports
+`clonefile()`, the gateway clones `history.tokens`, `context.meta` and the
+engine checkpoint, gives them a new session ID, and switches the chat client to
+the child. Qwen 3.5/3.8, Muse, RWKV-7 and Granite 4.2 512K completed-turn
+checkpoints are eligible. The parent's live files are not changed; sockets,
+locks and PID links are recreated for the child. If no exact checkpoint exists
+or cloning is unsupported, the fork keeps the canonical replayable transcript
+and starts a new engine on the next message. The command explicitly reports
+`copy-on-write state` or `replay fallback`.
+
 A conversation can transfer to the other interface after a clean shutdown.
 Resume is rejected if ownership metadata is missing, the conversation is locked,
 or the selected engine session is unclean. An owner crash releases the
@@ -521,9 +559,14 @@ continues from its existing K/V or recurrent state. The checkpoint and all
 persistent image patches are cloned; volatile sockets, locks, PID links, and
 backend ownership fields are never copied. Pending, unsupported, incomplete,
 or unavailable state falls back to the previous replay-only fork without
-changing the source. Resume the returned conversation ID normally. The result
-reports `mode: state` or `mode: replay` and gives the fallback reason when only
-replay is possible.
+changing the source. A valid published `history.sqlite3` and
+`history-vectors.sqlite3` are also cloned with APFS `clonefile()` and re-keyed
+to the child conversation ID through SQLite. The canonical digest and index
+schema are checked first; a missing, stale, incompatible, journaled, or
+unclonable index is omitted for rebuild rather than affecting the engine fork.
+The result reports the cloned index names and any per-index fallback.
+Resume the returned conversation ID normally. The result reports `mode: state`
+or `mode: replay` and gives the fallback reason when only replay is possible.
 
 `gc list` is a snapshot of engine IDs not referenced by conversations in the
 configured ownership root. Pass `--other-ownership-root PATH` **before** `gc`
@@ -613,7 +656,9 @@ change; searches reject a missing, stale or incompatible index. A rebuild
 replaces the index only after a complete snapshot is written. If a conversation
 changes during indexing or search, retry after rebuilding. Interrupted rebuilds
 may leave private `.history-*.sqlite3` temporary files. Removing a conversation
-directory also removes its index, but is not secure erasure.
+directory also removes its index, but is not secure erasure. `/fork` preserves
+a valid, journal-free index by cloning it and changing only its metadata
+`conversation_id`; otherwise the child omits it for a normal rebuild.
 
 #### Semantic search
 
@@ -668,6 +713,9 @@ vector index after the conversation, model, provider, or relevant runtime change
 Failed or interrupted rebuilds do not replace the previous index; interruption
 may leave private `.history-vectors-*.sqlite3` temporary files. Treat the model
 directory as trusted, since loading a model uses the installed ML libraries.
+Forks preserve a valid vector index with the same clone-and-rekey path. The
+embedding-model identity is retained, while the child conversation ID replaces
+the source ID.
 
 Both gateways serve these operations of the native protocol (NATIVE_PROTOCOL.md, section 8; the proxy does not pass them on):
 
@@ -812,8 +860,8 @@ request ends (a streamed request gets it as one chunk). Everything is the same i
 `tests/test_chat_template_oracle.py`).
 
 **Client-owned tools** (`tools` in the request, as an IDE sends them) work the same way, except that Moirai does not
-run the calls: the reply holds the words before them as `content` (with the reasoning's `<think>` markers, as any
-reply has) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
+run the calls: the proxy returns the words before them as `content` (reasoning follows the proxy's `--reasoning`
+setting) and the calls as `tool_calls`, with `finish_reason` `tool_calls`; a streamed reply gives each call an `index`.
 Client-owned replies may contain at most eight calls in one reply, independently of the four-call MCP limit.
 The client runs them and sends the conversation back, with each result as a `tool` message. A request without
 `moirai_session_id` is stateless: the model's own template renders the whole history, its tools, the earlier calls and
@@ -1005,7 +1053,7 @@ While a reasoning model is generating, both gateways publish `reasoning` events.
 immediately and later chunks are flushed every 100 ms or at the 2,000-byte bound, so a connected dashboard follows the
 turn without waiting for its final answer. `reasoning`, arguments and results are cut at 2,000 bytes (never inside a
 UTF-8 character), with `truncated` set for tool data. The event stream is ephemeral and native-only: the proxy does not
-expose it, and reasoning is never added to the canonical conversation record. `tests/test_tool_events.py` compares
+expose it, and these dashboard events are not appended to the original assistant message. `tests/test_tool_events.py` compares
 server/client tool events and verifies that reasoning arrives before a held reply completes.
 
 ### Read-only conversation history MCP server
@@ -1192,6 +1240,11 @@ gateway requires `aot_vocabulary`, the model's `qwen_vocab_aot.bin` (the tokeniz
 frontend uses), and ignores `tokenizer`. Give both to share one configuration. For a prompt with
 no text that looks like a special token the two counts agree exactly.
 
+When `summary_max_chars` is omitted and `context_tokens` is known, the effective
+limit is `max(12000, context_tokens / 4)`, capped at 400,000 characters. It
+counts one character as one token for a conservative budget; the prompt
+still asks for a concise summary, so this is an acceptance ceiling, not a target.
+
 Long read-only history searches can optionally suspend the model under macOS
 memory pressure:
 
@@ -1284,8 +1337,8 @@ session summarizes itself, `runs`
 for temporary sessions), `part` and `parts` (the run being summarized, of how many), `tokens` (the pieces of the summary
 written so far, in `summarizing`, reported about once a second) and `seconds` since the compaction began. `moirai-chat`
 prints a line for each step and the dashboard's terminal view lists the compactions that go on beside the tool calls.
-A request that is not streamed has only the events. There is no percentage: the length of a summary is not known
-beforehand, and the prefill of the new session reports no progress yet (`TODO.md`, item 7).
+A request that is not streamed has only the events. There is no percentage for writing a summary because its length
+is unknown. Reading the replacement prompt reports prefill or replay progress separately.
 
 After every completed managed turn, both gateways publish `context_usage` with the
 active engine's real `used_tokens`, `context_tokens` and `percent`, and the
@@ -1297,12 +1350,19 @@ clean engine session and reports the error; it does not silently discard the
 pending turn or delete canonical messages. A summary the engine's generation cap cut off (the
 reply ends with ETB instead of ETX) is kept up to its last complete sentence, since the cap is
 small (512 tokens by default) and the summary prompt asks for at most 250 words; a cut summary
-with no complete sentence fails the compaction. Compaction currently supports the
-catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h`, `devstral` and `qwen3_5` (Qwen3.8) templates.
-A thinking model's summary is requested with its thinking off, so the summary is the reply and not its reasoning.
+with no complete sentence fails the compaction. Explicit `self`/`<think>`
+reasoning is excluded from the summary text. The error now distinguishes an
+empty final answer from one that exceeds the configured character limit.
+Compaction currently supports the
+catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h`, `devstral`,
+`qwen3_5` and `muse` templates.
+A thinking model's fresh summary session is requested with thinking off and
+low reasoning effort. A reused live session may still reason before producing
+the final summary; only that final answer is saved.
 `reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
-and take the values shown above when left out. The tokenizer and configured
-limits are preflighted at startup.
+and take the values shown above when left out, except that a known `context_tokens`
+raises the omitted summary limit to one quarter of context when that is larger,
+up to 400,000 characters. The tokenizer and configured limits are preflighted at startup.
 
 The remaining options suit a model with a long context:
 
@@ -1316,7 +1376,7 @@ The remaining options suit a model with a long context:
   12,000 characters stalls the chat for minutes where four requests of 36,000 do not. It is capped to what fits the
   engine's context with the summary before it, counting a token for each character, and never below `summary_max_chars`.
   A single message longer than the request is still refused (HTTP 409).
-- **`summary_in_session: true`** (Qwen3.5/3.8 and Granite 4.2) asks the live session, which already holds the conversation in its KV
+- **`summary_in_session: true`** asks the live session, which already holds the conversation in its KV
   cache, to summarize it, so a compaction costs the summary's reply (a few hundred tokens, about 20 s on Qwen3.8-27B)
   and the small prefill of the new session, where the runs above have to read the whole prefix again. The request is
   one more user turn, with thinking off, that asks for a summary of the whole conversation so far, the earlier summary
@@ -1327,7 +1387,11 @@ The remaining options suit a model with a long context:
   engine can still fit the result and leaves at least a quarter of the remaining context for a later live summary; the
   incoming result prompt is counted when it arrives. If that check does not leave room for the summary request and its
   bounded output, compaction happens before the result is sent. The summary covers more than the older messages (the
-  recent ones too, which are also kept as they were).
+  recent ones too, which are also kept as they were). A reused Muse session may
+  choose `assistant to=self` before answering. Its reasoning is allowed at the
+  50% checkpoint threshold, but it is excluded from the bounded summary that
+  replaces the context. If live summarization fails, the normal low-effort
+  temporary-session runs remain the fallback.
 - **`managed_only: true`** compacts managed conversations and leaves every other request alone, where compaction is
   otherwise an error for a request that is not a managed conversation.
 - **`post_turn_fraction`** is a number greater than zero and at most one. After a
@@ -1351,16 +1415,28 @@ configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_voc
 `{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
 "post_turn_fraction": 0.5, "retrieval": {"mode": "lexical", "limit": 2, "per_turn": true},
 "tokenizer": ..., "aot_vocabulary": ...}`.
-Both Granite 4.2 30B Extended profiles and Qwen3.8-27B YaRN 512K use the same settings with
+Both Granite 4.2 30B Extended profiles and both Qwen3.8-27B YaRN 512K profiles use the same settings with
 an explicit `context_tokens: 524288` and `reserve_tokens: 262144`.
 At 262,144 tokens Moirai requests a summary from the live managed session
 at the next safe boundary and persists it for resume. Qwen's hybrid engine
-can retain the full 32 GiB 512K K/V mapping. `granite-4.2-30b-512k-q4_k_m`
+can retain the full 32 GiB 512K FP16 K/V mapping. Its experimental
+`qwen3.8-27b-512k-kivi8-g128-q4_k_m` profile keeps the same active limit
+with 16.5078125 GiB of K/V, sharing Qwen3.8 weights and multimodal assets
+but requiring its own binaries and Metal library. It is discovered after
+the ordinary 512K profile; switching cache formats requires replay.
+`granite-4.2-30b-512k-q4_k_m`
 caps its active FP16 K/V at 278,528 tokens; `granite-4.2-30b-512k-kivi8-g128-q4_k_m`
 supports 524,288 active tokens with the same 50% compaction threshold.
 The Granite profiles have separate backends and session IDs but share the same 30B weights,
 vocabulary, tokenizer and chat format. Granite's opt-in prefill checkpoint
 is a standalone backend operation, not a change to gateway idle suspension.
+
+`muse-glimmer-1.5-30b-q4_k` (ordinary FP16 K/V) is discovered before
+`muse-glimmer-1.5-30b-kivi8-g128-q4_k` (experimental global KIVI-8).
+Both use the ordinary Muse tokenizer, vocabulary, weights and vision tower,
+but each requires its own binaries and Metal library. Their 1M context,
+512K managed compaction threshold, client tools and `/fork` behavior match.
+Switching profiles cannot reuse the other profile's engine checkpoint.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

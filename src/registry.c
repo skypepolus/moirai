@@ -61,12 +61,21 @@ static const ModelSpec MODELS[] = {
      "qwen3.8-27b-512k", "qwen3_5_backend", "qwen3_5_weights_aot.bin",
      "qwen3_5_kernels.metallib", Q4_K_M, 0, 0, "qwen3.8-27b",
      "qwen3.8-27b", 524288},
+    {"qwen3.8-27b-512k-kivi8-g128", "qwen3.8-27b-512k-kivi8-g128", "qwen3_5_session_create",
+     "qwen3_5_input_frontend", "qwen3_5_output_frontend", "qwen3_5_shutdown",
+     "qwen3.8-27b-512k-kivi8-g128", "qwen3_5_backend", "qwen3_5_weights_aot.bin",
+     "qwen3_5_kernels.metallib", Q4_K_M, 0, 0, "qwen3.8-27b",
+     "qwen3.8-27b", 524288},
     FAMILY("qwen3.5-27b", "qwen3.5-27b", "qwen3_5", "qwen3.5-27b", "qwen3_5_backend",
            "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib", ALL, 0),
     {"muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse_session_create",
      "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
      "muse-glimmer-1.5-30b", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
      "muse_glimmer_kernels.metallib", Q4_K, 0, 0, NULL, NULL, 1048576},
+    {"muse-glimmer-1.5-30b-kivi8-g128", "muse-glimmer-1.5-30b-kivi8-g128", "muse_session_create",
+     "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
+     "muse-glimmer-1.5-30b-kivi8-g128", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
+     "muse_glimmer_kernels.metallib", Q4_K, 0, 0, "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", 1048576},
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
@@ -108,6 +117,9 @@ static const ModelSpec MODELS[] = {
     FAMILY("falcon3-10b-instruct-1.58bit", "falcon3-10b-instruct-1.58bit", "falcon3",
            "falcon3-10b-instruct-1.58bit", "falcon3_backend", "bitnet_weights_aot.bin",
            "falcon3_kernels.metallib", FP16, 1),
+    FAMILY("gemma-4-31b", "gemma-4-31b", "gemma4", "gemma-4-31b",
+           "gemma4_backend", "gemma_weights_aot.bin", "gemma4_kernels.metallib",
+           Q8_0 | Q4_K_M, 0),
     {"rwkv7-1.5b-20260805", "rwkv7", "rwkv7_session_create", "rwkv7_input", "rwkv7_output",
      "rwkv7_shutdown", "rwkv7", "rwkv7_backend", "weights/rwkv7-1.5b-20260805-fp16.aot",
      "rwkv7_state.metallib", FP16, 1, 1, NULL, NULL, 0},
@@ -210,7 +222,8 @@ static size_t vocabulary_path(char* out, size_t size, const char* prefix, const 
     char bin[1024];
     snprintf(bin, sizeof bin, "%s/bin", prefix);
     if (!strncmp(s->template_id, "muse-", 5))
-        return join(out, size, bin, s->backend_dir, "muse_vocab_aot.bin", NULL);
+        return join(out, size, bin, s->weights_dir ? s->weights_dir : s->backend_dir,
+                    "muse_vocab_aot.bin", NULL);
     if (!s->weights_dir) return 0;
     return join(out, size, bin, s->weights_dir, "qwen_vocab_aot.bin", NULL);
 }
@@ -253,7 +266,7 @@ static int collect(const char* prefix, Entry** out) {
             if (!strncmp(s->template_id, "muse-", 5)) {
                 char bin[1024];
                 snprintf(bin, sizeof bin, "%s/bin", prefix);
-                join(path, sizeof path, bin, s->backend_dir,
+                join(path, sizeof path, bin, s->weights_dir ? s->weights_dir : s->backend_dir,
                      "muse_glimmer_vision_aot.bin", NULL);
                 if (!regular(path)) note_missing(e, path);
             }
@@ -271,10 +284,10 @@ static const char* features(const ModelSpec* spec) {
     const char* template_id = spec->template_id;
     if (!strcmp(template_id, "granite-4.0-h-small") || !strncmp(template_id, "qwen3.", 6))
         return "client_tools,mcp_orchestration,history_memory";
-    if (spec->compaction_context)
-        return "client_tools,mcp_orchestration,history_memory,compaction";
     if (!strncmp(template_id, "muse-", 5))
         return "client_tools,mcp_orchestration,compaction";
+    if (spec->compaction_context)
+        return "client_tools,mcp_orchestration,history_memory,compaction";
     return "chat";
 }
 
@@ -427,8 +440,8 @@ int registry_discover(const char* prefix) {
     Buf json = {0};
     json_put_string(&json, default_model, default_model_n);
     printf("%s,\n  \"session_root\": \"%.*s/session\",\n  \"ready_timeout\": 900,\n"
-           "  \"reply_timeout\": 1800,\n%s",
-           json.p, (int)length, prefix, out.p);
+           "  \"reply_timeout\": %d,\n%s",
+           json.p, (int)length, prefix, REPLY_IDLE_SECONDS, out.p);
     buf_free(&json);
     buf_free(&out);
     return 0;

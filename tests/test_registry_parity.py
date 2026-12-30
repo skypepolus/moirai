@@ -197,7 +197,9 @@ class RegistryParityTests(unittest.TestCase):
         self.assertEqual(compaction["post_turn_fraction"], 0.5)
 
     def test_extended_qwen_compaction_matches_in_both_registries(self):
-        populate(self.prefix, {"qwen3.8-27b-512k-q4_k_m"})
+        original = "qwen3.8-27b-512k-q4_k_m"
+        packed = "qwen3.8-27b-512k-kivi8-g128-q4_k_m"
+        populate(self.prefix, {original, packed})
         tokenizer = os.path.join(
             self.prefix, "models", "qwen3.8-27b", "tokenizer.json")
         os.makedirs(os.path.dirname(tokenizer), exist_ok=True)
@@ -205,14 +207,25 @@ class RegistryParityTests(unittest.TestCase):
         py, c = python_output("--discover", "--prefix", self.prefix), \
             c_output("--discover", "--prefix", self.prefix)
         self.assertEqual(json.loads(c[1]), json.loads(py[1]))
-        model = json.loads(py[1])["models"]["qwen3.8-27b-512k-q4_k_m"]
+        config = json.loads(py[1])
+        model = config["models"][original]
+        compressed = config["models"][packed]
+        self.assertEqual(config["default_model"], original)
+        self.assertEqual(compressed["compaction"], model["compaction"])
+        self.assertEqual(compressed["chat_template"], "qwen3.8-27b-512k-kivi8-g128")
+        self.assertIn("/qwen3.8-27b-512k-kivi8-g128/q4_k_m/", compressed["backend"])
         self.assertEqual(model["chat_template"], "qwen3.8-27b-512k")
         self.assertEqual(model["compaction"]["context_tokens"], 524288)
         self.assertEqual(model["compaction"]["reserve_tokens"], 262144)
         self.assertEqual(model["compaction"]["post_turn_fraction"], 0.5)
+        os.remove(compressed["backend"])
+        for run in (python_output, c_output):
+            self.assertEqual(list(json.loads(run("--discover", "--prefix", self.prefix)[1])["models"]), [original])
 
     def test_muse_compaction_matches_at_half_of_its_1m_context(self):
-        populate(self.prefix, {"muse-glimmer-1.5-30b-q4_k"})
+        ordinary = "muse-glimmer-1.5-30b-q4_k"
+        packed = "muse-glimmer-1.5-30b-kivi8-g128-q4_k"
+        populate(self.prefix, {ordinary, packed})
         tokenizer = os.path.join(
             self.prefix, "models", "muse-glimmer-1.5-30b", "tokenizer.json")
         os.makedirs(os.path.dirname(tokenizer), exist_ok=True)
@@ -220,11 +233,22 @@ class RegistryParityTests(unittest.TestCase):
         py, c = python_output("--discover", "--prefix", self.prefix), \
             c_output("--discover", "--prefix", self.prefix)
         self.assertEqual(json.loads(c[1]), json.loads(py[1]))
-        compaction = json.loads(py[1])["models"][
-            "muse-glimmer-1.5-30b-q4_k"]["compaction"]
+        config = json.loads(py[1])
+        self.assertEqual(config["default_model"], ordinary)
+        models = config["models"]
+        compaction = models[ordinary]["compaction"]
+        self.assertEqual(models[packed]["compaction"], compaction)
+        self.assertIn("/muse-glimmer-1.5-30b-kivi8-g128/q4_k/", models[packed]["backend"])
+        self.assertIn("/muse-glimmer-1.5-30b-kivi8-g128/q4_k/", models[packed]["input_frontend"])
         self.assertEqual(compaction["context_tokens"], 1048576)
         self.assertEqual(compaction["reserve_tokens"], 524288)
         self.assertEqual(compaction["post_turn_fraction"], 0.5)
+        self.assertTrue(compaction["summary_in_session"])
+
+        os.remove(models[packed]["backend"])
+        for run in (python_output, c_output):
+            self.assertEqual(list(json.loads(run("--discover", "--prefix", self.prefix)[1])["models"]),
+                             [ordinary])
 
     def test_a_qwen_precision_without_tools_in_either_place_is_missing_them(self):
         populate(self.prefix, {"qwen3.8-27b-q4_k_m"})

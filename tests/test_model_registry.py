@@ -234,16 +234,20 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(config["compaction"]["context_tokens"], 1048576)
         self.assertEqual(config["compaction"]["reserve_tokens"], 524288)
         self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
+        self.assertTrue(config["compaction"]["summary_in_session"])
 
     def test_muse_requires_its_vision_aot(self):
         spec = spec_for("muse-glimmer-1.5-30b")
         install(self.prefix, spec, "q4_k")
+        packed = "muse-glimmer-1.5-30b-kivi8-g128"
+        install(self.prefix, spec_for(packed), "q4_k", weights=False)
+        self.assertIn(packed + "-q4_k", model_registry.discover(self.prefix))
         vision = (Path(self.prefix) / "bin" / "muse-glimmer-1.5-30b" /
                   "muse_glimmer_vision_aot.bin")
         vision.unlink()
-        self.assertNotIn(
-            "muse-glimmer-1.5-30b-q4_k",
-            model_registry.discover(self.prefix))
+        models = model_registry.discover(self.prefix)
+        self.assertNotIn("muse-glimmer-1.5-30b-q4_k", models)
+        self.assertNotIn(packed + "-q4_k", models)
 
     def test_extended_qwen_reuses_the_27b_assets_and_compacts_at_half_context(self):
         install(self.prefix, spec_for("qwen3.8-27b-512k"), "q4_k_m")
@@ -316,7 +320,7 @@ class CommandLineTests(unittest.TestCase):
             config = json.loads(out)
             self.assertEqual(config["default_model"], "granite-4.0-h-small-q4_k_m")
             self.assertEqual(config["session_root"], prefix + "/session")
-            self.assertEqual(config["reply_timeout"], 1800)
+            self.assertEqual(config["reply_timeout"], 10)
             moirai_config.validate(config)
 
     def test_discover_fails_when_nothing_is_installed(self):
@@ -382,8 +386,9 @@ class CapabilityTests(unittest.TestCase):
             "granite-4.0-h-small", "granite-4.2-30b", "granite-4.2-30b-512k",
             "granite-4.2-30b-512k-kivi8-g128",
             "granite-4.2-8b", "granite-4.2-8b-transmla",
-            "muse-glimmer-1.5-30b", "qwen3.5-27b",
+            "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-kivi8-g128", "qwen3.5-27b",
             "qwen3.8-27b", "qwen3.8-27b-512k",
+            "qwen3.8-27b-512k-kivi8-g128",
             "rwkv7-1.5b-20260805"])
 
 

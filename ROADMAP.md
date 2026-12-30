@@ -287,9 +287,8 @@ remains future work.
   conversation as `compaction.json`; the unseeded link remains safe across
   gateway restart. Each step is reported as a
   `compaction_progress` event and a streamed native `progress` frame
-  (`moirai-chat` and the dashboard show them); the
-  prefill of the new session
-  reports no progress yet (root `TODO.md`, item 7).
+  (`moirai-chat` and the dashboard show them). The new session also
+  reports its prefill work to the chat client.
 - Moving a conversation to another model: the Python gateway checks the target's
   context and uses the rolling summary only when the whole conversation does not
   fit; Mamba-Codestral and RWKV-7 never compact a live session and take a
@@ -1253,7 +1252,7 @@ status is summarized here.
   turns. `tests/native/*.json` holds the shared wire baseline, not every timing
   and diagnostic field.
 - **Not yet verified live:** idle suspend under real memory pressure, and on
-  Granite-H or RWKV-7; the Qwen prefill after a restart reports no progress.
+  Granite-H or RWKV-7.
 
 ## Dependencies and non-goals
 

@@ -68,6 +68,12 @@ MODELS = (
           weights_dir="qwen3.8-27b", asset_model="qwen3.8-27b",
           vocabulary="qwen_vocab_aot.bin",
           compaction={"context_tokens": 524288, "reserve_tokens": 262144}),
+    _spec("qwen3.8-27b-512k-kivi8-g128", "qwen3.8-27b-512k-kivi8-g128", "qwen3_5",
+          "qwen3.8-27b-512k-kivi8-g128", "qwen3_5_backend",
+          "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib", ("q4_k_m",),
+          weights_dir="qwen3.8-27b", asset_model="qwen3.8-27b",
+          vocabulary="qwen_vocab_aot.bin",
+          compaction={"context_tokens": 524288, "reserve_tokens": 262144}),
     _spec("qwen3.5-27b", "qwen3.5-27b", "qwen3_5", "qwen3.5-27b", "qwen3_5_backend",
           "qwen3_5_weights_aot.bin", "qwen3_5_kernels.metallib"),
     _spec("muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", "muse",
@@ -75,6 +81,12 @@ MODELS = (
           "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
           ("q4_k",), vocabulary="muse_vocab_aot.bin",
           vision="muse_glimmer_vision_aot.bin", precision_tools=True,
+          compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
+    _spec("muse-glimmer-1.5-30b-kivi8-g128", "muse-glimmer-1.5-30b-kivi8-g128", "muse",
+          "muse-glimmer-1.5-30b-kivi8-g128", "muse_glimmer_backend",
+          "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
+          ("q4_k",), weights_dir="muse-glimmer-1.5-30b", asset_model="muse-glimmer-1.5-30b",
+          vocabulary="muse_vocab_aot.bin", vision="muse_glimmer_vision_aot.bin", precision_tools=True,
           compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
@@ -122,6 +134,9 @@ MODELS = (
           "falcon3", "falcon3-10b-instruct-1.58bit", "falcon3_backend",
           "bitnet_weights_aot.bin", "falcon3_kernels.metallib", ("fp16",),
           single_precision=True),
+    _spec("gemma-4-31b", "gemma-4-31b", "gemma4", "gemma-4-31b",
+          "gemma4_backend", "gemma_weights_aot.bin", "gemma4_kernels.metallib",
+          ("q8_0", "q4_k_m"), vocabulary="gemma_vocab_aot.bin"),
     # RWKV reads its weights and tokenizer from outside the bin directory and
     # picks FP16 or Q8_0 from the weights file, so one entry covers both.
     {
@@ -184,11 +199,10 @@ def _paths(spec, precision, prefix):
     kernels = os.path.join(os.path.dirname(backend), spec["kernels"])
     files = dict(tools, backend=backend)
     data = [weights, kernels]
-    if "vocabulary" in spec:
-        data.append(os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]),
-                                 spec["vocabulary"]))
-    if "vision" in spec:
-        data.append(os.path.join(bin_root, spec["backend_dir"], spec["vision"]))
+    for asset in ("vocabulary", "vision"):
+        if asset in spec:
+            data.append(os.path.join(bin_root, spec.get("weights_dir", spec["backend_dir"]),
+                                     spec[asset]))
     return files, data
 
 

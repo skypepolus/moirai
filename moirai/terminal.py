@@ -8,7 +8,8 @@ import signal
 import sys
 from pathlib import Path
 
-from .coordinator import Coordinator, EngineError
+from .chat import replay_line
+from .coordinator import Coordinator, EngineError, REPLY_IDLE_SECONDS
 from .ownership import OwnershipError
 
 MAX_FILE_BYTES = 256 * 1024
@@ -92,6 +93,9 @@ def _print_reply(events):
             print(_display(event[1]), end="", flush=True)
         elif event[0] == "control" and event[1] in ("think", "/think"):
             print("<%s>" % event[1], end="", flush=True)
+        elif event[0] == "progress":
+            print("\r[%s]" % replay_line(event[1]), end="\n" if event[1]["current"] == event[1]["total"]
+                  or not sys.stdout.isatty() else "", flush=True)
         elif event[0] == "warning":
             print("\n[Memory warning: %s]" % _display(event[1]), flush=True)
         elif event[0] == "end":
@@ -186,7 +190,7 @@ def main(argv=None):
         with open(args.config) as f:
             config = json.load(f)
         coordinator = Coordinator(config["models"], config.get("session_root"),
-                                  config.get("ready_timeout", 900), config.get("reply_timeout", 1800),
+                                  config.get("ready_timeout", 900), config.get("reply_timeout", REPLY_IDLE_SECONDS),
                                   config.get("ownership_root"),
                                   config.get("mcp_servers", {}))
         model = args.model or config.get("default_model") or next(iter(coordinator.models))

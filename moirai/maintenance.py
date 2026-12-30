@@ -13,13 +13,14 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 
-from . import paths
+from . import history, history_vectors, paths
 from .conversation import Conversation
 from .coordinator import _expand
 from .ownership import OwnershipError, SessionOwnership, _identity, _private_directory, maintenance_lock
@@ -214,8 +215,15 @@ def inspect(ownership_root, conversation_id, show_pending=False):
 def _validate_forkable(data):
     if not data["complete"] or not data["replayable"]:
         raise OwnershipError("conversation does not have a complete replayable transcript")
-    if any(message.get("controls") for message in data["messages"]):
-        raise OwnershipError("conversation contains model-specific control tokens")
+
+
+def _validate_replay_fork(data):
+    if any(message.get("controls") or message.get("tool_events")
+           or any(segment.get("type") == "control"
+                  for segment in message.get("segments", []))
+           for message in data["messages"]):
+        raise OwnershipError(
+            "conversation contains model-specific control tokens or tool events")
 
 
 def _locked_source_engines(stack, root, conversation_id, data):
@@ -521,6 +529,96 @@ def _clone_file(source, target_directory, name):
         os.close(source_fd)
 
 
+def _remove_sqlite_file(path):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            os.unlink(path + suffix)
+        except FileNotFoundError:
+            pass
+
+
+def _rekey_history_index(path, name, source_id, target_id, digest, message_count):
+    for suffix in ("-journal", "-wal", "-shm"):
+        if os.path.lexists(path + suffix):
+            raise OwnershipError("the cloned index has an active SQLite sidecar")
+    connection = sqlite3.connect(path)
+    try:
+        journal = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if journal is None or journal[0].lower() != "delete":
+            raise OwnershipError("could not put the cloned index in delete-journal mode")
+        if name == history.INDEX_NAME:
+            rows = connection.execute(
+                "SELECT version, conversation_id, digest FROM metadata").fetchall()
+            expected_tables = ("messages",)
+            if len(rows) != 1 or rows[0] != (
+                    history.INDEX_VERSION, source_id, digest):
+                raise OwnershipError("the full-text index is stale or incompatible")
+        elif name == history_vectors.INDEX_NAME:
+            rows = connection.execute(
+                "SELECT version, conversation_id, digest, model FROM metadata").fetchall()
+            expected_tables = ("chunks", "progress")
+            if (len(rows) != 1 or rows[0][:3] != (
+                    history_vectors.INDEX_VERSION, source_id, digest)
+                    or not isinstance(rows[0][3], str) or not rows[0][3]):
+                raise OwnershipError("the vector index is stale or incompatible")
+            progress = connection.execute(
+                "SELECT message_count FROM progress").fetchall()
+            if len(progress) != 1 or progress[0][0] != message_count:
+                raise OwnershipError("the vector index has invalid progress")
+        else:
+            raise OwnershipError("unknown history index")
+        for table in expected_tables:
+            found = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+            if found is None:
+                raise OwnershipError("the index is missing its %s table" % table)
+        with connection:
+            cursor = connection.execute(
+                "UPDATE metadata SET conversation_id = ? WHERE conversation_id = ?",
+                (target_id, source_id))
+            if cursor.rowcount != 1:
+                raise OwnershipError("the index metadata did not have one source conversation")
+    finally:
+        connection.close()
+    for suffix in ("-journal", "-wal", "-shm"):
+        if os.path.lexists(path + suffix):
+            raise OwnershipError("the cloned index retained an SQLite %s sidecar" % suffix[1:])
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise OwnershipError("the cloned index is not a private regular file")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _clone_history_indexes(source, target_directory, target_id):
+    cloned, fallback = [], []
+    digest = source._digest()
+    for name in (history.INDEX_NAME, history_vectors.INDEX_NAME):
+        original = os.path.join(source.directory, name)
+        if not os.path.lexists(original):
+            continue
+        target = os.path.join(target_directory, name)
+        try:
+            for suffix in ("-journal", "-wal", "-shm"):
+                if os.path.lexists(original + suffix):
+                    raise OwnershipError("the source index has an active SQLite sidecar")
+            _clone_file(original, target_directory, name)
+            _rekey_history_index(
+                target, name, source.id, target_id, digest,
+                len(source.data["messages"]))
+            cloned.append(name)
+        except (OSError, OwnershipError, sqlite3.Error, _StateUnavailable) as exc:
+            _remove_sqlite_file(target)
+            fallback.append("%s: %s" % (name, exc))
+    if cloned:
+        _sync_directory(target_directory)
+    return cloned, "; ".join(fallback)
+
+
 def _sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -549,10 +647,10 @@ def _rewrite_session_id(path, session_id):
         os.close(descriptor)
 
 
-def _clone_engine_session(plan, session_id):
+def _clone_engine_session(plan, session_id, destination=None):
     source = plan["source"]
     engine_root = source["identity"]["engine_root"]
-    destination = os.path.join(engine_root, session_id)
+    destination = destination or os.path.join(engine_root, session_id)
     try:
         os.mkdir(destination, 0o700)
     except FileExistsError:
@@ -573,7 +671,7 @@ def _clone_engine_session(plan, session_id):
         finally:
             os.close(descriptor)
         _sync_directory(destination)
-        _sync_directory(engine_root)
+        _sync_directory(os.path.dirname(destination))
         return destination
     except BaseException:
         shutil.rmtree(destination)
@@ -583,62 +681,89 @@ def _clone_engine_session(plan, session_id):
 def _reserve_fork_id(root, engine_root=None):
     for _ in range(100):
         new_id = secrets.token_hex(8).upper()
-        directory = os.path.join(root, new_id)
-        try:
-            os.mkdir(directory, 0o700)
-        except FileExistsError:
+        if os.path.lexists(os.path.join(root, new_id)):
             continue
-        _sync_directory(root)
         if engine_root is not None:
             if os.path.realpath(engine_root) == os.path.realpath(root):
-                shutil.rmtree(directory)
                 raise _StateUnavailable("engine and ownership roots are the same")
-            destination = os.path.join(engine_root, new_id)
-            if os.path.lexists(destination):
-                shutil.rmtree(directory)
+            if os.path.lexists(os.path.join(engine_root, new_id)):
                 continue
-        return new_id, directory
+        owner_stage = tempfile.mkdtemp(prefix=".fork-", dir=root)
+        os.chmod(owner_stage, 0o700)
+        directory = os.path.join(owner_stage, new_id)
+        os.mkdir(directory, 0o700)
+        engine_stage = None
+        engine_directory = None
+        if engine_root is not None:
+            try:
+                engine_stage = tempfile.mkdtemp(
+                    prefix=".fork-", dir=engine_root)
+                os.chmod(engine_stage, 0o700)
+                engine_directory = os.path.join(engine_stage, new_id)
+            except BaseException:
+                shutil.rmtree(owner_stage)
+                raise
+        _sync_directory(owner_stage)
+        return (new_id, owner_stage, directory,
+                engine_stage, engine_directory)
     raise OwnershipError("could not allocate a new conversation ID")
 
 
-def fork(ownership_root, conversation_id, models=None):
+def fork(ownership_root, conversation_id, models=None, require_quiescent=True):
     root = _root(ownership_root)
     conversation_id = _id(conversation_id)
     source = Conversation(root, conversation_id, allow_unclean=True)
     try:
         _validate_forkable(source.data)
         with contextlib.ExitStack() as stack:
-            locked = _locked_source_engines(stack, root, conversation_id, source.data)
             state_plan = None
             state_reason = None
-            try:
-                state_plan = _state_fork_plan(source, locked, models or {})
-            except _StateUnavailable as exc:
-                state_reason = str(exc)
+            if require_quiescent:
+                locked = _locked_source_engines(
+                    stack, root, conversation_id, source.data)
+                try:
+                    state_plan = _state_fork_plan(source, locked, models or {})
+                except _StateUnavailable as exc:
+                    state_reason = str(exc)
+            else:
+                try:
+                    locked = _locked_source_engines(
+                        stack, root, conversation_id, source.data)
+                    state_plan = _state_fork_plan(
+                        source, locked, models or {})
+                except (OSError, OwnershipError, _StateUnavailable) as exc:
+                    state_reason = str(exc)
+            if state_plan is None:
+                _validate_replay_fork(source.data)
             state_root = (state_plan["source"]["identity"]["engine_root"]
                           if state_plan is not None else None)
             try:
-                new_id, directory = _reserve_fork_id(root, state_root)
+                (new_id, owner_stage, directory,
+                 engine_stage, engine_directory) = _reserve_fork_id(
+                    root, state_root)
             except _StateUnavailable as exc:
                 state_reason = str(exc)
                 state_plan = None
-                new_id, directory = _reserve_fork_id(root)
-            engine_directory = None
+                (new_id, owner_stage, directory,
+                 engine_stage, engine_directory) = _reserve_fork_id(root)
             try:
                 if state_plan is not None:
                     try:
-                        engine_directory = _clone_engine_session(state_plan, new_id)
+                        _clone_engine_session(
+                            state_plan, new_id, engine_directory)
                     except _StateUnavailable as exc:
                         state_reason = str(exc)
                         state_plan = None
-                target = Conversation(root, new_id, create=True)
+                if state_plan is None:
+                    _validate_replay_fork(source.data)
+                target = Conversation(owner_stage, new_id, create=True)
                 try:
                     target.data["messages"] = copy.deepcopy(source.data["messages"])
                     target.data["title"] = source.data["title"]
                     target.data["status"] = "clean"
                     if state_plan is not None:
                         owner = SessionOwnership(
-                            root, new_id, state_plan["model"],
+                            owner_stage, new_id, state_plan["model"],
                             state_plan["model_config"],
                             state_plan["source"]["identity"]["engine_root"],
                             new=True, conversation_id=new_id)
@@ -656,22 +781,49 @@ def fork(ownership_root, conversation_id, models=None):
                         if state_plan is not None:
                             saved = dict(saved, engine=new_id)
                         compaction.save_state(target.directory, saved)
+                    history_indexes, history_index_fallback = _clone_history_indexes(
+                        source, directory, new_id)
                 finally:
                     target.close()
+                if state_plan is not None:
+                    os.rename(
+                        engine_directory,
+                        os.path.join(state_root, new_id))
+                os.rename(
+                    directory, os.path.join(root, new_id))
+                if state_plan is not None:
+                    _sync_directory(state_root)
+                try:
+                    _sync_directory(root)
+                except OSError as exc:
+                    print(
+                        "moirai: fork %s was published, but its "
+                        "directory sync failed: %s" %
+                        (new_id, exc), file=sys.stderr)
             except BaseException:
-                if engine_directory:
-                    shutil.rmtree(engine_directory)
-                shutil.rmtree(directory)
+                if state_plan is not None:
+                    final_engine = os.path.join(state_root, new_id)
+                    if os.path.lexists(final_engine):
+                        shutil.rmtree(final_engine)
+                shutil.rmtree(owner_stage, ignore_errors=True)
+                if engine_stage is not None:
+                    shutil.rmtree(engine_stage, ignore_errors=True)
                 raise
+            shutil.rmtree(owner_stage, ignore_errors=True)
+            if engine_stage is not None:
+                shutil.rmtree(engine_stage, ignore_errors=True)
         result = {"source_id": conversation_id, "conversation_id": new_id,
                   "mode": "state" if state_plan is not None else "replay",
                   "engine_id": new_id if state_plan is not None else None,
+                  "history_indexes": history_indexes,
                 "pending_preserved_in_source": source.data["pending"],
                 "message_count": len(source.data["messages"])}
         if state_plan is not None:
             result["state_kind"] = state_plan["kind"]
         elif state_reason:
             result["state_fallback"] = state_reason
+        if history_index_fallback:
+            result["history_index_fallback"] = history_index_fallback
         return result
     finally:
         source.close()

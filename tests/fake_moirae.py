@@ -199,10 +199,15 @@ elif role == "output":
         if os.path.exists(p):
             text = open(p).read()
             os.remove(p)
-            if os.environ.get("FAKE_MOIRAE_REPLAY_PROGRESS"):
-                out.write(b"\x0e2048/8192\x1a")
-                out.flush()
-                out.write(b"\x0e8192/8192\x1a")
+            progress = os.environ.get("FAKE_MOIRAE_REPLAY_PROGRESS")
+            if progress:
+                marker = b"\x0f" if progress == "prefill" else b"\x0e"
+                for counts in (b"2048/8192", b"8192/8192"):
+                    out.write(marker + counts + b"\x1a")
+                    out.flush()
+            for delay, counts in json.loads(os.environ.get("FAKE_MOIRAE_REPLAY_STEPS", "[]")):
+                time.sleep(delay)
+                out.write(b"\x0e" + counts.encode("ascii") + b"\x1a")
                 out.flush()
             if os.environ.get("FAKE_MOIRAE_STREAM_FOREVER"):
                 out.write(b"\x02")
@@ -306,14 +311,22 @@ elif role == "output":
                 out.write(b"\x03")
                 out.flush()
                 continue
-            if os.environ.get("FAKE_MOIRAE_MUSE_CALLS"):
+            if (os.environ.get("FAKE_MOIRAE_MUSE_CALLS") and
+                    (not os.environ.get("FAKE_MOIRAE_MUSE_TRIGGER") or
+                     os.environ["FAKE_MOIRAE_MUSE_TRIGGER"] in text)):
                 if "<tool_output name=" in text and not os.environ.get("FAKE_MOIRAE_MUSE_ALWAYS"):
                     out.write(b"\x02\x1eMuse remembered answer\x1a\x03")
                     out.flush()
                     continue
-                out.write(b"\x02\x1d<think>\x1a\x1ePlanning.\x1a\x1d</think>\x1a"
-                          b"\x1eChecking.\x1a")
-                for call in json.loads(os.environ["FAKE_MOIRAE_MUSE_CALLS"]):
+                out.write(b"\x02")
+                if not os.environ.get("FAKE_MOIRAE_MUSE_DIRECT"):
+                    out.write(b"\x1d<think>\x1a\x1ePlan\x1a\x1ening.\x1a\x1d</think>\x1a")
+                out.write(b"\x1eChecking.\x1a")
+                configured = os.environ["FAKE_MOIRAE_MUSE_CALLS"]
+                if ("[Moirai tool-format correction]" in text and
+                        os.environ.get("FAKE_MOIRAE_MUSE_REPAIR_CALLS")):
+                    configured = os.environ["FAKE_MOIRAE_MUSE_REPAIR_CALLS"]
+                for call in json.loads(configured):
                     out.write(b"\x1d<tool_call>\x1a\x1e" + call.encode() +
                               b"\x1a\x1d</tool_call>\x1a")
                 out.write(b"\x03")
@@ -350,7 +363,12 @@ elif role == "output":
                 failing = mode == "1" or (mode == "once" and not os.path.exists(marker))
                 if failing:
                     open(marker, "w").close()
-                out.write(b"\x02\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
+                reasoning = os.environ.get("FAKE_MOIRAE_SUMMARY_REASONING")
+                out.write(b"\x02")
+                if reasoning is not None:
+                    out.write(b"\x1d<think>\x1a\x1e" + reasoning.encode() +
+                              b"\x1a\x1d</think>\x1a")
+                out.write(b"\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
                           (b"\x18" if failing else b"\x17" if os.environ.get("FAKE_MOIRAE_SUMMARY_CUT") else b"\x03"))
                 out.flush()
                 continue

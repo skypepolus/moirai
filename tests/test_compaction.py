@@ -172,6 +172,10 @@ class CompactionTests(unittest.TestCase):
         old, recent = compaction.split(minimal, messages)
         self.assertEqual(recent, messages[-6:])
         self.assertEqual(compaction.option(minimal, "summary_max_chars"), 12000)
+        self.assertEqual(compaction.option(
+            dict(minimal, context_tokens=1048576), "summary_max_chars"), 262144)
+        self.assertEqual(compaction.option(
+            dict(minimal, context_tokens=2097152), "summary_max_chars"), 400000)
 
     def test_split_preserves_recent_turns_and_summary_is_bounded(self):
         messages = [("user", "u%d" % i) for i in range(10)]
@@ -265,6 +269,13 @@ class CompactionTests(unittest.TestCase):
                        [("text", "Done."), ("end", "CAN")]):
             with self.subTest(events=events), self.assertRaises(EngineError):
                 self.summarize_with(events)
+
+    def test_explicit_reasoning_is_not_part_of_a_summary(self):
+        self.assertEqual(self.summarize_with([
+            ("control", "<think>"), ("text", "private analysis " * 2000),
+            ("control", "</think>"), ("text", "Keep the project goal."),
+            ("end", "ETX"),
+        ]), "Keep the project goal.")
 
     def test_long_prefixes_are_summarized_in_runs_after_the_summary_before_them(self):
         messages = [("user", "x" * 100)] * 7  # each serializes to 107 characters
@@ -509,6 +520,10 @@ class CompactionTests(unittest.TestCase):
         self.assertIsNone(compaction.load_state(directory))
         with self.assertRaises(ValueError):
             compaction.save_state(directory, dict(state, covers=0))
+        large = dict(state, summary="\U0001f9e0" * compaction.MAX_SUMMARY_CHARS)
+        compaction.save_state(directory, large)
+        self.assertGreater(Path(directory, compaction.STATE_FILE).stat().st_size, 4 << 20)
+        self.assertEqual(compaction.load_state(directory), large)
 
     def test_turn_preparation_updates_reuse_and_preserves_recent_memory_context(self):
         coordinator = Coordinator({})
@@ -590,7 +605,7 @@ class CompactionTests(unittest.TestCase):
             with self.assertRaisesRegex(EngineError, "did not complete normally"):
                 coordinator._compact(
                     "model", [("user", "old fact")], self.config)
-        start.assert_called_once_with("model")
+        start.assert_called_once_with("model", old.tools_key)
 
     def test_repeated_compaction_keeps_prompt_bounded_and_recent_constraints(self):
         messages = [("user", "Keep the release branch and unresolved migration task.")]
@@ -640,7 +655,7 @@ class CompactionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "replacement failed"):
                 coordinator._compact(
                     "model", [("user", "older")], self.config)
-        start.assert_called_once_with("model")
+        start.assert_called_once_with("model", old.tools_key)
         conversation.add_link.assert_not_called()
         self.assertEqual(conversation.data["messages"],
                          [{"role": "user", "content": "canonical"}])

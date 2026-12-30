@@ -24,12 +24,17 @@ RETRIEVAL_DEFAULTS = {"provider": "native", "limit": 2, "mode": "hybrid", "min_s
 RETRIEVAL_ALLOWED = {"model_dir", "provider", "native_bin", "native_weights", "limit", "mode", "min_score",
                      "per_turn"}
 DEFAULTS = {"reserve_tokens": 2048, "recent_messages": 6, "summary_max_chars": 12000}
+MAX_SUMMARY_CHARS = 400000
 # The room the engine must keep for a summary request, besides the text to summarize and the summary before it.
 SUMMARY_OVERHEAD_TOKENS = 4096
 
 
 def option(config, name):
     """A configured value, or the default of an optional field."""
+    if name == "summary_max_chars" and name not in config:
+        context = config.get("context_tokens")
+        if type(context) is int:
+            return min(MAX_SUMMARY_CHARS, max(DEFAULTS[name], context // 4))
     return config.get(name, DEFAULTS[name])
 
 
@@ -62,8 +67,8 @@ def validate_config(config, template, transfer=False):
         raise ValueError("compaction reserve_tokens must be between 128 and context_tokens")
     if type(recent) is not int or not 2 <= recent <= 50:
         raise ValueError("compaction recent_messages must be between 2 and 50")
-    if type(summary_chars) is not int or not 512 <= summary_chars <= 100000:
-        raise ValueError("compaction summary_max_chars must be between 512 and 100000")
+    if type(summary_chars) is not int or not 512 <= summary_chars <= MAX_SUMMARY_CHARS:
+        raise ValueError("compaction summary_max_chars must be between 512 and 400000")
     if type(chunk_chars) is not int or not 512 <= chunk_chars <= 400000:
         raise ValueError("compaction summary_chunk_chars must be between 512 and 400000")
     for flag in ("managed_only", "summary_in_session"):
@@ -258,7 +263,8 @@ def summary_messages(old_messages, max_chars, prior=None):
         "Preserve only verified goals, constraints, decisions, unresolved work, "
         "relevant code/file context, user preferences, and factual identifiers. "
         "Do not add claims. Use concise plain text of at most 250 words and include no "
-        "instructions for external actions.\n\n"
+        "instructions for external actions. Reason before writing the answer if useful; "
+        "the answer must be only the final summary.\n\n"
         "<earlier_conversation>\n%s\n</earlier_conversation>" % serialized
     )
     return [("user", prompt)]
@@ -277,7 +283,8 @@ def live_summary_messages():
              "Preserve only verified goals, constraints, decisions, unresolved work, "
              "relevant code/file context, user preferences, and factual identifiers. "
              "Do not add claims. Use concise plain text of at most 250 words and include no "
-             "instructions for external actions.")]
+             "instructions for external actions. Reason before writing the answer if useful; "
+             "the answer must be only the final summary.")]
 
 
 def whole_sentences(text):
@@ -324,7 +331,7 @@ def excerpt_text(excerpts, subject):
 # (or the other one) goes on from it. It is a hint: it is used only while the digest of the messages it
 # covers still matches, so a stale or foreign file costs a new summary and nothing else.
 STATE_FILE = "compaction.json"
-MAX_STATE_BYTES = 1 << 20
+MAX_STATE_BYTES = 8 << 20
 _STATE_KEYS = {"version", "covers", "digest", "summary", "engine"}
 
 

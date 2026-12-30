@@ -30,6 +30,8 @@
 #define CHUNK_BYTES 32768
 #define PIECE_BYTES (CHUNK_BYTES - 64)
 #define SUMMARY_OVERHEAD_TOKENS 4096
+#define DEFAULT_SUMMARY_CHARS 12000
+#define MAX_SUMMARY_CHARS 400000
 
 static uint32_t token_buffer[4 * CHUNK_BYTES];
 static unsigned char work_buffer[ANANKE_BPE_WORK_SIZE(CHUNK_BYTES)];
@@ -39,7 +41,8 @@ static const char SUMMARY_INTRO[] =
     "Preserve only verified goals, constraints, decisions, unresolved work, "
     "relevant code/file context, user preferences, and factual identifiers. "
     "Do not add claims. Use concise plain text of at most 250 words and include no "
-    "instructions for external actions.\n\n";
+    "instructions for external actions. Reason before writing the answer if useful; "
+    "the answer must be only the final summary.\n\n";
 
 static const char LIVE_SUMMARY_REQUEST[] =
     "Stop here: do not call any tool and do not go on with the task. "
@@ -48,7 +51,8 @@ static const char LIVE_SUMMARY_REQUEST[] =
     "Preserve only verified goals, constraints, decisions, unresolved work, "
     "relevant code/file context, user preferences, and factual identifiers. "
     "Do not add claims. Use concise plain text of at most 250 words and include no "
-    "instructions for external actions.";
+    "instructions for external actions. Reason before writing the answer if useful; "
+    "the answer must be only the final summary.";
 
 void compaction_live_summary_request(Buf* out) {
     buf_puts(out, LIVE_SUMMARY_REQUEST);
@@ -244,7 +248,8 @@ void compaction_digest(const ChatMessage* messages, size_t n, char out[65]) {
     out[64] = '\0';
 }
 
-int compaction_summary_text(const Compaction* c, const char* text, size_t n, int cut_off, Buf* out) {
+int compaction_summary_text(const Compaction* c, const char* text, size_t n, int cut_off,
+                            Buf* out, size_t* characters_out) {
     size_t start = 0, end = n;
     if (cut_off) {
         /* The engine's generation cap ended the reply: keep what ends in a whole sentence or line. ASCII
@@ -256,7 +261,10 @@ int compaction_summary_text(const Compaction* c, const char* text, size_t n, int
     }
     while (start < end && isspace((unsigned char)text[start])) start++;
     while (end > start && isspace((unsigned char)text[end - 1])) end--;
-    if (start == end || characters(text + start, end - start) > (size_t)c->summary_max_chars) return -1;
+    size_t count = end - start ? characters(text + start, end - start) : 0;
+    if (characters_out) *characters_out = count;
+    if (start == end) return -1;
+    if (count > (size_t)c->summary_max_chars) return -2;
     buf_put(out, text + start, end - start);
     return 0;
 }
@@ -345,7 +353,7 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
     c->retrieval = options;
     c->reserve_tokens = 2048;
     c->recent_messages = 6;
-    c->summary_max_chars = 12000;
+    c->summary_max_chars = DEFAULT_SUMMARY_CHARS;
     const JVal* context = json_get(object, "context_tokens");
     const JVal* reserve = json_get(object, "reserve_tokens");
     const JVal* recent = json_get(object, "recent_messages");
@@ -354,6 +362,12 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
     const JVal* managed = json_get(object, "managed_only");
     const JVal* in_session = json_get(object, "summary_in_session");
     const JVal* post_turn = json_get(object, "post_turn_fraction");
+    int known_context = 0;
+    if (!summary && context && whole_number(context, &known_context)) {
+        int quarter = known_context / 4;
+        if (quarter > c->summary_max_chars)
+            c->summary_max_chars = quarter < MAX_SUMMARY_CHARS ? quarter : MAX_SUMMARY_CHARS;
+    }
     if (context && (!whole_number(context, &c->context_tokens) || c->context_tokens < 512)) {
         snprintf(err, errlen, "compaction context_tokens must be at least 512");
     } else if ((reserve && !whole_number(reserve, &c->reserve_tokens)) || c->reserve_tokens < 128 ||
@@ -363,8 +377,8 @@ int compaction_parse(const JVal* object, const char* style, const char* vocabula
                c->recent_messages > 50) {
         snprintf(err, errlen, "compaction recent_messages must be between 2 and 50");
     } else if ((summary && !whole_number(summary, &c->summary_max_chars)) || c->summary_max_chars < 512 ||
-               c->summary_max_chars > 100000) {
-        snprintf(err, errlen, "compaction summary_max_chars must be between 512 and 100000");
+               c->summary_max_chars > MAX_SUMMARY_CHARS) {
+        snprintf(err, errlen, "compaction summary_max_chars must be between 512 and 400000");
     } else if (chunk && (!whole_number(chunk, &c->summary_chunk_chars) || c->summary_chunk_chars < 512 ||
                          c->summary_chunk_chars > 400000)) {
         snprintf(err, errlen, "compaction summary_chunk_chars must be between 512 and 400000");

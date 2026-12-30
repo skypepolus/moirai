@@ -518,6 +518,70 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(c["status"], 422)
         self.assertEqual(c["body"]["error"]["code"], "invalid_tool_output")
 
+    def test_muse_malformed_client_tools_rollback_and_reuse_the_live_engine(self):
+        bad = (
+            '<atem:function_calls>\n<atem:invoke name="read_file">\n'
+            '<atem:parameter name="path"README.md</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        good = (
+            '<atem:function_calls>\n<atem:invoke name="read_file">\n'
+            '<atem:parameter name="path">README.md</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+        tools = [{"type": "function", "function": {
+            "name": "read_file",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}},
+            },
+        }}]
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                fixture = GatewayFixture(
+                    implementation, {
+                        "FAKE_MOIRAE_MUSE_CALLS": json.dumps([bad]),
+                        "FAKE_MOIRAE_MUSE_REPAIR_CALLS": json.dumps([good]),
+                        "FAKE_MOIRAE_MUSE_TRIGGER": "repair it",
+                        "FAKE_MOIRAE_ROLLBACK": "1",
+                        "FAKE_MOIRAE_TRACK_USAGE": "1",
+                        "FAKE_MOIRAE_TRACK_CREATES": "1",
+                    }, chat_template="muse-glimmer-1.5-30b")
+                try:
+                    warm = fixture.run({
+                        "moirai_session_id": "new",
+                        "messages": [{"role": "user", "content": "warmup"}],
+                        "tools": tools,
+                    })
+                    self.assertEqual(warm["status"], 200, warm)
+                    session = warm["body"]["moirai_session_id"]
+                    before = len(fixture.state()[0]["input_frames"]) // 2
+
+                    repaired = fixture.run({
+                        "moirai_session_id": session,
+                        "messages": [{"role": "user", "content": "repair it"}],
+                        "tools": tools,
+                    })
+                    self.assertEqual(repaired["status"], 200, repaired)
+                    [call] = repaired["body"]["choices"][0]["message"]["tool_calls"]
+                    self.assertEqual(call["function"]["name"], "read_file")
+                    self.assertEqual(
+                        json.loads(call["function"]["arguments"]),
+                        {"path": "README.md"})
+                    sessions = fixture.root / "sessions"
+                    self.assertEqual(
+                        int(Path(str(sessions) + ".creates").read_text()), 1)
+                    self.assertTrue(list(sessions.glob("*/rollback")))
+                    added = bytes.fromhex(fixture.state()[0]["input_frames"])[before:]
+                    self.assertIn(b"repair it", added)
+                    self.assertIn(b"[Moirai tool-format correction]", added)
+                    self.assertNotIn(b"// Tool metadata", added)
+                    record = json.loads(
+                        (fixture.root / "ownership" / session /
+                         "conversation.json").read_text())
+                    self.assertNotIn(
+                        b"[Moirai tool-format correction]",
+                        json.dumps(record["messages"]).encode())
+                finally:
+                    fixture.close()
+
     def test_muse_empty_schema_rejects_parameters_in_python_and_c(self):
         call = (
             '<atem:function_calls>\n<atem:invoke name="clock">\n'

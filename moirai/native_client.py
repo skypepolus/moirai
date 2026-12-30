@@ -1,7 +1,6 @@
 """`moirai-chat`'s client for the gateway's native protocol (NATIVE_PROTOCOL.md), on the gateway's Unix socket.
 
-It has the methods of `chat.Client` (the HTTP client) and the same results, so that the chat does not know which it uses:
-`send` yields streamed reasoning and reply text (the transition to answer text ends reasoning), calls and a finish reason;
+`send` yields the gateway's distinct reasoning and text channels, calls and a finish reason;
 approval calls keep the one connection of an `approval.request` that the poll reads from; events are `events.subscribe`.
 """
 from __future__ import annotations
@@ -55,9 +54,10 @@ class NativeClient:
 
     # ---- plumbing ----
 
-    def _unary(self, op, **fields):
+    def _unary(self, op, _timeout=60, **fields):
         try:
-            reply = self.gateway.unary(dict({"op": op}, **fields))
+            reply = self.gateway.unary(
+                dict({"op": op}, **fields), timeout=_timeout)
         except Unavailable as error:
             raise GatewayError("cannot reach the gateway at %s: %s" % (self.path, error)) from None
         except BadRequest as error:
@@ -106,6 +106,11 @@ class NativeClient:
 
     def compact(self, session_id):
         return self._unary("conversation.compact", id=session_id).get("status", "compacted")
+
+    def fork(self, session_id):
+        return {key: value for key, value in self._unary(
+            "conversation.fork", id=session_id, _timeout=1300).items()
+            if key != "ok"}
 
     def release(self, session_id):
         self._unary("conversation.release", id=session_id)
@@ -186,20 +191,16 @@ class NativeClient:
         if thinking is not None:
             request["thinking"] = bool(thinking)
         exchange = self._open(request)
-        calls, reasoning = [], False
+        calls = []
         try:
             while True:
                 frame = self._next(exchange)
                 event = frame.get("event")
                 if event == "started":
                     yield ("session", frame["conversation"])
-                elif event == "reasoning":
-                    reasoning = True
-                    yield ("reasoning", frame["text"])
-                elif event == "text":
+                elif event in ("reasoning", "text"):
                     if frame["text"]:
-                        yield ("text", ("</think>\n\n" if reasoning else "") + frame["text"])
-                        reasoning = False
+                        yield (event, frame["text"])
                 elif event == "warning":
                     yield ("text", "\n[Memory warning: %s]\n" % frame["message"])
                 elif event == "progress":

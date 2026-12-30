@@ -107,8 +107,9 @@ class Gateway:
         self.path = path
         self._default = None
 
-    def unary(self, request):
-        exchange = Exchange(self.path, dict({"v": PROTOCOL}, **request), 60)
+    def unary(self, request, timeout=60):
+        exchange = Exchange(
+            self.path, dict({"v": PROTOCOL}, **request), timeout)
         try:
             frame = exchange.frame()
         finally:

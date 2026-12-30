@@ -956,6 +956,8 @@ class Handler(BaseHTTPRequestHandler):
                 if event == "started":
                     session = frame["conversation"]
                 elif event == "reasoning":
+                    if frame.get("retry") and reasoning and self.reasoning == "think":
+                        reasoning.append("</think>\n\n")
                     reasoning.append(frame["text"])
                 elif event == "text":
                     text.append(frame["text"])
@@ -1018,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
                 event = frame.get("event")
                 if event in ("reasoning", "text"):
                     if frame["text"]:
+                        if frame.get("retry") and reply.thinking:
+                            emit(self._chunk(cid, model, reply.content("text", "")))
                         emit(self._chunk(cid, model, reply.content(event, frame["text"])))
                 elif event == "warning":
                     emit(self._chunk(cid, model, reply.warning(frame["message"])))

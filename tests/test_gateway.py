@@ -300,6 +300,7 @@ class WireTests(unittest.TestCase):
             "qwen3.8-27b-512k": "MOIRAE_CHAT_TEMPLATE_QWEN3_5",
             "qwen3.5-27b": "MOIRAE_CHAT_TEMPLATE_QWEN3_5_V35",
             "muse-glimmer-1.5-30b": "MOIRAE_CHAT_TEMPLATE_MUSE",
+            "muse-glimmer-1.5-30b-kivi8-g128": "MOIRAE_CHAT_TEMPLATE_MUSE",
         }
         self.assertEqual(set(CATALOG), set(model_macros))
 
@@ -364,8 +365,8 @@ class WireTests(unittest.TestCase):
     def test_parser_handles_replay_progress_outside_a_reply(self):
         parser = wire.ReplyParser()
         events = list(parser.feed(b"\x0e24576/")) + list(
-            parser.feed(b"131144\x1a\x01"))
-        self.assertEqual(events, [("progress", 24576, 131144), ("ready",)])
+            parser.feed(b"131144\x1a\x0f12/")) + list(parser.feed(b"23\x1a\x01"))
+        self.assertEqual(events, [("progress", 24576, 131144), ("prefill", 12, 23), ("ready",)])
 
     def test_invalid_explicit_template_is_rejected(self):
         for invalid in ("not-a-template", None, 123):

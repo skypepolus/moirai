@@ -1705,12 +1705,16 @@ try_attempt:
         if (streq(event, "reasoning")) {
             const JVal* text = json_get(frame, "text");
             if (text && text->type == J_STR) {
+                const JVal* retry = json_get(frame, "retry");
+                size_t start = reasoning.n;
+                if (retry && retry->boolean && reasoning.n && !proxy->reasoning_field)
+                    buf_puts(&reasoning, "</think>\n\n");
                 buf_put(&reasoning, text->str, text->len);
                 if (stream) {
                     Buf delta = {0};
                     if (proxy->reasoning_field) buf_puts(&delta, "{\"reasoning_content\":");
                     else buf_puts(&delta, "{\"content\":");
-                    json_put_value(&delta, text);
+                    json_put_string(&delta, reasoning.p + start, reasoning.n - start);
                     buf_putc(&delta, '}');
                     stream_chunk(fd, cid, model, &delta, NULL);
                     buf_free(&delta);
