@@ -1415,11 +1415,16 @@ configuration, with no `context_tokens`, when its `tokenizer.json` and `qwen_voc
 `{"reserve_tokens": 6000, "summary_chunk_chars": 36000, "managed_only": true, "summary_in_session": true,
 "post_turn_fraction": 0.5, "retrieval": {"mode": "lexical", "limit": 2, "per_turn": true},
 "tokenizer": ..., "aot_vocabulary": ...}`.
-Both Granite 4.2 30B Extended profiles and Qwen3.8-27B YaRN 512K use the same settings with
+Both Granite 4.2 30B Extended profiles and both Qwen3.8-27B YaRN 512K profiles use the same settings with
 an explicit `context_tokens: 524288` and `reserve_tokens: 262144`.
 At 262,144 tokens Moirai requests a summary from the live managed session
 at the next safe boundary and persists it for resume. Qwen's hybrid engine
-can retain the full 32 GiB 512K K/V mapping. `granite-4.2-30b-512k-q4_k_m`
+can retain the full 32 GiB 512K FP16 K/V mapping. Its experimental
+`qwen3.8-27b-512k-kivi8-g128-q4_k_m` profile keeps the same active limit
+with 16.5078125 GiB of K/V, sharing Qwen3.8 weights and multimodal assets
+but requiring its own binaries and Metal library. It is discovered after
+the ordinary 512K profile; switching cache formats requires replay.
+`granite-4.2-30b-512k-q4_k_m`
 caps its active FP16 K/V at 278,528 tokens; `granite-4.2-30b-512k-kivi8-g128-q4_k_m`
 supports 524,288 active tokens with the same 50% compaction threshold.
 The Granite profiles have separate backends and session IDs but share the same 30B weights,

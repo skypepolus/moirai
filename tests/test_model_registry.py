@@ -388,6 +388,7 @@ class CapabilityTests(unittest.TestCase):
             "granite-4.2-8b", "granite-4.2-8b-transmla",
             "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b-kivi8-g128", "qwen3.5-27b",
             "qwen3.8-27b", "qwen3.8-27b-512k",
+            "qwen3.8-27b-512k-kivi8-g128",
             "rwkv7-1.5b-20260805"])
 
 
