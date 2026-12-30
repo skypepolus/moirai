@@ -254,6 +254,52 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("cannot reach the gateway", done.stderr)
 
+    def test_compaction_reasoning_events_are_displayed_only_when_requested(self):
+        output = io.StringIO()
+        client = chat.Chat(object(), out=output)
+        event = {
+            "type": "reasoning", "purpose": "compaction",
+            "conversation": "ABCDEF0123456789", "model": "qwen",
+            "text": "Check the verified goal.",
+        }
+        client._event("reasoning", event)
+        client._event("compaction_progress", {
+            "type": "compaction_progress", "purpose": "compaction",
+            "conversation": event["conversation"], "phase": "starting",
+            "mode": "session", "part": 1, "parts": 1, "seconds": 1.0,
+        })
+        shown = output.getvalue()
+        self.assertIn("compacting: reasoning", shown)
+        self.assertIn("Check the verified goal.", shown)
+        self.assertTrue(shown.endswith("\n"), repr(shown))
+
+        summary = io.StringIO()
+        client = chat.Chat(object(), out=summary)
+        client._event("text", dict(event, text="Verified summary."))
+        client._event("compaction_progress", {
+            "type": "compaction_progress", "phase": "done",
+            "mode": "session", "part": 1, "parts": 1, "seconds": 1.0,
+        })
+        self.assertIn("compacting: summary", summary.getvalue())
+        self.assertIn("Verified summary.", summary.getvalue())
+
+        hidden = io.StringIO()
+        client = chat.Chat(object(), out=hidden)
+        client.show_reasoning = False
+        client._event("reasoning", event)
+        self.assertEqual(hidden.getvalue(), "")
+
+        event_only_off = io.StringIO()
+        client = chat.Chat(object(), out=event_only_off)
+        client.show_events = False
+        client._event("reasoning", event)
+        client._event("compaction_progress", {
+            "type": "compaction_progress", "phase": "done",
+            "mode": "session", "part": 1, "parts": 1, "seconds": 1.0,
+        })
+        self.assertIn("Check the verified goal.", event_only_off.getvalue())
+        self.assertTrue(event_only_off.getvalue().endswith("\n"))
+
     def test_an_open_conversation_of_another_client_is_refused_not_retried(self):
         def scenario(fixture):
             other = fixture.run({"messages": [{"role": "user", "content": "other"}], "moirai_session_id": "new"})
@@ -550,6 +596,25 @@ class InstalledLauncherTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
+    def test_tool_validation_retracts_an_uncommitted_noninteractive_answer_prefix(self):
+        from unittest import mock
+
+        out = io.StringIO()
+        out.isatty = lambda: False
+        client = mock.Mock()
+        client.send.return_value = [
+            ("text", "provisional preface"),
+            ("retract", "text"),
+            ("text", "repaired answer"),
+            ("finish", "stop"),
+        ]
+        view = chat.Chat(client, out=out)
+        view.workspace = mock.Mock()
+        view.workspace.tools.return_value = []
+        with mock.patch.object(view, "tools_on", return_value=True):
+            view._stream("question", None)
+        self.assertEqual(out.getvalue(), "repaired answer\n")
+
     def test_terminal_rewrites_long_replay_progress_and_finishes_before_reply(self):
         from unittest import mock
         out = io.StringIO()

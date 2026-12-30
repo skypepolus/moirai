@@ -183,7 +183,10 @@ class NativeClient:
         entry = ({"role": "tool_results", "results": [{"call": item["tool_call_id"], "content": item["content"]}
                                                       for item in results]}
                  if results is not None else {"role": "user", "content": text})
-        request = {"op": "turn", "model": model, "conversation": session, "input": entry}
+        request = {
+            "op": "turn", "model": model, "conversation": session, "input": entry,
+            "stream_tools_text": True,
+        }
         if tools:
             request["tools"] = _native_tools(tools)
         if effort:
@@ -201,6 +204,8 @@ class NativeClient:
                 elif event in ("reasoning", "text"):
                     if frame["text"]:
                         yield (event, frame["text"])
+                elif event == "retract":
+                    yield ("retract", frame.get("channel", "text"))
                 elif event == "warning":
                     yield ("text", "\n[Memory warning: %s]\n" % frame["message"])
                 elif event == "progress":

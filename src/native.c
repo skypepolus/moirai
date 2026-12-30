@@ -734,6 +734,13 @@ static void handle_event_block(Turn* t, char* block) {
         if (next) *next++ = '\0';
         if (!strncmp(line, ": moirai-progress ", 18)) {
             emit_progress(t, line + 18);
+        } else if (!strncmp(line, ": moirai-retract ", 17)) {
+            Buf b = {0};
+            buf_puts(&b, "{\"event\":\"retract\",\"channel\":");
+            json_put_string(&b, line + 17, strlen(line + 17));
+            buf_putc(&b, '}');
+            send_buf(t->peer, &b);
+            buf_free(&b);
         } else if (!strncmp(line, ": moirai-warning ", 17)) {
             JVal* message = json_parse(line + 17, strlen(line + 17));
             if (message && message->type == J_STR && !t->terminal) {
@@ -943,6 +950,11 @@ static void op_turn(Peer* peer, const JVal* req) {
         send_invalid(peer, 1, "compaction must be true or false", "compaction");
         return;
     }
+    const JVal* stream_tools_text = json_get(req, "stream_tools_text");
+    if (stream_tools_text && stream_tools_text->type != J_BOOL) {
+        send_invalid(peer, 1, "stream_tools_text must be true or false", "stream_tools_text");
+        return;
+    }
     const JVal* history = json_get(req, "history");
     if (history && history->type != J_NULL) {
         if (history->type != J_ARR) {
@@ -1006,6 +1018,8 @@ static void op_turn(Peer* peer, const JVal* req) {
         buf_puts(&body, ",\"moirai_compaction\":");
         json_put_value(&body, compaction);
     }
+    if (stream_tools_text && stream_tools_text->boolean)
+        buf_puts(&body, ",\"moirai_stream_tools_text\":true");
     const JVal* thinking = json_get(req, "thinking");
     if (thinking && thinking->type != J_NULL) {
         buf_puts(&body, ",\"enable_thinking\":");

@@ -151,6 +151,7 @@ class Chat:
         self.show_events = True
         self.tool_rounds = MAX_ROUNDS
         self._compaction_said = None    # (phase, part, when) of the last line about a compaction
+        self._compaction_channel = None
         self.attachments = []
         self.workspace = None    # the client_tools.Workspace the model's tools work in; None: no tools
         self.state_root = Path(state_root).resolve() if state_root else None
@@ -185,6 +186,21 @@ class Chat:
     # ---- events: tool calls and wake-ups of this conversation ----
 
     def _event(self, kind, event):
+        if kind in ("reasoning", "text") and event.get("purpose") == "compaction":
+            if kind == "reasoning" and not self.show_reasoning:
+                return
+            if self._compaction_channel != kind:
+                if self._compaction_channel is not None:
+                    self.say()
+                self.say("  [compacting: %s]" % (
+                    "reasoning" if kind == "reasoning" else "summary"), style="dim")
+                self._compaction_channel = kind
+            self.say(_printable(event.get("text", "")), end="",
+                     style="reasoning" if kind == "reasoning" else None)
+            return
+        if kind == "compaction_progress" and self._compaction_channel is not None:
+            self.say()
+            self._compaction_channel = None
         if not self.show_events:
             return
         if kind == "tool_call":
@@ -452,6 +468,32 @@ class Chat:
         last = None
         calls = []
         replay_open = False
+        provisional = []
+        provisional_last = None
+        provisional_saved = False
+        provisional_turn = self.tools_on()
+        terminal = getattr(self.out, "isatty", lambda: False)()
+
+        def commit():
+            nonlocal last, provisional_last, provisional_saved
+            if provisional:
+                if self._write("text", "".join(provisional), last):
+                    last = "text"
+                provisional.clear()
+            provisional_last = None
+            provisional_saved = False
+
+        def retract():
+            nonlocal last, provisional_last, provisional_saved
+            if provisional_saved and terminal:
+                with self.lock:
+                    self.out.write("\0338\033[J")
+                    self.out.flush()
+                last = provisional_last
+            provisional.clear()
+            provisional_last = None
+            provisional_saved = False
+
         self.suspended = False    # a request starts the model again
         try:
             for kind, value in self.client.send(self.model, self.session, text, self.effort, self.thinking,
@@ -467,8 +509,23 @@ class Chat:
                         self._remember_workspace(value)
                     except OSError as error:
                         self.say("workspace preference was not saved: %s" % error, style="warn")
+                elif kind == "retract":
+                    if value == "text":
+                        retract()
                 elif kind in ("text", "reasoning"):
-                    if self._write(kind, value, last):
+                    if kind == "text" and provisional_turn:
+                        if terminal:
+                            if not provisional_saved:
+                                provisional_last = last
+                                with self.lock:
+                                    self.out.write("\0337")
+                                    self.out.flush()
+                                provisional_saved = True
+                            if self._write(kind, value, last):
+                                last = kind
+                        else:
+                            provisional.append(value)
+                    elif self._write(kind, value, last):
                         last = kind
                 elif kind == "progress":
                     line = replay_line(value)
@@ -477,6 +534,7 @@ class Chat:
                         replay_open = self.out.isatty()
                         self.say(prefix + "  [%s]" % line, end="" if replay_open else "\n", style="dim")
                 elif kind == "calls":
+                    commit()
                     calls = value
         except KeyboardInterrupt:
             self.say("\n(interrupted; the gateway finishes the turn)", style="warn")
@@ -484,6 +542,7 @@ class Chat:
         finally:
             if replay_open:
                 self.say()
+        commit()
         if calls:
             self.say("")
         else:

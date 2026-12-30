@@ -17,6 +17,7 @@
 #include <spawn.h>
 #include <regex.h>
 #include <libgen.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -1638,7 +1639,134 @@ static int set_title(Chat* chat, const char* title) {
     return 0;
 }
 
+typedef struct {
+    Chat* chat;
+    int fd;
+    int active;
+    int terminal;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+} CompactEvents;
+
+static void compact_events_ended(CompactEvents* events) {
+    pthread_mutex_lock(&events->lock);
+    events->terminal = 1;
+    pthread_cond_signal(&events->changed);
+    pthread_mutex_unlock(&events->lock);
+}
+
+static void* compact_events_run(void* arg) {
+    CompactEvents* events = arg;
+    ChatFrame frame;
+    chatframe_init(&frame, events->fd, MAX_FRAME_BYTES);
+    int channel = 0; /* 1 reasoning, 2 summary */
+    for (;;) {
+        if (chatframe_read(&frame) != CF_DONE) break;
+        size_t length;
+        const unsigned char* body = chatframe_body(&frame, &length);
+        JVal* message = body ? json_parse((const char*)body, length) : NULL;
+        chatframe_reset(&frame);
+        if (!message) break;
+        const char* event = json_str(json_get(message, "event"));
+        const char* type = json_str(json_get(message, "type"));
+        const char* purpose = json_str(json_get(message, "purpose"));
+        if (event && !strcmp(event, "gateway") && type && purpose &&
+            !strcmp(purpose, "compaction") &&
+            (!strcmp(type, "reasoning") || !strcmp(type, "text"))) {
+            const JVal* text = json_get(message, "text");
+            if (text && text->type == J_STR && text->len) {
+                int next = !strcmp(type, "reasoning") ? 1 : 2;
+                if (next == 1 && events->chat->hide_reasoning) {
+                    json_free(message);
+                    continue;
+                }
+                if (channel != next) {
+                    if (channel) {
+                        if (channel == 1 && events->chat->color) fputs("\033[0m", stdout);
+                        putchar('\n');
+                    }
+                    printf("\n  [compacting: %s]\n", next == 1 ? "reasoning" : "summary");
+                    if (next == 1 && events->chat->color) fputs("\033[90m", stdout);
+                    channel = next;
+                }
+                fwrite(text->str, 1, text->len, stdout);
+                fflush(stdout);
+            }
+        }
+        int done = event && !strcmp(event, "gateway") && type &&
+                   !strcmp(type, "compaction_progress") &&
+                   (streq(json_get(message, "phase"), "done") ||
+                    streq(json_get(message, "phase"), "failed"));
+        json_free(message);
+        if (done) break;
+    }
+    if (channel) {
+        if (channel == 1 && events->chat->color) fputs("\033[0m", stdout);
+        putchar('\n');
+        fflush(stdout);
+    }
+    chatframe_reset(&frame);
+    compact_events_ended(events);
+    return NULL;
+}
+
+static void compact_events_start(Chat* chat, CompactEvents* events) {
+    int fd = native_connect(chat);
+    if (fd < 0) return;
+    Buf request = {0};
+    buf_puts(&request, "{\"v\":1,\"op\":\"events.subscribe\",\"conversation\":");
+    json_put_string(&request, chat->session, strlen(chat->session));
+    buf_putc(&request, '}');
+    if (native_send(fd, request.p, request.n)) {
+        close(fd);
+        buf_free(&request);
+        return;
+    }
+    buf_free(&request);
+    JVal* first = native_frame(fd);
+    if (!first || !streq(json_get(first, "event"), "subscribed")) {
+        json_free(first);
+        close(fd);
+        return;
+    }
+    json_free(first);
+    events->chat = chat;
+    events->fd = fd;
+    pthread_mutex_init(&events->lock, NULL);
+    pthread_cond_init(&events->changed, NULL);
+    if (pthread_create(&events->thread, NULL, compact_events_run, events) != 0) {
+        pthread_cond_destroy(&events->changed);
+        pthread_mutex_destroy(&events->lock);
+        close(fd);
+        return;
+    }
+    events->active = 1;
+}
+
+static void compact_events_finish(CompactEvents* events, int compacted) {
+    if (!events->active) return;
+    pthread_mutex_lock(&events->lock);
+    if (compacted && !events->terminal) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 2;
+        while (!events->terminal) {
+            int result = pthread_cond_timedwait(&events->changed, &events->lock, &until);
+            if (result == ETIMEDOUT) break;
+        }
+    }
+    pthread_mutex_unlock(&events->lock);
+    shutdown(events->fd, SHUT_RDWR);
+    pthread_join(events->thread, NULL);
+    close(events->fd);
+    pthread_cond_destroy(&events->changed);
+    pthread_mutex_destroy(&events->lock);
+    events->active = 0;
+}
+
 static int compact(Chat* chat) {
+    CompactEvents events = {0};
     if (!chat->session[0]) {
         fprintf(stderr, "moirai-chat: send a message first\n");
         return -1;
@@ -1648,11 +1776,17 @@ static int compact(Chat* chat) {
     json_put_str(&extra, chat->session);
     puts("compacting conversation...");
     fflush(stdout);
+    compact_events_start(chat, &events);
     JVal* reply = unary(chat, "conversation.compact", extra.p);
     buf_free(&extra);
-    if (!reply) return -1;
+    if (!reply) {
+        compact_events_finish(&events, 0);
+        return -1;
+    }
     const JVal* status = json_get(reply, "status");
-    if (status && status->type == J_STR && !strcmp(status->str, "compacted"))
+    int compacted = status && status->type == J_STR && !strcmp(status->str, "compacted");
+    compact_events_finish(&events, compacted);
+    if (compacted)
         puts("conversation compacted");
     else
         puts("nothing to compact: recent messages are already retained");
@@ -1721,6 +1855,9 @@ typedef struct {
     int replay_line;
     ToolCall calls[32];
     size_t n_calls;
+    Buf provisional;
+    ChatChannel provisional_previous;
+    int provisional_saved;
 } TurnState;
 
 static void turn_free(TurnState* t) {
@@ -1728,6 +1865,7 @@ static void turn_free(TurnState* t) {
     chatframe_reset(&t->frame);
     buf_free(&t->request);
     for (size_t i = 0; i < t->n_calls; i++) buf_free(&t->calls[i].arguments);
+    buf_free(&t->provisional);
     memset(t, 0, sizeof *t);
     t->fd = -1;
 }
@@ -1781,6 +1919,7 @@ static int turn_begin(Chat* chat, const char* text, TurnState* t) {
     buf_puts(&request, ",\"conversation\":");
     json_put_string(&request, chat->session[0] ? chat->session : "new",
                     strlen(chat->session[0] ? chat->session : "new"));
+    buf_puts(&request, ",\"stream_tools_text\":true");
     if (chat->effort) {
         buf_puts(&request, ",\"effort\":");
         json_put_str(&request, chat->effort);
@@ -1813,6 +1952,29 @@ static int turn_next_round(Chat* chat, TurnState* t, Buf next) {
     return turn_connect(chat, t, &next);
 }
 
+static void commit_provisional(Chat* chat, TurnState* t) {
+    if (t->provisional.n) {
+        print_piece(chat, &t->channel, CHAT_TEXT,
+                    (Str){t->provisional.p, t->provisional.n});
+        web_emit(&chat->web, "text", t->provisional.p);
+        t->provisional.n = 0;
+        fflush(stdout);
+    }
+    t->provisional_saved = 0;
+}
+
+static void retract_provisional(Chat* chat, TurnState* t) {
+    if (t->provisional_saved && isatty(STDOUT_FILENO)) {
+        fputs("\0338\033[J", stdout);
+        if (t->provisional_previous == CHAT_REASONING && chat->color)
+            fputs("\033[90m", stdout);
+        t->channel = t->provisional_previous;
+        fflush(stdout);
+    }
+    t->provisional.n = 0;
+    t->provisional_saved = 0;
+}
+
 /* Handles one complete gateway frame. Returns 1 when the turn is done,
  * -1 when it ended in error, 0 to keep reading frames. */
 static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
@@ -1837,10 +1999,28 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
         int thinking = streq(event, "reasoning");
         const JVal* piece = json_get(frame, "text");
         if ((!thinking || !chat->hide_reasoning) && piece && piece->type == J_STR) {
-            print_piece(chat, &t->channel, thinking ? CHAT_REASONING : CHAT_TEXT, (Str){piece->str, piece->len});
-            fflush(stdout);
-            web_emit(&chat->web, event->str, piece->str);
+            if (!thinking && client_tools_on(chat)) {
+                if (isatty(STDOUT_FILENO)) {
+                    if (!t->provisional_saved) {
+                        t->provisional_previous = t->channel;
+                        fputs("\0337", stdout);
+                        t->provisional_saved = 1;
+                    }
+                    print_piece(chat, &t->channel, CHAT_TEXT, (Str){piece->str, piece->len});
+                    fflush(stdout);
+                    web_emit(&chat->web, "text", piece->str);
+                } else {
+                    buf_put(&t->provisional, piece->str, piece->len);
+                }
+            } else {
+                print_piece(chat, &t->channel, thinking ? CHAT_REASONING : CHAT_TEXT,
+                            (Str){piece->str, piece->len});
+                fflush(stdout);
+                web_emit(&chat->web, event->str, piece->str);
+            }
         }
+    } else if (streq(event, "retract") && streq(json_get(frame, "channel"), "text")) {
+        retract_provisional(chat, t);
     } else if (streq(event, "warning")) {
         const JVal* message = json_get(frame, "message");
         printf("\n[Memory warning: %s]\n", message && message->type == J_STR ? message->str : "");
@@ -1894,6 +2074,7 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
             fflush(stdout);
         }
     } else if (streq(event, "tool_call")) {
+        commit_provisional(chat, t);
         if (t->n_calls >= sizeof t->calls / sizeof t->calls[0]) {
             if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
             json_free(frame);
@@ -1913,6 +2094,7 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
             snprintf(call->name, sizeof call->name, "%s", name->str);
         json_put_value(&call->arguments, arguments);
     } else if (streq(event, "end")) {
+        if (!t->n_calls) commit_provisional(chat, t);
         if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
         t->channel = CHAT_EMPTY;
         json_free(frame);
@@ -1933,6 +2115,7 @@ static int handle_frame(Chat* chat, TurnState* t, JVal* frame) {
                      t->round + 1 == chat->tool_rounds);
         return turn_next_round(chat, t, next) ? -1 : 0;
     } else if (streq(event, "error")) {
+        retract_provisional(chat, t);
         if (t->channel == CHAT_REASONING && chat->color) fputs("\033[0m", stdout);
         gateway_error(frame);
         json_free(frame);

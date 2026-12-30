@@ -368,8 +368,23 @@ elif role == "output":
                 if reasoning is not None:
                     out.write(b"\x1d<think>\x1a\x1e" + reasoning.encode() +
                               b"\x1a\x1d</think>\x1a")
+                    out.flush()
+                    if os.environ.get("FAKE_MOIRAE_SUMMARY_REASONING_STAGE"):
+                        waiting = os.path.join(d, "summary_reasoning_waiting")
+                        open(waiting, "w").close()
+                        wait_for(os.path.join(d, "summary_reasoning_release"))
                 out.write(b"\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
                           (b"\x18" if failing else b"\x17" if os.environ.get("FAKE_MOIRAE_SUMMARY_CUT") else b"\x03"))
+                out.flush()
+                continue
+            if os.environ.get("FAKE_MOIRAE_TEXT_STAGE"):
+                out.write(
+                    b"\x02\x1d</think>\x1a\x1eSTREAMED_NORMAL_FIRST\x1a")
+                out.flush()
+                waiting = os.path.join(d, "text_waiting")
+                open(waiting, "w").close()
+                wait_for(os.path.join(d, "text_release"))
+                out.write(b"\x1e STREAMED_NORMAL_LAST\x1a\x03")
                 out.flush()
                 continue
             if os.environ.get("FAKE_MOIRAE_SHORT_REPLY"):

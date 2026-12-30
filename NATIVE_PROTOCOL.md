@@ -173,7 +173,7 @@ The one streaming operation that runs the model.
  "tools": [{"name": "read_file", "description": "...", "parameters": {"type": "object"}}],
  "thinking": true, "effort": "medium",
  "expect_messages": 12,
- "compaction": true}
+ "compaction": true, "stream_tools_text": true}
 ```
 
 | Field | |
@@ -186,6 +186,7 @@ The one streaming operation that runs the model.
 | `thinking`, `effort` | for a model with `capabilities.reasoning_control`; `effort` is `low`, `medium` or `xhigh`; the others ignore them. As today, a conversation keeps the effort of its first turn |
 | `expect_messages` | **new.** With an ID: the turn is refused with `conflict` unless the conversation has exactly this many canonical messages now |
 | `compaction` | optional boolean, true by default. `false` bypasses both pre-turn and post-turn compaction for this request |
+| `stream_tools_text` | optional boolean, false by default. A terminal client can ask for ordinary model text before a possible tool marker to stream provisionally; tool bodies remain private. `retract` removes a rejected provisional prefix |
 
 ### 7.2 Managed and unmanaged
 
@@ -226,6 +227,7 @@ one terminal frame, `end` or `error`.
 | `progress` | `kind: "compaction"`, `phase`, `mode`, `part`, `parts`, `tokens`?, `seconds` | the fields of today's `compaction_progress` (`summarizing`, `starting`, `reading`, `done`, `failed`); today an SSE comment |
 | `warning` | `message` | today these are written into the reply text (`[Memory warning: ...]`, "conversation context compacted"); a native client shows them as it likes |
 | `reasoning` | `text`, `retry`? | reasoning without its control markers; `retry: true` on the first reasoning piece of a tool-format correction distinguishes it from the previous attempt |
+| `retract` | `channel` | erase provisional `text` already shown by a reply that was subsequently rejected before a tool-format retry; clients that buffer provisional text discard it |
 | `text` | `text` | the answer |
 | `tool_call` | `index`, `id`, `name`, `arguments` (an object) | a call to one of the client's tools, complete, in order; `index` counts from 0 within the reply. Calls the gateway runs itself (MCP, history search) never appear here: they are `gateway` events (8.3) |
 | `end` | `finish`, `conversation`?, `messages`? | terminal |
@@ -339,8 +341,14 @@ event until the client closes:
 `{"event": "gateway", "sequence": 12, "time": "...", "type": "tool_call", ...}`
 
 The fields besides `event` are today's event objects, unchanged, so the dashboard's code for them carries over. `type` is one
-of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result`, `reasoning`,
+of `wakeup`, `wakeup_failed` (a model woken by a timer or alarm and what it answered), `tool_call`, `tool_result`, `reasoning`, `text`,
 `compaction_progress`, `context_usage`, `suspended`, `approval_request` and `approval_decided`.
+A compaction model's private reasoning uses the ordinary `reasoning` event
+shape with `purpose: "compaction"`; `conversation`, `model` and bounded
+`text` stay the same as turn reasoning. The generated final summary uses a
+`text` event with the same `purpose`; it is not written into canonical
+messages, but subscribers can stream it before the `compaction_progress`
+terminal event.
 `context_usage` is published after each completed managed turn with `model`, `used_tokens`, `context_tokens` and
 `percent` from the active engine session's metadata; a post-turn compaction publishes again for the replacement session.
 Server-executed tools publish `tool_call`

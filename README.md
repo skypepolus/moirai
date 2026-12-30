@@ -345,9 +345,21 @@ moirai-chat --resume 09B4 --no-workspace                             # do not re
 
 The installed C client supports model listing/selection, list/resume/last/history, streamed turns, reasoning, titles,
 copy-on-write `/fork` sessions and explicit `/compact` checkpoints,
-client-owned workspace tools and terminal/gateway approvals. It currently supports `read_file`, `search`,
-`memory_status`, `edit_file` and `run_command`; event subscription and additional commands remain in the Python client. Use
+client-owned workspace tools and terminal/gateway approvals. It follows the
+private event stream only while an explicit `/compact` is reasoning. It
+currently supports `read_file`, `search`, `memory_status`, `edit_file` and
+`run_command`; general event subscription and additional commands remain in the Python client. Use
 `make install-client-python` for the full reference client.
+Ordinary model text is streamed as it arrives even while client tools are
+available. Tool bodies remain private. In an interactive terminal the client
+marks pre-tool text as provisional; if validation rejects that attempt, the
+gateway sends a `retract` frame. An interactive `moirai-chat` terminal saves
+the cursor before the first provisional character (`ESC 7`) and, only on a
+reject, restores it and erases forward (`ESC 8 ESC[J`). Thus the broken output
+does not need to be redrawn immediately and is removed before the repair
+streams. Noninteractive output is buffered only until the call-or-final
+decision, so captured transcripts receive neither escape sequences nor
+retracted text.
 Approval prompts escape terminal control characters. Edit prompts include a bounded diff, and `--approvals both` lets
 the terminal or dashboard answer first through the gateway's approval record.
 
@@ -1338,7 +1350,12 @@ for temporary sessions), `part` and `parts` (the run being summarized, of how ma
 written so far, in `summarizing`, reported about once a second) and `seconds` since the compaction began. `moirai-chat`
 prints a line for each step and the dashboard's terminal view lists the compactions that go on beside the tool calls.
 A request that is not streamed has only the events. There is no percentage for writing a summary because its length
-is unknown. Reading the replacement prompt reports prefill or replay progress separately.
+is unknown. Reading the replacement prompt reports prefill or replay progress separately. Summary
+generation uses reasoning with the conversation's selected effort. That private reasoning is streamed
+as bounded `reasoning` events with `purpose: "compaction"`, and the final answer is streamed as
+bounded `text` events with the same purpose. `/reasoning show` controls only the reasoning; terminal
+clients always display the final summary. The dashboard labels reasoning as compaction reasoning
+and ignores the separate summary stream. Only the final answer is persisted as the summary.
 
 After every completed managed turn, both gateways publish `context_usage` with the
 active engine's real `used_tokens`, `context_tokens` and `percent`, and the
@@ -1351,14 +1368,15 @@ pending turn or delete canonical messages. A summary the engine's generation cap
 reply ends with ETB instead of ETX) is kept up to its last complete sentence, since the cap is
 small (512 tokens by default) and the summary prompt asks for at most 250 words; a cut summary
 with no complete sentence fails the compaction. Explicit `self`/`<think>`
-reasoning is excluded from the summary text. The error now distinguishes an
-empty final answer from one that exceeds the configured character limit.
+reasoning is excluded from the summary text but remains live-visible while it
+is generated. The error now distinguishes an empty final answer from one that
+exceeds the configured character limit.
 Compaction currently supports the
 catalog's `chatml`, `chatml_no_system` (Zamba2, Kanana), `granite_h`, `devstral`,
 `qwen3_5` and `muse` templates.
-A thinking model's fresh summary session is requested with thinking off and
-low reasoning effort. A reused live session may still reason before producing
-the final summary; only that final answer is saved.
+Fresh and reused summary requests allow thinking. They use the live
+conversation's selected effort when one exists, otherwise the model default;
+only the final answer is saved.
 `reserve_tokens` (2048), `recent_messages` (6) and `summary_max_chars` (12000) are optional
 and take the values shown above when left out, except that a known `context_tokens`
 raises the omitted summary limit to one quarter of context when that is larger,

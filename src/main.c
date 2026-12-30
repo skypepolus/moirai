@@ -545,6 +545,8 @@ typedef struct {
     int muse;  /* Muse's ATEM calls use the same tool-message collector */
     int client;/* ... and they are calls of the client's tools, which it runs */
     int hold;  /* the reply is kept, not streamed, until it is known to be the one that makes no call */
+    int preview_tools; /* the native chat requested live ordinary text before a possible call */
+    size_t live_text;
     int muse_channels; /* Muse chooses to=self or to=user in the reply, even without tools */
     int thinking_off;
     int reasoning;
@@ -648,7 +650,10 @@ static void on_piece(void* ctx, int is_control, const char* s, size_t n) {
     buf_puts(&d, r->muse_channels && reasoning_piece ? "{\"reasoning_content\":" : "{\"content\":");
     json_put_string(&d, s, n);
     buf_putc(&d, '}');
-    int live = r->client && reasoning_piece && !r->held.n;
+    int live = !r->hold ||
+               (!r->held.n && ((!reasoning_piece && r->preview_tools) ||
+                               (reasoning_piece && r->client)));
+    if (live && !reasoning_piece) r->live_text += n;
     sse_chunk_out(r, d.p, NULL, r->hold && !live ? &r->held : NULL);
     buf_free(&d);
 }
@@ -1400,6 +1405,11 @@ static int qwen_called(const Reply* r, int end, int* rc, char* err, size_t errle
 }
 
 static void reset_reply_attempt(Reply* r) {
+    if (r->stream && r->live_text) {
+        static const char retract[] = ": moirai-retract text\n\n";
+        write_all(r->conn, retract, sizeof retract - 1);
+        r->live_text = 0;
+    }
     if (r->stream && r->conn->native && r->client)
         sse_chunk(r, "{\"moirai_retry\":true}", NULL);
     r->text.n = 0;
@@ -1501,6 +1511,7 @@ static void qwen_forget_calls(Reply* r) {
     qwen_frame_reset(&r->frame);
     r->text.n = 0; /* what came before the calls is not part of the answer that follows their results */
     r->held.n = 0;
+    r->live_text = 0;
     r->reasoning = r->reasoning_default;
 }
 
@@ -2406,6 +2417,8 @@ static void handle_chat(Conn* c, const char* body, size_t n) {
     coord_set_progress(&coord, on_progress, &r);
     const JVal* compaction_setting = json_get(req, "moirai_compaction");
     int allow_compaction = !compaction_setting || compaction_setting->boolean;
+    const JVal* preview_tools = json_get(req, "moirai_stream_tools_text");
+    r.preview_tools = preview_tools && preview_tools->type == J_BOOL && preview_tools->boolean;
     int rc = coord_generate_admitted(
         &coord, model, conversation, nconv,
         client_tools, n_client_tools, reasoning, allow_compaction, on_piece, &r, validate_client_reply, &end, err,

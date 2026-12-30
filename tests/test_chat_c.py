@@ -630,6 +630,75 @@ class CChatTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_normal_answer_is_visible_before_the_model_finishes_with_client_tools(self):
+        import pty
+
+        for implementation in ("python", "c"):
+            with self.subTest(gateway=implementation):
+                fixture = GatewayFixture(
+                    implementation, {"FAKE_MOIRAE_TEXT_STAGE": "1"})
+                try:
+                    with tempfile.TemporaryDirectory() as workspace:
+                        clients = {
+                            "python": [sys.executable, "-m", "moirai.chat"],
+                            "c": [str(ROOT / "build" / "moirai-chat")],
+                        }
+                        for name, command in clients.items():
+                            with self.subTest(gateway=implementation, client=name):
+                                for marker in (fixture.root / "sessions").glob("*/text_*"):
+                                    marker.unlink()
+                                master, slave = pty.openpty()
+                                process = None
+                                seen = bytearray()
+                                try:
+                                    process = subprocess.Popen(
+                                        command + ["--socket", fixture.socket, "--model", "qwen",
+                                                   "--workspace", workspace],
+                                        stdin=slave, stdout=slave, stderr=subprocess.PIPE, cwd=ROOT)
+                                    os.write(master, b"answer plainly\n/quit\n")
+                                    waiting = []
+                                    deadline = time.monotonic() + 10
+                                    while not waiting and time.monotonic() < deadline:
+                                        waiting = list(
+                                            (fixture.root / "sessions").glob("*/text_waiting"))
+                                        if not waiting:
+                                            time.sleep(0.02)
+                                    self.assertTrue(waiting, "the model did not pause in its answer")
+                                    deadline = time.monotonic() + 3
+                                    while b"STREAMED_NORMAL_FIRST" not in seen and time.monotonic() < deadline:
+                                        ready, _, _ = select.select(
+                                            [master], [], [], 0.1)
+                                        if ready:
+                                            seen.extend(os.read(master, 65536))
+                                    self.assertIn(
+                                        b"STREAMED_NORMAL_FIRST", seen,
+                                        "the ordinary answer was buffered until the model finished")
+                                    self.assertNotIn(b"STREAMED_NORMAL_LAST", seen)
+                                    self.assertIsNone(process.poll())
+                                finally:
+                                    for marker in (fixture.root / "sessions").glob("*/text_waiting"):
+                                        marker.with_name("text_release").touch()
+                                    deadline = time.monotonic() + 30
+                                    while process and process.poll() is None and time.monotonic() < deadline:
+                                        ready, _, _ = select.select([master], [], [], 0.1)
+                                        if ready:
+                                            try:
+                                                seen.extend(os.read(master, 65536))
+                                            except OSError:
+                                                break
+                                    if process:
+                                        process.wait(timeout=5)
+                                        error = process.stderr.read()
+                                        process.stderr.close()
+                                        output = bytes(seen)
+                                        self.assertEqual(process.returncode, 0, error)
+                                        self.assertIn(b"STREAMED_NORMAL_LAST", output)
+                                        self.assertNotIn(b"<tool_call>", output)
+                                    os.close(master)
+                                    os.close(slave)
+                finally:
+                    fixture.close()
+
     def test_reasoning_of_a_format_repair_stays_live_in_both_chat_clients(self):
         bad = "<function=run_command>\n<parameter=command>\necho nope\n</function>"
         good = ("<function=run_command>\n<parameter=command>\n"
@@ -683,6 +752,61 @@ class CChatTests(unittest.TestCase):
                     finally:
                         fixture.close()
 
+    def test_a_rejected_provisional_answer_is_erased_lazily_in_ansi_terminals(self):
+        import pty
+
+        bad = "<function=run_command>\n<parameter=command>\necho nope\n</function>"
+        good = ("<function=run_command>\n<parameter=command>\n"
+                    "echo fixed\n</parameter>\n</function>")
+        for implementation in ("python", "c"):
+            for client_name, command in (
+                        ("python", [sys.executable, "-m", "moirai.chat"]),
+                        ("c", [str(ROOT / "build" / "moirai-chat")])):
+                    with self.subTest(gateway=implementation, client=client_name):
+                        fixture = GatewayFixture(implementation, {
+                            "FAKE_MOIRAE_QWEN_CALLS": json.dumps([bad]),
+                            "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([good]),
+                            "FAKE_MOIRAE_ROLLBACK": "1",
+                        })
+                        master = slave = None
+                        try:
+                            with tempfile.TemporaryDirectory() as workspace:
+                                master, slave = pty.openpty()
+                                process = subprocess.Popen(
+                                    command + ["--socket", fixture.socket, "--model", "qwen",
+                                               "--workspace", workspace, "--yes"],
+                                    stdin=slave, stdout=slave, stderr=subprocess.PIPE, cwd=ROOT)
+                                os.write(master, b"run it\n/quit\n")
+                                output = bytearray()
+                                deadline = time.monotonic() + 30
+                                while process.poll() is None and time.monotonic() < deadline:
+                                    ready, _, _ = select.select([master], [], [], 0.1)
+                                    if ready:
+                                        try:
+                                            output.extend(os.read(master, 65536))
+                                        except OSError:
+                                            break
+                                process.wait(timeout=5)
+                                while select.select([master], [], [], 0)[0]:
+                                    try:
+                                        output.extend(os.read(master, 65536))
+                                    except OSError:
+                                        break
+                                error = process.stderr.read()
+                                process.stderr.close()
+                                self.assertEqual(process.returncode, 0, error)
+                                self.assertIn(b"\0337", output)
+                                self.assertIn(b"\0338\033[J", output)
+                                self.assertIn(b"echo fixed", output)
+                                first_erase = output.index(b"\0338\033[J")
+                                self.assertNotIn(b"<function=run_command>", output[:first_erase])
+                        finally:
+                            if master is not None:
+                                os.close(master)
+                            if slave is not None:
+                                os.close(slave)
+                            fixture.close()
+
     def test_read_file_client_tool_round_trip(self):
         def scenario(fixture):
             with tempfile.TemporaryDirectory() as workspace:
@@ -693,6 +817,7 @@ class CChatTests(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stderr), (0, ""))
                 self.assertIn("[read_file", done.stdout)
                 self.assertIn("the secret is 42", done.stdout)
+                self.assertNotIn("<function=read_file>", done.stdout)
         for implementation in ("python", "c"):
             with self.subTest(implementation=implementation):
                 fixture = GatewayFixture(implementation, {

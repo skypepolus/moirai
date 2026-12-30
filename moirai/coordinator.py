@@ -28,6 +28,8 @@ SHUTTING_DOWN = "coordinator is shutting down"
 REPLY_IDLE_SECONDS = 10
 CLIENT_TOOL_REPAIR_MARKER = "[Moirai tool-format correction]"
 CLIENT_TOOL_ROLLBACK_STYLES = ("qwen3_5", "muse")
+COMPACTION_REASONING_EVENT_BYTES = 2000
+COMPACTION_REASONING_EVENT_INTERVAL = 0.1
 
 
 def _client_tool_repair(reason, style):
@@ -712,7 +714,8 @@ class Coordinator:
 
     def generate(self, model, messages, session_id=None, client_tools=None, _admitted=False,
                  thinking=None, effort=None, progress=None, expect_messages=None,
-                 allow_compaction=True, _repair_reason=None, _announce_session=True):
+                 allow_compaction=True, _repair_reason=None, _announce_session=True,
+                 stream_tool_output=False):
         """Yields ("text", s) / ("control", name) events, then ("end", reason).
 
         `thinking` (a bool) and `effort` ("xhigh", "medium" or "low") are per-request choices for a model
@@ -823,7 +826,7 @@ class Coordinator:
             turn = self._run_turn(session, conversation, template, messages,
                                   canonical_messages, message, raw_template, reuse,
                                   session_id is not None, memory, orchestration,
-                                  client_tools, compaction)
+                                  client_tools, compaction, stream_tool_output)
             terminal = None
             repair = None
             try:
@@ -876,7 +879,7 @@ class Coordinator:
                     model, messages, repair_session, client_tools, _admitted=True,
                     thinking=thinking, effort=effort, progress=progress,
                     allow_compaction=allow_compaction, _repair_reason=reason,
-                    _announce_session=False)
+                    _announce_session=False, stream_tool_output=stream_tool_output)
 
     def _maybe_compact(self, model, template, prompt_messages, reuse, config, keep_live=False,
                        client_tools=None, pending_results=False):
@@ -1308,6 +1311,41 @@ class Coordinator:
         """Sends `message`, which asks for a summary, to `session` and returns the reply's text."""
         from . import compaction
 
+        pending = {"reasoning": "", "text": ""}
+        event_at = {"reasoning": None, "text": None}
+
+        def publish(channel, force=False):
+            if self.events is None:
+                pending[channel] = ""
+                return
+            size = len(pending[channel].encode("utf-8"))
+            if not pending[channel]:
+                return
+            if not force and size < COMPACTION_REASONING_EVENT_BYTES and (
+                    event_at[channel] is None or
+                    time.monotonic() - event_at[channel] < COMPACTION_REASONING_EVENT_INTERVAL):
+                return
+            while pending[channel]:
+                used = 0
+                cut = 0
+                for cut, character in enumerate(pending[channel], 1):
+                    width = len(character.encode("utf-8"))
+                    if used + width > COMPACTION_REASONING_EVENT_BYTES:
+                        cut -= 1
+                        break
+                    used += width
+                if not cut:
+                    cut = 1
+                words, pending[channel] = pending[channel][:cut], pending[channel][cut:]
+                self.events.publish({
+                    "type": channel, "purpose": "compaction",
+                    "conversation": self._conversation_id(),
+                    "model": session.model, "text": words,
+                })
+                event_at[channel] = time.monotonic()
+                if not force and len(pending[channel].encode("utf-8")) < COMPACTION_REASONING_EVENT_BYTES:
+                    break
+
         try:
             session.send(message, raw=raw)
         except ContextLengthError as exc:
@@ -1320,6 +1358,11 @@ class Coordinator:
             elif event[0] == "progress":
                 self._note_replay_progress(event[1])
             elif event[0] == "text":
+                channel = "reasoning" if reasoning else "text"
+                pending[channel] += event[1]
+                if event_at[channel] is None:
+                    event_at[channel] = time.monotonic()
+                publish(channel)
                 if not reasoning:
                     text.append(event[1])
                 pieces += 1
@@ -1330,9 +1373,12 @@ class Coordinator:
                 if event[1] == "<think>":
                     reasoning = saw_reasoning = True
                 elif event[1] == "</think>":
+                    publish("reasoning", force=True)
                     reasoning = False
                 elif "tool_call" in event[1]:
                     called = True
+        publish("reasoning", force=True)
+        publish("text", force=True)
         if called:
             raise EngineError("the model answered the summary request with a tool call")
         # ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept.
@@ -1355,22 +1401,20 @@ class Coordinator:
         """Asks the live session, which holds the conversation, to summarize it; nothing is read again."""
         from . import compaction
 
-        # A continuation can still choose explicit reasoning; the collector keeps only its final answer.
         message, raw = _frame_prompt(
             self.models[model].get("chat_template", model), compaction.live_summary_messages(), True,
-            thinking=False, effort="low")
+            thinking=True, effort=session.effort)
         return self._read_summary(session, message, raw, config)
 
-    def _summarize(self, model, request, config):
+    def _summarize(self, model, request, config, effort=None):
         """Runs one summary request in a temporary session and returns its text."""
         session = Session(
             model, self.models[model], self.session_root, self.ready_timeout,
             ownership_root=self.ownership_root)
         try:
-            # A fresh request starts without implicit Qwen thinking and uses low Muse effort.
             message, raw = _frame_prompt(
                 self.models[model].get("chat_template", model), request, False,
-                thinking=False, effort="low")
+                thinking=True, effort=effort)
             return self._read_summary(session, message, raw, config)
         finally:
             if session.close():
@@ -1406,7 +1450,7 @@ class Coordinator:
                 for number, run in enumerate(runs, 1):
                     self._begin_part("runs", number, len(runs))
                     summary = self._summarize(
-                        model, compaction.summary_messages(run, size, summary), config)
+                        model, compaction.summary_messages(run, size, summary), config, session.effort)
             self._note_progress("starting")
             old_id = session.id
             replacement = Session(
@@ -1456,7 +1500,7 @@ class Coordinator:
 
     def _run_turn(self, session, conversation, template, messages, canonical,
                   message, raw_template, reuse, managed, memory, orchestration=None,
-                  client_tools=None, compaction=None):
+                  client_tools=None, compaction=None, stream_tool_output=False):
         assistant, controls, segments, tool_events, called = [], [], [], [], []
         reason = None
         structured_calls = client_tools is not None and (
@@ -1475,29 +1519,47 @@ class Coordinator:
                 self._drop()
                 raise
             if client_tools is not None and self._style(session.model) in ("qwen3_5", "muse"):
-                events = self._structured_client_events(session, client_tools)
+                events = self._structured_client_events(
+                    session, client_tools, stream=stream_tool_output)
             elif client_tools is not None:
-                events = self._client_tool_events(session, client_tools, tool_events, record=not managed)
+                events = self._client_tool_events(
+                    session, client_tools, tool_events, record=not managed,
+                    stream=stream_tool_output)
             elif self._style(session.model) == "muse" and orchestration is not None:
                 events = self._muse_events(
                     session, conversation, orchestration, tool_events, model=session.model,
-                    canonical=canonical, compaction=compaction, template=template)
+                    canonical=canonical, compaction=compaction, template=template,
+                    stream=stream_tool_output)
             elif self._style(session.model) == "qwen3_5" and (memory is not None or orchestration is not None):
                 events = self._qwen_events(
                     session, conversation, memory, orchestration, tool_events,
                     model=session.model, canonical=canonical, compaction=compaction,
-                    template=template)
+                    template=template, stream=stream_tool_output)
             elif memory is not None and orchestration is not None:
-                events = self._combined_events(session, conversation, memory, orchestration, tool_events)
+                events = self._combined_events(
+                    session, conversation, memory, orchestration, tool_events,
+                    stream=stream_tool_output)
             elif memory is not None:
-                events = self._memory_events(session, conversation, memory, tool_events)
+                events = self._memory_events(
+                    session, conversation, memory, tool_events, stream=stream_tool_output)
             elif orchestration is not None:
-                events = self._mcp_events(session, orchestration, tool_events)
+                events = self._mcp_events(
+                    session, orchestration, tool_events, stream=stream_tool_output)
             else:
                 events = session.events(self.reply_timeout)
             for event in events:
                 if event[0] == "_session_replaced":
                     session = event[1]
+                    continue
+                if event[0] == "_preview":
+                    yield event
+                    continue
+                if event[0] == "_retract_text":
+                    yield event
+                    continue
+                if event[0] == "_collect_preview":
+                    for preview in event[1]:
+                        self._collect_segment(preview, assistant, controls, segments)
                     continue
                 if event[0] == "end":
                     reason = event[1]
@@ -1674,28 +1736,21 @@ class Coordinator:
         except BusyError as exc:
             raise OwnershipError("the gateway is busy: %s" % exc) from exc
 
-    def _memory_events(self, session, conversation, memory, tool_events):
+    def _memory_events(self, session, conversation, memory, tool_events, stream=True):
         from . import history_memory
 
         evidence = {"best": None, "attempted": False}
         for round_number in range(history_memory.MAX_ROUNDS + 1):
-            events, size, reason = [], 0, None
-            for event in session.events(self.reply_timeout):
-                if event[0] == "end":
-                    reason = event[1]
-                    break
-                if event[0] == "progress":
-                    self._note_replay_progress(event[1])
-                    continue
-                size += len(event[1].encode("utf-8"))
-                if size > 256 * 1024:
-                    raise EngineError("history memory model output exceeds the size limit")
-                events.append(event)
-            if reason is None:
-                raise EngineError("history memory model reply did not end")
+            may_replace = evidence["attempted"] and memory.get("evidence_model_dir")
+            events, reason, streamed, _provisional = yield from self._streamed_tool_reply(
+                session, "history memory model output", stream=stream and not may_replace)
             reply, call = self._split_call(events)
             if call is None:
-                yield from self._final_events(reply, reason, memory, evidence, True)
+                if streamed and not may_replace:
+                    yield ("_collect_preview", reply[:streamed])
+                yield from self._final_events(
+                    reply if may_replace else reply[streamed:],
+                    reason, memory, evidence, True)
                 return
             if reason != "ETX":
                 raise EngineError("history tool request did not complete")
@@ -1763,17 +1818,19 @@ class Coordinator:
         session.send(wire.encode_segments(history_memory.tool_response(result)), raw=True)
         return session
 
-    def _mcp_events(self, session, config, tool_events):
+    def _mcp_events(self, session, config, tool_events, stream=True):
         from . import mcp_orchestration
 
         registry, tools = mcp_orchestration.discover(config, self.mcp_servers)
         allowed = self._orchestration_tools or {tool["name"] for tool in tools}
         for round_number in range(config.get("max_rounds", mcp_orchestration.MAX_ROUNDS) + 1):
-            events, reason = self._bounded_reply_events(
-                session, "MCP model output")
+            events, reason, streamed, provisional = yield from self._streamed_tool_reply(
+                session, "MCP model output", stream=stream)
             reply, call = self._split_call(events)
             if call is None:
-                yield from reply
+                if streamed:
+                    yield ("_collect_preview", reply[:streamed])
+                yield from reply[streamed:]
                 yield ("end", reason)
                 return
             if reason != "ETX":
@@ -1904,7 +1961,8 @@ class Coordinator:
         session.send(wire.encode_segments(framed), raw=True)
 
     def _qwen_events(self, session, conversation, memory, config, tool_events,
-                     model=None, canonical=None, compaction=None, template=None):
+                     model=None, canonical=None, compaction=None, template=None,
+                     stream=True):
         """A Qwen3.8 turn with history search and/or MCP tools: a reply that calls them is not shown, the results of
         its calls (in order) go back in one turn, and the first reply that makes no call is the answer."""
         from . import history_memory, mcp_orchestration
@@ -1925,10 +1983,13 @@ class Coordinator:
         history_calls = mcp_rounds = 0
         continuation = []
         while True:
-            events, reason = self._bounded_reply_events(session, "tool model output")
+            events, reason, streamed, provisional = yield from self._streamed_tool_reply(
+                session, "tool model output", stream=stream)
             reply, call = self._split_qwen_call(events)
             if call is None:
-                yield from reply
+                if streamed:
+                    yield ("_collect_preview", reply[:streamed])
+                yield from reply[streamed:]
                 yield ("end", reason)
                 return
             if reason != "ETX":
@@ -1974,7 +2035,8 @@ class Coordinator:
                 yield ("_session_replaced", session)
 
     def _muse_events(self, session, conversation, config, tool_events,
-                     model=None, canonical=None, compaction=None, template=None):
+                     model=None, canonical=None, compaction=None, template=None,
+                     stream=True):
         """A Muse turn with configured MCP tools, using one named ATEM call per model message."""
         from . import mcp_orchestration
 
@@ -1987,10 +2049,13 @@ class Coordinator:
         rounds = 0
         template = template or self.models.get(session.model, {}).get("chat_template", session.model)
         while True:
-            events, reason = self._bounded_reply_events(session, "MCP model output")
+            events, reason, streamed, provisional = yield from self._streamed_tool_reply(
+                session, "MCP model output", stream=stream)
             reply, call = self._split_qwen_call(events)
             if call is None:
-                yield from reply
+                if streamed:
+                    yield ("_collect_preview", reply[:streamed])
+                yield from reply[streamed:]
                 yield ("end", reason)
                 return
             if reason != "ETX":
@@ -2136,7 +2201,8 @@ class Coordinator:
             return events[:index], None
         return events[:index], events[index:]
 
-    def _combined_events(self, session, conversation, memory, config, tool_events):
+    def _combined_events(self, session, conversation, memory, config, tool_events,
+                         stream=True):
         """Both tool sets in one session: each call is a history search or an MCP tool, by its name.
 
         Each kind has its own limit. A verified excerpt replaces the final answer only when no MCP tool
@@ -2150,10 +2216,17 @@ class Coordinator:
         evidence = {"best": None, "attempted": False}
         history_calls = mcp_calls = 0
         while True:
-            events, reason = self._bounded_reply_events(session, "tool model output")
+            may_replace = (
+                mcp_calls == 0 and evidence["attempted"] and memory.get("evidence_model_dir"))
+            events, reason, streamed, provisional = yield from self._streamed_tool_reply(
+                session, "tool model output", stream=stream and not may_replace)
             reply, call = self._split_call(events)
             if call is None:
-                yield from self._final_events(reply, reason, memory, evidence, mcp_calls == 0)
+                if streamed and not may_replace:
+                    yield ("_collect_preview", reply[:streamed])
+                yield from self._final_events(
+                    reply if may_replace else reply[streamed:],
+                    reason, memory, evidence, mcp_calls == 0)
                 return
             if reason != "ETX":
                 raise EngineError("tool request did not complete")
@@ -2173,22 +2246,30 @@ class Coordinator:
                 mcp_calls += 1
                 self._mcp_round(session, registry, allowed, call, tool_events)
 
-    def _client_tool_events(self, session, tools, tool_events, record=True):
+    def _client_tool_events(self, session, tools, tool_events, record=True, stream=True):
         from . import mcp_orchestration
 
         allowed = {tool["function"]["name"] for tool in tools}
-        events, reason = self._bounded_reply_events(session, "client tool model output")
+        events, reason, streamed, provisional = yield from self._streamed_tool_reply(
+            session, "client tool model output", stream=stream,
+            stream_reasoning=True)
         reply, call = self._split_call(events)
         if call is None:
-            yield from reply
+            if streamed:
+                yield ("_collect_preview", reply[:streamed])
+            yield from reply[streamed:]
             yield ("end", reason)
             return
         if reason != "ETX":
+            if provisional:
+                yield ("_retract_text", None)
             raise InvalidToolOutputError("client tool request did not complete")
         try:
             name, arguments = mcp_orchestration.parse_call(
                 call, allowed, allow_string_arguments=True)
         except ValueError as exc:
+            if provisional:
+                yield ("_retract_text", None)
             raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
         call_id = "call_" + __import__("uuid").uuid4().hex
         call = {
@@ -2204,41 +2285,25 @@ class Coordinator:
         yield ("client_tool_call", call)
         yield ("end", "TOOL")
 
-    def _structured_client_events(self, session, tools):
-        """Stream leading reasoning, but hold the answer and tool bodies until the calls validate."""
+    def _structured_client_events(self, session, tools, stream=True):
+        """Streams ordinary prefix text, but holds call markers and bodies until validation."""
         from . import mcp_orchestration
 
         muse = self._style(session.model) == "muse"
-        thinking = not muse and session.thinking is not False
         schemas = {tool["function"]["name"]: tool["function"].get("parameters") for tool in tools}
-        events, size, reason, streamed = [], 0, None, 0
-        for event in session.events(self.reply_timeout):
-            if event[0] == "end":
-                reason = event[1]
-                break
-            if event[0] == "progress":
-                yield event
-                continue
-            size += len(event[1].encode("utf-8"))
-            if size > 256 * 1024:
-                raise EngineError("client tool model output exceeds size limit")
-            if muse and event == ("control", "<think>"):
-                thinking = True
-            if thinking and len(events) == streamed and (
-                    event[0] == "text" or event[1] in ("<think>", "</think>")):
-                yield event
-                streamed += 1
-                if event == ("control", "</think>"):
-                    thinking = False
-            events.append(event)
-        if reason is None:
-            raise EngineError("client tool model output reply did not end")
+        events, reason, streamed, provisional = yield from self._streamed_tool_reply(
+            session, "client tool model output", stream=stream,
+            stream_reasoning=True)
         reply, call = self._split_qwen_call(events)
         if call is None:
+            if streamed:
+                yield ("_collect_preview", reply[:streamed])
             yield from reply[streamed:]
             yield ("end", reason)
             return
         if reason != "ETX":
+            if provisional:
+                yield ("_retract_text", None)
             raise InvalidToolOutputError("client tool request did not complete")
         try:
             if muse:
@@ -2250,12 +2315,16 @@ class Coordinator:
                     call, schemas, max_calls=mcp_orchestration.MAX_QWEN_CLIENT_CALLS,
                     client_owned=True)
         except ValueError as exc:
+            if provisional:
+                yield ("_retract_text", None)
             if os.environ.get("MOIRAI_DEBUG_TOOL_CALLS"):
                 detail = repr(call)
                 if len(detail) > 2000:
                     detail = detail[:2000] + "..."
                 print("moirai: rejected %sclient tool frame: %s" % ("Muse " if muse else "", detail), file=sys.stderr)
             raise InvalidToolOutputError("invalid client tool request: %s" % exc) from exc
+        if streamed:
+            yield ("_collect_preview", reply[:streamed])
         yield from reply[streamed:]
         for name, arguments in calls:
             call_id = "call_" + __import__("uuid").uuid4().hex
@@ -2282,22 +2351,42 @@ class Coordinator:
             return events[:index], None
         return [], events
 
-    def _bounded_reply_events(self, session, description):
-        events, size, reason = [], 0, None
+    def _streamed_tool_reply(self, session, description, stream=True, stream_reasoning=None):
+        """Streams a model's ordinary output prefix; call markers and their bodies stay private until parsed."""
+        if stream_reasoning is None:
+            stream_reasoning = stream
+        events, size, reason, streamed, provisional = [], 0, None, 0, False
+        call_seen = False
+        muse = self._style(session.model) == "muse"
+        reasoning = not muse and session.thinking is not False
         for event in session.events(self.reply_timeout):
             if event[0] == "end":
                 reason = event[1]
                 break
             if event[0] == "progress":
-                self._note_replay_progress(event[1])
+                yield event
                 continue
             size += len(event[1].encode("utf-8"))
             if size > 256 * 1024:
-                raise EngineError(description + " exceeds size limit")
+                raise EngineError(description + " exceeds the size limit")
+            at = len(events)
+            if muse and event == ("control", "<think>"):
+                reasoning = True
+            if event == ("control", "<tool_call>"):
+                call_seen = True
+            preview_reasoning = stream_reasoning and reasoning and (
+                event[0] == "text" or event in (("control", "<think>"), ("control", "</think>")))
+            preview_text = stream and not reasoning and event[0] == "text"
+            if not call_seen and at == streamed and (preview_reasoning or preview_text):
+                yield ("_preview", event)
+                streamed += 1
+                provisional = provisional or preview_text
+            if event == ("control", "</think>"):
+                reasoning = False
             events.append(event)
         if reason is None:
             raise EngineError(description + " reply did not end")
-        return events, reason
+        return events, reason, streamed, provisional
 
     def _suspend_for_memory_pressure(self, session):
         config = self.models.get(session.model, {}).get("pressure_suspend")

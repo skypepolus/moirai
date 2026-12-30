@@ -218,6 +218,70 @@ class CompactionParityTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_c_chat_displays_compaction_reasoning_from_both_gateways(self):
+        for implementation in ("python", "c"):
+            for hide in (False, True):
+                with self.subTest(gateway=implementation, hide=hide):
+                    trail = Path(self.directory.name) / (
+                        "chat-reasoning-%s-%s" % (implementation, hide))
+                    fixture = self.fixture(
+                        implementation, trail, compaction_template="qwen3.8-27b",
+                        FAKE_MOIRAE_SUMMARY_REASONING="Check verified facts before summarizing.")
+                    try:
+                        env = dict(
+                            fixture.env, MOIRAI_PATH=str(fixture.root / "chat-reasoning"))
+                        command = [
+                            str(ROOT / "build" / "moirai-chat"), "--socket", fixture.socket,
+                            "--model", "granite",
+                        ]
+                        if hide:
+                            command.append("--hide-reasoning")
+                        done = subprocess.run(
+                            command, input="alpha\nbeta\n/compact\n/quit\n",
+                            capture_output=True, text=True, cwd=ROOT, timeout=120,
+                            env=dict(os.environ, **env))
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual("compacting: reasoning" in done.stdout, not hide)
+                        self.assertEqual(
+                            "Check verified facts before summarizing." in done.stdout, not hide)
+                        self.assertIn("compacting: summary", done.stdout)
+                        self.assertIn(SUMMARY, done.stdout)
+                        self.assertIn("conversation compacted", done.stdout)
+                    finally:
+                        fixture.close()
+
+    def test_python_chat_displays_compaction_reasoning_from_both_gateways(self):
+        for implementation in ("python", "c"):
+            for hide in (False, True):
+                with self.subTest(gateway=implementation, hide=hide):
+                    trail = Path(self.directory.name) / (
+                        "python-chat-reasoning-%s-%s" % (implementation, hide))
+                    fixture = self.fixture(
+                        implementation, trail, compaction_template="qwen3.8-27b",
+                        FAKE_MOIRAE_SUMMARY_REASONING="Check verified facts before summarizing.")
+                    try:
+                        env = dict(
+                            fixture.env, MOIRAI_PATH=str(fixture.root / "python-chat-reasoning"))
+                        command = [
+                            sys.executable, "-m", "moirai.chat", "--socket", fixture.socket,
+                            "--model", "granite",
+                        ]
+                        if hide:
+                            command.append("--hide-reasoning")
+                        done = subprocess.run(
+                            command, input="alpha\nbeta\n/compact\n/quit\n",
+                            capture_output=True, text=True, cwd=ROOT, timeout=120,
+                            env=dict(os.environ, **env))
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual("compacting: reasoning" in done.stdout, not hide)
+                        self.assertEqual(
+                            "Check verified facts before summarizing." in done.stdout, not hide)
+                        self.assertIn("compacting: summary", done.stdout)
+                        self.assertIn(SUMMARY, done.stdout)
+                        self.assertIn("conversation compacted", done.stdout)
+                    finally:
+                        fixture.close()
+
     def test_kivi_chat_compact_command_forces_compaction_on_both_gateways(self):
         for implementation in ("python", "c"):
             with self.subTest(gateway=implementation):
@@ -929,7 +993,7 @@ class CompactionParityTests(unittest.TestCase):
         c = self.smallest_message_over_budget("c")
         self.assertEqual(c, python)
 
-    def test_qwen3_5_compacts_the_same_way_in_both_and_its_summary_does_not_think(self):
+    def test_qwen3_5_compacts_the_same_way_in_both_and_its_summary_thinks(self):
         turns = [self.message("alpha"), self.message("beta"), self.message("gamma")]
         python = self.conversation("python", turns, template="qwen3.8-27b")
         c = self.conversation("c", turns, template="qwen3.8-27b")
@@ -937,8 +1001,8 @@ class CompactionParityTests(unittest.TestCase):
         replies, prompts, canonical = c
         self.assertEqual([r["status"] for r in replies], [200, 200, 200])
         self.assertEqual(len(prompts), 5, prompts)
-        # The summary request leaves the model no <think> block to fill; the turn it seeds opens one.
-        self.assertTrue(prompts[1].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"), prompts[1])
+        # Both the summary request and the turn it seeds leave the model a <think> block to fill.
+        self.assertTrue(prompts[1].endswith("<|im_start|>assistant\n<think>\n"), prompts[1])
         self.assertIn("<|im_start|>system\n", prompts[2])
         self.assertIn(SUMMARY, prompts[2])
         self.assertTrue(prompts[2].endswith("<|im_start|>assistant\n<think>\n"), prompts[2])
@@ -959,9 +1023,9 @@ class CompactionParityTests(unittest.TestCase):
         asked = [prompt for prompt in prompts if "Summarize this whole conversation so far" in prompt]
         self.assertEqual(len(asked), sum(warned), "each compaction is one request to the live session")
         self.assertFalse(any("<earlier_conversation>" in prompt for prompt in prompts))
-        # It continues the live session: the open turn is closed, and the reply is not left to think first.
+        # It continues the live session: the open turn is closed, and the summary leaves reasoning open.
         self.assertTrue(asked[0].startswith("<|im_end|>\n<|im_start|>user\nStop here"), asked[0])
-        self.assertTrue(asked[0].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"), asked[0])
+        self.assertTrue(asked[0].endswith("<|im_start|>assistant\n<think>\n"), asked[0])
         seeded = [prompt for prompt in prompts if SUMMARY in prompt and prompt not in asked]
         self.assertEqual(len(seeded), sum(warned))
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"] * 3)
@@ -1188,8 +1252,20 @@ class CompactionParityTests(unittest.TestCase):
                     })
                     self.assertEqual(reply["status"], 200, reply)
                     session = reply["body"]["moirai_session_id"]
+                stream = Stream(fixture, session)
+                self.assertTrue(stream.subscribed, (implementation, stream.first))
                 result = fixture.native("conversation.compact", id=session)
                 self.assertEqual(result["status"], "compacted", result)
+                reasoning = stream.wait_for_type("reasoning")
+                self.assertTrue(reasoning, (implementation, stream.events))
+                self.assertTrue(all(event["purpose"] == "compaction"
+                                    for _, event in reasoning))
+                self.assertIn("private analysis", "".join(event["text"] for _, event in reasoning))
+                final = stream.wait_for_type("text")
+                self.assertTrue(final, (implementation, stream.events))
+                self.assertEqual("".join(event["text"] for _, event in final).strip(), summary.strip())
+                self.assertTrue(all(event["purpose"] == "compaction"
+                                    for _, event in final))
                 state = json.loads(
                     (fixture.root / "ownership" / session / "compaction.json").read_text())
                 prompts = trail.read_text().split("\n--\n")[:-1]
@@ -1200,8 +1276,78 @@ class CompactionParityTests(unittest.TestCase):
                 self.assertNotIn("private analysis", state["summary"])
                 outcomes.append((prompts, state["summary"]))
             finally:
+                if "stream" in locals():
+                    stream.close()
+                    del stream
                 fixture.close()
         self.assertEqual(outcomes[1], outcomes[0])
+
+    def test_qwen_compaction_requests_reasoning_and_streams_it_before_completion_in_both(self):
+        reasoning = "Check the verified goal and unresolved work before the summary."
+        for implementation in ("python", "c"):
+            with self.subTest(implementation=implementation):
+                trail = Path(self.directory.name) / ("qwen-summary-%s" % implementation)
+                fixture = self.fixture(
+                    implementation, trail,
+                    {"context_tokens": 100000, "summary_max_chars": None,
+                     "summary_in_session": True},
+                    "qwen3.8-27b", summary=SUMMARY,
+                    FAKE_MOIRAE_SUMMARY_REASONING=reasoning,
+                    FAKE_MOIRAE_SUMMARY_REASONING_STAGE="1")
+                try:
+                    session = "new"
+                    for text in ("alpha", "beta"):
+                        reply = native_run(fixture, {
+                            "model": "granite", "moirai_session_id": session,
+                            "messages": [{"role": "user", "content": text}],
+                        })
+                        self.assertEqual(reply["status"], 200, reply)
+                        session = reply["body"]["moirai_session_id"]
+                    stream = Stream(fixture, session)
+                    self.assertTrue(stream.subscribed, implementation)
+                    result = []
+                    request = threading.Thread(
+                        target=lambda: result.append(
+                            fixture.native("conversation.compact", id=session)),
+                        daemon=True)
+                    request.start()
+                    deadline = time.monotonic() + 10
+                    waiting = []
+                    while not waiting and time.monotonic() < deadline:
+                        waiting = list((fixture.root / "sessions").glob(
+                            "*/summary_reasoning_waiting"))
+                        if not waiting:
+                            time.sleep(0.02)
+                    self.assertTrue(waiting, implementation)
+                    events = stream.wait_for_type("reasoning", seconds=2)
+                    self.assertTrue(events, (implementation, stream.events))
+                    self.assertTrue(request.is_alive(), implementation)
+                    self.assertEqual("".join(event["text"] for _, event in events), reasoning)
+                    self.assertEqual({event["purpose"] for _, event in events}, {"compaction"})
+                    final = stream.wait_for_type("text", seconds=2)
+                    self.assertFalse(final, "the held model has not produced the summary yet")
+                    waiting[0].with_name("summary_reasoning_release").touch()
+                    request.join(timeout=20)
+                    self.assertFalse(request.is_alive(), implementation)
+                    self.assertEqual(result[0]["status"], "compacted")
+                    final = stream.wait_for_type("text", seconds=2)
+                    self.assertEqual("".join(event["text"] for _, event in final).strip(), SUMMARY.strip())
+                    self.assertTrue(all(event["purpose"] == "compaction"
+                                        for _, event in final))
+                    prompts = trail.read_text().split("\n--\n")[:-1]
+                    request_prompt = next(
+                        prompt for prompt in prompts
+                        if "Summarize this whole conversation so far" in prompt)
+                    self.assertIn("<think>\n", request_prompt)
+                    self.assertNotIn("<think>\n\n</think>", request_prompt)
+                finally:
+                    for waiting in (fixture.root / "sessions").glob(
+                            "*/summary_reasoning_waiting"):
+                        waiting.with_name("summary_reasoning_release").touch()
+                    if "stream" in locals():
+                        stream.close()
+                        del stream
+                    fixture.close()
 
     def test_a_summary_cut_off_by_the_generation_cap_is_kept_to_its_last_sentence_in_both(self):
         turns = [self.message("alpha"), self.message("beta")]

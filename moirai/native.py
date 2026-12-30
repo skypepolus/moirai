@@ -337,6 +337,12 @@ class Turn:
         if type(compaction) is not bool:
             raise NativeError("invalid_request", "compaction must be true or false", param="compaction")
         self.compaction = compaction
+        stream_tools_text = request.get("stream_tools_text", False)
+        if type(stream_tools_text) is not bool:
+            raise NativeError(
+                "invalid_request", "stream_tools_text must be true or false",
+                param="stream_tools_text")
+        self.stream_tools_text = stream_tools_text
         default = CATALOG.get(template, {}).get("thinking", True)
         # DeepSeek R1 always opens reasoning in its prompt. Muse selects a channel in the reply.
         self.reasoning = style == "deepseek" or (style == "qwen3_5" and (default if thinking is None else thinking))
@@ -665,6 +671,7 @@ class NativeServer:
                 generation = coordinator.generate(
                     turn.model, turn.messages, turn.session_id, turn.tools, _admitted=True, thinking=turn.thinking,
                     effort=turn.effort, expect_messages=turn.expect, allow_compaction=turn.compaction,
+                    stream_tool_output=turn.stream_tools_text,
                     progress=lambda fields: send(dict(
                         fields, event="progress",
                         kind=fields.get("kind", "compaction"))))
@@ -747,6 +754,8 @@ class NativeServer:
             if first and event[0] not in ("progress", "_retry"):
                 self.coordinator.note_first_event(started)
                 first = False
+            if event[0] == "_preview":
+                event = event[1]
             kind = event[0]
             if kind == "_retry":
                 pieces(split.flush())
@@ -754,6 +763,8 @@ class NativeServer:
                 split = Reasoning(turn.reasoning)
                 muse_reasoning = False
                 retry = True
+            elif kind == "_retract_text":
+                send({"event": "retract", "channel": "text"})
             elif kind == "control" and THINK_MARKER.fullmatch(event[1]):
                 if turn.muse_channels:
                     muse_reasoning = event[1] == "<think>"

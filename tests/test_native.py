@@ -83,7 +83,13 @@ def kinds(frames):
 
 
 def joined(frames, kind="text"):
-    return "".join(frame["text"] for frame in frames if frame.get("event") == kind)
+    pieces = []
+    for frame in frames:
+        if frame.get("event") == "retract" and frame.get("channel") == kind:
+            pieces = []
+        elif frame.get("event") == kind:
+            pieces.append(frame["text"])
+    return "".join(pieces)
 
 
 def error_code(frames):
@@ -520,9 +526,14 @@ class NativeTests(unittest.TestCase):
 
     def test_tool_repair_reopens_reasoning_without_replaying_it_as_answer_text(self):
         def scenario(fixture):
-            frames = exchange(fixture, turn(model="qwen", conversation="new", input=USER("read it"), tools=TOOLS))
+            frames = exchange(fixture, turn(
+                model="qwen", conversation="new", input=USER("read it"), tools=TOOLS,
+                stream_tools_text=True))
             self.assertEqual(joined(frames, "reasoning"), "Plan it.\nPlan it.\n", frames)
             self.assertEqual(joined(frames), "Checking.\n\n")
+            self.assertTrue(any(
+                frame.get("event") == "retract" and frame.get("channel") == "text"
+                for frame in frames), frames)
             self.assertEqual(frames[-2]["arguments"], {"path": "README.md"})
         self.each(scenario, {"FAKE_MOIRAE_QWEN_CALLS": json.dumps(["<function=read_file>bad"]),
                              "FAKE_MOIRAE_QWEN_REPAIR_CALLS": json.dumps([CALL]),

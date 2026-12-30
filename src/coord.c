@@ -2829,9 +2829,12 @@ void coord_end_maintenance(Coord* c) {
 /* A summary being written: its text, and how the compaction's progress hears of it (once a second). */
 typedef struct {
     Coord* c;
+    const Model* model;
     Buf text;
+    Buf dashboard_reasoning;
+    Buf dashboard_text;
     int called; /* the reply holds a tool call */
-    long pieces, noted_ms;
+    long pieces, noted_ms, reasoning_noted_ms, text_noted_ms;
     int reasoning, saw_reasoning;
 } SummaryReply;
 
@@ -2843,6 +2846,34 @@ static void count_piece(SummaryReply* reply) {
     }
 }
 
+static void publish_summary_output(SummaryReply* reply, int reasoning, int force) {
+    Buf* pending = reasoning ? &reply->dashboard_reasoning : &reply->dashboard_text;
+    long* noted = reasoning ? &reply->reasoning_noted_ms : &reply->text_noted_ms;
+    if (!pending->n) return;
+    if (!force &&
+        pending->n < EVENTS_TEXT_BYTES &&
+        now_ms() - *noted < EVENTS_REASONING_INTERVAL_MS)
+        return;
+    while (pending->n) {
+        size_t n = events_clip(pending->p, pending->n);
+        if (!n) break;
+        Buf fields = {0};
+        buf_puts(&fields, "\"conversation\":");
+        json_put_string(&fields, reply->c->managed_id, strlen(reply->c->managed_id));
+        buf_puts(&fields, ",\"model\":");
+        json_put_str(&fields, reply->model->name);
+        buf_puts(&fields, ",\"purpose\":\"compaction\",\"text\":");
+        json_put_string(&fields, pending->p, n);
+        events_publish(reasoning ? "reasoning" : "text", reply->c->managed_id, fields.p);
+        buf_free(&fields);
+        memmove(pending->p, pending->p + n, pending->n - n);
+        pending->n -= n;
+        *noted = now_ms();
+        if (!force && pending->n < EVENTS_TEXT_BYTES) break;
+    }
+    if (pending->n) pending->p[pending->n] = '\0';
+}
+
 /* Collects the text of a reply and drops its control tokens. */
 static void collect_summary(void* ctx, int control, const char* text, size_t n) {
     SummaryReply* reply = ctx;
@@ -2851,9 +2882,19 @@ static void collect_summary(void* ctx, int control, const char* text, size_t n) 
     } else if (control == 1 && n == 7 && !memcmp(text, "<think>", 7)) {
         reply->reasoning = reply->saw_reasoning = 1;
     } else if (control == 1 && n == 8 && !memcmp(text, "</think>", 8)) {
+        publish_summary_output(reply, 1, 1);
         reply->reasoning = 0;
     } else if (!control) {
-        if (!reply->reasoning) buf_put(&reply->text, text, n);
+        if (reply->reasoning) {
+            if (!reply->dashboard_reasoning.n) reply->reasoning_noted_ms = now_ms();
+            buf_put(&reply->dashboard_reasoning, text, n);
+            publish_summary_output(reply, 1, 0);
+        } else {
+            buf_put(&reply->text, text, n);
+            if (!reply->dashboard_text.n) reply->text_noted_ms = now_ms();
+            buf_put(&reply->dashboard_text, text, n);
+            publish_summary_output(reply, 0, 0);
+        }
         count_piece(reply);
     }
 }
@@ -2893,15 +2934,15 @@ static int accept_summary(const Model* model, const SummaryReply* reply, int cut
 /* Asks the live session, which holds the conversation, to summarize it (`summary_in_session`): nothing is read
  * again, so it costs the reply. Returns 0 with the summary, or -1 with the reason; the session is then not fit
  * to go on (it was sent a prompt it may not have answered). */
-static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err, size_t errlen) {
+static int summarize_live(Coord* c, const Model* model, int effort,
+                          Buf* summary, char* err, size_t errlen) {
     Buf request = {0}, prompt = {0};
     compaction_live_summary_request(&request);
     char role[] = "user";
     ChatMessage user = {role, request.p, sizeof role - 1, request.n};
-    /* A continuation can still choose explicit reasoning; the collector keeps only its final answer. */
-    Reasoning direct = {0, REASONING_EFFORT_COUNT - 1};
+    Reasoning direct = {1, effort};
     int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 0, 0, "", &prompt);
-    SummaryReply reply = {.c = c, .noted_ms = now_ms()};
+    SummaryReply reply = {.c = c, .model = model, .noted_ms = now_ms()};
     int stop = 0, rc = -1;
     if (session_send(c, c->cur, &prompt, raw, 0, err, errlen) == 0 &&
         session_reply(c, c->cur, 0, collect_live_summary, &reply, &stop, err, errlen) == 0) {
@@ -2915,9 +2956,13 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
             rc = 0;
         }
     }
+    publish_summary_output(&reply, 1, 1);
+    publish_summary_output(&reply, 0, 1);
     buf_free(&request);
     buf_free(&prompt);
     buf_free(&reply.text);
+    buf_free(&reply.dashboard_reasoning);
+    buf_free(&reply.dashboard_text);
     return rc;
 }
 
@@ -2925,7 +2970,7 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
  * summary of the ones before it and of `prior`; see compaction.h.
  * Returns -2 when a message is too large to summarize, which Python reports as a conflict. */
 static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_t nold, const Buf* prior,
-                     unsigned limit, Buf* summary, char* err, size_t errlen) {
+                     unsigned limit, int effort, Buf* summary, char* err, size_t errlen) {
     int size = compaction_chunk_chars(model->compaction, limit);
     int parts = 0, part = 0;
     for (size_t from = 0; from < nold;) {
@@ -2943,13 +2988,12 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
     for (size_t from = 0; rc == 0 && from < nold;) {
         size_t end = compaction_chunk_end(model->compaction, old, from, nold, size);
         Buf request = {0}, prompt = {0}, text = {0};
-        SummaryReply reply = {.c = c, .noted_ms = now_ms()};
+        SummaryReply reply = {.c = c, .model = model, .noted_ms = now_ms()};
         begin_part(c, "runs", ++part, parts);
         compaction_summary_request(model->compaction, old + from, end - from, &carried, size, &request);
         char role[] = "user";
         ChatMessage user = {role, request.p, sizeof role - 1, request.n};
-        /* A fresh request starts without implicit Qwen thinking and uses low Muse effort. */
-        Reasoning direct = {0, REASONING_EFFORT_COUNT - 1};
+        Reasoning direct = {1, effort};
         int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 1, 0, "", &prompt);
         Session* temporary = session_open(c, model, err, errlen);
         int done = -1, stop = 0;
@@ -2962,6 +3006,8 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
                 done = 0;
         }
         session_discard(c, temporary);
+        publish_summary_output(&reply, 1, 1);
+        publish_summary_output(&reply, 0, 1);
         if (done == 0) {
             buf_free(&carried);
             carried = text;
@@ -2973,6 +3019,8 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
         buf_free(&request);
         buf_free(&prompt);
         buf_free(&reply.text);
+        buf_free(&reply.dashboard_reasoning);
+        buf_free(&reply.dashboard_text);
         buf_free(&text);
     }
     if (rc == 0) *summary = carried;
@@ -3007,7 +3055,7 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
     if (live && c->cur && model->compaction->summary_in_session) {
         char why[256] = "";
         begin_part(c, "session", 1, 1);
-        have = summarize_live(c, model, &asked, why, sizeof why) == 0;
+        have = summarize_live(c, model, original_effort, &asked, why, sizeof why) == 0;
         if (!have)
             fprintf(stderr, "moirai: the session could not summarize itself (%s); using temporary sessions\n", why);
     }
@@ -3022,13 +3070,14 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
     }
     int rc = 0;
     if (have) *summary = asked;
-    else rc = summarize(c, model, old, nold, prior, limit, summary, err, errlen);
+    else rc = summarize(c, model, old, nold, prior, limit, original_effort, summary, err, errlen);
     if (rc == 0) {
         note_progress(c, "starting", -1);
         c->cur = session_open(c, model, err, errlen);
         if (!c->cur) rc = -1;
         else {
             c->cur->awaiting_results = awaiting_results;
+            c->cur->effort = original_effort;
             snprintf(c->cur->call_id, sizeof c->cur->call_id, "%s", call_id);
         }
     }
