@@ -31,7 +31,7 @@ def main(argv=None):
             return 0
         old, recent = compaction.split(payload["config"], messages)
         summary = compaction.summary_messages(
-            old, payload["config"]["summary_max_chars"])
+            old, compaction.option(payload["config"], "summary_max_chars"))
         json.dump({
             "needed": True,
             "summary_messages": summary,

@@ -234,6 +234,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(config["compaction"]["context_tokens"], 1048576)
         self.assertEqual(config["compaction"]["reserve_tokens"], 524288)
         self.assertEqual(config["compaction"]["post_turn_fraction"], 0.5)
+        self.assertTrue(config["compaction"]["summary_in_session"])
 
     def test_muse_requires_its_vision_aot(self):
         spec = spec_for("muse-glimmer-1.5-30b")

@@ -1313,19 +1313,26 @@ class Coordinator:
         except ContextLengthError as exc:
             raise EngineError(str(exc)) from exc
         text, reason, called, pieces, noted = [], None, False, 0, time.monotonic()
+        reasoning = saw_reasoning = False
         for event in session.events(self.reply_timeout):
             if event[0] == "end":
                 reason = event[1]
             elif event[0] == "progress":
                 self._note_replay_progress(event[1])
             elif event[0] == "text":
-                text.append(event[1])
+                if not reasoning:
+                    text.append(event[1])
                 pieces += 1
                 if time.monotonic() - noted >= 1.0:
                     noted = time.monotonic()
                     self._note_progress("summarizing", tokens=pieces)
-            elif event[0] == "control" and "tool_call" in event[1]:
-                called = True
+            elif event[0] == "control":
+                if event[1] == "<think>":
+                    reasoning = saw_reasoning = True
+                elif event[1] == "</think>":
+                    reasoning = False
+                elif "tool_call" in event[1]:
+                    called = True
         if called:
             raise EngineError("the model answered the summary request with a tool call")
         # ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept.
@@ -1335,18 +1342,23 @@ class Coordinator:
         if reason == "ETB":
             summary = compaction.whole_sentences(summary)
         summary = summary.strip()
-        if not summary or len(summary) > compaction.option(config, "summary_max_chars"):
-            raise EngineError("compaction summary is empty or too large")
+        if not summary:
+            detail = " after excluding reasoning" if saw_reasoning else ""
+            raise EngineError("compaction summary is empty%s" % detail)
+        limit = compaction.option(config, "summary_max_chars")
+        if len(summary) > limit:
+            raise EngineError(
+                "compaction summary is too large: %d characters (limit %d)" % (len(summary), limit))
         return summary
 
     def _summarize_live(self, session, model, config):
         """Asks the live session, which holds the conversation, to summarize it; nothing is read again."""
         from . import compaction
 
-        # The summary is the reply itself, so the model is not left to think first.
+        # A continuation can still choose explicit reasoning; the collector keeps only its final answer.
         message, raw = _frame_prompt(
             self.models[model].get("chat_template", model), compaction.live_summary_messages(), True,
-            thinking=False)
+            thinking=False, effort="low")
         return self._read_summary(session, message, raw, config)
 
     def _summarize(self, model, request, config):
@@ -1355,9 +1367,10 @@ class Coordinator:
             model, self.models[model], self.session_root, self.ready_timeout,
             ownership_root=self.ownership_root)
         try:
-            # The summary is the reply itself, so the model is not left to think first.
+            # A fresh request starts without implicit Qwen thinking and uses low Muse effort.
             message, raw = _frame_prompt(
-                self.models[model].get("chat_template", model), request, False, thinking=False)
+                self.models[model].get("chat_template", model), request, False,
+                thinking=False, effort="low")
             return self._read_summary(session, message, raw, config)
         finally:
             if session.close():

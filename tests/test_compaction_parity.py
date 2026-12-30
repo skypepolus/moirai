@@ -1163,8 +1163,45 @@ class CompactionParityTests(unittest.TestCase):
         self.assertEqual(results[1], results[0])
         replies, _, canonical = results[1]
         self.assertEqual([r["status"] for r in replies], [200, 502])
-        self.assertIn("compaction summary is empty or too large", json.dumps(replies[1]["body"]))
+        self.assertIn(
+            "compaction summary is too large: 2399 characters (limit 2000)",
+            json.dumps(replies[1]["body"]))
         self.assertEqual([role for role, _ in canonical], ["user", "assistant"])  # the failed turn changed nothing
+
+    def test_muse_live_summary_allows_reasoning_but_saves_only_the_answer_in_both(self):
+        outcomes = []
+        summary = SUMMARY + " Detail " * 2200
+        for implementation in ("python", "c"):
+            trail = Path(self.directory.name) / ("muse-summary-%s" % implementation)
+            fixture = self.fixture(
+                implementation, trail,
+                {"context_tokens": 100000, "summary_max_chars": None, "summary_in_session": True},
+                "muse-glimmer-1.5-30b",
+                summary=summary,
+                FAKE_MOIRAE_SUMMARY_REASONING="private analysis " * 200)
+            try:
+                session = "new"
+                for text in ("alpha", "beta"):
+                    reply = native_run(fixture, {
+                        "model": "granite", "moirai_session_id": session,
+                        "messages": [{"role": "user", "content": text}],
+                    })
+                    self.assertEqual(reply["status"], 200, reply)
+                    session = reply["body"]["moirai_session_id"]
+                result = fixture.native("conversation.compact", id=session)
+                self.assertEqual(result["status"], "compacted", result)
+                state = json.loads(
+                    (fixture.root / "ownership" / session / "compaction.json").read_text())
+                prompts = trail.read_text().split("\n--\n")[:-1]
+                self.assertTrue(any(
+                    "Summarize this whole conversation so far" in prompt for prompt in prompts), prompts)
+                self.assertFalse(any("<earlier_conversation>" in prompt for prompt in prompts), prompts)
+                self.assertEqual(state["summary"], summary.strip())
+                self.assertNotIn("private analysis", state["summary"])
+                outcomes.append((prompts, state["summary"]))
+            finally:
+                fixture.close()
+        self.assertEqual(outcomes[1], outcomes[0])
 
     def test_a_summary_cut_off_by_the_generation_cap_is_kept_to_its_last_sentence_in_both(self):
         turns = [self.message("alpha"), self.message("beta")]
@@ -1185,7 +1222,7 @@ class CompactionParityTests(unittest.TestCase):
                    for implementation in ("python", "c")]
         self.assertEqual(results[1], results[0])
         self.assertEqual([r["status"] for r in results[1][0]], [200, 502])
-        self.assertIn("compaction summary is empty or too large", json.dumps(results[1][0][1]["body"]))
+        self.assertIn("compaction summary is empty", json.dumps(results[1][0][1]["body"]))
 
     def test_older_messages_too_large_to_summarize_are_a_conflict_in_both(self):
         turns = [self.message("alpha"), self.message("beta")]
@@ -1427,7 +1464,9 @@ class CompactionParityTests(unittest.TestCase):
             (dict(valid, context_tokens=100), "compaction context_tokens must be at least 512"),
             (dict(valid, reserve_tokens=1024), "compaction reserve_tokens must be between 128 and context_tokens"),
             (dict(valid, recent_messages=1), "compaction recent_messages must be between 2 and 50"),
-            (dict(valid, summary_max_chars=100), "compaction summary_max_chars must be between 512 and 100000"),
+            (dict(valid, summary_max_chars=100), "compaction summary_max_chars must be between 512 and 400000"),
+            (dict(valid, summary_max_chars=400001),
+             "compaction summary_max_chars must be between 512 and 400000"),
             (dict(valid, summary_chunk_chars=100), "compaction summary_chunk_chars must be between 512 and 400000"),
             (dict(valid, managed_only="yes"), "compaction managed_only must be true or false"),
             (dict(valid, summary_in_session=1), "compaction summary_in_session must be true or false"),

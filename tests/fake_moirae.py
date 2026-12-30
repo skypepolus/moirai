@@ -363,7 +363,12 @@ elif role == "output":
                 failing = mode == "1" or (mode == "once" and not os.path.exists(marker))
                 if failing:
                     open(marker, "w").close()
-                out.write(b"\x02\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
+                reasoning = os.environ.get("FAKE_MOIRAE_SUMMARY_REASONING")
+                out.write(b"\x02")
+                if reasoning is not None:
+                    out.write(b"\x1d<think>\x1a\x1e" + reasoning.encode() +
+                              b"\x1a\x1d</think>\x1a")
+                out.write(b"\x1e" + os.environ["FAKE_MOIRAE_SUMMARY"].encode() + b"\x1a" +
                           (b"\x18" if failing else b"\x17" if os.environ.get("FAKE_MOIRAE_SUMMARY_CUT") else b"\x03"))
                 out.flush()
                 continue

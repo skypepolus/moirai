@@ -86,8 +86,10 @@ void compaction_digest(const ChatMessage* messages, size_t n, char out[65]);
 /* The request that asks a live session, which holds the conversation, to summarize all of it. */
 void compaction_live_summary_request(Buf* out);
 
-/* The summary with surrounding whitespace removed, or -1 when it is empty or too large. */
-int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, int cut_off, Buf* out);
+/* The summary with surrounding whitespace removed. Returns -1 when empty and -2 when too large.
+ * `characters_out` receives its trimmed Unicode character count in either case. */
+int compaction_summary_text(const Compaction* compaction, const char* text, size_t n, int cut_off,
+                            Buf* out, size_t* characters_out);
 
 /* The system message that carries `summary` in place of the older messages. */
 #define COMPACTION_SUMMARY_PREFIX "Earlier conversation summary (canonical history remains available):\n"

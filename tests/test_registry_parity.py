@@ -232,6 +232,7 @@ class RegistryParityTests(unittest.TestCase):
         self.assertEqual(compaction["context_tokens"], 1048576)
         self.assertEqual(compaction["reserve_tokens"], 524288)
         self.assertEqual(compaction["post_turn_fraction"], 0.5)
+        self.assertTrue(compaction["summary_in_session"])
 
         os.remove(models[packed]["backend"])
         for run in (python_output, c_output):

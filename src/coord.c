@@ -2832,6 +2832,7 @@ typedef struct {
     Buf text;
     int called; /* the reply holds a tool call */
     long pieces, noted_ms;
+    int reasoning, saw_reasoning;
 } SummaryReply;
 
 static void count_piece(SummaryReply* reply) {
@@ -2847,8 +2848,12 @@ static void collect_summary(void* ctx, int control, const char* text, size_t n) 
     SummaryReply* reply = ctx;
     if (control == 3 && reply->c->progress) {
         reply->c->progress(reply->c->progress_ctx, text, n);
+    } else if (control == 1 && n == 7 && !memcmp(text, "<think>", 7)) {
+        reply->reasoning = reply->saw_reasoning = 1;
+    } else if (control == 1 && n == 8 && !memcmp(text, "</think>", 8)) {
+        reply->reasoning = 0;
     } else if (!control) {
-        buf_put(&reply->text, text, n);
+        if (!reply->reasoning) buf_put(&reply->text, text, n);
         count_piece(reply);
     }
 }
@@ -2869,6 +2874,22 @@ static void collect_live_summary(void* ctx, int control, const char* text, size_
     }
 }
 
+static int accept_summary(const Model* model, const SummaryReply* reply, int cut_off,
+                          Buf* summary, char* err, size_t errlen) {
+    size_t characters = 0;
+    int result = compaction_summary_text(
+        model->compaction, reply->text.p ? reply->text.p : "", reply->text.n,
+        cut_off, summary, &characters);
+    if (result == -1) {
+        snprintf(err, errlen, "compaction summary is empty%s",
+                 reply->saw_reasoning ? " after excluding reasoning" : "");
+    } else if (result == -2) {
+        snprintf(err, errlen, "compaction summary is too large: %zu characters (limit %d)",
+                 characters, model->compaction->summary_max_chars);
+    }
+    return result;
+}
+
 /* Asks the live session, which holds the conversation, to summarize it (`summary_in_session`): nothing is read
  * again, so it costs the reply. Returns 0 with the summary, or -1 with the reason; the session is then not fit
  * to go on (it was sent a prompt it may not have answered). */
@@ -2877,10 +2898,10 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
     compaction_live_summary_request(&request);
     char role[] = "user";
     ChatMessage user = {role, request.p, sizeof role - 1, request.n};
-    /* The summary is the reply itself, so the model is not left to think first. */
-    Reasoning direct = {0, -1};
+    /* A continuation can still choose explicit reasoning; the collector keeps only its final answer. */
+    Reasoning direct = {0, REASONING_EFFORT_COUNT - 1};
     int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 0, 0, "", &prompt);
-    SummaryReply reply = {c, {0}, 0, 0, now_ms()};
+    SummaryReply reply = {.c = c, .noted_ms = now_ms()};
     int stop = 0, rc = -1;
     if (session_send(c, c->cur, &prompt, raw, 0, err, errlen) == 0 &&
         session_reply(c, c->cur, 0, collect_live_summary, &reply, &stop, err, errlen) == 0) {
@@ -2889,10 +2910,7 @@ static int summarize_live(Coord* c, const Model* model, Buf* summary, char* err,
             snprintf(err, errlen, "the model answered the summary request with a tool call");
         else if (stop != 0x03 && stop != 0x17)
             snprintf(err, errlen, "compaction summary did not complete normally");
-        else if (compaction_summary_text(model->compaction, reply.text.p ? reply.text.p : "", reply.text.n,
-                                         stop == 0x17, &text) != 0)
-            snprintf(err, errlen, "compaction summary is empty or too large");
-        else {
+        else if (accept_summary(model, &reply, stop == 0x17, &text, err, errlen) == 0) {
             *summary = text;
             rc = 0;
         }
@@ -2925,13 +2943,13 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
     for (size_t from = 0; rc == 0 && from < nold;) {
         size_t end = compaction_chunk_end(model->compaction, old, from, nold, size);
         Buf request = {0}, prompt = {0}, text = {0};
-        SummaryReply reply = {c, {0}, 0, 0, now_ms()};
+        SummaryReply reply = {.c = c, .noted_ms = now_ms()};
         begin_part(c, "runs", ++part, parts);
         compaction_summary_request(model->compaction, old + from, end - from, &carried, size, &request);
         char role[] = "user";
         ChatMessage user = {role, request.p, sizeof role - 1, request.n};
-        /* The summary is the reply itself, so the model is not left to think first. */
-        Reasoning direct = {0, -1};
+        /* A fresh request starts without implicit Qwen thinking and uses low Muse effort. */
+        Reasoning direct = {0, REASONING_EFFORT_COUNT - 1};
         int raw = render_prompt(model, &user, 1, NULL, 0, &direct, 1, 0, "", &prompt);
         Session* temporary = session_open(c, model, err, errlen);
         int done = -1, stop = 0;
@@ -2940,10 +2958,7 @@ static int summarize(Coord* c, const Model* model, const ChatMessage* old, size_
             /* ETB: the engine's generation cap cut the reply off; a summary that ends in a whole sentence is kept. */
             if (stop != 0x03 && stop != 0x17)
                 snprintf(err, errlen, "compaction summary did not complete normally");
-            else if (compaction_summary_text(model->compaction, reply.text.p ? reply.text.p : "", reply.text.n,
-                                             stop == 0x17, &text) != 0)
-                snprintf(err, errlen, "compaction summary is empty or too large");
-            else
+            else if (accept_summary(model, &reply, stop == 0x17, &text, err, errlen) == 0)
                 done = 0;
         }
         session_discard(c, temporary);
@@ -3042,7 +3057,7 @@ static int compact(Coord* c, const Model* model, int continuing, const ChatMessa
  * matches, so a stale or foreign file costs a new summary and nothing else.
  */
 #define ROLLING_FILE "compaction.json"
-#define ROLLING_MAX_BYTES (1u << 20)
+#define ROLLING_MAX_BYTES (8u << 20)
 
 static void rolling_path(const Coord* c, char* path, size_t size) {
     snprintf(path, size, "%s/%s/" ROLLING_FILE, c->ownership_root, c->managed_id);
