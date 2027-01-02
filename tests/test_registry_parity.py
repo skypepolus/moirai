@@ -225,7 +225,8 @@ class RegistryParityTests(unittest.TestCase):
     def test_muse_compaction_matches_at_half_of_its_1m_context(self):
         ordinary = "muse-glimmer-1.5-30b-q4_k"
         packed = "muse-glimmer-1.5-30b-kivi8-g128-q4_k"
-        populate(self.prefix, {ordinary, packed})
+        coded = "muse-glimmer-1.5-30b-w4a8-q4_k"
+        populate(self.prefix, {ordinary, packed, coded})
         tokenizer = os.path.join(
             self.prefix, "models", "muse-glimmer-1.5-30b", "tokenizer.json")
         os.makedirs(os.path.dirname(tokenizer), exist_ok=True)
@@ -240,12 +241,21 @@ class RegistryParityTests(unittest.TestCase):
         self.assertEqual(models[packed]["compaction"], compaction)
         self.assertIn("/muse-glimmer-1.5-30b-kivi8-g128/q4_k/", models[packed]["backend"])
         self.assertIn("/muse-glimmer-1.5-30b-kivi8-g128/q4_k/", models[packed]["input_frontend"])
+        self.assertEqual(list(models), [ordinary, packed, coded])
+        self.assertEqual(models[coded]["compaction"], compaction)
+        self.assertEqual(models[coded]["chat_template"], "muse-glimmer-1.5-30b-w4a8")
+        self.assertIn("/muse-glimmer-1.5-30b-w4a8/q4_k/", models[coded]["backend"])
+        self.assertIn("/muse-glimmer-1.5-30b-w4a8/q4_k/", models[coded]["input_frontend"])
         self.assertEqual(compaction["context_tokens"], 1048576)
         self.assertEqual(compaction["reserve_tokens"], 524288)
         self.assertEqual(compaction["post_turn_fraction"], 0.5)
         self.assertTrue(compaction["summary_in_session"])
 
         os.remove(models[packed]["backend"])
+        for run in (python_output, c_output):
+            self.assertEqual(list(json.loads(run("--discover", "--prefix", self.prefix)[1])["models"]),
+                             [ordinary, coded])
+        os.remove(models[coded]["backend"])
         for run in (python_output, c_output):
             self.assertEqual(list(json.loads(run("--discover", "--prefix", self.prefix)[1])["models"]),
                              [ordinary])

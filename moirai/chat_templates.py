@@ -839,6 +839,7 @@ CLIENT_TOOL_TEMPLATES = (
     "rwkv7-1.5b-20260805",
     "muse-glimmer-1.5-30b",
     "muse-glimmer-1.5-30b-kivi8-g128",
+    "muse-glimmer-1.5-30b-w4a8",
 )
 
 # Styles that render every message from its role and text alone, with no hidden state of the

@@ -306,7 +306,7 @@ finish chunk after it; and `--reasoning think` (the default) writes reasoning in
 the answer, while `--reasoning field` puts it in `reasoning_content`. A client that goes away is noticed at
 the next chunk written, so while the model is silent its reply runs on (the gateway drains it). When a client supplies
 tools without choosing a reasoning effort, the proxy uses `low` rather than Qwen3.8's `xhigh` default; an explicit effort
-wins, and `enable_thinking: false` disables thinking. Both managed Muse profiles start a rolling compaction
+wins, and `enable_thinking: false` disables thinking. Every managed Muse profile starts a rolling compaction
 checkpoint at 524,288 tokens, half of Muse's 1,048,576-token context; `/compact` can force the same checkpoint earlier.
 Granite 4.2 30B KIVI-8 uses the same managed flow; `/compact` can force its
 rolling checkpoint before the automatic 262,144-token boundary.
@@ -317,7 +317,7 @@ the call's allowed name, argument types, required fields, and schema properties 
 `tool_calls` response. The chat clients put the limit first in
 the `edit_file` description and require large edits to continue in later tool rounds instead of repeating an oversized
 payload. When a client-owned call cannot be read, the gateway rolls Qwen3.5/3.8
-and both Muse profiles back to an in-process pre-prompt checkpoint and asks for
+and the Muse profiles back to an in-process pre-prompt checkpoint and asks for
 one corrected call. Other engines or unavailable checkpoints use a fresh canonical replay as the fallback. If
 the corrected call also fails, the gateway returns `invalid_tool_output`. Neither malformed output nor the repair-only
 instruction is committed, and a repaired live session is not advertised as an exact resumable engine link after release.
@@ -369,7 +369,7 @@ instead installs the Python reference launcher under the same command name.
 
 Each message is sent as the one new user message of a managed conversation, so the gateway's history search,
 compaction, replay and wake-ups all apply. Both clients show reasoning in gray on a color terminal, without printing
-the control markers. This applies to Qwen3.5/3.8, Granite 4.2, DeepSeek R1 and both Muse Glimmer profiles.
+the control markers. This applies to Qwen3.5/3.8, Granite 4.2, DeepSeek R1 and the Muse Glimmer profiles.
 `NO_COLOR` or redirecting output disables the color, not the text.
 
 `--hide-reasoning` hides reasoning in live replies, `/history`, `/resume`, `--resume` and `--last`, including
@@ -1450,11 +1450,18 @@ vocabulary, tokenizer and chat format. Granite's opt-in prefill checkpoint
 is a standalone backend operation, not a change to gateway idle suspension.
 
 `muse-glimmer-1.5-30b-q4_k` (ordinary FP16 K/V) is discovered before
-`muse-glimmer-1.5-30b-kivi8-g128-q4_k` (experimental global KIVI-8).
-Both use the ordinary Muse tokenizer, vocabulary, weights and vision tower,
+`muse-glimmer-1.5-30b-kivi8-g128-q4_k` (experimental global KIVI-8) and
+`muse-glimmer-1.5-30b-w4a8-q4_k` (INT8 activations on the INT4 weights, as
+Meta's engine multiplies them).
+All three use the ordinary Muse tokenizer, vocabulary, weights and vision tower,
 but each requires its own binaries and Metal library. Their 1M context,
 512K managed compaction threshold, client tools and `/fork` behavior match.
-Switching profiles cannot reuse the other profile's engine checkpoint.
+Switching profiles cannot reuse another profile's engine checkpoint.
+W4A8 takes a prompt about 1.6 times as fast as ordinary Muse and is further
+from the reference model: its first choice differs from ordinary Muse's at
+about one position in twenty, and a conversation that is replayed (after a
+restart without a valid checkpoint, or into a fresh session) can continue
+differently at a close call. Moirae's `PERFORMANCE.md` has the measurements.
 
 #### Moving a conversation to another model: `transfer` and `retrieval`
 

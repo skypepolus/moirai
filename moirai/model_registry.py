@@ -88,6 +88,14 @@ MODELS = (
           ("q4_k",), weights_dir="muse-glimmer-1.5-30b", asset_model="muse-glimmer-1.5-30b",
           vocabulary="muse_vocab_aot.bin", vision="muse_glimmer_vision_aot.bin", precision_tools=True,
           compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
+    # INT8 activations on the INT4 weights, for comparison with Meta's engine: faster prompts, further from
+    # the reference than the two profiles above.
+    _spec("muse-glimmer-1.5-30b-w4a8", "muse-glimmer-1.5-30b-w4a8", "muse",
+          "muse-glimmer-1.5-30b-w4a8", "muse_glimmer_backend",
+          "muse_glimmer_weights_aot.bin", "muse_glimmer_kernels.metallib",
+          ("q4_k",), weights_dir="muse-glimmer-1.5-30b", asset_model="muse-glimmer-1.5-30b",
+          vocabulary="muse_vocab_aot.bin", vision="muse_glimmer_vision_aot.bin", precision_tools=True,
+          compaction={"context_tokens": 1048576, "reserve_tokens": 524288}),
     _spec("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
           "deepseek-v2-lite-chat", "deepseek_v2_backend",
           "deepseek_v2_weights_aot.bin", "deepseek_v2_kernels.metallib"),

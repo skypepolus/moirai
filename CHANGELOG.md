@@ -23,6 +23,15 @@
 - Both chat clients show prefill and replay percentages in place on a
   terminal, including when the gateway resubmits a whole conversation.
 
+### Added (Muse W4A8)
+
+- Python and C discovery offer `muse-glimmer-1.5-30b-w4a8-q4_k` after the
+  other two Muse profiles when its runtime is installed. It multiplies INT8
+  activation codes by the INT4 weights, as Meta's engine does: prompts are
+  about 1.6 times as fast and the output is further from the reference. It
+  shares the ordinary assets, multimodal template, 1M context and client
+  tools, with its own sessions and checkpoints.
+
 ### Added (Muse KIVI-8 G128)
 
 - Python and C discovery offer `muse-glimmer-1.5-30b-kivi8-g128-q4_k`

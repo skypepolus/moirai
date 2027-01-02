@@ -76,6 +76,12 @@ static const ModelSpec MODELS[] = {
      "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
      "muse-glimmer-1.5-30b-kivi8-g128", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
      "muse_glimmer_kernels.metallib", Q4_K, 0, 0, "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", 1048576},
+    /* INT8 activations on the INT4 weights, for comparison with Meta's engine: faster prompts, further from
+     * the reference than the two profiles above. */
+    {"muse-glimmer-1.5-30b-w4a8", "muse-glimmer-1.5-30b-w4a8", "muse_session_create",
+     "muse_input_frontend", "muse_output_frontend", "muse_shutdown",
+     "muse-glimmer-1.5-30b-w4a8", "muse_glimmer_backend", "muse_glimmer_weights_aot.bin",
+     "muse_glimmer_kernels.metallib", Q4_K, 0, 0, "muse-glimmer-1.5-30b", "muse-glimmer-1.5-30b", 1048576},
     FAMILY("deepseek-v2-lite-chat", "deepseek-v2-lite-chat", "deepseek_v2",
            "deepseek-v2-lite-chat", "deepseek_v2_backend", "deepseek_v2_weights_aot.bin",
            "deepseek_v2_kernels.metallib", ALL, 0),
